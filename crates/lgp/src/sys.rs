@@ -143,7 +143,7 @@ pub struct Sys {
     runner: Box<dyn Runner>,
 }
 
-const BIN_DIRS: &[&str] = &["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+pub const BIN_DIRS: &[&str] = &["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
 impl Sys {
     pub fn real(dry_run: bool) -> Self {

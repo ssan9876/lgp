@@ -27,7 +27,8 @@ use lgp_core::admx;
 use lgp_core::defs::{Definitions, Element};
 use rsop::Rsop;
 use source::Principal;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use sys::Sys;
 
 #[derive(Parser)]
@@ -251,7 +252,27 @@ fn run(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
+/// The PATH lgp should run with, or None if `current` already has every
+/// standard system directory. pam_exec starts `lgp pam` with no PATH at all,
+/// and then adcli, kinit and runuser (in sbin) cannot be found.
+fn system_path(current: Option<&OsStr>) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = current.map(|p| std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default();
+    let before = dirs.len();
+    for d in sys::BIN_DIRS {
+        if !dirs.iter().any(|x| x == Path::new(d)) {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    if dirs.len() == before {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn main() {
+    if let Some(path) = system_path(std::env::var_os("PATH").as_deref()) {
+        std::env::set_var("PATH", path);
+    }
     let cli = Cli::parse();
     let background = matches!(cli.command, Command::Daemon | Command::Pam | Command::Scripts { .. });
     let level = match (cli.verbose, background) {
@@ -266,5 +287,21 @@ fn main() {
             eprintln!("lgp: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    #[test]
+    fn path_gets_the_system_directories() {
+        assert_eq!(system_path(None).unwrap(), ALL);
+        assert_eq!(system_path(Some(OsStr::new(""))).unwrap(), ALL);
+        assert_eq!(system_path(Some(OsStr::new("/opt/bin:/usr/bin:/bin"))).unwrap(), "/opt/bin:/usr/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin");
+        assert_eq!(system_path(Some(OsStr::new(ALL))), None);
+        assert_eq!(system_path(Some(OsStr::new("/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:/opt/x"))), None);
     }
 }
