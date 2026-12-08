@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - unreleased
+
 First public version. Experimental: unit-tested only, not yet validated against a real
 domain controller.
 
@@ -37,4 +39,5 @@ domain controller.
   release workflow that publishes static musl binaries for x86_64 and aarch64 with
   SHA256 checksums. Building from source needs Rust 1.85 or newer.
 
-[Unreleased]: https://github.com/ssan9876/lgp/commits/main
+[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/ssan9876/lgp/releases/tag/v0.1.0-alpha.1
