@@ -41,7 +41,8 @@ pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
     if !out.ok() {
         bail!(
             "cannot authenticate as {} with {}: {}\n\
-             Common causes: the clock differs from the domain controller by more than 5 minutes, \
+             Common causes: the domain controller is unreachable (network down or blocked), \
+             the clock differs from the domain controller by more than 5 minutes, \
              the computer account was deleted or reset in AD, or DNS cannot find the KDC.",
             cfg.machine_principal(),
             cfg.keytab,
@@ -222,5 +223,28 @@ impl<'a> Directory for AdSource<'a> {
         let sam = Principal::sam_account_name(name);
         let filter = format!("(&(objectCategory=group)(|(sAMAccountName={0})(cn={0})))", escape_filter(sam));
         Ok(self.ldap(None).search(&self.default_nc, LScope::Sub, &filter, &["cn"])?.into_iter().map(|e| e.dn).find(|dn| !dn.is_empty()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinit_failure_names_the_common_causes() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        fake.respond("kinit", 1, "kinit: Cannot contact any KDC for realm 'CORP.EXAMPLE.COM'");
+        let cfg = Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "UBU01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        };
+        let e = format!("{:#}", machine_ccache(&sys, &cfg).unwrap_err());
+        assert!(e.contains("Cannot contact any KDC") && e.contains("unreachable") && e.contains("clock"), "{e}");
     }
 }
