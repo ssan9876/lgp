@@ -314,7 +314,10 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let js: JoinState = st.cse_get(OWNER);
     let mut warnings = Vec::new();
     step("Removing SSSD and the lgp hook from PAM");
-    pam_setup::restore(sys, &js.pam, js.before.as_ref(), &mut warnings)?;
+    // Leave must get to the end even when a step fails: report it instead.
+    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &mut warnings) {
+        warnings.push(format!("PAM was not restored: {e:#}"));
+    }
 
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(&format!("Deleting computer account {}", cfg.computer_account));
@@ -335,7 +338,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     step("Restoring Kerberos, SSSD and NSS configuration");
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &[], &mut changes, None)?;
-    pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings)?;
+    if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings) {
+        warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
+    }
     st.cse.remove(OWNER);
     st.save(sys)?;
     if !js.keytab_existed {
