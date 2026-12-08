@@ -8,6 +8,7 @@
 pub mod environment;
 pub mod firewall;
 pub mod gnome;
+pub mod groups;
 pub mod kernel;
 pub mod logon;
 pub mod messages;

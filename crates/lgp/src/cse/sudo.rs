@@ -1,5 +1,6 @@
 //! Privileges -> `/etc/sudoers.d/lgp`, validated with `visudo -c`.
 
+use super::groups::GroupNames;
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use crate::sys::Cmd;
@@ -39,8 +40,9 @@ impl Cse for Sudo {
         let p = s.policy("SudoAdmins");
         if p.enabled() {
             let tag = if p.bool("NoPassword") { "NOPASSWD: " } else { "" };
+            let names = GroupNames::new(ctx.sys);
             for g in p.list("Groups") {
-                lines.push(format!("%{} ALL=(ALL:ALL) {tag}ALL", escape(&g)));
+                lines.push(format!("%{} ALL=(ALL:ALL) {tag}ALL", escape(&names.canonical(&g, &mut ctx.warnings))));
             }
             for u in p.list("Users") {
                 lines.push(format!("{} ALL=(ALL:ALL) {tag}ALL", escape(&u)));
@@ -91,12 +93,15 @@ mod tests {
         install(&h.sys, "sudo");
         install(&h.sys, "visudo");
         h.put("/etc/sudoers", "@includedir /etc/sudoers.d\n");
+        h.put("/etc/sssd/sssd.conf", "[domain/corp.example.com]\nid_provider = ad\n");
+        h.fake.respond("getent group Linux Admins", 0, "linux admins:*:1668600512:jdoe\n");
         h.enable("SudoAdmins", &[("Groups", Val::List(&["Linux Admins"])), ("Users", Val::List(&["jdoe"])), ("NoPassword", Val::Num(1))]);
         h.enable("SudoRules", &[("Rules", Val::List(&["%helpdesk ALL=(root) /usr/bin/systemctl restart nginx"]))]);
         let r = h.run(&Sudo);
         assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
         let f = h.file(FILE).unwrap();
-        assert!(f.contains("%Linux\\ Admins ALL=(ALL:ALL) NOPASSWD: ALL\n"));
+        assert!(f.contains("%linux\\ admins ALL=(ALL:ALL) NOPASSWD: ALL\n"));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(f.contains("jdoe ALL=(ALL:ALL) NOPASSWD: ALL\n"));
         assert!(f.contains("%helpdesk ALL=(root) /usr/bin/systemctl restart nginx\n"));
         assert!(h.fake.ran("visudo -c -q -f"));

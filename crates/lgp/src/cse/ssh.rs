@@ -4,6 +4,7 @@
 //! include `sshd_config.d/*.conf` at the top of `sshd_config`, so `00-lgp.conf`
 //! takes precedence over local settings, like a GPO over local policy.
 
+use super::groups::GroupNames;
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
@@ -76,7 +77,9 @@ impl Cse for Ssh {
         if p.enabled() {
             let groups = p.list("Groups");
             if !groups.is_empty() {
-                lines.push(format!("AllowGroups {}", groups.iter().map(|g| quote(g)).collect::<Vec<_>>().join(" ")));
+                let names = GroupNames::new(ctx.sys);
+                let groups: Vec<String> = groups.iter().map(|g| quote(&names.canonical(g, &mut ctx.warnings))).collect();
+                lines.push(format!("AllowGroups {}", groups.join(" ")));
             }
         }
         let p = s.policy("SshMaxAuthTries");
@@ -177,6 +180,21 @@ mod tests {
         let r = h.run(&Ssh);
         assert_eq!(r.status, CseStatus::Ok);
         assert!(h.file(DROPIN).is_none() && h.file(BANNER).is_none());
+    }
+
+    #[test]
+    fn allow_groups_use_the_names_nss_reports() {
+        let mut h = harness();
+        h.put("/etc/sssd/sssd.conf", "[domain/corp.example.com]\nid_provider = ad\n");
+        h.fake.respond("getent group Linux Admins", 0, "linux admins:*:1668600512:jdoe\n");
+        h.fake.respond("getent group wheel", 0, "wheel:x:10:\n");
+        h.fake.respond("getent group Gone Group", 2, "");
+        h.enable("SshAllowGroups", &[("Groups", Val::List(&["Linux Admins", "wheel", "Gone Group"]))]);
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(h.file(DROPIN).unwrap().contains("AllowGroups \"linux admins\" wheel \"gone group\"\n"));
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("Gone Group"));
     }
 
     #[test]
