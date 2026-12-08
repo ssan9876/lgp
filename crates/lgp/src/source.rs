@@ -44,8 +44,7 @@ pub struct Snapshot {
 
 pub trait PolicySource {
     fn snapshot(&self, principal: &Principal) -> Result<Snapshot>;
-    /// Looks up a WMI filter by its `gPCWQLFilter` reference: `(name, msWMI-Parm2)`,
-    /// the queries unparsed so the engine can deny the GPO when they do not parse.
+    /// Looks up a WMI filter by its `gPCWQLFilter` reference: `(name, msWMI-Parm2)`, unparsed so the engine can deny on a parse error.
     fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>>;
     /// Makes the GPO's SYSVOL folder available locally and returns its path.
     fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf>;

@@ -455,7 +455,6 @@ mod tests {
             links.push(add_gpo(&sys, &mut snap, gpo, Some(&reference), &motd(gpo)));
             wmi.insert(reference, (filter.to_string(), parm2.clone()));
         }
-        // A filter reference whose msWMI-Som object is gone.
         links.push(add_gpo(&sys, &mut snap, "Deleted Filter", Some("[corp;{GONE};0]"), &motd("Deleted Filter")));
         snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links, block_inheritance: false }];
 

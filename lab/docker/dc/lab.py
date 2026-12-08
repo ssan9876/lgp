@@ -56,8 +56,7 @@ elif cmd == "wmi":
     query = sys.argv[3]
     fid = "{%s}" % str(uuid.uuid4()).upper()
     ns = "root" + BS + "LinuxGP"
-    # GPMC's msWMI-Parm2: <count>; then per query <len(lang)>;<len(ns)>;<len(query)>;<lang>;<ns>;<query>;
-    # with lengths in UTF-16 code units.
+    # GPMC's msWMI-Parm2 format (see lgp_core::wmi::parse_parm2); lengths count UTF-16 code units.
     units = lambda s: len(s.encode("utf-16-le")) // 2
     parm2 = "1;3;%d;%d;WQL;%s;%s;" % (units(ns), units(query), ns, query)
     fdn = "CN=%s,CN=SOM,CN=WMIPolicy,CN=System,%s" % (fid, base)

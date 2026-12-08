@@ -24,16 +24,10 @@ pub struct WmiQuery {
     pub query: String,
 }
 
-/// Parses the `msWMI-Parm2` attribute of an msWMI-Som object. GPMC writes
-/// `<count>;` and then, per query,
-/// `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`,
-/// for example `1;3;10;57;WQL;root\CIMv2;SELECT * FROM Win32_OperatingSystem WHERE ProductType = 1;`
-/// (checked against GPMC's own parser). Lengths count UTF-16 code units, as
-/// Windows does.
-///
-/// An empty attribute is a filter with no queries. Anything else that does
-/// not parse completely, including fewer queries than the count, is an error,
-/// so the caller can deny the GPO instead of guessing.
+/// Parses an msWMI-Som's `msWMI-Parm2` as GPMC writes it (checked against GPMC's own parser):
+/// `<count>;` then per query `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`,
+/// lengths in UTF-16 code units. Empty means no queries; anything else that does not parse
+/// completely is an error, so the caller can deny the GPO instead of guessing.
 pub fn parse_parm2(s: &str) -> Result<Vec<WmiQuery>, String> {
     if s.trim_matches(blank).is_empty() {
         return Ok(Vec::new());
@@ -65,19 +59,16 @@ fn blank(c: char) -> bool {
     c.is_whitespace() || c == '\0'
 }
 
-/// Cursor over the UTF-16 code units of an msWMI-Parm2 value.
 struct Reader<'a> {
     u: &'a [u16],
     p: usize,
 }
 
 impl Reader<'_> {
-    /// Only whitespace or NULs are left.
     fn at_end(&self) -> bool {
         char::decode_utf16(self.u[self.p.min(self.u.len())..].iter().copied()).all(|c| c.is_ok_and(blank))
     }
 
-    /// `<digits>;`
     fn number(&mut self, what: &str) -> Result<usize, String> {
         let rest = &self.u[self.p.min(self.u.len())..];
         let Some(end) = rest.iter().position(|&c| c == u16::from(b';')) else {
@@ -378,8 +369,6 @@ mod tests {
         assert_eq!(parse_parm2(&format!("{one}\0")), Ok(vec![q(r"root\LinuxGP", DEBIAN)]));
         assert_eq!(parse_parm2(&format!("{cimv2}\r\n")), Ok(vec![q(r"root\CIMv2", WORKSTATION)]));
         assert_eq!(parse_parm2(&cimv2.replace("WQL", "wql")), Ok(vec![q(r"root\CIMv2", WORKSTATION)]));
-
-        // No queries at all.
         assert_eq!(parse_parm2(""), Ok(vec![]));
         assert_eq!(parse_parm2("0;"), Ok(vec![]));
     }
@@ -399,15 +388,12 @@ mod tests {
         let err = |s: &str| parse_parm2(s).expect_err(s);
         // lgp's old, invented format: GPMC misparses it too.
         err(&format!(r"1;3;10;57;WQL;12;root\LinuxGP;{DEBIAN};"));
-        // Truncated: fewer queries than the count, or a query cut short.
         assert!(err(&format!(r"2;3;12;57;WQL;root\LinuxGP;{DEBIAN};")).contains("query 2 of 2"));
         err(&format!(r"1;3;12;57;WQL;root\LinuxGP;{}", &DEBIAN[..40]));
         err(r"1;3;12;57;WQL;root\LinuxGP");
         err("1;3;12;");
-        // Lengths that do not match the fields.
         err(&format!(r"1;3;12;56;WQL;root\LinuxGP;{DEBIAN};"));
         err(&format!(r"1;3;11;57;WQL;root\LinuxGP;{DEBIAN};"));
-        // Garbage, a count that is not a number, text after the last query, another language.
         err("not a filter");
         err("x;3;12;57;");
         err(&format!(r"1;3;12;57;WQL;root\LinuxGP;{DEBIAN};3;10;57;WQL;"));
