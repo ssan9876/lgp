@@ -38,6 +38,7 @@ If you do not configure this policy, the distribution&apos;s default applies.</s
       <string id="SshAllowGroups_Help">If you enable this policy, only members of the listed groups may log in over SSH (sshd AllowGroups).
 Enter group names as Linux sees them (for example &quot;linux admins&quot; or &quot;linux admins@corp.example.com&quot;
 when fully qualified names are in use).
+
 Local accounts are restricted too, root included: to keep local administrators&apos; SSH access, also
 list a local group such as &quot;sudo&quot; (Debian/Ubuntu) or &quot;wheel&quot; (RHEL).
 
