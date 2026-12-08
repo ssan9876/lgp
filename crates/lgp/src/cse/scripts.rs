@@ -104,6 +104,18 @@ fn collect(gpo_dirs: &[GpoDir], scope: Scope, phases: &[&str], dest: &str, warni
     (files, manifest)
 }
 
+/// Removes the phase folders that sync_files left empty when their last
+/// script went, then the script folder if nothing else is in it.
+fn prune(sys: &Sys, dest: &str, phases: &[&str]) {
+    if sys.dry_run {
+        return;
+    }
+    for phase in phases {
+        let _ = std::fs::remove_dir(sys.path(format!("{dest}/{phase}")));
+    }
+    let _ = std::fs::remove_dir(sys.path(dest));
+}
+
 pub struct MachineScripts;
 
 impl Cse for MachineScripts {
@@ -117,8 +129,10 @@ impl Cse for MachineScripts {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &["Startup", "Shutdown"], &machine_dir(), &mut ctx.warnings);
+        let phases = ["Startup", "Shutdown"];
+        let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &phases, &machine_dir(), &mut ctx.warnings);
         ctx.sync_files(&files)?;
+        prune(ctx.sys, &machine_dir(), &phases);
         Ok(Outcome::Applied)
     }
 }
@@ -140,8 +154,10 @@ impl Cse for UserScripts {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
         let dest = user_dir(&user.name);
-        let (files, _) = collect(ctx.gpo_dirs, Scope::User, &["Logon", "Logoff"], &dest, &mut ctx.warnings);
+        let phases = ["Logon", "Logoff"];
+        let (files, _) = collect(ctx.gpo_dirs, Scope::User, &phases, &dest, &mut ctx.warnings);
         ctx.sync_files(&files)?;
+        prune(ctx.sys, &dest, &phases);
         Ok(Outcome::Applied)
     }
 }
@@ -234,6 +250,7 @@ mod tests {
         h.gpo_dirs.clear();
         h.run(&MachineScripts);
         assert!(load_manifest(&h.sys, &machine_dir()).unwrap().phases.is_empty());
+        assert!(!h.sys.exists(machine_dir()), "empty script folders are removed");
     }
 
     #[test]
