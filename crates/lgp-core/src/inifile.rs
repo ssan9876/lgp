@@ -72,11 +72,7 @@ pub fn scripts_in(ini: &Ini, section: &str) -> Vec<ScriptEntry> {
     for i in 0.. {
         let cmd = entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(&format!("{i}CmdLine")));
         let Some((_, cmd)) = cmd else { break };
-        let params = entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&format!("{i}Parameters")))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
+        let params = entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(&format!("{i}Parameters"))).map(|(_, v)| v.clone()).unwrap_or_default();
         out.push(ScriptEntry { cmd_line: cmd.clone(), parameters: params });
     }
     out

@@ -96,7 +96,8 @@ impl Cse for Firewall {
         let mut st: FwState = ctx.state.cse_get(self.id());
         let p = s.policy("FirewallEnable");
         let sys = ctx.sys;
-        let table_exists = |sys: &crate::sys::Sys| -> Result<bool> { Ok(sys.have("nft") && sys.query(Cmd::new("nft").args(["list", "table", "inet", "lgp"]))?.ok()) };
+        let table_exists =
+            |sys: &crate::sys::Sys| -> Result<bool> { Ok(sys.have("nft") && sys.query(Cmd::new("nft").args(["list", "table", "inet", "lgp"]))?.ok()) };
 
         if !p.enabled() {
             if st.ruleset.is_some() || table_exists(sys)? {

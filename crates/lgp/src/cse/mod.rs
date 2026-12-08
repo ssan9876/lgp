@@ -243,11 +243,9 @@ pub mod testing {
                     }
                     Val::Str(s) => e.push(PolEntry::new(&key, Definitions::element_value_name(p, el), &RegValue::String(s.to_string()))),
                     Val::Num(n) => e.push(PolEntry::new(&key, Definitions::element_value_name(p, el), &RegValue::Dword(*n))),
-                    Val::Lines(l) => e.push(PolEntry::new(
-                        &key,
-                        Definitions::element_value_name(p, el),
-                        &RegValue::MultiString(l.iter().map(|s| s.to_string()).collect()),
-                    )),
+                    Val::Lines(l) => {
+                        e.push(PolEntry::new(&key, Definitions::element_value_name(p, el), &RegValue::MultiString(l.iter().map(|s| s.to_string()).collect())))
+                    }
                 }
             }
             self.reg.apply(&e, &Source::new("{TEST}", "Test GPO"));

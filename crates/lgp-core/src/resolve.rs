@@ -100,13 +100,7 @@ pub struct Resolution {
 /// * `gpos`: every GPO that could be read, keyed by upper-case `{GUID}`.
 /// * `sids`: the principal's token (own SID, groups, well-known SIDs).
 /// * `wmi`: evaluates a GPO's WMI filter; `Err(reason)` denies the GPO.
-pub fn resolve(
-    soms: &[Som],
-    gpos: &HashMap<String, Gpo>,
-    scope: Scope,
-    sids: &[Sid],
-    wmi: &dyn Fn(&Gpo) -> Result<(), String>,
-) -> Resolution {
+pub fn resolve(soms: &[Som], gpos: &HashMap<String, Gpo>, scope: Scope, sids: &[Sid], wmi: &dyn Fn(&Gpo) -> Result<(), String>) -> Resolution {
     let mut denied = Vec::new();
     let name_of = |guid: &str| gpos.get(guid).map(|g| g.name().to_owned()).unwrap_or_else(|| guid.to_owned());
     let deny = |denied: &mut Vec<DeniedGpo>, l: &GpLink, som: &Som, reason| {
@@ -133,12 +127,8 @@ pub fn resolve(
         }
     }
 
-    let ordered: Vec<(&GpLink, &Som, bool)> = normal
-        .into_iter()
-        .flatten()
-        .map(|(l, s)| (l, s, false))
-        .chain(enforced.into_iter().map(|(l, s)| (l, s, true)))
-        .collect();
+    let ordered: Vec<(&GpLink, &Som, bool)> =
+        normal.into_iter().flatten().map(|(l, s)| (l, s, false)).chain(enforced.into_iter().map(|(l, s)| (l, s, true))).collect();
 
     // A GPO linked more than once is applied at its highest-precedence position.
     let mut seen = HashSet::new();
@@ -244,10 +234,7 @@ mod tests {
 
     #[test]
     fn duplicate_links_apply_once_at_highest_precedence() {
-        let soms = vec![
-            som("dom", SomKind::Domain, vec![link("A", 0)], false),
-            som("ou", SomKind::Ou, vec![link("B", 0), link("A", 0)], false),
-        ];
+        let soms = vec![som("dom", SomKind::Domain, vec![link("A", 0)], false), som("ou", SomKind::Ou, vec![link("B", 0), link("A", 0)], false)];
         let r = resolve(&soms, &all(&["A", "B"]), Scope::Machine, &[], &pass);
         assert_eq!(names(&r), vec!["B", "A"]);
         assert_eq!(r.applied[1].som, "ou");
@@ -262,12 +249,7 @@ mod tests {
         let admins: Sid = "S-1-5-21-1-2-3-512".parse().unwrap();
         gpos.get_mut("{Secured}").unwrap().security_descriptor = Some(build_sd(&[(true, &admins, Some(APPLY_GROUP_POLICY))]));
         gpos.get_mut("{Ok}").unwrap().security_descriptor = Some(build_sd(&[(true, &au, Some(APPLY_GROUP_POLICY))]));
-        let soms = vec![som(
-            "dom",
-            SomKind::Domain,
-            ["Ok", "UserOff", "Empty", "Secured", "Wmi", "Missing"].iter().map(|n| link(n, 0)).collect(),
-            false,
-        )];
+        let soms = vec![som("dom", SomKind::Domain, ["Ok", "UserOff", "Empty", "Secured", "Wmi", "Missing"].iter().map(|n| link(n, 0)).collect(), false)];
         let wmi = |g: &Gpo| if g.display_name == "Wmi" { Err("no".to_string()) } else { Ok(()) };
         let r = resolve(&soms, &gpos, Scope::User, &[au], &wmi);
         assert_eq!(names(&r), vec!["Ok"]);

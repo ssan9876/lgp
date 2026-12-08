@@ -71,7 +71,6 @@ pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
     sys.write_file(path(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
-
 pub fn render(r: &Rsop, verbose: bool) -> String {
     let mut o = String::new();
     let who = match r.scope {

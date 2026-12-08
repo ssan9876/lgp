@@ -89,11 +89,7 @@ pub fn has_control_access(sd: &[u8], sids: &[Sid], right: &[u8; 16]) -> Result<b
                     o += 16;
                 }
                 let right_matches = object_type.map_or(true, |t| t == right.as_slice());
-                (
-                    ace_type == ACCESS_ALLOWED_OBJECT_ACE,
-                    right_matches && mask & (ADS_RIGHT_DS_CONTROL_ACCESS | GENERIC_ALL) != 0,
-                    body.get(o..).ok_or(SdError)?,
-                )
+                (ace_type == ACCESS_ALLOWED_OBJECT_ACE, right_matches && mask & (ADS_RIGHT_DS_CONTROL_ACCESS | GENERIC_ALL) != 0, body.get(o..).ok_or(SdError)?)
             }
             _ => continue,
         };

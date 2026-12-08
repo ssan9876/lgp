@@ -89,13 +89,7 @@ impl RegValue {
             REG_DWORD => RegValue::Dword(u32::from_le_bytes(pad::<4>(data))),
             REG_DWORD_BIG_ENDIAN => RegValue::Dword(u32::from_be_bytes(pad::<4>(data))),
             REG_QWORD => RegValue::Qword(u64::from_le_bytes(pad::<8>(data))),
-            REG_MULTI_SZ => RegValue::MultiString(
-                utf16_units(data)
-                    .split(|&u| u == 0)
-                    .map(String::from_utf16_lossy)
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            ),
+            REG_MULTI_SZ => RegValue::MultiString(utf16_units(data).split(|&u| u == 0).map(String::from_utf16_lossy).filter(|s| !s.is_empty()).collect()),
             REG_NONE if data.is_empty() => RegValue::None,
             _ => RegValue::Binary(data.to_vec()),
         }
@@ -145,10 +139,7 @@ impl RegValue {
     pub fn as_lines(&self) -> Vec<String> {
         match self {
             RegValue::MultiString(v) => v.clone(),
-            other => other
-                .as_string()
-                .map(|s| s.lines().map(str::to_owned).collect())
-                .unwrap_or_default(),
+            other => other.as_string().map(|s| s.lines().map(str::to_owned).collect()).unwrap_or_default(),
         }
     }
 

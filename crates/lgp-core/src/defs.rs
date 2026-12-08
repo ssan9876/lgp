@@ -297,11 +297,7 @@ impl<'a> PolicyView<'a> {
     }
 
     fn element(&self, id: &str) -> &'a Element {
-        self.def
-            .elements
-            .iter()
-            .find(|e| e.id() == id)
-            .unwrap_or_else(|| panic!("policy {} has no element {id}", self.def.id))
+        self.def.elements.iter().find(|e| e.id() == id).unwrap_or_else(|| panic!("policy {} has no element {id}", self.def.id))
     }
 
     fn element_value(&self, id: &str) -> Option<&'a crate::regpol::RegValue> {
@@ -390,9 +386,7 @@ impl<'a> PolicyView<'a> {
                     Element::Decimal { .. } => self.decimal(e.id()).to_string(),
                     Element::Text { .. } | Element::Enum { .. } => self.text(e.id()),
                     Element::MultiText { .. } => self.lines(e.id()).join(" | "),
-                    Element::List { explicit_value: true, .. } => {
-                        self.pairs(e.id()).iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
-                    }
+                    Element::List { explicit_value: true, .. } => self.pairs(e.id()).iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "),
                     Element::List { .. } => self.list(e.id()).join(", "),
                 };
                 values.push((label, v));
@@ -440,7 +434,10 @@ mod tests {
         let src = Source::new("{G}", "Linux Baseline");
         assert_eq!(Settings::new(d, &reg).policy("SshPermitRootLogin").state(), PolicyState::NotConfigured);
         reg.apply(
-            &[PolEntry::new(&key, "SshPermitRootLogin", &RegValue::Dword(1)), PolEntry::new(&key, "SshPermitRootLogin_Mode", &RegValue::String("prohibit-password".into()))],
+            &[
+                PolEntry::new(&key, "SshPermitRootLogin", &RegValue::Dword(1)),
+                PolEntry::new(&key, "SshPermitRootLogin_Mode", &RegValue::String("prohibit-password".into())),
+            ],
             &src,
         );
         let s = Settings::new(d, &reg);

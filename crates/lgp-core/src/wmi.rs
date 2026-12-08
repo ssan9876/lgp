@@ -242,12 +242,8 @@ impl<'a> Parser<'a> {
             Some(Tok::Ident(p)) => p,
             _ => return Err("expected a property name".into()),
         };
-        let actual = self
-            .facts
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&prop))
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| format!("unknown property {prop}"))?;
+        let actual =
+            self.facts.iter().find(|(k, _)| k.eq_ignore_ascii_case(&prop)).map(|(_, v)| v.clone()).ok_or_else(|| format!("unknown property {prop}"))?;
         if self.at_keyword("IS") {
             self.i += 1;
             let negate = self.at_keyword("NOT");
@@ -313,16 +309,10 @@ mod tests {
     use super::*;
 
     fn facts() -> BTreeMap<String, String> {
-        [
-            ("ID", "ubuntu"),
-            ("IDLike", "debian"),
-            ("VersionID", "24.04"),
-            ("Hostname", "web01"),
-            ("Architecture", "x86_64"),
-        ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+        [("ID", "ubuntu"), ("IDLike", "debian"), ("VersionID", "24.04"), ("Hostname", "web01"), ("Architecture", "x86_64")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]

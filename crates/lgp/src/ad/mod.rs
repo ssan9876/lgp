@@ -82,14 +82,8 @@ impl<'a> AdSource<'a> {
         })
     }
 
-
     fn ldap(&self, ccache: Option<&str>) -> Ldap<'a> {
-        Ldap {
-            sys: self.sys,
-            server: self.dc.clone(),
-            ccache: ccache.unwrap_or(&self.machine_ccache).to_owned(),
-            timeout_secs: self.cfg.network_timeout_secs,
-        }
+        Ldap { sys: self.sys, server: self.dc.clone(), ccache: ccache.unwrap_or(&self.machine_ccache).to_owned(), timeout_secs: self.cfg.network_timeout_secs }
     }
 
     fn read_som(&self, ldap: &Ldap, dn: &str, kind: SomKind) -> Result<Option<Som>> {
@@ -130,12 +124,7 @@ impl<'a> AdSource<'a> {
             sids.extend(tg.iter().filter_map(|b| Sid::from_bytes(b).ok().map(|(s, _)| s)));
         } else {
             log::debug!("tokenGroups unreadable for {dn}; using a transitive member search");
-            let groups = ldap.search(
-                &self.default_nc,
-                LScope::Sub,
-                &format!("(member:1.2.840.113556.1.4.1941:={})", escape_filter(dn)),
-                &["objectSid"],
-            )?;
+            let groups = ldap.search(&self.default_nc, LScope::Sub, &format!("(member:1.2.840.113556.1.4.1941:={})", escape_filter(dn)), &["objectSid"])?;
             sids.extend(groups.iter().filter_map(|g| g.first("objectSid").and_then(|b| Sid::from_bytes(b).ok()).map(|(s, _)| s)));
             if let Some(rid) = primary_group_rid {
                 sids.push(own.with_rid(rid));
@@ -203,7 +192,12 @@ impl<'a> PolicySource for AdSource<'a> {
     fn wmi_filter(&self, reference: &str) -> Result<Option<(String, Vec<WmiQuery>)>> {
         let Some(id) = wmi_filter_id(reference) else { return Ok(None) };
         let base = format!("CN=SOM,CN=WMIPolicy,CN=System,{}", self.default_nc);
-        let found = self.ldap(None).search(&base, LScope::One, &format!("(&(objectClass=msWMI-Som)(msWMI-ID={}))", escape_filter(&id)), &["msWMI-Name", "msWMI-Parm2"])?;
+        let found = self.ldap(None).search(
+            &base,
+            LScope::One,
+            &format!("(&(objectClass=msWMI-Som)(msWMI-ID={}))", escape_filter(&id)),
+            &["msWMI-Name", "msWMI-Parm2"],
+        )?;
         Ok(found.into_iter().next().map(|e| (e.str("msWMI-Name").unwrap_or(id), parse_parm2(&e.str("msWMI-Parm2").unwrap_or_default()))))
     }
 

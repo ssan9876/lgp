@@ -339,10 +339,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("Machine")).unwrap();
         std::fs::write(dir.join("Machine/Registry.pol"), regpol::write(entries)).unwrap();
         std::fs::write(dir.join(".lgp-version"), "1").unwrap();
-        snap.gpos.insert(
-            guid.clone(),
-            Gpo { guid: guid.clone(), display_name: name.into(), version: 1, wmi_filter: wmi.map(str::to_owned), ..Default::default() },
-        );
+        snap.gpos
+            .insert(guid.clone(), Gpo { guid: guid.clone(), display_name: name.into(), version: 1, wmi_filter: wmi.map(str::to_owned), ..Default::default() });
         GpLink { gpo_dn: format!("cn={guid},cn=policies"), guid, options: 0 }
     }
 

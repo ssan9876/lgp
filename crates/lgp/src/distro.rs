@@ -26,12 +26,8 @@ pub struct Distro {
 
 impl Distro {
     pub fn detect(sys: &Sys) -> Distro {
-        let text = sys
-            .read_string_opt("/etc/os-release")
-            .ok()
-            .flatten()
-            .or_else(|| sys.read_string_opt("/usr/lib/os-release").ok().flatten())
-            .unwrap_or_default();
+        let text =
+            sys.read_string_opt("/etc/os-release").ok().flatten().or_else(|| sys.read_string_opt("/usr/lib/os-release").ok().flatten()).unwrap_or_default();
         Self::from_os_release(&text)
     }
 
@@ -143,7 +139,9 @@ impl Distro {
         }
         match self.family {
             Family::Debian => {
-                sys.exec_ok(Cmd::new("apt-get").args(["remove", "-y", "-q"]).args(pkgs.iter().cloned()).env("DEBIAN_FRONTEND", "noninteractive").timeout_secs(1800))?;
+                sys.exec_ok(
+                    Cmd::new("apt-get").args(["remove", "-y", "-q"]).args(pkgs.iter().cloned()).env("DEBIAN_FRONTEND", "noninteractive").timeout_secs(1800),
+                )?;
             }
             Family::RedHat => {
                 sys.exec_ok(Cmd::new("dnf").args(["remove", "-y", "-q"]).args(pkgs.iter().cloned()).timeout_secs(1800))?;

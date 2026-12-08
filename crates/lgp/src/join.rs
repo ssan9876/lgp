@@ -72,7 +72,9 @@ fn step(msg: &str) {
 pub fn required_packages(family: Family) -> Vec<&'static str> {
     match family {
         Family::Debian => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "libnss-sss", "libpam-sss", "krb5-user", "ldap-utils", "smbclient"],
-        Family::RedHat => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-workstation", "openldap-clients", "samba-client", "oddjob", "oddjob-mkhomedir", "authselect"],
+        Family::RedHat => {
+            vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-workstation", "openldap-clients", "samba-client", "oddjob", "oddjob-mkhomedir", "authselect"]
+        }
         Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client"],
         Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient"],
         Family::Unknown => vec![],
@@ -148,7 +150,10 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     if !args.no_install {
         let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
         if pkgs.is_empty() {
-            println!("    unknown distribution {:?}: install adcli, sssd (with the AD provider), MIT Kerberos clients, ldapsearch and smbclient yourself", distro.id);
+            println!(
+                "    unknown distribution {:?}: install adcli, sssd (with the AD provider), MIT Kerberos clients, ldapsearch and smbclient yourself",
+                distro.id
+            );
         } else {
             step(&format!("Installing {}", pkgs.join(" ")));
             distro.install_packages(sys, &pkgs)?;
@@ -181,7 +186,10 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let mut cmd = Cmd::new("adcli")
         .args(["join", &format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
         .args([format!("--login-user={}", args.user), "--stdin-password".into(), format!("--computer-name={computer}"), format!("--host-fqdn={fqdn}")])
-        .args([format!("--os-name={}", if distro.name.is_empty() { "Linux".into() } else { distro.name.clone() }), format!("--os-version={}", distro.version_id)])
+        .args([
+            format!("--os-name={}", if distro.name.is_empty() { "Linux".into() } else { distro.name.clone() }),
+            format!("--os-version={}", distro.version_id),
+        ])
         .args(["--host-keytab=/etc/krb5.keytab"])
         .stdin(format!("{password}\n"))
         .timeout_secs(180);

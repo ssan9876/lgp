@@ -94,10 +94,10 @@ impl PolicyRegistry {
                 // "Create key" marker.
                 self.keys.entry(key).or_default();
             } else {
-                self.keys.entry(key).or_default().insert(
-                    lname,
-                    Setting { key: e.key.clone(), name: e.value_name.clone(), value: e.value(), source: source.clone() },
-                );
+                self.keys
+                    .entry(key)
+                    .or_default()
+                    .insert(lname, Setting { key: e.key.clone(), name: e.value_name.clone(), value: e.value(), source: source.clone() });
             }
         }
     }
@@ -108,11 +108,7 @@ impl PolicyRegistry {
 
     /// All values in one key, in natural order of their names (Item2 < Item10).
     pub fn values(&self, key: &str) -> Vec<&Setting> {
-        let mut v: Vec<&Setting> = self
-            .keys
-            .get(&normalize_key(key))
-            .map(|m| m.values().collect())
-            .unwrap_or_default();
+        let mut v: Vec<&Setting> = self.keys.get(&normalize_key(key)).map(|m| m.values().collect()).unwrap_or_default();
         v.sort_by(|a, b| natural_cmp(&a.name, &b.name));
         v
     }

@@ -32,10 +32,7 @@ fn rdn_type(rdn: &str) -> String {
 /// The OUs containing `object_dn`, root-most first: the order GPOs are applied.
 pub fn ou_chain(object_dn: &str) -> Vec<String> {
     let rdns = split_dn(object_dn);
-    let mut chain: Vec<String> = (1..rdns.len())
-        .filter(|&i| rdn_type(&rdns[i]) == "OU")
-        .map(|i| rdns[i..].join(","))
-        .collect();
+    let mut chain: Vec<String> = (1..rdns.len()).filter(|&i| rdn_type(&rdns[i]) == "OU").map(|i| rdns[i..].join(",")).collect();
     chain.reverse();
     chain
 }
@@ -52,12 +49,7 @@ pub fn domain_to_dn(domain: &str) -> String {
 
 /// `DC=corp,DC=example,DC=com` -> `corp.example.com`.
 pub fn dn_to_domain(dn: &str) -> String {
-    split_dn(dn)
-        .into_iter()
-        .filter(|r| rdn_type(r) == "DC")
-        .filter_map(|r| r.split_once('=').map(|(_, v)| v.to_owned()))
-        .collect::<Vec<_>>()
-        .join(".")
+    split_dn(dn).into_iter().filter(|r| rdn_type(r) == "DC").filter_map(|r| r.split_once('=').map(|(_, v)| v.to_owned())).collect::<Vec<_>>().join(".")
 }
 
 /// Escapes a value for use inside an LDAP search filter (RFC 4515).

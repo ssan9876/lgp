@@ -203,10 +203,8 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, content).unwrap();
         }
-        h.gpo_dirs.push(GpoDir {
-            applied: AppliedGpo { guid: "{G1}".into(), name: "Linux Baseline".into(), som: "dom".into(), enforced: false, version: 1 },
-            dir,
-        });
+        h.gpo_dirs
+            .push(GpoDir { applied: AppliedGpo { guid: "{G1}".into(), name: "Linux Baseline".into(), som: "dom".into(), enforced: false, version: 1 }, dir });
     }
 
     #[test]
