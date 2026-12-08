@@ -24,44 +24,82 @@ pub struct WmiQuery {
     pub query: String,
 }
 
-/// Parses the `msWMI-Parm2` attribute of an msWMI-Som object:
-/// `1;3;10;<qlen>;WQL;<nslen>;<namespace>;<query>;` (one group per query).
-pub fn parse_parm2(s: &str) -> Vec<WmiQuery> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
-    let mut from = 0usize; // char index
-    while let Some(rel) = find_chars(&chars[from..], ";WQL;") {
-        let at = from + rel;
-        let before: String = chars[..at].iter().collect();
-        let qlen: usize = match before.rsplit(';').next().and_then(|n| n.trim().parse().ok()) {
-            Some(n) => n,
-            None => break,
-        };
-        let mut p = at + 5;
-        let nslen_end = match chars[p..].iter().position(|&c| c == ';') {
-            Some(i) => p + i,
-            None => break,
-        };
-        let nslen: usize = match chars[p..nslen_end].iter().collect::<String>().trim().parse() {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        p = nslen_end + 1;
-        if p + nslen + 1 + qlen > chars.len() {
-            break;
-        }
-        let namespace: String = chars[p..p + nslen].iter().collect();
-        p += nslen + 1; // skip ';'
-        let query: String = chars[p..p + qlen].iter().collect();
-        out.push(WmiQuery { namespace, query });
-        from = p + qlen;
+/// Parses the `msWMI-Parm2` attribute of an msWMI-Som object. GPMC writes
+/// `<count>;` and then, per query,
+/// `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`,
+/// for example `1;3;10;57;WQL;root\CIMv2;SELECT * FROM Win32_OperatingSystem WHERE ProductType = 1;`
+/// (checked against GPMC's own parser). Lengths count UTF-16 code units, as
+/// Windows does.
+///
+/// An empty attribute is a filter with no queries. Anything else that does
+/// not parse completely, including fewer queries than the count, is an error,
+/// so the caller can deny the GPO instead of guessing.
+pub fn parse_parm2(s: &str) -> Result<Vec<WmiQuery>, String> {
+    if s.trim_matches(blank).is_empty() {
+        return Ok(Vec::new());
     }
-    out
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut r = Reader { u: &units, p: 0 };
+    let count = r.number("query count")?;
+    let mut out = Vec::new();
+    for n in 1..=count {
+        let at = |e: String| format!("query {n} of {count}: {e}");
+        let lang_len = r.number("language length").map_err(at)?;
+        let ns_len = r.number("namespace length").map_err(at)?;
+        let query_len = r.number("query length").map_err(at)?;
+        let lang = r.field(lang_len, "language").map_err(at)?;
+        let namespace = r.field(ns_len, "namespace").map_err(at)?;
+        let query = r.field(query_len, "query").map_err(at)?;
+        if !lang.eq_ignore_ascii_case("WQL") {
+            return Err(at(format!("query language {lang:?} is not WQL")));
+        }
+        out.push(WmiQuery { namespace, query });
+    }
+    if !r.at_end() {
+        return Err(format!("unexpected text after {count} queries"));
+    }
+    Ok(out)
 }
 
-fn find_chars(hay: &[char], needle: &str) -> Option<usize> {
-    let n: Vec<char> = needle.chars().collect();
-    hay.windows(n.len()).position(|w| w == n.as_slice())
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c == '\0'
+}
+
+/// Cursor over the UTF-16 code units of an msWMI-Parm2 value.
+struct Reader<'a> {
+    u: &'a [u16],
+    p: usize,
+}
+
+impl Reader<'_> {
+    /// Only whitespace or NULs are left.
+    fn at_end(&self) -> bool {
+        char::decode_utf16(self.u[self.p.min(self.u.len())..].iter().copied()).all(|c| c.is_ok_and(blank))
+    }
+
+    /// `<digits>;`
+    fn number(&mut self, what: &str) -> Result<usize, String> {
+        let rest = &self.u[self.p.min(self.u.len())..];
+        let Some(end) = rest.iter().position(|&c| c == u16::from(b';')) else {
+            return Err(format!("missing {what}"));
+        };
+        let text = String::from_utf16_lossy(&rest[..end]);
+        let n = text.trim().parse().map_err(|_| format!("{what} {text:?} is not a number"))?;
+        self.p += end + 1;
+        Ok(n)
+    }
+
+    /// `<len code units>;`, the final `;` optional at the end of the value.
+    fn field(&mut self, len: usize, what: &str) -> Result<String, String> {
+        let end = self.p.checked_add(len).filter(|&e| e <= self.u.len()).ok_or_else(|| format!("{what} is shorter than its length {len}"))?;
+        let text = String::from_utf16(&self.u[self.p..end]).map_err(|_| format!("{what} is not valid UTF-16 at its length {len}"))?;
+        match self.u.get(end) {
+            Some(&c) if c == u16::from(b';') => self.p = end + 1,
+            None => self.p = end,
+            Some(_) => return Err(format!("{what} does not end at its length {len}")),
+        }
+        Ok(text)
+    }
 }
 
 /// Evaluates a filter: every query must match (Windows semantics).
@@ -315,18 +353,73 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn parses_parm2() {
-        let q = "SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'ubuntu'";
-        let ns = r"root\LinuxGP";
-        let s = format!("1;3;10;{};WQL;{};{};{};", q.chars().count(), ns.len(), ns, q);
-        let parsed = parse_parm2(&s);
-        assert_eq!(parsed, vec![WmiQuery { namespace: ns.into(), query: q.into() }]);
+    const DEBIAN: &str = "SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'debian'";
+    const WORKSTATION: &str = "SELECT * FROM Win32_OperatingSystem WHERE ProductType = 1";
 
-        let q2 = "SELECT * FROM Win32_OperatingSystem WHERE Version like \"10.%\"";
-        let ns2 = r"root\CIMv2";
-        let two = format!("2;3;10;{};WQL;{};{};{};3;10;{};WQL;{};{};{};", q.len(), ns.len(), ns, q, q2.len(), ns2.len(), ns2, q2);
-        assert_eq!(parse_parm2(&two).len(), 2);
+    fn q(namespace: &str, query: &str) -> WmiQuery {
+        WmiQuery { namespace: namespace.into(), query: query.into() }
+    }
+
+    // The msWMI-Parm2 strings below are exactly as GPMC stores them, and
+    // GPMC's own parser (GPMgmt.GPM GetQueryList) reads them the same way.
+    #[test]
+    fn parses_gpmc_parm2() {
+        let one = r"1;3;12;57;WQL;root\LinuxGP;SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'debian';";
+        assert_eq!(parse_parm2(one), Ok(vec![q(r"root\LinuxGP", DEBIAN)]));
+
+        let cimv2 = r"1;3;10;57;WQL;root\CIMv2;SELECT * FROM Win32_OperatingSystem WHERE ProductType = 1;";
+        assert_eq!(parse_parm2(cimv2), Ok(vec![q(r"root\CIMv2", WORKSTATION)]));
+
+        let two = format!(r"2;3;12;57;WQL;root\LinuxGP;{DEBIAN};3;10;57;WQL;root\CIMv2;{WORKSTATION};");
+        assert_eq!(parse_parm2(&two), Ok(vec![q(r"root\LinuxGP", DEBIAN), q(r"root\CIMv2", WORKSTATION)]));
+
+        // Tolerated: no trailing ';', trailing NUL or newline, lower-case language.
+        assert_eq!(parse_parm2(&one[..one.len() - 1]), Ok(vec![q(r"root\LinuxGP", DEBIAN)]));
+        assert_eq!(parse_parm2(&format!("{one}\0")), Ok(vec![q(r"root\LinuxGP", DEBIAN)]));
+        assert_eq!(parse_parm2(&format!("{cimv2}\r\n")), Ok(vec![q(r"root\CIMv2", WORKSTATION)]));
+        assert_eq!(parse_parm2(&cimv2.replace("WQL", "wql")), Ok(vec![q(r"root\CIMv2", WORKSTATION)]));
+
+        // No queries at all.
+        assert_eq!(parse_parm2(""), Ok(vec![]));
+        assert_eq!(parse_parm2("0;"), Ok(vec![]));
+    }
+
+    #[test]
+    fn lengths_count_utf16_code_units() {
+        // U+1F427 is one char but two UTF-16 code units, as Windows counts it.
+        let query = "SELECT * FROM LinuxGP_OperatingSystem WHERE Hostname = '\u{1F427}'";
+        let units = query.encode_utf16().count();
+        assert_eq!(units, query.chars().count() + 1);
+        let s = format!(r"1;3;12;{units};WQL;root\LinuxGP;{query};");
+        assert_eq!(parse_parm2(&s), Ok(vec![q(r"root\LinuxGP", query)]));
+    }
+
+    #[test]
+    fn rejects_parm2_that_does_not_parse() {
+        let err = |s: &str| parse_parm2(s).expect_err(s);
+        // lgp's old, invented format: GPMC misparses it too.
+        err(&format!(r"1;3;10;57;WQL;12;root\LinuxGP;{DEBIAN};"));
+        // Truncated: fewer queries than the count, or a query cut short.
+        assert!(err(&format!(r"2;3;12;57;WQL;root\LinuxGP;{DEBIAN};")).contains("query 2 of 2"));
+        err(&format!(r"1;3;12;57;WQL;root\LinuxGP;{}", &DEBIAN[..40]));
+        err(r"1;3;12;57;WQL;root\LinuxGP");
+        err("1;3;12;");
+        // Lengths that do not match the fields.
+        err(&format!(r"1;3;12;56;WQL;root\LinuxGP;{DEBIAN};"));
+        err(&format!(r"1;3;11;57;WQL;root\LinuxGP;{DEBIAN};"));
+        // Garbage, a count that is not a number, text after the last query, another language.
+        err("not a filter");
+        err("x;3;12;57;");
+        err(&format!(r"1;3;12;57;WQL;root\LinuxGP;{DEBIAN};3;10;57;WQL;"));
+        assert!(err(&format!(r"1;3;12;57;SQL;root\LinuxGP;{DEBIAN};")).contains("not WQL"));
+    }
+
+    #[test]
+    fn gpmc_filter_for_another_distro_does_not_match() {
+        let queries = parse_parm2(&format!(r"1;3;12;57;WQL;root\LinuxGP;{DEBIAN};")).unwrap();
+        assert_eq!(evaluate(&queries, &facts()), Ok(false));
+        let queries = parse_parm2(&format!(r"1;3;12;57;WQL;root\LinuxGP;{};", DEBIAN.replace("debian", "ubuntu"))).unwrap();
+        assert_eq!(evaluate(&queries, &facts()), Ok(true));
     }
 
     #[test]

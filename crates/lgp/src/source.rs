@@ -5,7 +5,6 @@ use anyhow::Result;
 use lgp_core::gpo::Gpo;
 use lgp_core::resolve::Som;
 use lgp_core::sid::Sid;
-use lgp_core::wmi::WmiQuery;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -45,8 +44,9 @@ pub struct Snapshot {
 
 pub trait PolicySource {
     fn snapshot(&self, principal: &Principal) -> Result<Snapshot>;
-    /// Looks up a WMI filter by its `gPCWQLFilter` reference: `(name, queries)`.
-    fn wmi_filter(&self, reference: &str) -> Result<Option<(String, Vec<WmiQuery>)>>;
+    /// Looks up a WMI filter by its `gPCWQLFilter` reference: `(name, msWMI-Parm2)`,
+    /// the queries unparsed so the engine can deny the GPO when they do not parse.
+    fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>>;
     /// Makes the GPO's SYSVOL folder available locally and returns its path.
     fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf>;
     /// Name lookups for CSEs that need them (e.g. group name -> DN).

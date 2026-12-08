@@ -40,7 +40,8 @@ admx/                 generated LinuxGP.admx + en-US/LinuxGP.adml
    every linked GPO including its DACL (via the SD-flags control).
 4. **Resolution** (`lgp-core::resolve`): the Windows rules — see the module docs.
    WMI filters in namespace `root\LinuxGP` are evaluated against `/etc/os-release`
-   facts; filters for Windows namespaces deny the GPO.
+   facts; filters for Windows namespaces, and filters whose msWMI-Parm2 does not
+   parse, deny the GPO.
 5. **SYSVOL.** Each applied GPO is downloaded once per version into
    `/var/cache/lgp/gpo/{GUID}` (`gpupdate /force` ↔ `lgp update --force`).
 6. **Merge.** Local Group Policy (`/etc/lgp/local/Machine/Registry.pol`), then each

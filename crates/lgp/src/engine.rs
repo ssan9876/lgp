@@ -207,8 +207,11 @@ impl<'a> Engine<'a> {
                 return v.clone();
             }
             let v = match src.wmi_filter(reference) {
-                Ok(None) => Ok(()), // the filter object no longer exists
-                Ok(Some((name, queries))) => match wmi::evaluate(&queries, &facts) {
+                // A link to a deleted filter object is stale, not a decision to deny,
+                // so the GPO applies (Windows' own behaviour here is unverified).
+                Ok(None) => Ok(()),
+                // A filter that does not parse denies the GPO, like a query error (fail closed).
+                Ok(Some((name, parm2))) => match wmi::parse_parm2(&parm2).and_then(|queries| wmi::evaluate(&queries, &facts)) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(format!("\"{name}\" evaluated to false")),
                     Err(e) => Err(format!("\"{name}\": {e}")),
@@ -304,14 +307,14 @@ mod tests {
     use lgp_core::regpol::{PolEntry, RegValue};
     use lgp_core::resolve::{DenyReason, Som, SomKind};
     use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
-    use lgp_core::wmi::WmiQuery;
     use std::path::PathBuf;
 
     /// An in-memory domain whose GPO folders are written straight into lgp's SYSVOL cache.
     struct Fixture<'a> {
         sys: &'a Sys,
         snap: Snapshot,
-        wmi: HashMap<String, (String, Vec<WmiQuery>)>,
+        /// `gPCWQLFilter` reference -> (msWMI-Name, msWMI-Parm2).
+        wmi: HashMap<String, (String, String)>,
         fail: bool,
     }
 
@@ -322,7 +325,7 @@ mod tests {
             }
             Ok(self.snap.clone())
         }
-        fn wmi_filter(&self, r: &str) -> Result<Option<(String, Vec<WmiQuery>)>> {
+        fn wmi_filter(&self, r: &str) -> Result<Option<(String, String)>> {
             Ok(self.wmi.get(r).cloned())
         }
         fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {
@@ -372,7 +375,7 @@ mod tests {
         let mut wmi = HashMap::new();
         wmi.insert(
             "[corp;{WIN};0]".to_string(),
-            ("Windows 11".to_string(), vec![WmiQuery { namespace: r"root\CIMv2".into(), query: "SELECT * FROM Win32_OperatingSystem".into() }]),
+            ("Windows 11".to_string(), r"1;3;10;57;WQL;root\CIMv2;SELECT * FROM Win32_OperatingSystem WHERE ProductType = 1;".to_string()),
         );
         let cfg = Config {
             domain: "corp.example.com".into(),
@@ -424,5 +427,52 @@ mod tests {
 
         engine.revert_all(Scope::Machine, None).unwrap();
         assert_eq!(read_motd(), None);
+    }
+
+    #[test]
+    fn wmi_filters_in_gpmc_format_and_unparseable_filters_fail_closed() {
+        let (_d, sys, _fake) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/os-release"), "ID=debian\nVERSION_ID=\"13\"\n").unwrap();
+        let mut snap = Snapshot {
+            dc: "dc1.corp.example.com".into(),
+            principal_dn: "CN=LINUX01,OU=Linux,DC=corp,DC=example,DC=com".into(),
+            sids: vec![Sid::well_known(AUTHENTICATED_USERS)],
+            ..Default::default()
+        };
+        let os = |id: &str| format!(r"1;3;12;57;WQL;root\LinuxGP;SELECT * FROM LinuxGP_OperatingSystem WHERE ID = '{id}';");
+        let filters = [
+            ("Debian Only", "Debian", os("debian")),
+            ("Ubuntu Only", "Ubuntu", os("ubuntu")),
+            ("Old Format", "Old lgp format", r"1;3;10;57;WQL;12;root\LinuxGP;SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'debian';".to_string()),
+            ("Truncated", "Cut short", format!("2;{}", &os("debian")[2..])),
+            ("No Queries", "Empty", String::new()),
+        ];
+        let mut wmi = HashMap::new();
+        let mut links = Vec::new();
+        for (gpo, filter, parm2) in &filters {
+            let reference = format!("[corp;{{{}}};0]", gpo.to_ascii_uppercase());
+            links.push(add_gpo(&sys, &mut snap, gpo, Some(&reference), &motd(gpo)));
+            wmi.insert(reference, (filter.to_string(), parm2.clone()));
+        }
+        // A filter reference whose msWMI-Som object is gone.
+        links.push(add_gpo(&sys, &mut snap, "Deleted Filter", Some("[corp;{GONE};0]"), &motd("Deleted Filter")));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links, block_inheritance: false }];
+
+        let engine = Engine::new(&sys, None);
+        let src = Fixture { sys: &sys, snap, wmi, fail: false };
+        let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        let mut applied: Vec<_> = r.applied.iter().map(|a| a.name.as_str()).collect();
+        applied.sort();
+        assert_eq!(applied, vec!["Debian Only", "Deleted Filter", "No Queries"]);
+        let denied = |name: &str| match &r.denied.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("{name} not denied: {r:?}")).reason {
+            DenyReason::WmiFilter(why) => why.clone(),
+            other => panic!("{name} denied for {other:?}"),
+        };
+        assert_eq!(denied("Ubuntu Only"), "\"Ubuntu\" evaluated to false");
+        assert!(denied("Old Format").starts_with("\"Old lgp format\": "), "{}", denied("Old Format"));
+        assert!(denied("Truncated").starts_with("\"Cut short\": query 2 of 2"), "{}", denied("Truncated"));
+        assert_eq!(r.denied.len(), 3);
+        assert!(rsop::render(&r, true).contains("Denied (WMI Filter): \"Old lgp format\""));
     }
 }

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- WMI filters created in GPMC were ignored and the GPO applied on every machine:
+  lgp read msWMI-Parm2 in a format of its own instead of the one GPMC writes
+  (`<count>;` then `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`
+  per query). lgp now reads GPMC's format, and a filter that does not parse, or has
+  fewer queries than it says, denies the GPO as "Denied (WMI Filter)" with the
+  filter's name instead of letting it apply. The Docker lab writes the same format.
+- The help text of "Restrict SSH logins to groups" now warns that local accounts,
+  root included, are restricted too, and to list a local group such as `sudo` or
+  `wheel` to keep local administrators' SSH access.
+
 ## [0.1.0-alpha.2] - 2026-12-08
 
 ### Added
@@ -41,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removing the last startup script no longer leaves an empty script folder behind.
 - The offline error hint names an unreachable domain controller as a cause.
 
-## [0.1.0-alpha.1] - unreleased
+## [0.1.0-alpha.1] - 2026-12-07
 
 First public version. Experimental: unit-tested only, not yet validated against a real
 domain controller.

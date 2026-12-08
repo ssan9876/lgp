@@ -16,7 +16,6 @@ use lgp_core::gplink::{parse_gplink, GPOPTIONS_BLOCK_INHERITANCE};
 use lgp_core::gpo::{normalize_guid, wmi_filter_id, Gpo};
 use lgp_core::resolve::{Som, SomKind};
 use lgp_core::sid::{Sid, AUTHENTICATED_USERS, EVERYONE, THIS_ORGANIZATION};
-use lgp_core::wmi::{parse_parm2, WmiQuery};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -190,7 +189,7 @@ impl<'a> PolicySource for AdSource<'a> {
         Ok(Snapshot { dc: self.dc.clone(), site: self.site.clone(), principal_dn: entry.dn, sids, soms, gpos })
     }
 
-    fn wmi_filter(&self, reference: &str) -> Result<Option<(String, Vec<WmiQuery>)>> {
+    fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>> {
         let Some(id) = wmi_filter_id(reference) else { return Ok(None) };
         let base = format!("CN=SOM,CN=WMIPolicy,CN=System,{}", self.default_nc);
         let found = self.ldap(None).search(
@@ -199,7 +198,7 @@ impl<'a> PolicySource for AdSource<'a> {
             &format!("(&(objectClass=msWMI-Som)(msWMI-ID={}))", escape_filter(&id)),
             &["msWMI-Name", "msWMI-Parm2"],
         )?;
-        Ok(found.into_iter().next().map(|e| (e.str("msWMI-Name").unwrap_or(id), parse_parm2(&e.str("msWMI-Parm2").unwrap_or_default()))))
+        Ok(found.into_iter().next().map(|e| (e.str("msWMI-Name").unwrap_or(id), e.str("msWMI-Parm2").unwrap_or_default())))
     }
 
     fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {

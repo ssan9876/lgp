@@ -56,7 +56,10 @@ elif cmd == "wmi":
     query = sys.argv[3]
     fid = "{%s}" % str(uuid.uuid4()).upper()
     ns = "root" + BS + "LinuxGP"
-    parm2 = "1;3;10;%d;WQL;%d;%s;%s;" % (len(query), len(ns), ns, query)
+    # GPMC's msWMI-Parm2: <count>; then per query <len(lang)>;<len(ns)>;<len(query)>;<lang>;<ns>;<query>;
+    # with lengths in UTF-16 code units.
+    units = lambda s: len(s.encode("utf-16-le")) // 2
+    parm2 = "1;3;%d;%d;WQL;%s;%s;" % (units(ns), units(query), ns, query)
     fdn = "CN=%s,CN=SOM,CN=WMIPolicy,CN=System,%s" % (fid, base)
     db.add({"dn": fdn, "objectClass": "msWMI-Som", "msWMI-ID": fid, "msWMI-Name": "Lab filter",
             "msWMI-Parm2": parm2, "msWMI-Author": "Administrator@CORP.EXAMPLE.COM",
