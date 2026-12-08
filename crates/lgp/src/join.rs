@@ -7,6 +7,7 @@ use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY, STATE_DIR};
 use crate::cse::CseStatus;
 use crate::distro::{Distro, Family};
 use crate::engine::Engine;
+use crate::pam_setup::{self, Before};
 use crate::state::{self, DesiredFile, State};
 use crate::sys::{Cmd, Sys};
 use crate::units;
@@ -58,11 +59,14 @@ pub struct LeaveArgs {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct JoinState {
     /// How the PAM hook was installed: "debian", "authselect:<previous profile>", or "manual".
     pam: String,
     sssd_was_enabled: bool,
     keytab_existed: bool,
+    /// PAM and NSS before join installed packages; None for joins by 0.1.0-alpha.1.
+    before: Option<Before>,
 }
 
 fn step(msg: &str) {
@@ -110,24 +114,6 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
     )
 }
 
-/// Adds `sss` to the passwd/group/shadow lines of nsswitch.conf if missing.
-pub fn nsswitch_with_sss(text: &str) -> Option<String> {
-    let mut changed = false;
-    let out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let key = l.split(':').next().unwrap_or("").trim();
-            if ["passwd", "group", "shadow"].contains(&key) && !l.trim_start().starts_with('#') && !l.split_whitespace().any(|w| w == "sss") {
-                changed = true;
-                format!("{} sss", l.trim_end())
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect();
-    changed.then(|| out.join("\n") + "\n")
-}
-
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
     if from_stdin {
         let mut line = String::new();
@@ -146,6 +132,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
     println!("Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
+    let before = pam_setup::record_before(sys, distro.family)?;
 
     if !args.no_install {
         let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
@@ -179,7 +166,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
 
     let password = read_password(&format!("Password for {}@{realm}: ", args.user), args.password_stdin)?;
     let mut st = State::load(sys)?;
-    let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), ..Default::default() };
+    let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), before: Some(before), ..Default::default() };
     js.sssd_was_enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok();
 
     step(&format!("Creating computer account {computer}$"));
@@ -202,18 +189,8 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     }
 
     step("Configuring Kerberos, SSSD and lgp");
-    let mut desired = vec![
-        DesiredFile::new("/etc/krb5.conf", krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")), 0o644),
-        DesiredFile::new("/etc/sssd/sssd.conf", sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), 0o600),
-        DesiredFile::new(units::LGP_SERVICE_PATH, units::LGP_SERVICE, 0o644),
-        DesiredFile::new(units::SCRIPTS_SERVICE_PATH, units::SCRIPTS_SERVICE, 0o644),
-    ];
-    if let Some(ns) = sys.read_string_opt("/etc/nsswitch.conf")?.and_then(|t| nsswitch_with_sss(&t)) {
-        desired.push(DesiredFile::new("/etc/nsswitch.conf", ns, 0o644));
-    }
-    if distro.family == Family::Debian {
-        desired.push(DesiredFile::new(units::DEBIAN_PAM_PROFILE_PATH, units::DEBIAN_PAM_PROFILE, 0o644));
-    }
+    let desired =
+        join_files(sys, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
 
@@ -223,7 +200,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         std::fs::copy(&exe, sys.path(INSTALLED_BINARY)).with_context(|| format!("cannot install {INSTALLED_BINARY}"))?;
     }
 
-    js.pam = configure_pam(sys, &distro)?;
+    js.pam = pam_setup::configure(sys, &distro)?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
 
@@ -264,36 +241,50 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     Ok(())
 }
 
-/// Enables SSSD, home directory creation and the lgp session hook in PAM, the
-/// way each distribution expects. Returns how it was done (for `leave`).
-fn configure_pam(sys: &Sys, distro: &Distro) -> Result<String> {
-    match distro.family {
-        Family::Debian => {
-            let _ = sys.exec(Cmd::new("pam-auth-update").args(["--enable", "sss", "mkhomedir", "lgp"]));
-            Ok("debian".into())
+/// The files join writes (and leave restores).
+fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<DesiredFile>> {
+    let mut desired = vec![
+        DesiredFile::new("/etc/krb5.conf", krb5, 0o644),
+        DesiredFile::new("/etc/sssd/sssd.conf", sssd, 0o600),
+        DesiredFile::new(units::LGP_SERVICE_PATH, units::LGP_SERVICE, 0o644),
+        DesiredFile::new(units::SCRIPTS_SERVICE_PATH, units::SCRIPTS_SERVICE, 0o644),
+    ];
+    // Writing nsswitch.conf on an authselect system would replace its symlink
+    // with a file; the custom/lgp profile adds sss there instead.
+    if !pam_setup::uses_authselect(sys, distro) {
+        if let Some(ns) = sys.read_string_opt("/etc/nsswitch.conf")?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
+            desired.push(DesiredFile::new("/etc/nsswitch.conf", ns, 0o644));
         }
-        Family::RedHat if sys.have("authselect") => {
-            let previous = sys.query(Cmd::new("authselect").args(["current", "--raw"]))?;
-            let previous = if previous.ok() { previous.stdout.trim().to_owned() } else { String::new() };
-            let _ = sys.exec(Cmd::new("authselect").args(["create-profile", "lgp", "-b", "sssd", "--symlink-meta", "--symlink-nsswitch", "--symlink-dconf"]));
-            if !sys.dry_run {
-                for f in ["system-auth", "password-auth"] {
-                    let p = format!("/etc/authselect/custom/lgp/{f}");
-                    let text = sys.read_string_opt(&p)?.unwrap_or_default();
-                    if !text.contains("lgp pam") && !text.is_empty() {
-                        sys.write_file(&p, format!("{}\n{}\n", text.trim_end(), units::PAM_LINE).as_bytes(), 0o644)?;
-                    }
+    }
+    if distro.family == Family::Debian {
+        desired.push(DesiredFile::new(units::DEBIAN_PAM_PROFILE_PATH, units::DEBIAN_PAM_PROFILE, 0o644));
+    }
+    Ok(desired)
+}
+
+/// Stops SSSD and deletes its caches. nss_sss reads the memory cache in
+/// /var/lib/sss/mc itself, so without this `id` keeps answering for domain
+/// users after leave. When SSSD was in use before join, only this domain's
+/// databases go.
+fn clear_sssd(sys: &Sys, domain: &str, all: bool, warnings: &mut Vec<String>) {
+    if sys.have("sss_cache") {
+        let _ = sys.exec(Cmd::new("sss_cache").arg("-E"));
+    }
+    let _ = sys.exec(Cmd::new("systemctl").args(["stop", "sssd"]));
+    if sys.dry_run {
+        return;
+    }
+    let domain = domain.to_ascii_lowercase();
+    for (dir, every) in [("/var/lib/sss/mc", true), ("/var/lib/sss/db", all)] {
+        let Ok(entries) = std::fs::read_dir(sys.path(dir)) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if e.file_type().is_ok_and(|t| t.is_file()) && (every || name.contains(&domain)) {
+                if let Err(err) = std::fs::remove_file(e.path()) {
+                    warnings.push(format!("cannot remove {dir}/{name}: {err}"));
                 }
             }
-            sys.exec_ok(Cmd::new("authselect").args(["select", "custom/lgp", "with-mkhomedir", "--force"]))?;
-            let _ = sys.exec(Cmd::new("systemctl").args(["enable", "--now", "oddjobd"]));
-            Ok(format!("authselect:{previous}"))
         }
-        Family::Suse if sys.have("pam-config") => {
-            let _ = sys.exec(Cmd::new("pam-config").args(["-a", "--sss", "--mkhomedir"]));
-            Ok("manual".into())
-        }
-        _ => Ok("manual".into()),
     }
 }
 
@@ -321,16 +312,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
 
     let mut st = State::load(sys)?;
     let js: JoinState = st.cse_get(OWNER);
-    step("Removing the PAM hook");
-    if js.pam == "debian" {
-        let _ = sys.exec(Cmd::new("pam-auth-update").args(["--remove", "lgp"]));
-    } else if let Some(prev) = js.pam.strip_prefix("authselect:") {
-        let mut words: Vec<&str> = prev.split_whitespace().collect();
-        if words.is_empty() {
-            words.push("local");
-        }
-        let _ = sys.exec(Cmd::new("authselect").arg("select").args(words).arg("--force"));
-    }
+    let mut warnings = Vec::new();
+    step("Removing SSSD and the lgp hook from PAM");
+    pam_setup::restore(sys, &js.pam, js.before.as_ref(), &mut warnings)?;
 
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(&format!("Deleting computer account {}", cfg.computer_account));
@@ -345,9 +329,13 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         }
     }
 
+    step("Stopping SSSD and clearing its caches");
+    clear_sssd(sys, &cfg.domain, !js.sssd_was_enabled, &mut warnings);
+
     step("Restoring Kerberos, SSSD and NSS configuration");
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &[], &mut changes, None)?;
+    pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings)?;
     st.cse.remove(OWNER);
     st.save(sys)?;
     if !js.keytab_existed {
@@ -366,6 +354,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
         let _ = std::fs::remove_file(sys.path(format!("{STATE_DIR}/machine.ccache")));
     }
+    for w in &warnings {
+        println!("    warning: {w}");
+    }
     println!("Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
     Ok(())
 }
@@ -373,6 +364,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::testing::{self, install};
 
     #[test]
     fn names_and_configs() {
@@ -385,12 +377,88 @@ mod tests {
     }
 
     #[test]
-    fn nsswitch_editing() {
-        let t = "# comment\npasswd:         files systemd\ngroup:          files systemd\nshadow:         files\nhosts: files dns\n";
-        let n = nsswitch_with_sss(t).unwrap();
-        assert!(n.contains("passwd:         files systemd sss\n"));
-        assert!(n.contains("shadow:         files sss\n"));
-        assert!(n.contains("hosts: files dns\n"));
-        assert_eq!(nsswitch_with_sss(&n), None);
+    fn nsswitch_is_left_to_authselect() {
+        let (_d, sys, _fake) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd\n").unwrap();
+        let has_nsswitch = |d: &Distro| join_files(&sys, d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
+        let debian = Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04");
+        let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
+        assert!(has_nsswitch(&debian));
+        assert!(has_nsswitch(&rocky), "no authselect: lgp edits nsswitch.conf itself");
+        install(&sys, "authselect");
+        assert!(!has_nsswitch(&rocky));
+    }
+
+    fn joined(sys: &Sys, js: &JoinState) {
+        Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "UBU01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        }
+        .save(sys)
+        .unwrap();
+        let mut st = State::default();
+        st.cse_set(OWNER, js);
+        st.save(sys).unwrap();
+        for f in ["/var/lib/sss/mc/passwd", "/var/lib/sss/mc/group", "/var/lib/sss/db/cache_corp.example.com.ldb", "/var/lib/sss/db/cache_other.test.ldb"] {
+            std::fs::create_dir_all(sys.path(f).parent().unwrap()).unwrap();
+            std::fs::write(sys.path(f), b"x").unwrap();
+        }
+    }
+
+    const KEEP_POLICY: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: true };
+
+    #[test]
+    fn leave_on_debian_removes_what_join_added_and_clears_sssd() {
+        let (_d, sys, fake) = testing::sys();
+        install(&sys, "sss_cache");
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        // libnss-sss added sss before join took its backup.
+        std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd sss\ngroup: files systemd sss\nnetgroup: nis sss\nhosts: files dns\n").unwrap();
+        let before = Before { nsswitch_sss: vec!["netgroup".into()], pam_profiles: vec!["mkhomedir".into()] };
+        joined(&sys, &JoinState { pam: "debian".into(), before: Some(before), ..Default::default() });
+        leave(&sys, &KEEP_POLICY).unwrap();
+
+        let cmds = fake.commands();
+        let pos = |c: &str| cmds.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} not run: {cmds:?}"));
+        pos("pam-auth-update --remove lgp --disable sss");
+        assert!(pos("sss_cache -E") < pos("systemctl stop sssd"));
+        assert!(pos("systemctl stop sssd") < pos("systemctl disable --now sssd"));
+        assert_eq!(
+            std::fs::read_to_string(sys.path("/etc/nsswitch.conf")).unwrap(),
+            "passwd: files systemd\ngroup: files systemd\nnetgroup: nis sss\nhosts: files dns\n"
+        );
+        for f in ["/var/lib/sss/mc/passwd", "/var/lib/sss/mc/group", "/var/lib/sss/db/cache_corp.example.com.ldb", "/var/lib/sss/db/cache_other.test.ldb"] {
+            assert!(!sys.exists(f), "{f} survived leave");
+        }
+        assert!(Config::load(&sys).unwrap().is_none());
+    }
+
+    #[test]
+    fn leave_keeps_other_sssd_domains_when_sssd_was_in_use() {
+        let (_d, sys, fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), sssd_was_enabled: true, ..Default::default() });
+        leave(&sys, &KEEP_POLICY).unwrap();
+        assert!(!sys.exists("/var/lib/sss/mc/passwd") && !sys.exists("/var/lib/sss/db/cache_corp.example.com.ldb"));
+        assert!(sys.exists("/var/lib/sss/db/cache_other.test.ldb"));
+        assert!(fake.ran("systemctl restart sssd"));
+        assert!(!fake.ran("sss_cache"), "sss_cache is not installed");
+    }
+
+    #[test]
+    fn leave_on_rhel9_selects_minimal_and_drops_the_lgp_profile() {
+        let (_d, sys, fake) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc/authselect/custom/lgp")).unwrap();
+        fake.respond("authselect list", 0, "- minimal\t Local users only for minimal installations\n- sssd\t Enable SSSD\n- custom/lgp\t Enable SSSD\n");
+        joined(&sys, &JoinState { pam: "authselect:".into(), before: Some(Before::default()), ..Default::default() });
+        leave(&sys, &KEEP_POLICY).unwrap();
+        assert!(fake.ran("authselect select minimal --force"), "{:?}", fake.commands());
+        assert!(!sys.exists("/etc/authselect/custom/lgp"));
     }
 }

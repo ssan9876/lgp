@@ -11,6 +11,7 @@ mod distro;
 mod engine;
 mod join;
 mod pam;
+mod pam_setup;
 mod rsop;
 mod source;
 mod state;
