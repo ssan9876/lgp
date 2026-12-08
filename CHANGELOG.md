@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-08
+
 ### Added
 
 - `lab/docker`: a Docker test lab with a Samba AD domain controller and Ubuntu 24.04
@@ -71,5 +73,6 @@ domain controller.
   release workflow that publishes static musl binaries for x86_64 and aarch64 with
   SHA256 checksums. Building from source needs Rust 1.85 or newer.
 
-[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/ssan9876/lgp/releases/tag/v0.1.0-alpha.1
