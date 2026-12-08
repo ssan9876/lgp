@@ -1,0 +1,46 @@
+# lgp test lab: a Samba AD domain controller and two Linux clients.
+name: lgplab
+networks:
+  lab:
+    ipam:
+      config:
+        - subnet: 172.30.50.0/24
+x-client: &client
+  privileged: true
+  cgroup: host
+  tmpfs: [/run, /run/lock, /tmp]
+  dns: [172.30.50.10]
+  dns_search: [corp.example.com]
+  volumes:
+    - ./bin:/opt/lgp:ro   # put the lgp binary to test at lab/docker/bin/lgp (not committed)
+    - /sys/fs/cgroup:/sys/fs/cgroup:rw
+  depends_on: [dc01]
+services:
+  dc01:
+    build: ./dc
+    container_name: lgplab-dc01
+    hostname: dc01
+    domainname: corp.example.com
+    privileged: true
+    environment:
+      ADMIN_PASS: "Passw0rd!Lab"
+    volumes:
+      - ./gpos:/gpos:ro
+    networks:
+      lab: { ipv4_address: 172.30.50.10 }
+  ubu01:
+    <<: *client
+    build: ./client-ubuntu
+    container_name: lgplab-ubu01
+    hostname: ubu01
+    domainname: corp.example.com
+    networks:
+      lab: { ipv4_address: 172.30.50.21 }
+  rocky01:
+    <<: *client
+    build: ./client-rocky
+    container_name: lgplab-rocky01
+    hostname: rocky01
+    domainname: corp.example.com
+    networks:
+      lab: { ipv4_address: 172.30.50.22 }

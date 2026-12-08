@@ -5,6 +5,10 @@ one Windows Server domain controller and two Linux clients (Ubuntu and Rocky) on
 private network on your PC. Plan on ~16 GB of free RAM, ~120 GB of disk and an
 afternoon for the first setup.
 
+**No Hyper-V? A Docker lab with Samba AD:** [lab/docker](../lab/docker/README.md) runs
+a Samba domain controller and the same two clients as containers, in minutes. It
+covers join, GPO processing and leave; GPMC itself still needs this lab.
+
 Commands marked **Host** run in an elevated PowerShell on your PC, **DC** in an
 elevated PowerShell on the domain controller VM, **Linux** on a client VM.
 

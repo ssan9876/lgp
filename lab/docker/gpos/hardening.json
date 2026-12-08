@@ -1,0 +1,17 @@
+[
+  {"keyname": "Software/Policies/LinuxGP/Firewall", "valuename": "FirewallEnable", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Firewall", "valuename": "FirewallEnable_DefaultInbound", "class": "MACHINE", "type": "REG_SZ", "data": "drop"},
+  {"keyname": "Software/Policies/LinuxGP/Firewall", "valuename": "FirewallEnable_AllowPing", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Firewall", "valuename": "FirewallEnable_AlwaysAllowSsh", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Firewall", "valuename": "FirewallAllowTcp", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Firewall/FirewallAllowTcp_Rules", "valuename": "Item1", "class": "MACHINE", "type": "REG_SZ", "data": "443"},
+  {"keyname": "Software/Policies/LinuxGP/Firewall/FirewallAllowTcp_Rules", "valuename": "Item2", "class": "MACHINE", "type": "REG_SZ", "data": "8080 172.30.50.0/24"},
+  {"keyname": "Software/Policies/LinuxGP/SSH", "valuename": "SshAllowGroups", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/SSH/SshAllowGroups_Groups", "valuename": "Item1", "class": "MACHINE", "type": "REG_SZ", "data": "Linux Admins"},
+  {"keyname": "Software/Policies/LinuxGP/Software", "valuename": "SoftwareInstall", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Software", "valuename": "SoftwareInstall_UninstallWhenRemoved", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Software/SoftwareInstall_Packages", "valuename": "Item1", "class": "MACHINE", "type": "REG_SZ", "data": "htop"},
+  {"keyname": "Software/Policies/LinuxGP/Services", "valuename": "ServicesDisable", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Services/ServicesDisable_Units", "valuename": "Item1", "class": "MACHINE", "type": "REG_SZ", "data": "cron"},
+  {"keyname": "Software/Policies/LinuxGP/Services/ServicesDisable_Units", "valuename": "Item2", "class": "MACHINE", "type": "REG_SZ", "data": "crond"}
+]

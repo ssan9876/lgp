@@ -1,0 +1,4 @@
+[
+  {"keyname": "Software/Policies/LinuxGP/Messages", "valuename": "Motd", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Messages", "valuename": "Motd_Text", "class": "MACHINE", "type": "REG_MULTI_SZ", "data": ["Domain message"]}
+]

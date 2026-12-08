@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `lab/docker`: a Docker test lab with a Samba AD domain controller and Ubuntu 24.04
+  and Rocky Linux 9 clients, with helpers to create GPOs, security and WMI filters
+  and scripts.
+
+### Fixed
+
+- SSH "Restrict SSH logins to groups" and sudo group grants write group names the
+  way NSS reports them (`getent group`). SSSD reports AD names in lower case and sshd
+  compares them case-sensitively, so `AllowGroups "Linux Admins"` locked every user
+  out. A name NSS does not know is lower-cased when SSSD lower-cases names, with a
+  warning.
+- User policy at logon and logon scripts: pam_exec starts `lgp pam` with no PATH, so
+  adcli, kinit, ldapsearch and runuser were not found and user policy always fell
+  back to the offline cache. lgp now adds the standard system directories to PATH.
+- `lgp leave` on RHEL/Rocky 9 left PAM and NSS on SSSD: it selected authselect's
+  `local` profile, which authselect 1.2 does not have. It now restores the previous
+  profile, or `local` or `minimal`, reports a failure as a warning, and deletes the
+  `custom/lgp` profile. `lgp join` no longer replaces authselect's nsswitch.conf
+  symlink with a file.
+- `lgp leave` on Debian and Ubuntu left domain users resolvable: the SSSD packages
+  enable `sss` in nsswitch.conf and pam_sss in PAM on install, before join took its
+  backups. Join now records what was enabled before, and leave disables only what
+  join brought in. On every distribution leave also clears SSSD's caches.
+- Removing the last startup script no longer leaves an empty script folder behind.
+- The offline error hint names an unreachable domain controller as a cause.
+
 ## [0.1.0-alpha.1] - unreleased
 
 First public version. Experimental: unit-tested only, not yet validated against a real

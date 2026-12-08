@@ -98,6 +98,7 @@ Kerberos client (`kinit`), OpenLDAP client (`ldapsearch`), Samba client (`smbcli
 
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works, file layout, how to add a policy
 * [docs/LAB.md](docs/LAB.md) — build a test domain on Hyper-V
+* [lab/docker](lab/docker/README.md) — or a Samba AD test domain in Docker, in minutes
 * [docs/ROADMAP.md](docs/ROADMAP.md) — parity with Windows Group Policy: done and to do
 * [CHANGELOG.md](CHANGELOG.md) — what changed in each release
 * [CONTRIBUTING.md](CONTRIBUTING.md) — building, testing and adding a policy

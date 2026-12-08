@@ -1,0 +1,8 @@
+[
+  {"keyname": "Software/Policies/LinuxGP/Sudo", "valuename": "SudoAdmins", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Sudo", "valuename": "SudoAdmins_NoPassword", "class": "MACHINE", "type": "REG_DWORD", "data": 0},
+  {"keyname": "Software/Policies/LinuxGP/Sudo/SudoAdmins_Groups", "valuename": "**delvals.", "class": "MACHINE", "type": "REG_SZ", "data": " "},
+  {"keyname": "Software/Policies/LinuxGP/Sudo/SudoAdmins_Groups", "valuename": "Item1", "class": "MACHINE", "type": "REG_SZ", "data": "Linux Admins"},
+  {"keyname": "Software/Policies/LinuxGP/Messages", "valuename": "Motd", "class": "MACHINE", "type": "REG_DWORD", "data": 1},
+  {"keyname": "Software/Policies/LinuxGP/Messages", "valuename": "Motd_Text", "class": "MACHINE", "type": "REG_MULTI_SZ", "data": ["OU message", "from Linux Base"]}
+]
