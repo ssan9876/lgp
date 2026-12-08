@@ -88,7 +88,7 @@ file. To build from source:
 
 ```bash
 cargo build --release      # target/release/lgp, needs Rust 1.85+
-cargo test                 # 84 tests, no domain needed
+cargo test                 # 85 tests, no domain needed
 ```
 
 Runtime dependencies (installed by `lgp join`): adcli, sssd (AD provider), MIT

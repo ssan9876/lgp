@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enable `sss` in nsswitch.conf and pam_sss in PAM on install, before join took its
   backups. Join now records what was enabled before, and leave disables only what
   join brought in. On every distribution leave also clears SSSD's caches.
+- SSH Server policies failed after every reboot on Ubuntu 22.10 and later ("Missing
+  privilege separation directory: /run/sshd"): sshd is socket-activated there, and
+  `sshd -t` needs /run/sshd, which only appears with the first connection. lgp now
+  creates it (mode 0755) before validating.
 - Removing the last startup script no longer leaves an empty script folder behind.
 - The offline error hint names an unreachable domain controller as a cause.
 

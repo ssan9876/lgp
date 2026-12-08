@@ -8,11 +8,12 @@ use super::groups::GroupNames;
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
 
 pub const DROPIN: &str = "/etc/ssh/sshd_config.d/00-lgp.conf";
 pub const BANNER: &str = "/etc/ssh/lgp-banner";
+const PRIVSEP_DIR: &str = "/run/sshd";
 
 pub struct Ssh;
 
@@ -42,6 +43,20 @@ fn include_status(sys: &Sys) -> Result<(bool, bool)> {
         directives_before = true;
     }
     Ok((false, directives_before))
+}
+
+/// `sshd -t` refuses to run without its privilege separation directory. On
+/// Ubuntu 22.10+ sshd is socket-activated and /run/sshd is ssh.service's
+/// RuntimeDirectory, so after a reboot it does not exist until the first
+/// connection, and the policy could not be validated until then.
+fn ensure_privsep_dir(sys: &Sys) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if sys.dry_run || sys.exists(PRIVSEP_DIR) {
+        return Ok(());
+    }
+    sys.create_dir_all(PRIVSEP_DIR)?;
+    let p = sys.path(PRIVSEP_DIR);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).with_context(|| format!("cannot set the mode of {}", p.display()))
 }
 
 impl Cse for Ssh {
@@ -123,6 +138,7 @@ impl Cse for Ssh {
         }
 
         let changed = ctx.sync_files_validated(&files, &|sys| {
+            ensure_privsep_dir(sys)?;
             let out = sys.query(Cmd::new("sshd").arg("-t"))?;
             if !out.ok() {
                 bail!("sshd rejected the GPO settings, previous configuration kept: {}", out.error_text());
@@ -180,6 +196,19 @@ mod tests {
         let r = h.run(&Ssh);
         assert_eq!(r.status, CseStatus::Ok);
         assert!(h.file(DROPIN).is_none() && h.file(BANNER).is_none());
+    }
+
+    #[test]
+    fn creates_the_privilege_separation_directory_before_validating() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = harness();
+        assert!(!h.sys.exists(PRIVSEP_DIR), "socket-activated sshd after a reboot");
+        h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        let mode = std::fs::metadata(h.sys.path(PRIVSEP_DIR)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o755);
+        assert!(h.fake.ran("sshd -t"));
     }
 
     #[test]
