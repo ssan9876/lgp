@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/lgp-core", "crates/lgp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssan9876/lgp"
+rust-version = "1.80"
+
+[workspace.dependencies]
+lgp-core = { path = "crates/lgp-core" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+base64 = "0.22"
+libc = "0.2"
+rpassword = "7"
+tempfile = "3"
+
+[profile.release]
+lto = true
+strip = true

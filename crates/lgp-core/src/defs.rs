@@ -1,0 +1,475 @@
+//! Linux policy definitions and typed access to settings.
+//!
+//! `policies/linux.yaml` is the single source of truth. [`crate::admx`] turns
+//! it into ADMX/ADML for GPMC, and the agent uses it to read settings back out
+//! of the merged policy registry. Registry layout, under `registry_root\key`:
+//!
+//! * `<PolicyId>` = DWORD 1 (Enabled) or 0 (Disabled), absent = Not Configured
+//! * `<PolicyId>_<ElementId>` = element value
+//! * `<PolicyId>_<ElementId>` subkey = list element items
+
+use crate::gpo::Scope;
+use crate::registry::{PolicyRegistry, Source};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Definitions {
+    pub namespace: String,
+    pub prefix: String,
+    pub registry_root: String,
+    pub revision: String,
+    pub display_name: String,
+    pub description: String,
+    pub supported_on: String,
+    pub categories: Vec<Category>,
+    pub policies: Vec<Policy>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PolicyClass {
+    Machine,
+    User,
+    Both,
+}
+
+impl PolicyClass {
+    pub fn applies_to(self, scope: Scope) -> bool {
+        matches!((self, scope), (PolicyClass::Both, _) | (PolicyClass::Machine, Scope::Machine) | (PolicyClass::User, Scope::User))
+    }
+    pub fn admx(self) -> &'static str {
+        match self {
+            PolicyClass::Machine => "Machine",
+            PolicyClass::User => "User",
+            PolicyClass::Both => "Both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Policy {
+    pub id: String,
+    pub category: String,
+    pub class: PolicyClass,
+    pub key: String,
+    pub name: String,
+    pub explain: String,
+    #[serde(default)]
+    pub elements: Vec<Element>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Element {
+    Boolean {
+        id: String,
+        label: String,
+        #[serde(default)]
+        default: bool,
+    },
+    Decimal {
+        id: String,
+        label: String,
+        #[serde(default)]
+        min: u32,
+        #[serde(default = "default_max")]
+        max: u32,
+        #[serde(default)]
+        default: u32,
+    },
+    Text {
+        id: String,
+        label: String,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    MultiText {
+        id: String,
+        label: String,
+    },
+    Enum {
+        id: String,
+        label: String,
+        items: Vec<EnumItem>,
+        #[serde(default)]
+        default: usize,
+    },
+    List {
+        id: String,
+        label: String,
+        /// Admins enter name/value pairs (e.g. sysctl key and value).
+        #[serde(default)]
+        explicit_value: bool,
+    },
+}
+
+fn default_max() -> u32 {
+    2_147_483_647
+}
+
+impl Element {
+    pub fn id(&self) -> &str {
+        match self {
+            Element::Boolean { id, .. }
+            | Element::Decimal { id, .. }
+            | Element::Text { id, .. }
+            | Element::MultiText { id, .. }
+            | Element::Enum { id, .. }
+            | Element::List { id, .. } => id,
+        }
+    }
+    pub fn label(&self) -> &str {
+        match self {
+            Element::Boolean { label, .. }
+            | Element::Decimal { label, .. }
+            | Element::Text { label, .. }
+            | Element::MultiText { label, .. }
+            | Element::Enum { label, .. }
+            | Element::List { label, .. } => label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnumItem {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DefsError {
+    #[error("policy definitions YAML: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+    #[error("policy definitions: {0}")]
+    Invalid(String),
+}
+
+impl Definitions {
+    pub fn from_yaml(s: &str) -> Result<Self, DefsError> {
+        let d: Definitions = serde_yaml::from_str(s)?;
+        d.validate()?;
+        Ok(d)
+    }
+
+    /// The definitions compiled into this binary.
+    pub fn builtin() -> &'static Definitions {
+        static DEFS: OnceLock<Definitions> = OnceLock::new();
+        DEFS.get_or_init(|| Definitions::from_yaml(crate::BUILTIN_DEFINITIONS_YAML).expect("built-in policy definitions are valid"))
+    }
+
+    pub fn policy(&self, id: &str) -> Option<&Policy> {
+        self.policies.iter().find(|p| p.id == id)
+    }
+
+    pub fn policy_key(&self, p: &Policy) -> String {
+        format!("{}\\{}", self.registry_root, p.key)
+    }
+
+    pub fn element_value_name(p: &Policy, e: &Element) -> String {
+        format!("{}_{}", p.id, e.id())
+    }
+
+    pub fn list_key(&self, p: &Policy, e: &Element) -> String {
+        format!("{}\\{}_{}", self.policy_key(p), p.id, e.id())
+    }
+
+    /// "Linux > SSH Server"
+    pub fn category_path(&self, id: &str) -> String {
+        let mut parts = Vec::new();
+        let mut cur = Some(id.to_owned());
+        while let Some(c) = cur {
+            match self.categories.iter().find(|x| x.id == c) {
+                Some(cat) => {
+                    parts.push(cat.name.clone());
+                    cur = cat.parent.clone();
+                }
+                None => break,
+            }
+        }
+        parts.reverse();
+        parts.join(" > ")
+    }
+
+    fn validate(&self) -> Result<(), DefsError> {
+        let bad = |m: String| Err(DefsError::Invalid(m));
+        let ident = |s: &str| !s.is_empty() && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut cats = HashSet::new();
+        for c in &self.categories {
+            if !ident(&c.id) || !cats.insert(c.id.as_str()) {
+                return bad(format!("bad or duplicate category id {:?}", c.id));
+            }
+        }
+        for c in &self.categories {
+            if let Some(p) = &c.parent {
+                if !cats.contains(p.as_str()) {
+                    return bad(format!("category {} has unknown parent {p}", c.id));
+                }
+            }
+        }
+        let mut ids = HashSet::new();
+        for p in &self.policies {
+            if !ident(&p.id) || !ids.insert(p.id.as_str()) {
+                return bad(format!("bad or duplicate policy id {:?}", p.id));
+            }
+            if !cats.contains(p.category.as_str()) {
+                return bad(format!("policy {} has unknown category {}", p.id, p.category));
+            }
+            if p.key.is_empty() || p.key.starts_with('\\') {
+                return bad(format!("policy {} has a bad key {:?}", p.id, p.key));
+            }
+            let mut eids = HashSet::new();
+            for e in &p.elements {
+                if !ident(e.id()) || !eids.insert(e.id()) {
+                    return bad(format!("policy {}: bad or duplicate element id {:?}", p.id, e.id()));
+                }
+                if let Element::Enum { items, default, .. } = e {
+                    if items.is_empty() || *default >= items.len() {
+                        return bad(format!("policy {}: enum {} needs items and a valid default", p.id, e.id()));
+                    }
+                }
+                if let Element::Decimal { min, max, default, .. } = e {
+                    if min > max || default < min || default > max {
+                        return bad(format!("policy {}: decimal {} has inconsistent min/max/default", p.id, e.id()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyState {
+    NotConfigured,
+    Enabled,
+    Disabled,
+}
+
+/// Typed, read-only view of the merged policy registry.
+#[derive(Clone, Copy)]
+pub struct Settings<'a> {
+    pub defs: &'a Definitions,
+    pub reg: &'a PolicyRegistry,
+}
+
+impl<'a> Settings<'a> {
+    pub fn new(defs: &'a Definitions, reg: &'a PolicyRegistry) -> Self {
+        Self { defs, reg }
+    }
+
+    /// Panics on an unknown id: that is a programming error in a CSE.
+    pub fn policy(&self, id: &str) -> PolicyView<'a> {
+        let def = self.defs.policy(id).unwrap_or_else(|| panic!("unknown policy id {id}"));
+        PolicyView { defs: self.defs, reg: self.reg, def }
+    }
+
+    /// Every configured policy that applies to `scope`, for RSoP reports.
+    pub fn summaries(&self, scope: Scope) -> Vec<PolicySummary> {
+        self.defs
+            .policies
+            .iter()
+            .filter(|p| p.class.applies_to(scope))
+            .map(|p| PolicyView { defs: self.defs, reg: self.reg, def: p })
+            .filter(|v| v.state() != PolicyState::NotConfigured)
+            .map(|v| v.summary())
+            .collect()
+    }
+}
+
+pub struct PolicyView<'a> {
+    defs: &'a Definitions,
+    reg: &'a PolicyRegistry,
+    def: &'a Policy,
+}
+
+impl<'a> PolicyView<'a> {
+    fn key(&self) -> String {
+        self.defs.policy_key(self.def)
+    }
+
+    fn element(&self, id: &str) -> &'a Element {
+        self.def
+            .elements
+            .iter()
+            .find(|e| e.id() == id)
+            .unwrap_or_else(|| panic!("policy {} has no element {id}", self.def.id))
+    }
+
+    fn element_value(&self, id: &str) -> Option<&'a crate::regpol::RegValue> {
+        let e = self.element(id);
+        self.reg.get(&self.key(), &Definitions::element_value_name(self.def, e)).map(|s| &s.value)
+    }
+
+    pub fn state(&self) -> PolicyState {
+        match self.reg.get(&self.key(), &self.def.id).and_then(|s| s.value.as_u32()) {
+            Some(0) => PolicyState::Disabled,
+            Some(_) => PolicyState::Enabled,
+            None => PolicyState::NotConfigured,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.state() == PolicyState::Enabled
+    }
+
+    pub fn disabled(&self) -> bool {
+        self.state() == PolicyState::Disabled
+    }
+
+    pub fn source(&self) -> Option<&'a Source> {
+        self.reg.get(&self.key(), &self.def.id).map(|s| &s.source)
+    }
+
+    /// Element accessors return the stored value, falling back to the element's
+    /// default when the policy is Enabled but the value is missing.
+    pub fn bool(&self, id: &str) -> bool {
+        match (self.element_value(id).and_then(|v| v.as_u32()), self.element(id)) {
+            (Some(v), _) => v != 0,
+            (None, Element::Boolean { default, .. }) => *default,
+            _ => false,
+        }
+    }
+
+    pub fn decimal(&self, id: &str) -> u32 {
+        match (self.element_value(id).and_then(|v| v.as_u32()), self.element(id)) {
+            (Some(v), _) => v,
+            (None, Element::Decimal { default, .. }) => *default,
+            _ => 0,
+        }
+    }
+
+    /// Text and enum elements.
+    pub fn text(&self, id: &str) -> String {
+        match (self.element_value(id).and_then(|v| v.as_string()), self.element(id)) {
+            (Some(v), _) => v,
+            (None, Element::Text { default: Some(d), .. }) => d.clone(),
+            (None, Element::Enum { items, default, .. }) => items[*default].value.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Multi-line text elements.
+    pub fn lines(&self, id: &str) -> Vec<String> {
+        self.element_value(id).map(|v| v.as_lines()).unwrap_or_default()
+    }
+
+    /// List elements: item values, in order, blanks dropped.
+    pub fn list(&self, id: &str) -> Vec<String> {
+        self.pairs(id).into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// List elements as (value name, value) pairs: for explicit-value lists
+    /// the name is what the admin typed in the "Value name" column.
+    pub fn pairs(&self, id: &str) -> Vec<(String, String)> {
+        let e = self.element(id);
+        self.reg
+            .values(&self.defs.list_key(self.def, e))
+            .into_iter()
+            .filter_map(|s| s.value.as_string().map(|v| (s.name.trim().to_owned(), v.trim().to_owned())))
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    }
+
+    pub fn summary(&self) -> PolicySummary {
+        let state = self.state();
+        let mut values = Vec::new();
+        if state == PolicyState::Enabled {
+            for e in &self.def.elements {
+                let label = e.label().trim_end_matches(':').to_owned();
+                let v = match e {
+                    Element::Boolean { .. } => self.bool(e.id()).to_string(),
+                    Element::Decimal { .. } => self.decimal(e.id()).to_string(),
+                    Element::Text { .. } | Element::Enum { .. } => self.text(e.id()),
+                    Element::MultiText { .. } => self.lines(e.id()).join(" | "),
+                    Element::List { explicit_value: true, .. } => {
+                        self.pairs(e.id()).iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
+                    }
+                    Element::List { .. } => self.list(e.id()).join(", "),
+                };
+                values.push((label, v));
+            }
+        }
+        PolicySummary {
+            id: self.def.id.clone(),
+            category: self.defs.category_path(&self.def.category),
+            name: self.def.name.clone(),
+            state,
+            values,
+            winning_gpo: self.source().map(|s| s.gpo_name.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicySummary {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub state: PolicyState,
+    pub values: Vec<(String, String)>,
+    pub winning_gpo: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regpol::{PolEntry, RegValue};
+
+    #[test]
+    fn builtin_definitions_are_valid() {
+        let d = Definitions::builtin();
+        assert!(d.policies.len() >= 20);
+        assert_eq!(d.category_path("Linux_SSH"), "Linux > SSH Server");
+    }
+
+    #[test]
+    fn reads_typed_settings_back() {
+        let d = Definitions::builtin();
+        let p = d.policy("SshPermitRootLogin").unwrap();
+        let key = d.policy_key(p);
+        let mut reg = PolicyRegistry::new();
+        let src = Source::new("{G}", "Linux Baseline");
+        assert_eq!(Settings::new(d, &reg).policy("SshPermitRootLogin").state(), PolicyState::NotConfigured);
+        reg.apply(
+            &[PolEntry::new(&key, "SshPermitRootLogin", &RegValue::Dword(1)), PolEntry::new(&key, "SshPermitRootLogin_Mode", &RegValue::String("prohibit-password".into()))],
+            &src,
+        );
+        let s = Settings::new(d, &reg);
+        let v = s.policy("SshPermitRootLogin");
+        assert!(v.enabled());
+        assert_eq!(v.text("Mode"), "prohibit-password");
+        assert_eq!(v.source().unwrap().gpo_name, "Linux Baseline");
+
+        let sudo = d.policy("SudoAdmins").unwrap();
+        let list_key = d.list_key(sudo, &sudo.elements[0]);
+        reg.apply(
+            &[
+                PolEntry::new(d.policy_key(sudo), "SudoAdmins", &RegValue::Dword(1)),
+                PolEntry::delete_all_values(&list_key),
+                PolEntry::new(&list_key, "Item2", &RegValue::String("Linux Admins".into())),
+                PolEntry::new(&list_key, "Item1", &RegValue::String("Domain Admins".into())),
+            ],
+            &src,
+        );
+        let s = Settings::new(d, &reg);
+        assert_eq!(s.policy("SudoAdmins").list("Groups"), vec!["Domain Admins", "Linux Admins"]);
+        assert!(!s.policy("SudoAdmins").bool("NoPassword"));
+        assert_eq!(s.summaries(Scope::Machine).len(), 2);
+    }
+
+    #[test]
+    fn rejects_bad_definitions() {
+        let y = "namespace: N\nprefix: p\nregistry_root: R\nrevision: '1.0'\ndisplay_name: D\ndescription: D\nsupported_on: S\n\
+                 categories: [{id: A, name: A}]\npolicies: [{id: P, category: Missing, class: Machine, key: K, name: N, explain: E}]\n";
+        assert!(Definitions::from_yaml(y).is_err());
+    }
+}

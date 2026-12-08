@@ -1,0 +1,232 @@
+//! Active Directory policy source: Kerberos machine credentials, DC/site
+//! discovery, LDAP for the GPO graph, SMB for SYSVOL.
+
+pub mod discover;
+pub mod ldap;
+pub mod ldif;
+pub mod sysvol;
+
+use crate::config::{Config, STATE_DIR};
+use crate::source::{Directory, PolicySource, Principal, Snapshot};
+use crate::sys::{Cmd, Sys};
+use anyhow::{bail, Context, Result};
+use ldap::{Ldap, Scope as LScope};
+use lgp_core::dn::{escape_filter, ou_chain};
+use lgp_core::gplink::{parse_gplink, GPOPTIONS_BLOCK_INHERITANCE};
+use lgp_core::gpo::{normalize_guid, wmi_filter_id, Gpo};
+use lgp_core::resolve::{Som, SomKind};
+use lgp_core::sid::{Sid, AUTHENTICATED_USERS, EVERYONE, THIS_ORGANIZATION};
+use lgp_core::wmi::{parse_parm2, WmiQuery};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+const GPO_ATTRS: &[&str] = &[
+    "cn",
+    "displayName",
+    "gPCFileSysPath",
+    "versionNumber",
+    "flags",
+    "nTSecurityDescriptor",
+    "gPCMachineExtensionNames",
+    "gPCUserExtensionNames",
+    "gPCWQLFilter",
+];
+
+/// Gets a TGT for the computer account from the host keytab into lgp's own
+/// credential cache, and returns the cache name.
+pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
+    sys.create_dir_all(STATE_DIR)?;
+    let ccache = format!("FILE:{}", sys.path(format!("{STATE_DIR}/machine.ccache")).display());
+    let out = sys.query(Cmd::new("kinit").args(["-k", "-t", &cfg.keytab, "-c", &ccache, &cfg.machine_principal()]).timeout_secs(30))?;
+    if !out.ok() {
+        bail!(
+            "cannot authenticate as {} with {}: {}\n\
+             Common causes: the clock differs from the domain controller by more than 5 minutes, \
+             the computer account was deleted or reset in AD, or DNS cannot find the KDC.",
+            cfg.machine_principal(),
+            cfg.keytab,
+            out.error_text()
+        );
+    }
+    Ok(ccache)
+}
+
+pub struct AdSource<'a> {
+    sys: &'a Sys,
+    cfg: &'a Config,
+    dc: String,
+    site: Option<String>,
+    default_nc: String,
+    config_nc: String,
+    machine_ccache: String,
+    force_download: bool,
+}
+
+impl<'a> AdSource<'a> {
+    pub fn connect(sys: &'a Sys, cfg: &'a Config, force_download: bool) -> Result<Self> {
+        let machine_ccache = machine_ccache(sys, cfg)?;
+        let info = discover::adcli_info(sys, &cfg.domain, cfg.domain_controller.as_deref())?;
+        let dc = cfg.domain_controller.clone().unwrap_or(info.domain_controller);
+        let site = cfg.site.clone().or(info.computer_site);
+        let probe = Ldap { sys, server: dc.clone(), ccache: machine_ccache.clone(), timeout_secs: cfg.network_timeout_secs };
+        let root = probe.base("", &["defaultNamingContext", "configurationNamingContext"])?.context("cannot read the rootDSE")?;
+        Ok(Self {
+            sys,
+            cfg,
+            dc,
+            site,
+            default_nc: root.str("defaultNamingContext").context("rootDSE has no defaultNamingContext")?,
+            config_nc: root.str("configurationNamingContext").context("rootDSE has no configurationNamingContext")?,
+            machine_ccache,
+            force_download,
+        })
+    }
+
+
+    fn ldap(&self, ccache: Option<&str>) -> Ldap<'a> {
+        Ldap {
+            sys: self.sys,
+            server: self.dc.clone(),
+            ccache: ccache.unwrap_or(&self.machine_ccache).to_owned(),
+            timeout_secs: self.cfg.network_timeout_secs,
+        }
+    }
+
+    fn read_som(&self, ldap: &Ldap, dn: &str, kind: SomKind) -> Result<Option<Som>> {
+        let Some(e) = ldap.base(dn, &["gPLink", "gPOptions"])? else { return Ok(None) };
+        Ok(Some(Som {
+            dn: dn.to_owned(),
+            kind,
+            links: e.str("gPLink").map(|l| parse_gplink(&l)).unwrap_or_default(),
+            block_inheritance: e.u32("gPOptions").unwrap_or(0) & GPOPTIONS_BLOCK_INHERITANCE != 0,
+        }))
+    }
+
+    fn read_gpo(&self, ldap: &Ldap, dn: &str) -> Result<Option<Gpo>> {
+        let Some(e) = ldap.search_with_sd(dn, LScope::Base, "(objectClass=groupPolicyContainer)", GPO_ATTRS)?.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(Some(Gpo {
+            guid: normalize_guid(&e.str("cn").unwrap_or_default()),
+            dn: e.dn.clone(),
+            display_name: e.str("displayName").unwrap_or_default(),
+            file_sys_path: e.str("gPCFileSysPath").unwrap_or_default(),
+            version: e.u32("versionNumber").unwrap_or(0),
+            flags: e.u32("flags").unwrap_or(0),
+            security_descriptor: e.first("nTSecurityDescriptor").map(<[u8]>::to_vec),
+            machine_extensions: e.str("gPCMachineExtensionNames").unwrap_or_default(),
+            user_extensions: e.str("gPCUserExtensionNames").unwrap_or_default(),
+            wmi_filter: e.str("gPCWQLFilter").filter(|s| !s.trim().is_empty()),
+        }))
+    }
+
+    /// Token SIDs: own SID, all (nested) groups from `tokenGroups`, plus the
+    /// well-known SIDs every authenticated token carries. If `tokenGroups`
+    /// cannot be read (no permission), falls back to a transitive group search.
+    fn token_sids(&self, ldap: &Ldap, dn: &str, own: &Sid, primary_group_rid: Option<u32>) -> Result<Vec<Sid>> {
+        let mut sids = vec![own.clone(), Sid::well_known(EVERYONE), Sid::well_known(AUTHENTICATED_USERS), Sid::well_known(THIS_ORGANIZATION)];
+        let tg = ldap.base(dn, &["tokenGroups"]).ok().flatten().map(|e| e.all("tokenGroups").to_vec()).unwrap_or_default();
+        if !tg.is_empty() {
+            sids.extend(tg.iter().filter_map(|b| Sid::from_bytes(b).ok().map(|(s, _)| s)));
+        } else {
+            log::debug!("tokenGroups unreadable for {dn}; using a transitive member search");
+            let groups = ldap.search(
+                &self.default_nc,
+                LScope::Sub,
+                &format!("(member:1.2.840.113556.1.4.1941:={})", escape_filter(dn)),
+                &["objectSid"],
+            )?;
+            sids.extend(groups.iter().filter_map(|g| g.first("objectSid").and_then(|b| Sid::from_bytes(b).ok()).map(|(s, _)| s)));
+            if let Some(rid) = primary_group_rid {
+                sids.push(own.with_rid(rid));
+            }
+        }
+        sids.sort();
+        sids.dedup();
+        Ok(sids)
+    }
+}
+
+impl<'a> PolicySource for AdSource<'a> {
+    fn snapshot(&self, principal: &Principal) -> Result<Snapshot> {
+        let (sam, class, ccache) = match principal {
+            Principal::Machine => (self.cfg.computer_account.clone(), "computer", None),
+            Principal::User { name, ccache } => (Principal::sam_account_name(name).to_owned(), "user", ccache.as_deref()),
+        };
+        // Prefer the user's own ticket (as Windows processes user policy in the
+        // user's context); fall back to the machine account.
+        let ldap = self.ldap(ccache);
+        let filter = format!("(&(objectCategory={class})(sAMAccountName={}))", escape_filter(&sam));
+        let found = match ldap.search(&self.default_nc, LScope::Sub, &filter, &["objectSid", "primaryGroupID"]) {
+            Ok(v) => v,
+            Err(e) if ccache.is_some() => {
+                log::warn!("LDAP with the user's ticket failed ({e}); retrying with the computer account");
+                return self.snapshot(&match principal {
+                    Principal::User { name, .. } => Principal::User { name: name.clone(), ccache: None },
+                    p => p.clone(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let entry = found.into_iter().find(|e| !e.dn.is_empty()).with_context(|| format!("{class} {sam} not found in {}", self.default_nc))?;
+        let (own, _) = Sid::from_bytes(entry.first("objectSid").context("object has no objectSid")?).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let sids = self.token_sids(&ldap, &entry.dn, &own, entry.u32("primaryGroupID"))?;
+
+        let mut soms = Vec::new();
+        if let Some(site) = &self.site {
+            let site_dn = format!("CN={site},CN=Sites,{}", self.config_nc);
+            if let Some(s) = self.read_som(&ldap, &site_dn, SomKind::Site)? {
+                soms.push(s);
+            }
+        }
+        if let Some(s) = self.read_som(&ldap, &self.default_nc, SomKind::Domain)? {
+            soms.push(s);
+        }
+        for ou in ou_chain(&entry.dn) {
+            if let Some(s) = self.read_som(&ldap, &ou, SomKind::Ou)? {
+                soms.push(s);
+            }
+        }
+
+        let mut gpos = HashMap::new();
+        for link in soms.iter().flat_map(|s| s.links.iter()) {
+            if gpos.contains_key(&link.guid) {
+                continue;
+            }
+            if let Some(g) = self.read_gpo(&ldap, &link.gpo_dn)? {
+                gpos.insert(link.guid.clone(), g);
+            }
+        }
+        Ok(Snapshot { dc: self.dc.clone(), site: self.site.clone(), principal_dn: entry.dn, sids, soms, gpos })
+    }
+
+    fn wmi_filter(&self, reference: &str) -> Result<Option<(String, Vec<WmiQuery>)>> {
+        let Some(id) = wmi_filter_id(reference) else { return Ok(None) };
+        let base = format!("CN=SOM,CN=WMIPolicy,CN=System,{}", self.default_nc);
+        let found = self.ldap(None).search(&base, LScope::One, &format!("(&(objectClass=msWMI-Som)(msWMI-ID={}))", escape_filter(&id)), &["msWMI-Name", "msWMI-Parm2"])?;
+        Ok(found.into_iter().next().map(|e| (e.str("msWMI-Name").unwrap_or(id), parse_parm2(&e.str("msWMI-Parm2").unwrap_or_default()))))
+    }
+
+    fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {
+        sysvol::Sysvol {
+            sys: self.sys,
+            server: self.dc.clone(),
+            ccache: self.machine_ccache.clone(),
+            timeout_secs: self.cfg.network_timeout_secs,
+            force: self.force_download,
+        }
+        .sync(gpo)
+    }
+
+    fn directory(&self) -> Option<&dyn Directory> {
+        Some(self)
+    }
+}
+
+impl<'a> Directory for AdSource<'a> {
+    fn group_dn(&self, name: &str) -> Result<Option<String>> {
+        let sam = Principal::sam_account_name(name);
+        let filter = format!("(&(objectCategory=group)(|(sAMAccountName={0})(cn={0})))", escape_filter(sam));
+        Ok(self.ldap(None).search(&self.default_nc, LScope::Sub, &filter, &["cn"])?.into_iter().map(|e| e.dn).find(|dn| !dn.is_empty()))
+    }
+}

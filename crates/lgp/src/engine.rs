@@ -1,0 +1,430 @@
+//! The Group Policy engine: gather (online or from cache) -> resolve ->
+//! merge Registry.pol -> run CSEs -> save RSoP.
+
+use crate::ad::sysvol::{find_case_insensitive, gpo_cache_dir};
+use crate::config::{Config, LOCAL_POLICY_DIR};
+use crate::cse::{self, CseCtx, CseResult, GpoDir, UserInfo};
+use crate::distro::Distro;
+use crate::rsop::{self, NativeSettings, Rsop};
+use crate::source::{PolicySource, Principal};
+use crate::state::State;
+use crate::sys::Sys;
+use anyhow::{Context, Result};
+use lgp_core::defs::{Definitions, Settings};
+use lgp_core::gpo::{Gpo, Scope};
+use lgp_core::registry::{PolicyRegistry, Source};
+use lgp_core::regpol;
+use lgp_core::resolve::{resolve, AppliedGpo, Resolution};
+use lgp_core::wmi;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
+
+/// `Computer Configuration\Administrative Templates\System\Group Policy` values.
+pub const SYSTEM_POLICIES: &str = r"Software\Policies\Microsoft\Windows\System";
+pub const SYSTEM_POLICIES_LEGACY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
+
+struct Gathered {
+    online: bool,
+    dc: Option<String>,
+    site: Option<String>,
+    dn: Option<String>,
+    resolution: Resolution,
+    dirs: Vec<GpoDir>,
+}
+
+pub struct Engine<'a> {
+    pub sys: &'a Sys,
+    pub cfg: Option<&'a Config>,
+    pub distro: Distro,
+    pub defs: &'a Definitions,
+}
+
+/// Serializes refreshes (daemon, `lgp update`, PAM) with an exclusive flock.
+pub struct RefreshLock {
+    _file: std::fs::File,
+}
+
+pub fn lock(sys: &Sys) -> Result<RefreshLock> {
+    lock_within(sys, None)
+}
+
+/// Like [`lock`], but gives up after `timeout` (used at login, which must not
+/// wait behind a long machine refresh).
+pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<RefreshLock> {
+    let p = sys.path("/run/lgp.lock");
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("cannot open {}", p.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        let flags = if timeout.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
+        // SAFETY: flock on a file descriptor we own for the lifetime of the guard.
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(RefreshLock { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        match timeout {
+            Some(t) if err.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < t => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Some(_) if err.kind() == std::io::ErrorKind::WouldBlock => anyhow::bail!("another policy refresh is still running"),
+            _ => anyhow::bail!("cannot lock {}: {err}", p.display()),
+        }
+    }
+}
+
+fn dedupe_keep_last(list: Vec<AppliedGpo>) -> Vec<AppliedGpo> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<AppliedGpo> = list.into_iter().rev().filter(|a| seen.insert(a.guid.clone())).collect();
+    out.reverse();
+    out
+}
+
+fn native_settings(reg: &PolicyRegistry) -> NativeSettings {
+    let dw = |k: &str, v: &str| reg.get(k, v).and_then(|s| s.value.as_u32());
+    NativeSettings {
+        refresh_minutes: dw(SYSTEM_POLICIES, "GroupPolicyRefreshTime"),
+        refresh_offset_minutes: dw(SYSTEM_POLICIES, "GroupPolicyRefreshTimeOffset"),
+        background_refresh_disabled: dw(SYSTEM_POLICIES_LEGACY, "DisableBkGndGroupPolicy") == Some(1),
+        loopback_mode: dw(SYSTEM_POLICIES, "UserPolicyMode").filter(|m| *m == 1 || *m == 2),
+    }
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(sys: &'a Sys, cfg: Option<&'a Config>) -> Self {
+        Engine { sys, cfg, distro: Distro::detect(sys), defs: Definitions::builtin() }
+    }
+
+    /// One complete policy refresh for `principal`. `source` is `None` when
+    /// the domain is unreachable (`errors` then says why); cached GPOs are used.
+    pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
+        let scope = match principal {
+            Principal::Machine => Scope::Machine,
+            Principal::User { .. } => Scope::User,
+        };
+        let key = rsop::key_for(principal);
+        let previous = rsop::load(self.sys, &key).unwrap_or(None);
+        let mut errors = errors;
+        let gathered = match source {
+            Some(src) => match self.gather_online(src, principal, scope) {
+                Ok(g) => g,
+                Err(e) => {
+                    log::error!("cannot read policy from the domain: {e:#}");
+                    errors.push(format!("{e:#}"));
+                    self.gather_cached(previous.as_ref(), &mut errors)
+                }
+            },
+            None => self.gather_cached(previous.as_ref(), &mut errors),
+        };
+
+        let (reg, has_local) = self.merge(scope, &gathered.dirs, &mut errors);
+        let directory = if gathered.online { source.and_then(|s| s.directory()) } else { None };
+        let mut state = State::load(self.sys)?;
+        let results = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, user);
+        state.save(self.sys)?;
+
+        let mut applied = gathered.resolution.applied.clone();
+        if has_local {
+            applied.insert(0, AppliedGpo { guid: "Local".into(), name: "Local Group Policy".into(), som: "Local".into(), enforced: false, version: 0 });
+        }
+        let principal_name = match principal {
+            Principal::Machine => self.cfg.map(|c| c.computer_account.clone()).unwrap_or_else(|| "local".into()),
+            Principal::User { name, .. } => name.clone(),
+        };
+        let rsop = Rsop {
+            scope,
+            principal: principal_name,
+            principal_dn: gathered.dn,
+            time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+            online: gathered.online,
+            dc: gathered.dc,
+            site: gathered.site,
+            applied,
+            denied: gathered.resolution.denied,
+            extensions: results,
+            settings: Settings::new(self.defs, &reg).summaries(scope),
+            native: native_settings(&reg),
+            errors,
+            dry_run: self.sys.dry_run,
+        };
+        if !self.sys.dry_run {
+            rsop::save(self.sys, &key, &rsop)?;
+        }
+        Ok(rsop)
+    }
+
+    /// Runs every CSE of `scope` with no settings, undoing everything lgp did
+    /// (used by `lgp leave`).
+    pub fn revert_all(&self, scope: Scope, user: Option<&UserInfo>) -> Result<Vec<CseResult>> {
+        let reg = PolicyRegistry::new();
+        let mut state = State::load(self.sys)?;
+        let results = self.run_cses(scope, &reg, &mut state, None, &[], user);
+        state.save(self.sys)?;
+        Ok(results)
+    }
+
+    fn run_cses(
+        &self,
+        scope: Scope,
+        reg: &PolicyRegistry,
+        state: &mut State,
+        directory: Option<&dyn crate::source::Directory>,
+        dirs: &[GpoDir],
+        user: Option<&UserInfo>,
+    ) -> Vec<CseResult> {
+        let settings = Settings::new(self.defs, reg);
+        let mut results = Vec::new();
+        for c in cse::all().into_iter().filter(|c| c.scope() == scope) {
+            let owner = match (scope, user) {
+                (Scope::User, Some(u)) => format!("{}:{}", c.id(), u.name),
+                _ => c.id().to_owned(),
+            };
+            let ctx = CseCtx {
+                sys: self.sys,
+                settings,
+                state: &mut *state,
+                distro: &self.distro,
+                cfg: self.cfg,
+                directory,
+                gpo_dirs: dirs,
+                user,
+                changes: Vec::new(),
+                warnings: Vec::new(),
+                owner,
+            };
+            results.push(cse::run(c.as_ref(), ctx));
+        }
+        results
+    }
+
+    fn gather_online(&self, src: &dyn PolicySource, principal: &Principal, scope: Scope) -> Result<Gathered> {
+        let snap = src.snapshot(principal)?;
+        let facts = self.distro.wmi_facts(self.sys);
+        let cache: RefCell<HashMap<String, Result<(), String>>> = RefCell::new(HashMap::new());
+        let wmi_check = |g: &Gpo| -> Result<(), String> {
+            let Some(reference) = &g.wmi_filter else { return Ok(()) };
+            if let Some(v) = cache.borrow().get(reference) {
+                return v.clone();
+            }
+            let v = match src.wmi_filter(reference) {
+                Ok(None) => Ok(()), // the filter object no longer exists
+                Ok(Some((name, queries))) => match wmi::evaluate(&queries, &facts) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(format!("\"{name}\" evaluated to false")),
+                    Err(e) => Err(format!("\"{name}\": {e}")),
+                },
+                Err(e) => Err(format!("cannot read the WMI filter: {e:#}")),
+            };
+            cache.borrow_mut().insert(reference.clone(), v.clone());
+            v
+        };
+        let mut resolution = resolve(&snap.soms, &snap.gpos, scope, &snap.sids, &wmi_check);
+        let mut gpos = snap.gpos.clone();
+
+        if let Principal::User { .. } = principal {
+            let mode = rsop::load(self.sys, "machine").ok().flatten().and_then(|r| r.native.loopback_mode);
+            if let Some(mode) = mode {
+                // Loopback: the user sections of the GPOs that apply to the
+                // computer, filtered with the user's token.
+                let msnap = src.snapshot(&Principal::Machine)?;
+                let mres = resolve(&msnap.soms, &msnap.gpos, Scope::User, &snap.sids, &wmi_check);
+                gpos.extend(msnap.gpos);
+                resolution = if mode == 2 {
+                    mres
+                } else {
+                    let mut denied = resolution.denied;
+                    denied.extend(mres.denied);
+                    Resolution { applied: dedupe_keep_last(resolution.applied.into_iter().chain(mres.applied).collect()), denied }
+                };
+            }
+        }
+
+        let mut dirs = Vec::new();
+        for a in &resolution.applied {
+            let g = gpos.get(&a.guid).context("resolved GPO is missing")?;
+            dirs.push(GpoDir { applied: a.clone(), dir: src.fetch_gpo(g)? });
+        }
+        Ok(Gathered { online: true, dc: Some(snap.dc), site: snap.site, dn: Some(snap.principal_dn), resolution, dirs })
+    }
+
+    /// Offline: re-apply the GPOs of the last successful refresh from the cache.
+    fn gather_cached(&self, previous: Option<&Rsop>, errors: &mut Vec<String>) -> Gathered {
+        let mut g = Gathered { online: false, dc: None, site: None, dn: None, resolution: Resolution::default(), dirs: Vec::new() };
+        let Some(prev) = previous else { return g };
+        g.dc = prev.dc.clone();
+        g.site = prev.site.clone();
+        g.dn = prev.principal_dn.clone();
+        g.resolution.denied = prev.denied.clone();
+        for a in prev.applied.iter().filter(|a| a.guid != "Local") {
+            let dir = self.sys.path(gpo_cache_dir(&a.guid));
+            let cached = std::fs::read_to_string(dir.join(".lgp-version")).ok();
+            if cached.as_deref().map(str::trim) == Some(a.version.to_string().as_str()) {
+                g.resolution.applied.push(a.clone());
+                g.dirs.push(GpoDir { applied: a.clone(), dir });
+            } else {
+                errors.push(format!("no cached copy of GPO {} ({}); its settings are not applied", a.name, a.guid));
+            }
+        }
+        g
+    }
+
+    /// Builds the policy registry: Local Group Policy first, then each GPO.
+    fn merge(&self, scope: Scope, dirs: &[GpoDir], errors: &mut Vec<String>) -> (PolicyRegistry, bool) {
+        let mut reg = PolicyRegistry::new();
+        let mut has_local = false;
+        let local = format!("{LOCAL_POLICY_DIR}/{}/Registry.pol", scope.folder());
+        match self.sys.read_opt(&local) {
+            Ok(Some(bytes)) => match regpol::parse(&bytes) {
+                Ok(entries) => {
+                    reg.apply(&entries, &Source::new("Local", "Local Group Policy"));
+                    has_local = true;
+                }
+                Err(e) => errors.push(format!("{local}: {e}")),
+            },
+            Ok(None) => {}
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+        for gd in dirs {
+            let Some(path) = find_case_insensitive(&gd.dir, &format!("{}/Registry.pol", scope.folder())) else { continue };
+            match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| regpol::parse(&b).map_err(anyhow::Error::from)) {
+                Ok(entries) => reg.apply(&entries, &Source::new(&gd.applied.guid, &gd.applied.name)),
+                Err(e) => errors.push(format!("GPO {}: cannot read {}: {e:#}", gd.applied.name, path.display())),
+            }
+        }
+        (reg, has_local)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{Directory, Snapshot};
+    use crate::sys::testing;
+    use lgp_core::gplink::GpLink;
+    use lgp_core::regpol::{PolEntry, RegValue};
+    use lgp_core::resolve::{DenyReason, Som, SomKind};
+    use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
+    use lgp_core::wmi::WmiQuery;
+    use std::path::PathBuf;
+
+    /// An in-memory domain whose GPO folders are written straight into lgp's SYSVOL cache.
+    struct Fixture<'a> {
+        sys: &'a Sys,
+        snap: Snapshot,
+        wmi: HashMap<String, (String, Vec<WmiQuery>)>,
+        fail: bool,
+    }
+
+    impl<'a> PolicySource for Fixture<'a> {
+        fn snapshot(&self, _: &Principal) -> Result<Snapshot> {
+            if self.fail {
+                anyhow::bail!("domain controller unreachable");
+            }
+            Ok(self.snap.clone())
+        }
+        fn wmi_filter(&self, r: &str) -> Result<Option<(String, Vec<WmiQuery>)>> {
+            Ok(self.wmi.get(r).cloned())
+        }
+        fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {
+            Ok(self.sys.path(gpo_cache_dir(&gpo.guid)))
+        }
+        fn directory(&self) -> Option<&dyn Directory> {
+            None
+        }
+    }
+
+    fn add_gpo(sys: &Sys, snap: &mut Snapshot, name: &str, wmi: Option<&str>, entries: &[PolEntry]) -> GpLink {
+        let guid = format!("{{{}}}", name.to_ascii_uppercase().replace(' ', "-"));
+        let dir = sys.path(gpo_cache_dir(&guid));
+        std::fs::create_dir_all(dir.join("Machine")).unwrap();
+        std::fs::write(dir.join("Machine/Registry.pol"), regpol::write(entries)).unwrap();
+        std::fs::write(dir.join(".lgp-version"), "1").unwrap();
+        snap.gpos.insert(
+            guid.clone(),
+            Gpo { guid: guid.clone(), display_name: name.into(), version: 1, wmi_filter: wmi.map(str::to_owned), ..Default::default() },
+        );
+        GpLink { gpo_dn: format!("cn={guid},cn=policies"), guid, options: 0 }
+    }
+
+    fn motd(text: &str) -> Vec<PolEntry> {
+        let d = Definitions::builtin();
+        let p = d.policy("Motd").unwrap();
+        let k = d.policy_key(p);
+        vec![PolEntry::new(&k, "Motd", &RegValue::Dword(1)), PolEntry::new(&k, "Motd_Text", &RegValue::MultiString(vec![text.into()]))]
+    }
+
+    #[test]
+    fn end_to_end_precedence_filtering_offline_and_revert() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot {
+            dc: "dc1.corp.example.com".into(),
+            principal_dn: "CN=LINUX01,OU=Linux,DC=corp,DC=example,DC=com".into(),
+            sids: vec![Sid::well_known(AUTHENTICATED_USERS)],
+            ..Default::default()
+        };
+        let dom = add_gpo(&sys, &mut snap, "Default Domain Policy", None, &motd("from domain"));
+        let mut native = motd("from Linux Baseline");
+        native.push(PolEntry::new(SYSTEM_POLICIES, "GroupPolicyRefreshTime", &RegValue::Dword(30)));
+        let ou = add_gpo(&sys, &mut snap, "Linux Baseline", None, &native);
+        let win = add_gpo(&sys, &mut snap, "Windows 11 Only", Some("[corp;{WIN};0]"), &motd("from Windows GPO"));
+        snap.soms = vec![
+            Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![dom], block_inheritance: false },
+            Som { dn: "OU=Linux,DC=corp,DC=example,DC=com".into(), kind: SomKind::Ou, links: vec![win, ou], block_inheritance: false },
+        ];
+        let mut wmi = HashMap::new();
+        wmi.insert(
+            "[corp;{WIN};0]".to_string(),
+            ("Windows 11".to_string(), vec![WmiQuery { namespace: r"root\CIMv2".into(), query: "SELECT * FROM Win32_OperatingSystem".into() }]),
+        );
+        let cfg = Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "LINUX01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        };
+        let engine = Engine::new(&sys, Some(&cfg));
+        let read_motd = || std::fs::read_to_string(sys.path("/etc/motd")).ok();
+
+        let mut src = Fixture { sys: &sys, snap, wmi, fail: false };
+        let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let names: Vec<_> = r.applied.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Default Domain Policy", "Linux Baseline"]);
+        assert!(matches!(r.denied[0].reason, DenyReason::WmiFilter(_)));
+        assert_eq!(read_motd().as_deref(), Some("from Linux Baseline\n"));
+        assert_eq!(r.native.refresh_minutes, Some(30));
+        let motd_setting = r.settings.iter().find(|s| s.id == "Motd").unwrap();
+        assert_eq!(motd_setting.winning_gpo, "Linux Baseline");
+        assert!(rsop::render(&r, true).contains("Denied (WMI Filter)"));
+
+        // Domain unreachable: cached GPOs keep being enforced.
+        std::fs::write(sys.path("/etc/motd"), "tampered\n").unwrap();
+        src.fail = true;
+        let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(!r.online);
+        assert_eq!(r.applied.len(), 2);
+        assert_eq!(read_motd().as_deref(), Some("from Linux Baseline\n"));
+
+        // GPOs unlinked: their settings are removed.
+        src.fail = false;
+        src.snap.soms.clear();
+        let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.applied.is_empty());
+        assert_eq!(read_motd(), None);
+
+        // Local Group Policy applies with no domain at all.
+        let local = format!("{LOCAL_POLICY_DIR}/Machine/Registry.pol");
+        std::fs::create_dir_all(sys.path(&local).parent().unwrap()).unwrap();
+        std::fs::write(sys.path(&local), regpol::write(&motd("local"))).unwrap();
+        let r = engine.refresh(None, &Principal::Machine, None, vec![]).unwrap();
+        assert_eq!(r.applied[0].name, "Local Group Policy");
+        assert_eq!(read_motd().as_deref(), Some("local\n"));
+
+        engine.revert_all(Scope::Machine, None).unwrap();
+        assert_eq!(read_motd(), None);
+    }
+}

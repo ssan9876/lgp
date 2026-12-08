@@ -1,0 +1,105 @@
+# lgp: Linux Group Policy
+
+Join Linux computers to Active Directory and manage them with **Group Policy, the
+same way you manage Windows**: the same domain controllers, the same GPMC, the same
+GPOs, links, OUs, security filtering and precedence rules. lgp adds a **Linux**
+section to the GPMC editor and an agent that applies it on any major distribution.
+
+```
+GPMC (Windows)                       Domain controllers                 Linux computer
+──────────────                       ──────────────────                 ──────────────
+Administrative Templates > Linux ──▶ SYSVOL: Registry.pol, scripts ◀─── lgp (Kerberos, as the computer account)
+Scripts (Startup/Logon/...)          LDAP: GPOs, links, filters    ◀───   resolve → merge → client-side extensions
+Security filtering, WMI filters                                         sshd, sudo, sssd, nftables, systemd, dconf, ...
+```
+
+## What it does
+
+* **`lgp join corp.example.com`** — all-in-one domain join: installs what is needed,
+  creates the computer account (adcli), configures Kerberos, SSSD, NSS and PAM
+  (home directories, logon rights), installs the lgp service and applies policy.
+  `lgp leave` undoes all of it, including every setting GPOs applied.
+* **Windows-identical GPO processing** — Local → Site → Domain → OUs; link order;
+  Enforced; Block Inheritance; disabled links; computer/user halves disabled;
+  security filtering on the *Apply Group Policy* right; WMI filters (with a Linux
+  WMI namespace); loopback Merge/Replace; background refresh every 90 min ± 30
+  (honoring the Windows refresh-interval policy); cached processing when the domain
+  is unreachable; version-based SYSVOL caching.
+* **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
+  filtered GPOs with reasons, each extension's outcome, every setting and the GPO
+  that won it.
+* **29 Linux policies** in 11 areas (see `lgp policies`): SSH server, sudo, logon
+  restrictions, login banners, sysctl, kernel modules / USB storage, packages,
+  systemd services, nftables firewall, environment and proxy, local password
+  quality, GNOME settings and screen lock.
+* **Native Windows features that just work** — GPMC's Scripts extension
+  (Startup/Shutdown/Logon/Logoff: `.sh` scripts run on Linux, `.bat`/`.ps1` are
+  skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
+  "Deny log on through Remote Desktop Services" → SSH) via SSSD, and the Group
+  Policy refresh / loopback settings.
+* **No tattooing** — every file lgp writes is tracked with a backup of the original;
+  when a GPO stops applying, its settings are removed and originals restored.
+  Services, sysctl values and lgp-installed packages are returned to their previous
+  state too.
+
+## Quick start
+
+On a Windows admin machine (once per domain):
+
+```text
+lgp admx --out admx          # or use the pre-generated files in admx/
+copy admx\LinuxGP.admx        \\corp.example.com\SYSVOL\corp.example.com\Policies\PolicyDefinitions\
+copy admx\en-US\LinuxGP.adml  \\corp.example.com\SYSVOL\corp.example.com\Policies\PolicyDefinitions\en-US\
+```
+
+On each Linux computer (its DNS must point at the domain controllers):
+
+```bash
+sudo ./lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=example,DC=com"
+```
+
+Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
+Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
+background refresh). `lgp result` shows what applied.
+
+## Supported distributions
+
+| Family | Tested as | Join | PAM hook (user policy, logon scripts) |
+|---|---|---|---|
+| Debian, Ubuntu, Mint, ... | Ubuntu 26.04 (unit tests) | automatic | automatic (`pam-auth-update`) |
+| RHEL, Rocky, Alma, Fedora, CentOS Stream | — | automatic | automatic (`authselect` custom profile) |
+| SUSE, openSUSE | — | automatic | manual line in the session stack |
+| Arch and derivatives | — | automatic | manual line in the session stack |
+| Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
+
+Computer policy works everywhere systemd does. **Nothing has been tested against a
+real domain controller yet** — see [docs/LAB.md](docs/LAB.md) to set one up.
+
+## Building
+
+```bash
+cargo build --release      # target/release/lgp, needs Rust 1.80+
+cargo test                 # 70 tests, no domain needed
+```
+
+Runtime dependencies (installed by `lgp join`): adcli, sssd (AD provider), MIT
+Kerberos client (`kinit`), OpenLDAP client (`ldapsearch`), Samba client (`smbclient`).
+
+## Documentation
+
+* [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works, file layout, how to add a policy
+* [docs/LAB.md](docs/LAB.md) — build a test domain on Hyper-V
+* [docs/ROADMAP.md](docs/ROADMAP.md) — parity with Windows Group Policy: done and to do
+
+## License
+
+Licensed under either of
+
+* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+* MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual
+licensed as above, without any additional terms or conditions.

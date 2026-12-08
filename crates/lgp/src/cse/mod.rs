@@ -1,0 +1,295 @@
+//! Client-side extensions (CSEs): one per policy area, as on Windows.
+//!
+//! Each CSE reads the merged settings and makes the system match them. It is
+//! called on every refresh, including when its policies are Not Configured,
+//! so it can undo what it did before: a CSE must converge to "nothing
+//! managed" when it has no settings.
+
+pub mod environment;
+pub mod firewall;
+pub mod gnome;
+pub mod kernel;
+pub mod logon;
+pub mod messages;
+pub mod packages;
+pub mod pwquality;
+pub mod scripts;
+pub mod services;
+pub mod ssh;
+pub mod sudo;
+
+use crate::config::Config;
+use crate::distro::Distro;
+use crate::source::Directory;
+use crate::state::{self, DesiredFile, State};
+use crate::sys::Sys;
+use anyhow::Result;
+use lgp_core::defs::Settings;
+use lgp_core::gpo::Scope;
+use lgp_core::resolve::AppliedGpo;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// A GPO that applies, with its local SYSVOL copy.
+#[derive(Debug, Clone)]
+pub struct GpoDir {
+    pub applied: AppliedGpo,
+    pub dir: PathBuf,
+}
+
+/// The user whose policy is being processed (user-scope CSEs only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+}
+
+pub struct CseCtx<'a> {
+    pub sys: &'a Sys,
+    pub settings: Settings<'a>,
+    pub state: &'a mut State,
+    pub distro: &'a Distro,
+    pub cfg: Option<&'a Config>,
+    pub directory: Option<&'a dyn Directory>,
+    pub gpo_dirs: &'a [GpoDir],
+    pub user: Option<&'a UserInfo>,
+    pub changes: Vec<String>,
+    pub warnings: Vec<String>,
+    /// Owner tag for managed files and state.
+    pub owner: String,
+}
+
+impl<'a> CseCtx<'a> {
+    /// Makes the files this CSE owns exactly `desired` (see [`state::sync_files`]).
+    pub fn sync_files(&mut self, desired: &[DesiredFile]) -> Result<bool> {
+        state::sync_files(self.sys, self.state, &self.owner, desired, &mut self.changes, None)
+    }
+
+    /// Like [`CseCtx::sync_files`], but runs `validate` after writing and rolls
+    /// everything back if it fails.
+    pub fn sync_files_validated(&mut self, desired: &[DesiredFile], validate: &dyn Fn(&Sys) -> Result<()>) -> Result<bool> {
+        let sys = self.sys;
+        let check = || validate(sys);
+        state::sync_files(sys, self.state, &self.owner, desired, &mut self.changes, Some(&check))
+    }
+}
+
+pub enum Outcome {
+    Applied,
+    NotApplicable(String),
+}
+
+pub trait Cse {
+    /// Stable short id (state keys, logs).
+    fn id(&self) -> &'static str;
+    /// Display name for `lgp result`.
+    fn name(&self) -> &'static str;
+    fn scope(&self) -> Scope;
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CseStatus {
+    Ok,
+    NotApplicable,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CseResult {
+    pub id: String,
+    pub name: String,
+    pub status: CseStatus,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// All CSEs, in processing order: software first (later CSEs may configure
+/// what it installs), scripts last.
+pub fn all() -> Vec<Box<dyn Cse>> {
+    vec![
+        Box::new(packages::Packages),
+        Box::new(services::Services),
+        Box::new(ssh::Ssh),
+        Box::new(sudo::Sudo),
+        Box::new(logon::Logon),
+        Box::new(messages::Messages),
+        Box::new(kernel::Sysctl),
+        Box::new(kernel::Modules),
+        Box::new(environment::Environment),
+        Box::new(pwquality::PasswordQuality),
+        Box::new(gnome::Gnome),
+        Box::new(firewall::Firewall),
+        Box::new(scripts::MachineScripts),
+        Box::new(scripts::UserScripts),
+    ]
+}
+
+/// Runs one CSE and turns its outcome into a report line.
+pub fn run(cse: &dyn Cse, mut ctx: CseCtx) -> CseResult {
+    let outcome = cse.apply(&mut ctx);
+    let (status, detail) = match outcome {
+        Ok(Outcome::Applied) => (CseStatus::Ok, None),
+        Ok(Outcome::NotApplicable(why)) => (CseStatus::NotApplicable, Some(why)),
+        Err(e) => {
+            log::error!("{}: {e:#}", cse.name());
+            (CseStatus::Error, Some(format!("{e:#}")))
+        }
+    };
+    for c in &ctx.changes {
+        log::info!("{}: {c}", cse.name());
+    }
+    for w in &ctx.warnings {
+        log::warn!("{}: {w}", cse.name());
+    }
+    CseResult { id: cse.id().into(), name: cse.name().into(), status, changes: ctx.changes, warnings: ctx.warnings, detail }
+}
+
+/// Header written at the top of every managed config file.
+pub fn header(comment: &str, what: &str) -> String {
+    format!(
+        "{comment} Managed by Linux Group Policy (lgp): {what}.\n{comment} Changes made here are overwritten at the next policy refresh; change the GPO instead.\n"
+    )
+}
+
+/// Accepts identifiers made of the given extra characters plus ASCII alphanumerics.
+pub fn valid_name(s: &str, extra: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+#[cfg(test)]
+pub mod testing {
+    //! Helpers to run a CSE against a fake root with given Registry.pol entries.
+    use super::*;
+    use crate::sys::testing::{self as systest, FakeRunner};
+    use lgp_core::defs::Definitions;
+    use lgp_core::registry::{PolicyRegistry, Source};
+    use lgp_core::regpol::{PolEntry, RegValue};
+
+    pub struct Harness {
+        pub dir: tempfile::TempDir,
+        pub sys: Sys,
+        pub fake: FakeRunner,
+        pub state: State,
+        pub reg: PolicyRegistry,
+        pub distro: Distro,
+        pub cfg: Config,
+        pub gpo_dirs: Vec<GpoDir>,
+    }
+
+    impl Harness {
+        pub fn new() -> Self {
+            let (dir, sys, fake) = systest::sys();
+            Harness {
+                dir,
+                sys,
+                fake,
+                state: State::default(),
+                reg: PolicyRegistry::new(),
+                distro: Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04"),
+                cfg: Config {
+                    domain: "corp.example.com".into(),
+                    realm: "CORP.EXAMPLE.COM".into(),
+                    computer_account: "LINUX01$".into(),
+                    keytab: "/etc/krb5.keytab".into(),
+                    domain_controller: None,
+                    site: None,
+                    sssd_domain: None,
+                    network_timeout_secs: 5,
+                },
+                gpo_dirs: Vec::new(),
+            }
+        }
+
+        pub fn file(&self, p: &str) -> Option<String> {
+            std::fs::read_to_string(self.sys.path(p)).ok()
+        }
+
+        pub fn put(&self, p: &str, content: &str) {
+            let path = self.sys.path(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+
+        /// Enables policy `id` with element values; lists are given as `&[..]` of strings.
+        pub fn enable(&mut self, id: &str, elems: &[(&str, Val)]) {
+            let d = Definitions::builtin();
+            let p = d.policy(id).unwrap();
+            let key = d.policy_key(p);
+            let mut e = vec![PolEntry::new(&key, &p.id, &RegValue::Dword(1))];
+            for (eid, v) in elems {
+                let el = p.elements.iter().find(|x| x.id() == *eid).unwrap();
+                match v {
+                    Val::List(items) => {
+                        let lk = d.list_key(p, el);
+                        e.push(PolEntry::delete_all_values(&lk));
+                        for (i, it) in items.iter().enumerate() {
+                            e.push(PolEntry::new(&lk, format!("Item{}", i + 1), &RegValue::String(it.to_string())));
+                        }
+                    }
+                    Val::Pairs(items) => {
+                        let lk = d.list_key(p, el);
+                        e.push(PolEntry::delete_all_values(&lk));
+                        for (k, val) in items.iter() {
+                            e.push(PolEntry::new(&lk, *k, &RegValue::String(val.to_string())));
+                        }
+                    }
+                    Val::Str(s) => e.push(PolEntry::new(&key, Definitions::element_value_name(p, el), &RegValue::String(s.to_string()))),
+                    Val::Num(n) => e.push(PolEntry::new(&key, Definitions::element_value_name(p, el), &RegValue::Dword(*n))),
+                    Val::Lines(l) => e.push(PolEntry::new(
+                        &key,
+                        Definitions::element_value_name(p, el),
+                        &RegValue::MultiString(l.iter().map(|s| s.to_string()).collect()),
+                    )),
+                }
+            }
+            self.reg.apply(&e, &Source::new("{TEST}", "Test GPO"));
+        }
+
+        pub fn disable(&mut self, id: &str) {
+            let d = Definitions::builtin();
+            let p = d.policy(id).unwrap();
+            self.reg.apply(&[PolEntry::new(d.policy_key(p), &p.id, &RegValue::Dword(0))], &Source::new("{TEST}", "Test GPO"));
+        }
+
+        pub fn clear(&mut self) {
+            self.reg = PolicyRegistry::new();
+        }
+
+        pub fn run(&mut self, cse: &dyn Cse) -> CseResult {
+            self.run_with(cse, None, None)
+        }
+
+        pub fn run_with(&mut self, cse: &dyn Cse, dir: Option<&dyn Directory>, user: Option<&UserInfo>) -> CseResult {
+            let ctx = CseCtx {
+                sys: &self.sys,
+                settings: Settings::new(Definitions::builtin(), &self.reg),
+                state: &mut self.state,
+                distro: &self.distro,
+                cfg: Some(&self.cfg),
+                directory: dir,
+                gpo_dirs: &self.gpo_dirs,
+                user,
+                changes: Vec::new(),
+                warnings: Vec::new(),
+                owner: cse.id().to_owned(),
+            };
+            run(cse, ctx)
+        }
+    }
+
+    pub enum Val {
+        Str(&'static str),
+        Num(u32),
+        List(&'static [&'static str]),
+        Pairs(&'static [(&'static str, &'static str)]),
+        Lines(&'static [&'static str]),
+    }
+}

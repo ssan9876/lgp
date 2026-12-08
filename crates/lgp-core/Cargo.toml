@@ -1,0 +1,13 @@
+[package]
+name = "lgp-core"
+description = "I/O-free Group Policy logic: Registry.pol, GPO resolution, security filtering, WMI filters, ADMX generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true

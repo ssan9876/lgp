@@ -1,0 +1,201 @@
+//! SSH Server policies -> `/etc/ssh/sshd_config.d/00-lgp.conf`.
+//!
+//! sshd uses the first value it reads for each keyword, and distributions
+//! include `sshd_config.d/*.conf` at the top of `sshd_config`, so `00-lgp.conf`
+//! takes precedence over local settings, like a GPO over local policy.
+
+use super::{header, Cse, CseCtx, Outcome};
+use crate::state::DesiredFile;
+use crate::sys::{Cmd, Sys};
+use anyhow::{bail, Result};
+use lgp_core::gpo::Scope;
+
+pub const DROPIN: &str = "/etc/ssh/sshd_config.d/00-lgp.conf";
+pub const BANNER: &str = "/etc/ssh/lgp-banner";
+
+pub struct Ssh;
+
+fn quote(s: &str) -> String {
+    if s.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", s.replace('"', ""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Where `Include .../sshd_config.d/...` appears in sshd_config, and whether
+/// real directives come before it (those would win over lgp's).
+fn include_status(sys: &Sys) -> Result<(bool, bool)> {
+    let text = sys.read_string_opt("/etc/ssh/sshd_config")?.unwrap_or_default();
+    let mut directives_before = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.to_ascii_lowercase().starts_with("include") && line.contains("sshd_config.d") {
+            return Ok((true, directives_before));
+        }
+        if line.to_ascii_lowercase().starts_with("match") {
+            break;
+        }
+        directives_before = true;
+    }
+    Ok((false, directives_before))
+}
+
+impl Cse for Ssh {
+    fn id(&self) -> &'static str {
+        "ssh"
+    }
+    fn name(&self) -> &'static str {
+        "SSH Server"
+    }
+    fn scope(&self) -> Scope {
+        Scope::Machine
+    }
+
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        let s = ctx.settings;
+        let mut lines: Vec<String> = Vec::new();
+        let mut files = Vec::new();
+
+        let p = s.policy("SshPermitRootLogin");
+        if p.enabled() {
+            lines.push(format!("PermitRootLogin {}", p.text("Mode")));
+        } else if p.disabled() {
+            lines.push("PermitRootLogin no".into());
+        }
+        let p = s.policy("SshPasswordAuthentication");
+        if p.enabled() {
+            lines.push("PasswordAuthentication yes".into());
+        } else if p.disabled() {
+            lines.push("PasswordAuthentication no".into());
+            lines.push("KbdInteractiveAuthentication no".into());
+        }
+        let p = s.policy("SshAllowGroups");
+        if p.enabled() {
+            let groups = p.list("Groups");
+            if !groups.is_empty() {
+                lines.push(format!("AllowGroups {}", groups.iter().map(|g| quote(g)).collect::<Vec<_>>().join(" ")));
+            }
+        }
+        let p = s.policy("SshMaxAuthTries");
+        if p.enabled() {
+            lines.push(format!("MaxAuthTries {}", p.decimal("Tries")));
+        }
+        let p = s.policy("SshX11Forwarding");
+        if p.enabled() {
+            lines.push("X11Forwarding yes".into());
+        } else if p.disabled() {
+            lines.push("X11Forwarding no".into());
+        }
+        let p = s.policy("SshIdleTimeout");
+        if p.enabled() {
+            lines.push(format!("ClientAliveInterval {}", p.decimal("IntervalSeconds")));
+            lines.push(format!("ClientAliveCountMax {}", p.decimal("CountMax")));
+        }
+        let p = s.policy("SshBanner");
+        if p.enabled() {
+            files.push(DesiredFile::new(BANNER, format!("{}\n", p.lines("Text").join("\n")), 0o644));
+            lines.push(format!("Banner {BANNER}"));
+        }
+        let p = s.policy("SshCustomDirectives");
+        if p.enabled() {
+            lines.extend(p.list("Lines"));
+        }
+
+        if !ctx.sys.have("sshd") {
+            ctx.sync_files(&[])?;
+            return Ok(Outcome::NotApplicable("OpenSSH server is not installed".into()));
+        }
+        if !lines.is_empty() {
+            let (included, shadowed) = include_status(ctx.sys)?;
+            if !included {
+                bail!("/etc/ssh/sshd_config does not include /etc/ssh/sshd_config.d/*.conf; add `Include /etc/ssh/sshd_config.d/*.conf` at its top");
+            }
+            if shadowed {
+                ctx.warnings.push("sshd_config sets directives before its Include line; those take precedence over GPO settings".into());
+            }
+            files.push(DesiredFile::new(DROPIN, format!("{}{}\n", header("#", "SSH Server policies"), lines.join("\n")), 0o644));
+        }
+
+        let changed = ctx.sync_files_validated(&files, &|sys| {
+            let out = sys.query(Cmd::new("sshd").arg("-t"))?;
+            if !out.ok() {
+                bail!("sshd rejected the GPO settings, previous configuration kept: {}", out.error_text());
+            }
+            Ok(())
+        })?;
+        if changed {
+            for unit in ["sshd", "ssh"] {
+                if ctx.sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok() {
+                    ctx.sys.exec_ok(Cmd::new("systemctl").args(["reload", unit]))?;
+                    ctx.changes.push(format!("reloaded {unit}"));
+                    break;
+                }
+            }
+        }
+        Ok(Outcome::Applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cse::testing::{Harness, Val};
+    use crate::cse::CseStatus;
+    use crate::sys::testing::install;
+
+    fn harness() -> Harness {
+        let h = Harness::new();
+        install(&h.sys, "sshd");
+        h.put("/etc/ssh/sshd_config", "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n");
+        h
+    }
+
+    #[test]
+    fn writes_validates_reloads_and_reverts() {
+        let mut h = harness();
+        h.enable("SshPermitRootLogin", &[("Mode", Val::Str("prohibit-password"))]);
+        h.disable("SshPasswordAuthentication");
+        h.enable("SshAllowGroups", &[("Groups", Val::List(&["linux admins", "ops"]))]);
+        h.enable("SshBanner", &[("Text", Val::Lines(&["Authorized use only", "Line 2"]))]);
+        h.fake.respond("systemctl is-active --quiet ssh", 0, "");
+        h.fake.respond("systemctl is-active --quiet sshd", 3, "");
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        let conf = h.file(DROPIN).unwrap();
+        assert!(conf.contains("PermitRootLogin prohibit-password\n"));
+        assert!(conf.contains("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"));
+        assert!(conf.contains("AllowGroups \"linux admins\" ops\n"));
+        assert!(conf.contains("Banner /etc/ssh/lgp-banner\n"));
+        assert_eq!(h.file(BANNER).unwrap(), "Authorized use only\nLine 2\n");
+        assert!(h.fake.ran("sshd -t"));
+        assert!(h.fake.ran("systemctl reload ssh"));
+
+        h.clear();
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok);
+        assert!(h.file(DROPIN).is_none() && h.file(BANNER).is_none());
+    }
+
+    #[test]
+    fn rejected_config_is_rolled_back() {
+        let mut h = harness();
+        h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        h.enable("SshCustomDirectives", &[("Lines", Val::List(&["NotARealKeyword yes"]))]);
+        h.fake.respond("sshd -t", 255, "");
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Error);
+        assert!(!h.file(DROPIN).unwrap().contains("NotARealKeyword"));
+    }
+
+    #[test]
+    fn missing_include_is_an_error() {
+        let mut h = harness();
+        h.put("/etc/ssh/sshd_config", "Port 22\n");
+        h.enable("SshX11Forwarding", &[]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Error);
+    }
+}

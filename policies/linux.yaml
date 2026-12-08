@@ -1,0 +1,447 @@
+# Linux Group Policy (lgp): policy definitions.
+#
+# This one file drives both sides:
+#   * `lgp admx` renders it as LinuxGP.admx + en-US/LinuxGP.adml for the domain's
+#     Central Store, so admins edit these settings in the normal GPMC editor under
+#     Computer/User Configuration > Policies > Administrative Templates > Linux.
+#   * The lgp agent compiles it in and reads the settings back out of Registry.pol.
+#
+# Registry layout under `registry_root\key` (a stable contract: renaming an id
+# moves where GPMC stores the setting, and existing GPOs stop matching it):
+#   <PolicyId>               DWORD 1 = Enabled, 0 = Disabled, absent = Not Configured
+#   <PolicyId>_<ElementId>   element value
+#   <PolicyId>_<ElementId>\  subkey holding list items
+#
+# Element types: boolean, decimal, text, multitext, enum, list (explicit_value: true
+# for name/value pairs).
+
+namespace: LinuxGP.Policies
+prefix: linuxgp
+registry_root: Software\Policies\LinuxGP
+revision: "1.0"
+display_name: Linux Group Policy
+description: Settings for Linux computers and users managed by the lgp agent.
+supported_on: Linux computers running the lgp agent (Linux Group Policy) 0.1 or later
+
+categories:
+  - { id: Linux, name: Linux }
+  - { id: Linux_SSH, parent: Linux, name: SSH Server }
+  - { id: Linux_Privileges, parent: Linux, name: Privileges (sudo) }
+  - { id: Linux_Logon, parent: Linux, name: Logon }
+  - { id: Linux_Messages, parent: Linux, name: Messages and Banners }
+  - { id: Linux_Kernel, parent: Linux, name: Kernel and Devices }
+  - { id: Linux_Software, parent: Linux, name: Software }
+  - { id: Linux_Services, parent: Linux, name: Services }
+  - { id: Linux_Firewall, parent: Linux, name: Firewall }
+  - { id: Linux_Environment, parent: Linux, name: Environment }
+  - { id: Linux_Security, parent: Linux, name: Local Account Security }
+  - { id: Linux_Desktop, parent: Linux, name: Desktop (GNOME) }
+
+policies:
+  # ---------------------------------------------------------------- SSH Server
+  - id: SshPermitRootLogin
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Permit root login over SSH
+    explain: |
+      Controls whether the root account may log in over SSH (sshd PermitRootLogin).
+
+      If you enable this policy, choose No, Only with keys, or Yes.
+      If you disable this policy, root login over SSH is denied (PermitRootLogin no).
+      If you do not configure this policy, the distribution's sshd configuration applies.
+
+      Written to /etc/ssh/sshd_config.d/00-lgp.conf and validated with `sshd -t` before sshd is reloaded.
+    elements:
+      - type: enum
+        id: Mode
+        label: "Root login:"
+        default: 0
+        items:
+          - { name: "No", value: "no" }
+          - { name: "Only with SSH keys (prohibit-password)", value: "prohibit-password" }
+          - { name: "Yes", value: "yes" }
+
+  - id: SshPasswordAuthentication
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Allow password authentication over SSH
+    explain: |
+      If you enable this policy, users may log in over SSH with a password (Kerberos/AD passwords included).
+      If you disable this policy, SSH requires keys, certificates or GSSAPI (PasswordAuthentication no,
+      KbdInteractiveAuthentication no).
+      If you do not configure this policy, the distribution's default applies.
+
+  - id: SshAllowGroups
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Restrict SSH logins to groups
+    explain: |
+      If you enable this policy, only members of the listed groups may log in over SSH (sshd AllowGroups).
+      Enter group names as Linux sees them (for example "linux admins" or "linux admins@corp.example.com"
+      when fully qualified names are in use).
+
+      Leave the list empty to impose no restriction. If you disable or do not configure this policy, sshd
+      does not restrict logins by group.
+    elements:
+      - { type: list, id: Groups, label: "Groups allowed to log in over SSH:" }
+
+  - id: SshMaxAuthTries
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Maximum SSH authentication attempts
+    explain: |
+      If you enable this policy, sshd disconnects a client after this many failed authentication attempts
+      (MaxAuthTries).
+    elements:
+      - { type: decimal, id: Tries, label: "Attempts per connection:", min: 1, max: 100, default: 4 }
+
+  - id: SshX11Forwarding
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Allow X11 forwarding
+    explain: |
+      If you enable this policy, X11 forwarding over SSH is allowed. If you disable it, X11 forwarding is
+      turned off. If you do not configure it, the distribution's default applies.
+
+  - id: SshIdleTimeout
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Disconnect idle SSH sessions
+    explain: |
+      If you enable this policy, sshd checks idle clients every N seconds and disconnects them after the
+      given number of unanswered checks (ClientAliveInterval / ClientAliveCountMax).
+    elements:
+      - { type: decimal, id: IntervalSeconds, label: "Check interval (seconds):", min: 1, max: 86400, default: 300 }
+      - { type: decimal, id: CountMax, label: "Unanswered checks before disconnecting:", min: 1, max: 100, default: 3 }
+
+  - id: SshBanner
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: SSH pre-login banner
+    explain: |
+      If you enable this policy, this text is shown to SSH clients before authentication (sshd Banner).
+    elements:
+      - { type: multitext, id: Text, label: "Banner text:" }
+
+  - id: SshCustomDirectives
+    category: Linux_SSH
+    class: Machine
+    key: SSH
+    name: Additional sshd directives
+    explain: |
+      If you enable this policy, each list entry is added as one line of sshd configuration, for example
+      "AllowTcpForwarding no". The result is validated with `sshd -t`; if validation fails, the previous
+      configuration is kept and the error is reported by `lgp result`.
+    elements:
+      - { type: list, id: Lines, label: "sshd_config lines:" }
+
+  # ---------------------------------------------------------------- Privileges
+  - id: SudoAdmins
+    category: Linux_Privileges
+    class: Machine
+    key: Sudo
+    name: Grant full sudo rights
+    explain: |
+      If you enable this policy, the listed groups and users may run any command as any user with sudo.
+      This is the Linux counterpart of adding them to the local Administrators group.
+
+      Enter names as Linux sees them, for example "Linux Admins" or "jdoe". Written to /etc/sudoers.d/lgp
+      and validated with `visudo -c` first.
+
+      If you disable or do not configure this policy, lgp grants no sudo rights.
+    elements:
+      - { type: list, id: Groups, label: "Groups:" }
+      - { type: list, id: Users, label: "Users:" }
+      - { type: boolean, id: NoPassword, label: "Do not ask for a password (NOPASSWD)", default: false }
+
+  - id: SudoRules
+    category: Linux_Privileges
+    class: Machine
+    key: Sudo
+    name: Additional sudoers rules
+    explain: |
+      If you enable this policy, each entry is added as one line of sudoers syntax, for example
+      "%helpdesk ALL=(root) /usr/bin/systemctl restart nginx". The file is validated with `visudo -c`;
+      if validation fails, nothing is changed and the error is reported.
+    elements:
+      - { type: list, id: Rules, label: "sudoers lines:" }
+
+  # ---------------------------------------------------------------- Logon
+  - id: LogonRestrict
+    category: Linux_Logon
+    class: Machine
+    key: Logon
+    name: Restrict which domain accounts can log on
+    explain: |
+      If you enable this policy, only members of the allowed groups, or the allowed users, can log on to
+      this computer with a domain account, and members of the denied groups cannot. Names are looked up in
+      Active Directory (nested groups count).
+
+      This adds to the Windows logon rights SSSD already enforces from your GPOs ("Allow log on locally",
+      "Deny log on through Remote Desktop Services", ...). Local accounts such as root are not affected.
+
+      If an allowed group cannot be found in the directory, the previous configuration is kept and an error
+      is reported, so a typo cannot lock everyone out.
+    elements:
+      - { type: list, id: AllowGroups, label: "Allowed groups:" }
+      - { type: list, id: AllowUsers, label: "Allowed users:" }
+      - { type: list, id: DenyGroups, label: "Denied groups:" }
+
+  # ---------------------------------------------------------------- Messages
+  - id: LogonBanner
+    category: Linux_Messages
+    class: Machine
+    key: Messages
+    name: Pre-login message (/etc/issue)
+    explain: |
+      If you enable this policy, this text is shown on the console and to network logins before the user
+      signs in, like "Interactive logon: Message text for users attempting to log on" on Windows.
+      Written to /etc/issue and /etc/issue.net; the originals are restored when the policy is removed.
+    elements:
+      - { type: multitext, id: Text, label: "Message text:" }
+
+  - id: Motd
+    category: Linux_Messages
+    class: Machine
+    key: Messages
+    name: Message of the day (/etc/motd)
+    explain: |
+      If you enable this policy, this text is shown to users after they log in. The original /etc/motd is
+      restored when the policy is removed.
+    elements:
+      - { type: multitext, id: Text, label: "Message of the day:" }
+
+  # ---------------------------------------------------------------- Kernel and devices
+  - id: SysctlSettings
+    category: Linux_Kernel
+    class: Machine
+    key: Kernel
+    name: Kernel parameters (sysctl)
+    explain: |
+      If you enable this policy, each entry sets a kernel parameter: the value name is the sysctl key (for
+      example net.ipv4.ip_forward) and the value is its setting (for example 0). Written to
+      /etc/sysctl.d/90-lgp.conf and applied immediately.
+
+      When an entry is removed, the value the kernel had before lgp changed it is restored.
+    elements:
+      - { type: list, id: Parameters, label: "Kernel parameters:", explicit_value: true }
+
+  - id: BlockedKernelModules
+    category: Linux_Kernel
+    class: Machine
+    key: Kernel
+    name: Prevent kernel modules from loading
+    explain: |
+      If you enable this policy, the listed kernel modules cannot be loaded (for example "firewire_core",
+      "bluetooth", "cramfs"). Written to /etc/modprobe.d/lgp.conf.
+    elements:
+      - { type: list, id: Modules, label: "Module names:" }
+
+  - id: BlockUsbStorage
+    category: Linux_Kernel
+    class: Machine
+    key: Kernel
+    name: Deny all access to USB storage devices
+    explain: |
+      If you enable this policy, the USB mass-storage drivers (usb_storage, uas) are blocked, like
+      "Removable Storage Access: All Removable Storage classes: Deny all access" on Windows. Devices already
+      mounted stay available until they are removed or the computer restarts.
+      If you disable or do not configure this policy, USB storage is allowed.
+
+  # ---------------------------------------------------------------- Software
+  - id: SoftwareInstall
+    category: Linux_Software
+    class: Machine
+    key: Software
+    name: Install packages
+    explain: |
+      If you enable this policy, the listed packages are installed with the distribution's package manager
+      (apt, dnf, zypper or pacman). Use the package names of your distributions; use WMI filters on the GPO
+      to target a distribution.
+
+      "Uninstall packages when they leave this list" mirrors the Windows option "Uninstall this application
+      when it falls out of the scope of management": packages lgp installed are removed again when they are
+      no longer listed or the GPO no longer applies. Packages that were already installed are never removed.
+    elements:
+      - { type: list, id: Packages, label: "Packages to install:" }
+      - { type: boolean, id: UninstallWhenRemoved, label: "Uninstall packages when they leave this list", default: false }
+
+  - id: SoftwareRemove
+    category: Linux_Software
+    class: Machine
+    key: Software
+    name: Remove packages
+    explain: |
+      If you enable this policy, the listed packages are removed if they are installed. A package listed in
+      both "Install packages" and "Remove packages" is left installed.
+    elements:
+      - { type: list, id: Packages, label: "Packages to remove:" }
+
+  # ---------------------------------------------------------------- Services
+  - id: ServicesEnable
+    category: Linux_Services
+    class: Machine
+    key: Services
+    name: Services that must run
+    explain: |
+      If you enable this policy, the listed systemd units are enabled and started (startup type Automatic).
+      When a unit leaves the list, it is returned to the state it had before lgp changed it.
+    elements:
+      - { type: list, id: Units, label: "Units (for example chronyd or nginx.service):" }
+
+  - id: ServicesDisable
+    category: Linux_Services
+    class: Machine
+    key: Services
+    name: Services that must not run
+    explain: |
+      If you enable this policy, the listed systemd units are stopped and disabled (startup type Manual).
+      When a unit leaves the list, it is returned to the state it had before lgp changed it.
+    elements:
+      - { type: list, id: Units, label: "Units:" }
+
+  - id: ServicesMask
+    category: Linux_Services
+    class: Machine
+    key: Services
+    name: Services that are prohibited
+    explain: |
+      If you enable this policy, the listed systemd units are stopped and masked so that nothing can start
+      them (startup type Disabled). When a unit leaves the list it is unmasked and returned to its previous
+      state.
+    elements:
+      - { type: list, id: Units, label: "Units:" }
+
+  # ---------------------------------------------------------------- Firewall
+  - id: FirewallEnable
+    category: Linux_Firewall
+    class: Machine
+    key: Firewall
+    name: Turn on the lgp firewall
+    explain: |
+      If you enable this policy, lgp manages an nftables firewall (table "inet lgp") for inbound traffic.
+      Established connections, loopback and IPv6 neighbor discovery are always allowed. Allowed ports come
+      from "Allow inbound TCP ports" and "Allow inbound UDP ports".
+
+      "Always allow SSH" keeps TCP port 22 open even when the default is to block, so a policy mistake
+      cannot lock administrators out of remote servers.
+
+      If you disable this policy, the lgp table is removed. Other firewalls (firewalld, ufw) keep working
+      alongside it: traffic must be allowed by all of them.
+    elements:
+      - type: enum
+        id: DefaultInbound
+        label: "Inbound connections that do not match a rule:"
+        default: 0
+        items:
+          - { name: "Block (default)", value: "drop" }
+          - { name: "Allow", value: "accept" }
+      - { type: boolean, id: AllowPing, label: "Allow ping (ICMP echo)", default: true }
+      - { type: boolean, id: AlwaysAllowSsh, label: "Always allow SSH (TCP 22)", default: true }
+
+  - id: FirewallAllowTcp
+    category: Linux_Firewall
+    class: Machine
+    key: Firewall
+    name: Allow inbound TCP ports
+    explain: |
+      Each entry opens a TCP port or range, optionally only from one network:
+        443
+        8000-8100
+        5432 10.0.0.0/8
+        22 2001:db8::/32
+      Applies when "Turn on the lgp firewall" is enabled.
+    elements:
+      - { type: list, id: Rules, label: "Ports:" }
+
+  - id: FirewallAllowUdp
+    category: Linux_Firewall
+    class: Machine
+    key: Firewall
+    name: Allow inbound UDP ports
+    explain: |
+      Same format as "Allow inbound TCP ports", for UDP. Applies when "Turn on the lgp firewall" is enabled.
+    elements:
+      - { type: list, id: Rules, label: "Ports:" }
+
+  # ---------------------------------------------------------------- Environment
+  - id: EnvironmentVariables
+    category: Linux_Environment
+    class: Machine
+    key: Environment
+    name: System environment variables
+    explain: |
+      If you enable this policy, each entry defines an environment variable for every login shell and
+      systemd user session: the value name is the variable name and the value is its value. Written to
+      /etc/profile.d/lgp-environment.sh and /etc/environment.d/90-lgp.conf.
+    elements:
+      - { type: list, id: Variables, label: "Variables:", explicit_value: true }
+
+  - id: Proxy
+    category: Linux_Environment
+    class: Machine
+    key: Environment
+    name: Proxy server
+    explain: |
+      If you enable this policy, the http_proxy, https_proxy and no_proxy variables (both cases) are set for
+      every login shell and systemd user session.
+    elements:
+      - { type: text, id: HttpProxy, label: "HTTP proxy (http://host:port):" }
+      - { type: text, id: HttpsProxy, label: "HTTPS proxy (http://host:port):" }
+      - { type: text, id: NoProxy, label: "Bypass the proxy for:", default: "localhost,127.0.0.1,::1" }
+
+  # ---------------------------------------------------------------- Local account security
+  - id: PasswordQuality
+    category: Linux_Security
+    class: Machine
+    key: Security
+    name: Password quality for local accounts
+    explain: |
+      If you enable this policy, new passwords for local Linux accounts must meet these requirements
+      (pam_pwquality, /etc/security/pwquality.conf.d/90-lgp.conf).
+
+      Domain account passwords are governed by your domain password policy, not by this setting.
+    elements:
+      - { type: decimal, id: MinLength, label: "Minimum length:", min: 6, max: 256, default: 14 }
+      - { type: decimal, id: MinClasses, label: "Character classes required (0-4):", min: 0, max: 4, default: 3 }
+      - { type: decimal, id: MaxRepeat, label: "Maximum identical consecutive characters (0 = no limit):", min: 0, max: 100, default: 3 }
+      - { type: boolean, id: DictionaryCheck, label: "Reject dictionary words", default: true }
+      - { type: boolean, id: EnforceForRoot, label: "Also enforce when root sets a password", default: false }
+
+  # ---------------------------------------------------------------- Desktop (GNOME)
+  - id: GnomeScreenLock
+    category: Linux_Desktop
+    class: Machine
+    key: Desktop\GNOME
+    name: Screen lock
+    explain: |
+      If you enable this policy, GNOME locks the screen after the user is idle, and users cannot change these
+      settings. This is the counterpart of the Windows screen saver timeout and "Password protect the screen
+      saver" policies. Applied with dconf system databases; ignored on computers without dconf.
+    elements:
+      - { type: decimal, id: IdleDelaySeconds, label: "Idle time before the screen blanks (seconds, 0 = never):", min: 0, max: 86400, default: 900 }
+      - { type: decimal, id: LockDelaySeconds, label: "Grace period before locking (seconds):", min: 0, max: 3600, default: 0 }
+
+  - id: GnomeSettings
+    category: Linux_Desktop
+    class: Machine
+    key: Desktop\GNOME
+    name: GNOME settings (dconf)
+    explain: |
+      If you enable this policy, each entry sets a dconf key for all users. The value name is the full key
+      path and the value is a GVariant literal, for example:
+        org/gnome/desktop/background/picture-uri   'file:///usr/share/backgrounds/corp.png'
+        org/gnome/desktop/interface/clock-format   '24h'
+        org/gnome/desktop/media-handling/automount false
+
+      With "Lock these settings" checked, users cannot change them.
+    elements:
+      - { type: list, id: Settings, label: "Keys and values:", explicit_value: true }
+      - { type: boolean, id: Lock, label: "Lock these settings so users cannot change them", default: true }

@@ -1,0 +1,298 @@
+//! Persistent agent state (`/var/lib/lgp/state.json`) and managed files.
+//!
+//! Every file a CSE writes is recorded with its owner and, if a file already
+//! existed there, a backup of the original. When a policy stops applying the
+//! CSE simply stops listing the file, and [`sync_files`] deletes it or restores
+//! the original. This is how lgp avoids the "tattooing" problem: removing a
+//! GPO really undoes it.
+
+use crate::config::STATE_DIR;
+use crate::sys::{write_atomic, Sys};
+use anyhow::{bail, Context, Result};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
+
+const STATE_FILE: &str = "/var/lib/lgp/state.json";
+const BACKUP_DIR: &str = "/var/lib/lgp/backup";
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct State {
+    /// Managed files, keyed by absolute path.
+    #[serde(default)]
+    pub files: BTreeMap<String, ManagedFile>,
+    /// Free-form per-CSE state (packages installed, original service states...).
+    #[serde(default)]
+    pub cse: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedFile {
+    pub owner: String,
+    /// Where the pre-existing original was saved, if there was one.
+    pub backup: Option<String>,
+}
+
+impl State {
+    pub fn load(sys: &Sys) -> Result<State> {
+        match sys.read_opt(STATE_FILE)? {
+            None => Ok(State::default()),
+            Some(b) => serde_json::from_slice(&b).with_context(|| format!("corrupt {STATE_FILE}")),
+        }
+    }
+
+    pub fn save(&self, sys: &Sys) -> Result<()> {
+        if sys.dry_run {
+            return Ok(());
+        }
+        sys.create_dir_all(STATE_DIR)?;
+        write_atomic(&sys.path(STATE_FILE), &serde_json::to_vec_pretty(self)?, 0o600)
+    }
+
+    pub fn cse_get<T: DeserializeOwned + Default>(&self, id: &str) -> T {
+        self.cse.get(id).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+
+    pub fn cse_set<T: Serialize>(&mut self, id: &str, value: &T) {
+        match serde_json::to_value(value) {
+            Ok(serde_json::Value::Null) => {
+                self.cse.remove(id);
+            }
+            Ok(v) => {
+                self.cse.insert(id.to_owned(), v);
+            }
+            Err(e) => log::error!("cannot serialize state for {id}: {e}"),
+        }
+    }
+
+    pub fn owned_by(&self, owner: &str) -> Vec<String> {
+        self.files.iter().filter(|(_, m)| m.owner == owner).map(|(p, _)| p.clone()).collect()
+    }
+}
+
+/// A file a CSE wants to exist with exactly this content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredFile {
+    pub path: String,
+    pub content: Vec<u8>,
+    pub mode: u32,
+}
+
+impl DesiredFile {
+    pub fn new(path: impl Into<String>, content: impl Into<Vec<u8>>, mode: u32) -> Self {
+        Self { path: path.into(), content: content.into(), mode }
+    }
+}
+
+type Snapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
+
+fn read_with_mode(sys: &Sys, path: &str) -> Result<Option<(Vec<u8>, u32)>> {
+    let real = sys.path(path);
+    match std::fs::metadata(&real) {
+        Ok(m) => Ok(Some((std::fs::read(&real)?, m.permissions().mode() & 0o7777))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot stat {}", real.display())),
+    }
+}
+
+fn backup_path(path: &str) -> String {
+    format!("{BACKUP_DIR}/{}", path.trim_start_matches('/').replace('/', "%"))
+}
+
+/// Makes the files owned by `owner` exactly `desired`: writes what changed,
+/// removes or restores what is no longer wanted, then runs `validate`. If any
+/// step fails, every touched file is put back as it was. Returns whether
+/// anything changed; describes each change in `changes`.
+pub fn sync_files(
+    sys: &Sys,
+    state: &mut State,
+    owner: &str,
+    desired: &[DesiredFile],
+    changes: &mut Vec<String>,
+    validate: Option<&dyn Fn() -> Result<()>>,
+) -> Result<bool> {
+    for d in desired {
+        if let Some(m) = state.files.get(&d.path) {
+            if m.owner != owner {
+                bail!("{} is already managed by {}", d.path, m.owner);
+            }
+        }
+    }
+    let previously = state.owned_by(owner);
+    let affected: BTreeSet<String> = desired.iter().map(|d| d.path.clone()).chain(previously.iter().cloned()).collect();
+    let mut snapshot: Snapshot = Vec::new();
+    for p in &affected {
+        snapshot.push((p.clone(), read_with_mode(sys, p)?));
+    }
+    let files_before = state.files.clone();
+
+    let mut local = Vec::new();
+    let result = apply_files(sys, state, owner, desired, &previously, &mut local).and_then(|changed| {
+        if changed {
+            if let Some(v) = validate {
+                v()?;
+            }
+        }
+        Ok(changed)
+    });
+
+    match result {
+        Ok(changed) => {
+            changes.extend(local);
+            Ok(changed)
+        }
+        Err(e) => {
+            if !sys.dry_run {
+                for (p, snap) in snapshot {
+                    let real = sys.path(&p);
+                    let _ = match snap {
+                        Some((content, mode)) => write_atomic(&real, &content, mode),
+                        None => std::fs::remove_file(&real).or(Ok(())),
+                    };
+                }
+                // Drop backups taken during this failed attempt.
+                for (p, m) in &state.files {
+                    if !files_before.contains_key(p) {
+                        if let Some(b) = &m.backup {
+                            let _ = std::fs::remove_file(sys.path(b));
+                        }
+                    }
+                }
+            }
+            state.files = files_before;
+            Err(e)
+        }
+    }
+}
+
+fn apply_files(sys: &Sys, state: &mut State, owner: &str, desired: &[DesiredFile], previously: &[String], changes: &mut Vec<String>) -> Result<bool> {
+    let mut changed = false;
+    for d in desired {
+        if write_managed(sys, state, owner, d)? {
+            changed = true;
+            changes.push(format!("wrote {}", d.path));
+        }
+    }
+    for p in previously {
+        if !desired.iter().any(|d| &d.path == p) {
+            let restored = release(sys, state, p)?;
+            changed = true;
+            changes.push(if restored { format!("restored original {p}") } else { format!("removed {p}") });
+        }
+    }
+    Ok(changed)
+}
+
+fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile) -> Result<bool> {
+    let current = read_with_mode(sys, &d.path)?;
+    if !state.files.contains_key(&d.path) {
+        let backup = match &current {
+            Some((content, mode)) => {
+                let b = backup_path(&d.path);
+                if !sys.dry_run {
+                    write_atomic(&sys.path(&b), content, *mode)?;
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup });
+    }
+    if let Some((content, mode)) = &current {
+        if *content == d.content && *mode == d.mode {
+            return Ok(false);
+        }
+    }
+    if !sys.dry_run {
+        write_atomic(&sys.path(&d.path), &d.content, d.mode)?;
+    }
+    Ok(true)
+}
+
+/// Stops managing `path`: restores the original if there was one, otherwise
+/// deletes the file. Returns whether an original was restored.
+pub fn release(sys: &Sys, state: &mut State, path: &str) -> Result<bool> {
+    let Some(m) = state.files.remove(path) else { return Ok(false) };
+    if sys.dry_run {
+        return Ok(m.backup.is_some());
+    }
+    let real = sys.path(path);
+    match m.backup {
+        Some(b) => {
+            let saved = sys.path(&b);
+            match read_with_mode(sys, &b)? {
+                Some((content, mode)) => {
+                    write_atomic(&real, &content, mode)?;
+                    let _ = std::fs::remove_file(saved);
+                    Ok(true)
+                }
+                None => {
+                    log::warn!("backup of {path} is missing; leaving the current file");
+                    Ok(false)
+                }
+            }
+        }
+        None => {
+            match std::fs::remove_file(&real) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("cannot remove {}", real.display())),
+            }
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::testing;
+
+    #[test]
+    fn writes_restores_and_removes() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/motd"), b"original\n").unwrap();
+        let mut st = State::default();
+        let mut ch = Vec::new();
+
+        let want = vec![DesiredFile::new("/etc/motd", "policy\n", 0o644), DesiredFile::new("/etc/new.conf", "x", 0o600)];
+        assert!(sync_files(&sys, &mut st, "messages", &want, &mut ch, None).unwrap());
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n");
+        assert_eq!(std::fs::metadata(sys.path("/etc/new.conf")).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Idempotent.
+        assert!(!sync_files(&sys, &mut st, "messages", &want, &mut ch, None).unwrap());
+
+        // Policy removed: original back, new file gone, backup cleaned up.
+        assert!(sync_files(&sys, &mut st, "messages", &[], &mut ch, None).unwrap());
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "original\n");
+        assert!(!sys.path("/etc/new.conf").exists());
+        assert!(st.files.is_empty());
+        assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn failed_validation_rolls_back() {
+        let (_d, sys, _) = testing::sys();
+        let mut st = State::default();
+        let mut ch = Vec::new();
+        sync_files(&sys, &mut st, "ssh", &[DesiredFile::new("/etc/a", "good", 0o644)], &mut ch, None).unwrap();
+        let fail = || -> Result<()> { bail!("sshd -t failed") };
+        let err = sync_files(&sys, &mut st, "ssh", &[DesiredFile::new("/etc/a", "bad", 0o644), DesiredFile::new("/etc/b", "new", 0o644)], &mut ch, Some(&fail));
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/a")).unwrap(), "good");
+        assert!(!sys.path("/etc/b").exists());
+        assert_eq!(st.owned_by("ssh"), vec!["/etc/a".to_string()]);
+    }
+
+    #[test]
+    fn refuses_files_owned_by_another_cse() {
+        let (_d, sys, _) = testing::sys();
+        let mut st = State::default();
+        let mut ch = Vec::new();
+        sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "1", 0o644)], &mut ch, None).unwrap();
+        assert!(sync_files(&sys, &mut st, "two", &[DesiredFile::new("/etc/x", "2", 0o644)], &mut ch, None).is_err());
+    }
+}

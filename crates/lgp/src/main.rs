@@ -1,0 +1,270 @@
+//! lgp: Linux Group Policy.
+//!
+//! Joins Linux computers to Active Directory and applies Group Policy to them
+//! the way Windows does: same GPOs, same GPMC, same precedence rules.
+
+mod ad;
+mod config;
+mod cse;
+mod daemon;
+mod distro;
+mod engine;
+mod join;
+mod pam;
+mod rsop;
+mod source;
+mod state;
+mod sys;
+mod units;
+
+use ad::AdSource;
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use config::Config;
+use cse::UserInfo;
+use engine::Engine;
+use lgp_core::admx;
+use lgp_core::defs::{Definitions, Element};
+use rsop::Rsop;
+use source::Principal;
+use std::path::PathBuf;
+use sys::Sys;
+
+#[derive(Parser)]
+#[command(name = "lgp", version, about = "Linux Group Policy: join Linux to Active Directory and apply GPOs like Windows does")]
+struct Cli {
+    /// More output (-v info, -vv debug)
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    /// Operate on this directory as if it were / (testing)
+    #[arg(long, global = true, hide = true)]
+    root: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Join this computer to an Active Directory domain
+    Join(join::JoinArgs),
+    /// Leave the domain and undo every setting GPOs applied
+    Leave(join::LeaveArgs),
+    /// Refresh Group Policy now (like gpupdate)
+    Update {
+        /// Re-download every GPO instead of using cached copies (like gpupdate /force)
+        #[arg(long)]
+        force: bool,
+        /// Refresh user policy for this domain user instead of computer policy
+        #[arg(long)]
+        user: Option<String>,
+        /// Show what would change without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the result of the last refresh (like gpresult)
+    Result {
+        /// Show the user policy result for this user
+        #[arg(long)]
+        user: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Background refresh loop (run by lgp.service)
+    #[command(hide = true)]
+    Daemon,
+    /// Run GPO scripts (run by lgp-scripts.service and the PAM hook)
+    #[command(hide = true)]
+    Scripts {
+        phase: Phase,
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// PAM session hook (run by pam_exec)
+    #[command(hide = true)]
+    Pam,
+    /// Write the Linux ADMX/ADML templates for GPMC
+    ///
+    /// Copy LinuxGP.admx to \\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions\ and
+    /// en-US\LinuxGP.adml to ...\PolicyDefinitions\en-US\ (create PolicyDefinitions by
+    /// copying C:\Windows\PolicyDefinitions if your domain has no Central Store yet).
+    Admx {
+        /// Output directory
+        #[arg(long, default_value = "admx")]
+        out: PathBuf,
+        /// Language folder for the ADML file
+        #[arg(long, default_value = "en-US")]
+        lang: String,
+    },
+    /// List the Linux policies and where they are stored
+    Policies,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Phase {
+    Startup,
+    Shutdown,
+    Logon,
+    Logoff,
+}
+
+fn require_root(cli: &Cli) -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if cli.root.is_none() && unsafe { libc::geteuid() } != 0 {
+        bail!("this command must be run as root (try sudo)");
+    }
+    Ok(())
+}
+
+/// Computer policy refresh: domain if joined and reachable, cache otherwise,
+/// Local Group Policy only if not joined.
+pub fn update_machine(sys: &Sys, force: bool) -> Result<Rsop> {
+    let _lock = engine::lock(sys)?;
+    let cfg = Config::load(sys)?;
+    let engine = Engine::new(sys, cfg.as_ref());
+    match &cfg {
+        None => engine.refresh(None, &Principal::Machine, None, vec![]),
+        Some(c) => match AdSource::connect(sys, c, force) {
+            Ok(src) => engine.refresh(Some(&src), &Principal::Machine, None, vec![]),
+            Err(e) => {
+                log::error!("{e:#}");
+                engine.refresh(None, &Principal::Machine, None, vec![format!("{e:#}")])
+            }
+        },
+    }
+}
+
+/// User policy refresh for one domain user.
+pub fn update_user(sys: &Sys, user: &UserInfo, ccache: Option<String>, lock_timeout_secs: u64) -> Result<Rsop> {
+    let _lock = engine::lock_within(sys, Some(std::time::Duration::from_secs(lock_timeout_secs)))?;
+    let cfg = Config::require(sys)?;
+    let engine = Engine::new(sys, Some(&cfg));
+    let principal = Principal::User { name: user.name.clone(), ccache };
+    match AdSource::connect(sys, &cfg, false) {
+        Ok(src) => engine.refresh(Some(&src), &principal, Some(user), vec![]),
+        Err(e) => engine.refresh(None, &principal, Some(user), vec![format!("{e:#}")]),
+    }
+}
+
+fn print_rsop(r: &Rsop, verbose: bool) {
+    print!("{}", rsop::render(r, verbose));
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    let dry = matches!(cli.command, Command::Update { dry_run: true, .. });
+    let sys = match &cli.root {
+        Some(root) => Sys::new(root.clone(), dry, Box::new(sys::RealRunner)),
+        None => Sys::real(dry),
+    };
+    match &cli.command {
+        Command::Join(args) => {
+            require_root(&cli)?;
+            join::join(&sys, args)?;
+        }
+        Command::Leave(args) => {
+            require_root(&cli)?;
+            join::leave(&sys, args)?;
+        }
+        Command::Update { force, user, .. } => {
+            require_root(&cli)?;
+            let r = match user {
+                None => update_machine(&sys, *force)?,
+                Some(name) => {
+                    let info = pam::lookup_user(&sys, name)?.with_context(|| format!("unknown user {name}"))?;
+                    update_user(&sys, &info, None, 3600)?
+                }
+            };
+            print_rsop(&r, cli.verbose > 0);
+            let failed = !r.errors.is_empty() || r.extensions.iter().any(|x| x.status == cse::CseStatus::Error);
+            return Ok(if failed { 1 } else { 0 });
+        }
+        Command::Result { user, json } => {
+            let key = match user {
+                None => "machine".to_owned(),
+                Some(u) => rsop::key_for(&Principal::User { name: u.clone(), ccache: None }),
+            };
+            match rsop::load(&sys, &key)? {
+                None => println!("No policy has been applied yet. Run `sudo lgp update`."),
+                Some(r) if *json => println!("{}", serde_json::to_string_pretty(&r)?),
+                Some(r) => print_rsop(&r, true),
+            }
+        }
+        Command::Daemon => {
+            require_root(&cli)?;
+            daemon::run(&sys)?;
+        }
+        Command::Scripts { phase, user } => {
+            require_root(&cli)?;
+            match (phase, user) {
+                (Phase::Startup, _) => {
+                    cse::scripts::run_phase(&sys, &cse::scripts::machine_dir(), "Startup", None, 600)?;
+                }
+                (Phase::Shutdown, _) => {
+                    cse::scripts::run_phase(&sys, &cse::scripts::machine_dir(), "Shutdown", None, 600)?;
+                }
+                (Phase::Logon, Some(u)) => {
+                    cse::scripts::run_phase(&sys, &cse::scripts::user_dir(u), "Logon", Some(u), 600)?;
+                }
+                (Phase::Logoff, Some(u)) => {
+                    cse::scripts::run_phase(&sys, &cse::scripts::user_dir(u), "Logoff", Some(u), 600)?;
+                }
+                _ => bail!("logon and logoff scripts need --user"),
+            }
+        }
+        Command::Pam => {
+            if let Err(e) = pam::run(&sys) {
+                log::warn!("{e:#}");
+            }
+        }
+        Command::Admx { out, lang } => {
+            let d = Definitions::builtin();
+            let stem = admx::file_stem(d);
+            std::fs::create_dir_all(out.join(lang))?;
+            let admx_path = out.join(format!("{stem}.admx"));
+            let adml_path = out.join(lang).join(format!("{stem}.adml"));
+            std::fs::write(&admx_path, admx::render_admx(d))?;
+            std::fs::write(&adml_path, admx::render_adml(d))?;
+            println!("Wrote {} and {}", admx_path.display(), adml_path.display());
+            println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
+            println!("The settings then appear in GPMC under Computer Configuration > Policies > Administrative Templates > Linux.");
+        }
+        Command::Policies => {
+            let d = Definitions::builtin();
+            for p in &d.policies {
+                println!("{} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
+                println!("    HKLM\\{}  {}", d.policy_key(p), p.id);
+                for e in &p.elements {
+                    let kind = match e {
+                        Element::Boolean { .. } => "checkbox",
+                        Element::Decimal { .. } => "number",
+                        Element::Text { .. } => "text",
+                        Element::MultiText { .. } => "multi-line text",
+                        Element::Enum { .. } => "choice",
+                        Element::List { explicit_value: true, .. } => "name/value list",
+                        Element::List { .. } => "list",
+                    };
+                    println!("      {} ({kind})", e.label().trim_end_matches(':'));
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let background = matches!(cli.command, Command::Daemon | Command::Pam | Command::Scripts { .. });
+    let level = match (cli.verbose, background) {
+        (0, false) => "warn",
+        (0, true) | (1, _) => "info",
+        _ => "debug",
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).format_timestamp(None).format_target(false).init();
+    match run(cli) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("lgp: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}

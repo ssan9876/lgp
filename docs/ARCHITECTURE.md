@@ -1,0 +1,88 @@
+# Architecture
+
+## Components
+
+```
+crates/lgp-core   I/O-free Group Policy logic (unit-tested without a domain)
+  regpol.rs       Registry.pol (PReg) reader/writer — MS-GPREG
+  registry.rs     merged policy registry with per-value provenance (**del, **delvals, ...)
+  gplink.rs       gPLink / gPOptions parsing
+  resolve.rs      which GPOs apply and in what order — MS-GPOL 3.2.5.1
+  secdesc.rs      security filtering: "Apply Group Policy" right from nTSecurityDescriptor
+  wmi.rs          msWMI-Parm2 parsing and a WQL evaluator for root\LinuxGP
+  defs.rs         policy definitions (policies/linux.yaml) and typed setting access
+  admx.rs         ADMX/ADML rendering of the same definitions
+  sid.rs, dn.rs, gpo.rs, inifile.rs
+
+crates/lgp        the agent and CLI
+  ad/             Kerberos machine ticket, DC/site discovery (adcli info),
+                  LDAP via ldapsearch -Y GSSAPI (signing/sealing), SYSVOL via smbclient -k
+  engine.rs       gather (online or cached) → resolve → merge → run CSEs → RSoP
+  cse/            client-side extensions, one per policy area
+  state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
+  join.rs         lgp join / lgp leave
+  daemon.rs       background refresh;  pam.rs  user policy at logon
+  sys.rs          every path and command goes through Sys (fake root + fake runner in tests)
+
+policies/linux.yaml   the single source of truth for Linux policies
+admx/                 generated LinuxGP.admx + en-US/LinuxGP.adml
+```
+
+## A refresh, step by step
+
+1. **Credentials.** `kinit -k` gets a ticket for the computer account (`LINUX01$`)
+   from `/etc/krb5.keytab` into lgp's own cache. User refreshes prefer the user's
+   own ticket from SSSD (as Windows processes user policy in the user's context).
+2. **Discovery.** `adcli info` finds a domain controller and the computer's site with
+   the same DNS SRV + CLDAP ping Windows uses.
+3. **Directory.** Over LDAP: the principal's DN, SID and `tokenGroups` (nested
+   groups), the `gPLink`/`gPOptions` of its site, domain and each OU above it, then
+   every linked GPO including its DACL (via the SD-flags control).
+4. **Resolution** (`lgp-core::resolve`): the Windows rules — see the module docs.
+   WMI filters in namespace `root\LinuxGP` are evaluated against `/etc/os-release`
+   facts; filters for Windows namespaces deny the GPO.
+5. **SYSVOL.** Each applied GPO is downloaded once per version into
+   `/var/cache/lgp/gpo/{GUID}` (`gpupdate /force` ↔ `lgp update --force`).
+6. **Merge.** Local Group Policy (`/etc/lgp/local/Machine/Registry.pol`), then each
+   GPO's `Registry.pol` in order; later values win; each value remembers its GPO.
+7. **CSEs** run in a fixed order. Each converges the system to the settings,
+   including "nothing", which is how removed policies are undone. A CSE failure is
+   reported and does not stop the others. Config files are validated (`sshd -t`,
+   `visudo -c`) and rolled back if rejected.
+8. **RSoP** is saved to `/var/lib/lgp/rsop/*.json` for `lgp result`.
+
+If the domain cannot be reached, steps 1–5 are skipped and the GPO list of the last
+successful refresh is re-applied from the cache (so drift is still corrected).
+
+## Where the native Windows settings come from
+
+| Windows setting | Where lgp reads it |
+|---|---|
+| Group Policy refresh interval for computers / offset | `HKLM\Software\Policies\Microsoft\Windows\System` `GroupPolicyRefreshTime(Offset)` |
+| Turn off background refresh of Group Policy | `...\CurrentVersion\Policies\System` `DisableBkGndGroupPolicy` |
+| User Group Policy loopback processing mode | `...\Windows\System` `UserPolicyMode` |
+| Scripts (Startup/Shutdown/Logon/Logoff) | `<GPO>\{Machine,User}\Scripts\scripts.ini` |
+| Allow/Deny log on locally, through RDS | evaluated by SSSD (`ad_gpo_access_control = enforcing`) |
+
+## Adding a policy
+
+1. Add it to `policies/linux.yaml` (id, category, key, elements, explain text).
+2. Read it in a CSE: `ctx.settings.policy("MyPolicy")` → `.enabled()`, `.text("Elem")`,
+   `.list("Elem")`, `.pairs("Elem")`, ... Produce `DesiredFile`s and call
+   `ctx.sync_files(...)`; for things that are not files, keep the original state in
+   `ctx.state.cse_get/cse_set` and restore it when the policy goes away.
+3. Add a test with `cse::testing::Harness` (enable → assert → clear → assert reverted).
+4. `lgp admx` and copy the new ADMX/ADML to the Central Store.
+
+Policy ids, keys and element ids are a stable contract: GPOs store values under them.
+
+## Security notes
+
+* SYSVOL is readable by every authenticated user: never put secrets in GPOs.
+* lgp runs as root; every value from a GPO is validated before use (package, unit,
+  module, variable and sysctl names; port/CIDR syntax). Arguments are passed to
+  programs directly, never through a shell; scripts run only from the GPO folder.
+* Logon restrictions fail safe: an unknown allowed group keeps the previous
+  configuration instead of allowing everyone or locking everyone out.
+* The firewall always allows established traffic, loopback and IPv6 neighbor
+  discovery, and SSH unless the admin unticks "Always allow SSH".

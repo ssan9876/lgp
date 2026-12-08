@@ -1,0 +1,124 @@
+//! Downloads GPO folders from SYSVOL with `smbclient` (Kerberos), caching each
+//! GPO by version number the way Windows only re-processes changed GPOs.
+
+use crate::config::CACHE_DIR;
+use crate::sys::{Cmd, Sys};
+use anyhow::{bail, Context, Result};
+use lgp_core::gpo::Gpo;
+use lgp_core::inifile::Ini;
+use std::path::PathBuf;
+
+const VERSION_MARKER: &str = ".lgp-version";
+
+pub struct Sysvol<'a> {
+    pub sys: &'a Sys,
+    pub server: String,
+    pub ccache: String,
+    pub timeout_secs: u64,
+    /// Ignore the cache and download again (`lgp update --force`).
+    pub force: bool,
+}
+
+/// Splits `\\server\share\rest\of\path` into (share, rest).
+pub fn parse_unc(path: &str) -> Result<(String, String)> {
+    let trimmed = path.trim().trim_start_matches(['\\', '/']);
+    let mut parts = trimmed.split(['\\', '/']).filter(|p| !p.is_empty());
+    let _server = parts.next().context("empty UNC path")?;
+    let share = parts.next().with_context(|| format!("no share in UNC path {path}"))?.to_owned();
+    let rest = parts.collect::<Vec<_>>().join("\\");
+    Ok((share, rest))
+}
+
+pub fn gpo_cache_dir(guid: &str) -> String {
+    format!("{CACHE_DIR}/gpo/{guid}")
+}
+
+impl<'a> Sysvol<'a> {
+    pub fn sync(&self, gpo: &Gpo) -> Result<PathBuf> {
+        let logical = gpo_cache_dir(&gpo.guid);
+        let dir = self.sys.path(&logical);
+        let marker = dir.join(VERSION_MARKER);
+        if !self.force && std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(gpo.version.to_string().as_str()) {
+            return Ok(dir);
+        }
+        let (share, rel) = parse_unc(&gpo.file_sys_path)?;
+        let tmp = self.sys.path(format!("{CACHE_DIR}/gpo/.{}.download", gpo.guid));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
+        for c in [&rel, &tmp.display().to_string()] {
+            if c.contains('"') || c.contains(';') {
+                bail!("refusing unusual path {c:?}");
+            }
+        }
+        let script = format!("prompt OFF; recurse ON; lcd \"{}\"; cd \"{}\"; mget *", tmp.display(), rel);
+        let base = |kerberos: &[&str]| {
+            Cmd::new("smbclient")
+                .arg(format!("//{}/{}", self.server, share))
+                .args(kerberos.iter().copied())
+                .args(["-t", &self.timeout_secs.to_string(), "-c", &script])
+                .env("KRB5CCNAME", &self.ccache)
+                .timeout_secs(self.timeout_secs * 6 + 30)
+        };
+        let mut out = self.sys.query(base(&["--use-kerberos=required"]))?;
+        if !out.ok() && out.stderr.contains("use-kerberos") {
+            // Samba < 4.15 only knows -k.
+            out = self.sys.query(base(&["-k"]))?;
+        }
+        if !out.ok() || out.stdout.contains("NT_STATUS_") || out.stderr.contains("NT_STATUS_") {
+            let _ = std::fs::remove_dir_all(&tmp);
+            bail!("cannot download GPO {} ({}) from SYSVOL on {}: {}", gpo.name(), gpo.guid, self.server, out.error_text());
+        }
+        std::fs::write(tmp.join(VERSION_MARKER), gpo.version.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::rename(&tmp, &dir).with_context(|| format!("cannot move download into {}", dir.display()))?;
+
+        // GPT.INI holds the version SYSVOL has; a mismatch means replication
+        // between domain controllers has not finished yet.
+        if let Some(v) = find_case_insensitive(&dir, "GPT.INI").and_then(|p| std::fs::read(p).ok()).map(|b| Ini::from_bytes(&b)) {
+            if let Some(sv) = v.get("General", "Version").and_then(|s| s.parse::<u32>().ok()) {
+                if sv != gpo.version {
+                    log::warn!("GPO {} is version {} in AD but {} in SYSVOL on {}: replication in progress", gpo.name(), gpo.version, sv, self.server);
+                }
+            }
+        }
+        Ok(dir)
+    }
+}
+
+/// SYSVOL is case-insensitive; a Linux copy is not. Finds `rel` (e.g.
+/// `Machine/Registry.pol`) under `base` ignoring case.
+pub fn find_case_insensitive(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for part in rel.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        let exact = cur.join(part);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let found = std::fs::read_dir(&cur).ok()?.filter_map(|e| e.ok()).find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?;
+        cur = found.path();
+    }
+    Some(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unc_paths() {
+        let (s, r) = parse_unc(r"\\corp.example.com\SysVol\corp.example.com\Policies\{31B2F340-016D-11D2-945F-00C04FB984F9}").unwrap();
+        assert_eq!(s, "SysVol");
+        assert_eq!(r, r"corp.example.com\Policies\{31B2F340-016D-11D2-945F-00C04FB984F9}");
+        assert!(parse_unc(r"\\server").is_err());
+    }
+
+    #[test]
+    fn case_insensitive_lookup() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("MACHINE/scripts")).unwrap();
+        std::fs::write(d.path().join("MACHINE/scripts/Scripts.ini"), b"x").unwrap();
+        assert!(find_case_insensitive(d.path(), "Machine/Scripts/scripts.ini").is_some());
+        assert!(find_case_insensitive(d.path(), "User/Registry.pol").is_none());
+    }
+}
