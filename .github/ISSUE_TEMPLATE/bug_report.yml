@@ -1,0 +1,57 @@
+name: Bug report
+description: Something lgp did wrong (join, policy processing, a setting, leave)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go through [SECURITY.md](https://github.com/ssan9876/lgp/blob/main/SECURITY.md), not a public issue.
+        Remove secrets (passwords, keys) and anything you do not want public (host and domain names) from the output you paste.
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution and version
+      placeholder: Ubuntu 26.04, Rocky Linux 10.1, ...
+    validations:
+      required: true
+  - type: input
+    id: lgp-version
+    attributes:
+      label: lgp version
+      description: Output of `lgp --version`.
+      placeholder: lgp 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: dc-version
+    attributes:
+      label: Domain controller OS version
+      placeholder: Windows Server 2025, Samba 4.22 AD DC, ...
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did and what lgp did, with any error messages.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What should have happened instead (for a policy, what Windows does with the same GPO, if relevant).
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: "`lgp result` output"
+      description: Run `sudo lgp result` on the affected computer and paste the output.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Anything else relevant, e.g. `journalctl -u lgp` or the output of the command that failed.
+      render: text

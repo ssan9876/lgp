@@ -1,0 +1,29 @@
+name: Policy request
+description: Ask for a Windows Group Policy setting to work on Linux, or for a new Linux policy
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check `lgp policies` and [docs/ROADMAP.md](https://github.com/ssan9876/lgp/blob/main/docs/ROADMAP.md) first: it may already exist or be planned.
+  - type: textarea
+    id: setting
+    attributes:
+      label: Windows setting or Linux configuration
+      description: |
+        The Windows Group Policy setting (its path in the GPMC editor, e.g. Computer Configuration > Policies > Windows Settings > ...),
+        or the Linux configuration you want to manage (file, service, command).
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Desired behavior
+      description: What lgp should do on the Linux computer when the policy is enabled, disabled and not configured.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Distributions and context
+      description: Which distributions you need it on, and why (what problem it solves for you).

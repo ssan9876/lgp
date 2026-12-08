@@ -1,5 +1,10 @@
 # lgp: Linux Group Policy
 
+[![CI](https://github.com/ssan9876/lgp/actions/workflows/ci.yml/badge.svg)](https://github.com/ssan9876/lgp/actions/workflows/ci.yml)
+
+> **Experimental.** lgp is unit-tested only and has not yet been validated against a
+> real domain. Try it in a lab first ([docs/LAB.md](docs/LAB.md)), not in production.
+
 Join Linux computers to Active Directory and manage them with **Group Policy, the
 same way you manage Windows**: the same domain controllers, the same GPMC, the same
 GPOs, links, OUs, security filtering and precedence rules. lgp adds a **Linux**
@@ -77,8 +82,12 @@ real domain controller yet** — see [docs/LAB.md](docs/LAB.md) to set one up.
 
 ## Building
 
+Prebuilt static binaries for x86_64 and aarch64 (any distribution, no dependencies) are
+on the [Releases page](https://github.com/ssan9876/lgp/releases), with a `SHA256SUMS`
+file. To build from source:
+
 ```bash
-cargo build --release      # target/release/lgp, needs Rust 1.80+
+cargo build --release      # target/release/lgp, needs Rust 1.85+
 cargo test                 # 70 tests, no domain needed
 ```
 
@@ -90,6 +99,9 @@ Kerberos client (`kinit`), OpenLDAP client (`ldapsearch`), Samba client (`smbcli
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works, file layout, how to add a policy
 * [docs/LAB.md](docs/LAB.md) — build a test domain on Hyper-V
 * [docs/ROADMAP.md](docs/ROADMAP.md) — parity with Windows Group Policy: done and to do
+* [CHANGELOG.md](CHANGELOG.md) — what changed in each release
+* [CONTRIBUTING.md](CONTRIBUTING.md) — building, testing and adding a policy
+* [SECURITY.md](SECURITY.md) — reporting a vulnerability
 
 ## License
 

@@ -1,0 +1,87 @@
+name: Release
+
+# Push a tag such as v0.2.0 (or v0.2.0-rc.1 for a prerelease) to build static
+# binaries and publish them as a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    # Each target builds natively on its own architecture. The crate has no C
+    # dependencies beyond libc, so Rust's bundled musl (self-contained crt
+    # objects) and the runner's gcc as linker give a static binary; no
+    # cross-compiler or musl-tools is needed.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check the binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="target/$TARGET/release/lgp"
+          file "$bin"
+          # rustc links musl binaries as static PIE: file(1) says "static-pie linked".
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          # The tag must match the version in Cargo.toml.
+          test "$("$bin" --version)" = "lgp ${GITHUB_REF_NAME#v}"
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="lgp-$GITHUB_REF_NAME-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/lgp" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp -R admx "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          tar -tzvf "dist/$name.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lgp-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lgp-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
