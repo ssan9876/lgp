@@ -48,7 +48,9 @@ policies:
       Controls whether the root account may log in over SSH (sshd PermitRootLogin).
 
       If you enable this policy, choose No, Only with keys, or Yes.
+
       If you disable this policy, root login over SSH is denied (PermitRootLogin no).
+
       If you do not configure this policy, the distribution's sshd configuration applies.
 
       Written to /etc/ssh/sshd_config.d/00-lgp.conf and validated with `sshd -t` before sshd is reloaded.
@@ -69,8 +71,10 @@ policies:
     name: Allow password authentication over SSH
     explain: |
       If you enable this policy, users may log in over SSH with a password (Kerberos/AD passwords included).
+
       If you disable this policy, SSH requires keys, certificates or GSSAPI (PasswordAuthentication no,
       KbdInteractiveAuthentication no).
+
       If you do not configure this policy, the distribution's default applies.
 
   - id: SshAllowGroups
@@ -256,6 +260,7 @@ policies:
       If you enable this policy, the USB mass-storage drivers (usb_storage, uas) are blocked, like
       "Removable Storage Access: All Removable Storage classes: Deny all access" on Windows. Devices already
       mounted stay available until they are removed or the computer restarts.
+
       If you disable or do not configure this policy, USB storage is allowed.
 
   # ---------------------------------------------------------------- Software
@@ -360,6 +365,7 @@ policies:
         8000-8100
         5432 10.0.0.0/8
         22 2001:db8::/32
+
       Applies when "Turn on the lgp firewall" is enabled.
     elements:
       - { type: list, id: Rules, label: "Ports:" }
@@ -381,9 +387,16 @@ policies:
     key: Environment
     name: System environment variables
     explain: |
-      If you enable this policy, each entry defines an environment variable for every login shell and
-      systemd user session: the value name is the variable name and the value is its value. Written to
-      /etc/profile.d/lgp-environment.sh and /etc/environment.d/90-lgp.conf.
+      If you enable this policy, each entry defines an environment variable for every new process, like a
+      Windows system environment variable: the value name is the variable name and the value is its value.
+
+      Written to /etc/profile.d/lgp-environment.sh (login shells), /etc/environment.d/90-lgp.conf (systemd
+      user sessions), /etc/lgp/environment (every PAM session through pam_env: ssh commands, su, cron) and
+      /etc/systemd/system.conf.d/90-lgp.conf (system services). Services already running keep their old
+      environment until they are restarted.
+
+      A value containing # is not set for PAM sessions (pam_env reads it as a comment); values with line
+      breaks are ignored.
     elements:
       - { type: list, id: Variables, label: "Variables:", explicit_value: true }
 
@@ -394,7 +407,8 @@ policies:
     name: Proxy server
     explain: |
       If you enable this policy, the http_proxy, https_proxy and no_proxy variables (both cases) are set for
-      every login shell and systemd user session.
+      every new process, in the same files as "System environment variables": login shells, systemd user
+      sessions, PAM sessions (ssh commands, su, cron) and system services started after the refresh.
     elements:
       - { type: text, id: HttpProxy, label: "HTTP proxy (http://host:port):" }
       - { type: text, id: HttpsProxy, label: "HTTPS proxy (http://host:port):" }

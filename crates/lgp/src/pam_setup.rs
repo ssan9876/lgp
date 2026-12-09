@@ -112,6 +112,16 @@ pub fn nsswitch_without_sss(text: &str, keep: &[String]) -> Option<String> {
     changed.then(|| out.join("\n") + "\n")
 }
 
+/// Appends lgp's session lines (pam_env for the Environment policy, then the
+/// `lgp pam` hook) to an authselect profile file that lacks them; they land in
+/// the session section, which comes last. None if nothing is missing or the
+/// file is empty (not a profile file).
+pub fn with_lgp_session_lines(text: &str) -> Option<String> {
+    let has = |line: &str| text.lines().any(|l| l.split_whitespace().eq(line.split_whitespace()));
+    let missing: Vec<&str> = [units::PAM_ENV_LINE, units::PAM_LINE].into_iter().filter(|l| !has(l)).collect();
+    (!missing.is_empty() && !text.trim().is_empty()).then(|| format!("{}\n{}\n", text.trim_end(), missing.join("\n")))
+}
+
 /// Enables SSSD, home directory creation and the lgp session hook in PAM, the
 /// way each distribution expects. Returns how it was done, for [`restore`].
 pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
@@ -128,8 +138,8 @@ pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
                 for f in ["system-auth", "password-auth"] {
                     let p = format!("{AUTHSELECT_PROFILE_DIR}/{f}");
                     let text = sys.read_string_opt(&p)?.unwrap_or_default();
-                    if !text.contains("lgp pam") && !text.is_empty() {
-                        sys.write_file(&p, format!("{}\n{}\n", text.trim_end(), units::PAM_LINE).as_bytes(), 0o644)?;
+                    if let Some(new) = with_lgp_session_lines(&text) {
+                        sys.write_file(&p, new.as_bytes(), 0o644)?;
                     }
                 }
             }
@@ -241,6 +251,35 @@ mod tests {
         let n = nsswitch_without_sss(t, &["netgroup".to_owned()]).unwrap();
         assert_eq!(n, "# sss here stays\npasswd:   files systemd\ngroup:    files systemd\nsudoers:  files\nhosts:    files dns\nnetgroup: nis sss\n");
         assert_eq!(nsswitch_without_sss(&n, &["netgroup".to_owned()]), None);
+    }
+
+    #[test]
+    fn authselect_profile_gets_the_pam_env_and_lgp_session_lines() {
+        let (_d, sys, fake) = testing::sys();
+        install(&sys, "authselect");
+        let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
+        // What `authselect create-profile lgp -b sssd` leaves (RHEL 9, abridged).
+        let system_auth = "auth        required                                     pam_env.so\n\
+                           auth        sufficient                                   pam_unix.so {if not \"without-nullok\":nullok}\n\
+                           session     optional                                     pam_keyinit.so revoke\n\
+                           session     required                                     pam_unix.so\n\
+                           session     optional                                     pam_sss.so\n";
+        put(&sys, "/etc/authselect/custom/lgp/system-auth", system_auth);
+        put(&sys, "/etc/authselect/custom/lgp/password-auth", system_auth);
+        assert_eq!(configure(&sys, &rocky).unwrap(), "authselect:");
+        assert!(fake.ran("authselect select custom/lgp with-mkhomedir --force"));
+        for f in ["system-auth", "password-auth"] {
+            let text = std::fs::read_to_string(sys.path(format!("/etc/authselect/custom/lgp/{f}"))).unwrap();
+            assert!(text.starts_with(system_auth), "{f}: the profile's own lines changed");
+            assert_eq!(&text[system_auth.len()..], format!("{}\n{}\n", units::PAM_ENV_LINE, units::PAM_LINE), "{f}");
+            assert!(text.contains("session     optional      pam_env.so readenv=1 envfile=/etc/lgp/environment\n"));
+            // Joining again adds nothing.
+            assert_eq!(with_lgp_session_lines(&text), None);
+        }
+        // A profile from an older join that has only the lgp hook gets pam_env too.
+        let old = format!("{system_auth}{}\n", units::PAM_LINE);
+        assert_eq!(with_lgp_session_lines(&old), Some(format!("{old}{}\n", units::PAM_ENV_LINE)));
+        assert_eq!(with_lgp_session_lines(""), None);
     }
 
     #[test]

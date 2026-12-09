@@ -23,8 +23,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not paths, before copying itself, so it no longer tries to copy `/usr/sbin/lgp` onto
   itself where `/usr/sbin` links to `/usr/bin` (Fedora 42 and later).
 
+### Changed
+
+- README: the notice and the distribution table now say what lgp has been tested
+  against (Windows Server 2025 with Debian 13; Samba 4.19 with Ubuntu 24.04 and
+  Rocky Linux 9) instead of "not yet tested against a real domain". Still alpha.
+- A unit test pins the committed `admx/` files to `lgp admx` output, so a hand edit
+  or a forgotten regeneration fails CI.
+
 ### Fixed
 
+- "System environment variables" and "Proxy server" only reached login shells and
+  systemd user sessions: `ssh host 'command'`, su, cron and system services did not
+  see them, unlike a Windows system variable. lgp now also writes them to
+  `/etc/lgp/environment`, read by a new optional `pam_env` session line in lgp's PAM
+  profile (pam-auth-update profile on Debian/Ubuntu, `custom/lgp` authselect profile
+  on RHEL), and to `/etc/systemd/system.conf.d/90-lgp.conf` (`DefaultEnvironment=`,
+  followed by `systemctl daemon-reload`) for services started from then on. A value
+  containing `#` cannot be carried by pam_env and is left out of PAM sessions with a
+  warning. `%` is written as `%%` for systemd (it expands specifiers there) and `$` as
+  `$$` in environment.d (it expands variables), so values arrive unchanged; until now
+  a `$` in a value was lost in systemd user sessions. The PAM line is added at join: computers joined with an earlier version get
+  it after leaving and joining again.
+- Policy help texts in the GPMC editor broke lines mid-sentence: the line wrapping of
+  `policies/linux.yaml` was carried into the ADML, and GPMC shows every newline. `lgp
+  admx` now joins wrapped lines into paragraphs, keeps blank lines as paragraph breaks
+  and indented example lines (port lists, dconf keys) on lines of their own.
+  Regenerate the ADMX/ADML in your Central Store to get the new texts.
+- `/var/cache/lgp/gpo` kept every GPO ever downloaded, including unlinked ones. After
+  an online computer policy refresh, lgp now deletes the cached GPOs that neither the
+  computer's nor any user's last policy result refers to (applied or denied), and logs
+  each one. Never after an offline refresh or in `--dry-run`, and users' cached GPOs
+  stay so their offline logons keep working.
+- `lgp leave` left lgp's state behind: `/var/lib/lgp/state.json` still listed users'
+  logon scripts and `/var/lib/lgp/backup` stayed as an empty folder. Leave now
+  reverts user policy too (every user lgp holds logon scripts for), then deletes
+  the state, the empty backup folder, `/var/lib/lgp` itself and an empty `/etc/lgp`
+  (`/etc/lgp/local` stays), so a later join starts clean. If something could not be
+  reverted (a file not released, or a record such as packages lgp installed), leave
+  says so and keeps the state and `/etc/lgp/lgp.toml`, so that running `lgp leave`
+  again finishes the job. `--keep-policy` keeps the state as before.
 - WMI filters created in GPMC were ignored and the GPO applied on every machine:
   lgp read msWMI-Parm2 in a format of its own instead of the one GPMC writes
   (`<count>;` then `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`

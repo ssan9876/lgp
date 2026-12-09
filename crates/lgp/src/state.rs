@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 
-const STATE_FILE: &str = "/var/lib/lgp/state.json";
+pub const STATE_FILE: &str = "/var/lib/lgp/state.json";
 const BACKUP_DIR: &str = "/var/lib/lgp/backup";
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -68,6 +68,41 @@ impl State {
 
     pub fn owned_by(&self, owner: &str) -> Vec<String> {
         self.files.iter().filter(|(_, m)| m.owner == owner).map(|(p, _)| p.clone()).collect()
+    }
+
+    /// The users that `cse` (a user-scope CSE id) holds files or state for:
+    /// user-scope owners are `<cse id>:<user>`.
+    pub fn users_of(&self, cse: &str) -> BTreeSet<String> {
+        let prefix = format!("{cse}:");
+        let owners = self.files.values().map(|m| m.owner.as_str()).chain(self.cse.keys().map(String::as_str));
+        owners.filter_map(|o| o.strip_prefix(&prefix)).filter(|u| !u.is_empty()).map(str::to_owned).collect()
+    }
+
+    /// Deletes the state file and the backup directory if it is empty (`lgp leave`
+    /// once every managed file has been released). Honors dry-run.
+    pub fn delete(sys: &Sys) -> Result<()> {
+        sys.remove_file(STATE_FILE)?;
+        if !sys.dry_run {
+            let _ = std::fs::remove_dir(sys.path(BACKUP_DIR));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a CSE's state (`State::cse` value) still records something to undo. A CSE
+/// saves its default struct after a full revert, so empty lists and maps, `None` and
+/// plain options (booleans, numbers) do not count; a non-empty field does.
+pub fn holds_records(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let filled = |f: &Value| match f {
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    };
+    match v {
+        Value::Object(fields) => fields.values().any(filled),
+        other => filled(other),
     }
 }
 
@@ -271,6 +306,22 @@ mod tests {
         assert!(!sys.path("/etc/new.conf").exists());
         assert!(st.files.is_empty());
         assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn cse_records_left_after_a_revert() {
+        use serde_json::json;
+        // What the CSEs save once everything is reverted.
+        for empty in [json!({"installed_by_lgp": [], "uninstall_when_removed": true}), json!({"original": {}}), json!({"ruleset": null}), json!(null)] {
+            assert!(!holds_records(&empty), "{empty}");
+        }
+        for left in [
+            json!({"installed_by_lgp": ["htop"], "uninstall_when_removed": false}),
+            json!({"original": {"cron": {"enabled": "enabled"}}}),
+            json!({"ruleset": "table inet lgp {}"}),
+        ] {
+            assert!(holds_records(&left), "{left}");
+        }
     }
 
     #[test]

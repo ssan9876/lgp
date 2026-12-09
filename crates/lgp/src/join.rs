@@ -4,7 +4,8 @@
 
 use crate::ad::discover;
 use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY, STATE_DIR};
-use crate::cse::CseStatus;
+use crate::cse::environment::{self, PAM_ENV_FILE};
+use crate::cse::{CseStatus, UserInfo};
 use crate::distro::{Distro, Family};
 use crate::engine::Engine;
 use crate::pam_setup::{self, Before};
@@ -14,6 +15,7 @@ use crate::units;
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::BufRead;
 
 const OWNER: &str = "join";
@@ -202,6 +204,10 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
 
     install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?)?;
 
+    // The pam_env line reads this file; without it pam_env logs an error at every session.
+    if !sys.exists(PAM_ENV_FILE) {
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
+    }
     js.pam = pam_setup::configure(sys, &distro)?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
@@ -236,7 +242,8 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     if js.pam == "manual" {
         println!(
             "\nThis distribution needs manual PAM setup. Add pam_sss (auth, account, password, session), pam_mkhomedir \
-             (session) and this line to the session stack:\n    {}",
+             (session) and these lines to the session stack:\n    {}\n    {}",
+            units::PAM_ENV_LINE,
             units::PAM_LINE
         );
     }
@@ -315,6 +322,11 @@ fn clear_sssd(sys: &Sys, domain: &str, all: bool, warnings: &mut Vec<String>) {
     }
 }
 
+/// Users some user-scope CSE still holds files or state for.
+fn users_with_state(st: &State) -> BTreeSet<String> {
+    crate::cse::all().iter().filter(|c| c.scope() == Scope::User).flat_map(|c| st.users_of(c.id())).collect()
+}
+
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
@@ -326,7 +338,15 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         step("Reverting Group Policy settings");
         let _lock = crate::engine::lock(sys)?;
         let engine = Engine::new(sys, Some(&cfg));
-        for r in engine.revert_all(Scope::Machine, None)? {
+        let mut results = engine.revert_all(Scope::Machine, None)?;
+        // User policy too (logon scripts): every user the state still holds something for.
+        for name in users_with_state(&State::load(sys)?) {
+            // Name-only fallback is enough because the only user-scope CSE (logon scripts)
+            // reverts by name; uid, gid and home are unset for users SSSD cannot resolve.
+            let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
+            results.extend(engine.revert_all(Scope::User, Some(&user))?);
+        }
+        for r in results {
             if r.status == CseStatus::Error {
                 println!("    {}: {}", r.name, r.detail.unwrap_or_default());
             }
@@ -368,8 +388,34 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings) {
         warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
     }
-    st.cse.remove(OWNER);
-    st.save(sys)?;
+    // Without --keep-policy every policy change should be undone by now. If something
+    // is left (a file not released, a CSE record such as packages lgp installed), keep
+    // what another `lgp leave` needs to finish the job: the state with join's own
+    // record, and lgp.toml (leave refuses to run without it).
+    let unfinished: Vec<String> =
+        st.files.keys().cloned().chain(st.cse.iter().filter(|(k, v)| k.as_str() != OWNER && state::holds_records(v)).map(|(k, _)| k.clone())).collect();
+    let retry = !args.keep_policy && !unfinished.is_empty();
+    if !retry {
+        st.cse.remove(OWNER);
+    }
+    // Join's placeholder for pam_env, unless the Environment policy still manages it (--keep-policy).
+    if !st.files.contains_key(PAM_ENV_FILE) {
+        sys.remove_file(PAM_ENV_FILE)?;
+    }
+    if retry {
+        warnings.push(format!(
+            "policy was not fully reverted ({}); kept {} and {} so that running `lgp leave` again can finish it",
+            unfinished.join(", "),
+            state::STATE_FILE,
+            crate::config::CONFIG_PATH
+        ));
+        st.save(sys)?;
+    } else if args.keep_policy {
+        // The state is what lets the policy be reverted later.
+        st.save(sys)?;
+    } else {
+        State::delete(sys)?;
+    }
     if !js.keytab_existed {
         sys.remove_file("/etc/krb5.keytab")?;
     }
@@ -379,17 +425,27 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     } else {
         let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "sssd"]));
     }
-    sys.remove_file(crate::config::CONFIG_PATH)?;
+    if !retry {
+        sys.remove_file(crate::config::CONFIG_PATH)?;
+    }
     if !sys.dry_run {
+        // Only when empty: /etc/lgp/local (Local Group Policy) stays.
+        let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/rsop")));
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/scripts")));
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
         let _ = std::fs::remove_file(sys.path(format!("{STATE_DIR}/machine.ccache")));
+        // Only when nothing else is left in it (a kept state.json, a file of the admin's).
+        let _ = std::fs::remove_dir(sys.path(STATE_DIR));
     }
     for w in &warnings {
         println!("    warning: {w}");
     }
-    println!("Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+    if retry {
+        println!("Left {} with policy still to revert: fix the warnings above, then run `lgp leave` again.", cfg.domain);
+    } else {
+        println!("Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+    }
     Ok(())
 }
 
@@ -406,6 +462,160 @@ mod tests {
         let s = sssd_conf("corp.example.com", "CORP.EXAMPLE.COM", "web01.corp.example.com", false);
         assert!(s.contains("[domain/corp.example.com]\nid_provider = ad\n"));
         assert!(s.contains("use_fully_qualified_names = False\nfallback_homedir = /home/%u\n"));
+    }
+
+    #[test]
+    fn nsswitch_is_left_to_authselect() {
+        let (_d, sys, _fake) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd\n").unwrap();
+        let has_nsswitch = |d: &Distro| join_files(&sys, d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
+        let debian = Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04");
+        let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
+        assert!(has_nsswitch(&debian));
+        assert!(has_nsswitch(&rocky), "no authselect: lgp edits nsswitch.conf itself");
+        install(&sys, "authselect");
+        assert!(!has_nsswitch(&rocky));
+    }
+
+    fn joined(sys: &Sys, js: &JoinState) {
+        Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "UBU01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        }
+        .save(sys)
+        .unwrap();
+        let mut st = State::default();
+        st.cse_set(OWNER, js);
+        st.save(sys).unwrap();
+        for f in ["/var/lib/sss/mc/passwd", "/var/lib/sss/mc/group", "/var/lib/sss/db/cache_corp.example.com.ldb", "/var/lib/sss/db/cache_other.test.ldb"] {
+            std::fs::create_dir_all(sys.path(f).parent().unwrap()).unwrap();
+            std::fs::write(sys.path(f), b"x").unwrap();
+        }
+    }
+
+    const KEEP_POLICY: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: true };
+    const REVERT: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: false };
+
+    /// A joined machine whose state also holds a join file with a backup, a user's
+    /// logon script, an RSOP and the machine ccache, as after a real session.
+    fn joined_with_policy_state(sys: &Sys) {
+        joined(sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        std::fs::write(sys.path("/etc/krb5.conf"), "original\n").unwrap();
+        let mut st = State::load(sys).unwrap();
+        let mut ch = Vec::new();
+        state::sync_files(sys, &mut st, OWNER, &[DesiredFile::new("/etc/krb5.conf", "joined\n", 0o644)], &mut ch, None).unwrap();
+        let script = DesiredFile::new(format!("{STATE_DIR}/scripts/user/jdoe/Logon/a.sh"), "#!/bin/sh\n", 0o755);
+        state::sync_files(sys, &mut st, "user-scripts:jdoe", &[script], &mut ch, None).unwrap();
+        // Join's pam_env placeholder, replaced by the Environment policy's variables.
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644).unwrap();
+        state::sync_files(sys, &mut st, "environment", &[DesiredFile::new(PAM_ENV_FILE, "A=\"1\"\n", 0o644)], &mut ch, None).unwrap();
+        st.save(sys).unwrap();
+        for f in ["rsop/machine.json", "rsop/user-jdoe.json", "machine.ccache"] {
+            std::fs::create_dir_all(sys.path(format!("{STATE_DIR}/{f}")).parent().unwrap()).unwrap();
+            std::fs::write(sys.path(format!("{STATE_DIR}/{f}")), b"{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn leave_removes_all_of_lgps_state_including_user_scope() {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        assert_eq!(users_with_state(&State::load(&sys).unwrap()), BTreeSet::from(["jdoe".to_owned()]));
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
+        assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived leave");
+        assert!(!sys.exists(PAM_ENV_FILE), "the pam_env file survived leave");
+        // A join after this starts from an empty state.
+        let st = State::load(&sys).unwrap();
+        assert!(st.files.is_empty() && st.cse.is_empty());
+        assert!(!sys.exists("/etc/lgp"), "an empty /etc/lgp survived leave");
+    }
+
+    #[test]
+    fn leave_keeps_local_group_policy() {
+        let (_d, sys, _fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(sys.exists("/etc/lgp/local/Machine/Registry.pol"));
+    }
+
+    /// Something the revert could not undo: a file or a CSE record no CSE of this
+    /// version releases (standing in for a failed `apt-get remove`, a busy file...).
+    fn leave_twice_with_something_left(stray: impl Fn(&mut State), fixed: impl Fn(&mut State)) {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        let mut st = State::load(&sys).unwrap();
+        stray(&mut st);
+        st.save(&sys).unwrap();
+
+        leave(&sys, &REVERT).unwrap();
+        // Everything needed to try again is still there.
+        let st = State::load(&sys).unwrap();
+        assert!(sys.exists(state::STATE_FILE), "state.json was deleted");
+        assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
+        assert_eq!(st.cse_get::<JoinState>(OWNER).pam, "manual", "join's record was dropped");
+        assert!(st.owned_by("user-scripts:jdoe").is_empty(), "what could be reverted was reverted");
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
+
+        // The cause is fixed; the second leave finishes.
+        let mut st = State::load(&sys).unwrap();
+        fixed(&mut st);
+        st.save(&sys).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived the second leave");
+    }
+
+    #[test]
+    fn leave_keeps_state_and_config_when_a_file_was_not_released() {
+        leave_twice_with_something_left(
+            |st| {
+                st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
+            },
+            |st| {
+                st.files.remove("/etc/retired.conf");
+            },
+        );
+    }
+
+    #[test]
+    fn leave_keeps_state_and_config_when_a_cse_record_is_left() {
+        leave_twice_with_something_left(
+            |st| st.cse_set("retired", &serde_json::json!({"installed_by_lgp": ["htop"]})),
+            |st| {
+                st.cse.remove("retired");
+            },
+        );
+    }
+
+    #[test]
+    fn leave_keep_policy_keeps_the_state() {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        leave(&sys, &KEEP_POLICY).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
+        let st = State::load(&sys).unwrap();
+        assert_eq!(st.owned_by("user-scripts:jdoe").len(), 1, "a later leave needs the state to revert");
+        assert!(!st.cse.contains_key(OWNER));
+        assert_eq!(std::fs::read_to_string(sys.path(PAM_ENV_FILE)).unwrap(), "A=\"1\"\n", "policy kept");
+    }
+
+    #[test]
+    fn leave_removes_the_unused_pam_env_placeholder() {
+        let (_d, sys, _fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644).unwrap();
+        leave(&sys, &KEEP_POLICY).unwrap();
+        assert!(!sys.exists(PAM_ENV_FILE));
     }
 
     /// What the lgp .deb or .rpm installs, as far as join and leave care.
@@ -452,7 +662,7 @@ mod tests {
 
     #[test]
     fn ac3_leave_removes_units_join_wrote_and_keeps_package_files() {
-        for package in [false, true] {
+        for (package, args) in [false, true].into_iter().flat_map(|p| [(p, &REVERT), (p, &KEEP_POLICY)]) {
             let (_d, sys, _fake) = testing::sys();
             if package {
                 install_package(&sys);
@@ -464,7 +674,7 @@ mod tests {
             st.save(&sys).unwrap();
             assert_eq!(sys.exists("/etc/systemd/system/lgp.service"), !package);
 
-            leave(&sys, &KEEP_POLICY).unwrap();
+            leave(&sys, args).unwrap();
             assert!(!sys.exists("/etc/systemd/system/lgp.service") && !sys.exists("/etc/systemd/system/lgp-scripts.service"));
             assert!(!sys.exists("/etc/sssd/sssd.conf"));
             assert_eq!(sys.exists("/usr/lib/systemd/system/lgp.service"), package, "leave never removes package files");
@@ -472,44 +682,6 @@ mod tests {
             assert_eq!(sys.exists(INSTALLED_BINARY), package);
         }
     }
-
-    #[test]
-    fn nsswitch_is_left_to_authselect() {
-        let (_d, sys, _fake) = testing::sys();
-        std::fs::create_dir_all(sys.path("/etc")).unwrap();
-        std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd\n").unwrap();
-        let has_nsswitch = |d: &Distro| join_files(&sys, d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
-        let debian = Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04");
-        let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
-        assert!(has_nsswitch(&debian));
-        assert!(has_nsswitch(&rocky), "no authselect: lgp edits nsswitch.conf itself");
-        install(&sys, "authselect");
-        assert!(!has_nsswitch(&rocky));
-    }
-
-    fn joined(sys: &Sys, js: &JoinState) {
-        Config {
-            domain: "corp.example.com".into(),
-            realm: "CORP.EXAMPLE.COM".into(),
-            computer_account: "UBU01$".into(),
-            keytab: "/etc/krb5.keytab".into(),
-            domain_controller: None,
-            site: None,
-            sssd_domain: None,
-            network_timeout_secs: 5,
-        }
-        .save(sys)
-        .unwrap();
-        let mut st = State::default();
-        st.cse_set(OWNER, js);
-        st.save(sys).unwrap();
-        for f in ["/var/lib/sss/mc/passwd", "/var/lib/sss/mc/group", "/var/lib/sss/db/cache_corp.example.com.ldb", "/var/lib/sss/db/cache_other.test.ldb"] {
-            std::fs::create_dir_all(sys.path(f).parent().unwrap()).unwrap();
-            std::fs::write(sys.path(f), b"x").unwrap();
-        }
-    }
-
-    const KEEP_POLICY: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: true };
 
     #[test]
     fn leave_on_debian_removes_what_join_added_and_clears_sssd() {

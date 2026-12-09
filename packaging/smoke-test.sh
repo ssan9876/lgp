@@ -45,11 +45,12 @@ for f in /etc/systemd/system/multi-user.target.wants/lgp.service /etc/systemd/sy
 done
 
 if [ -n "$debian" ]; then
-    # The hook `lgp join` adds, on top of pam_sss (enabled by libpam-sss, with
-    # no sssd running, as after leave).
-    printf 'Name: lgp smoke test\nDefault: yes\nPriority: 0\nSession-Type: Additional\nSession:\n\toptional\t\t\tpam_exec.so quiet /usr/sbin/lgp pam\n' \
+    # The hooks `lgp join` adds (pam_env for the Environment policy, then lgp), on
+    # top of pam_sss (enabled by libpam-sss, with no sssd running, as after leave).
+    printf 'Name: lgp smoke test\nDefault: yes\nPriority: 0\nSession-Type: Additional\nSession:\n\toptional\t\t\tpam_env.so readenv=1 envfile=/etc/lgp/environment\n\toptional\t\t\tpam_exec.so quiet /usr/sbin/lgp pam\n' \
         >/usr/share/pam-configs/lgp
     pam-auth-update --enable lgp
+    grep -q 'pam_env.so readenv=1 envfile=/etc/lgp/environment' /etc/pam.d/common-session || fail "the pam_env line is not in common-session"
     grep -q 'pam_exec.so quiet /usr/sbin/lgp pam' /etc/pam.d/common-session || fail "the PAM hook is not in common-session"
     apt-get install -y -q pamtester </dev/null >/dev/null
     useradd -m smoke
@@ -61,6 +62,7 @@ fi
 mkdir -p /etc/lgp /var/lib/lgp
 printf 'domain = "corp.example.com"\nrealm = "CORP.EXAMPLE.COM"\ncomputer_account = "SMOKE$"\n' >/etc/lgp/lgp.toml
 echo '{}' >/var/lib/lgp/state.json
+echo '# environment variables for PAM sessions; none are set by policy' >/etc/lgp/environment
 out=$(mktemp)
 if [ -n "$debian" ]; then
     step "apt-get remove lgp"
@@ -79,10 +81,10 @@ cat "$out"
 grep -q "still joined to corp.example.com" "$out" || fail "no warning that the computer is still joined"
 [ ! -e /usr/sbin/lgp ] || fail "/usr/sbin/lgp survived the removal"
 [ ! -e /usr/lib/systemd/system/lgp.service ] || fail "lgp.service survived the removal"
-[ -f /etc/lgp/lgp.toml ] && [ -f /var/lib/lgp/state.json ] || fail "the removal deleted what lgp leave owns"
+[ -f /etc/lgp/lgp.toml ] && [ -f /etc/lgp/environment ] && [ -f /var/lib/lgp/state.json ] || fail "the removal deleted what lgp leave owns"
 if [ -n "$debian" ]; then
     apt-get purge -y -q lgp </dev/null
-    [ -f /etc/lgp/lgp.toml ] && [ -f /var/lib/lgp/state.json ] || fail "purge deleted what lgp leave owns"
+    [ -f /etc/lgp/lgp.toml ] && [ -f /etc/lgp/environment ] && [ -f /var/lib/lgp/state.json ] || fail "purge deleted what lgp leave owns"
 fi
 for d in /usr/share/lgp /usr/share/doc/lgp; do
     [ ! -e "$d" ] || fail "$d was left behind"

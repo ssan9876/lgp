@@ -124,6 +124,30 @@ pub fn render_admx(d: &Definitions) -> String {
     o
 }
 
+/// A policy's help text as GPMC should show it. GPMC breaks the line at every
+/// newline, so the source's wrapped lines are joined with spaces; a blank line
+/// stays a paragraph break, and an indented line (an example such as a port list)
+/// keeps a line of its own.
+pub fn help_text(explain: &str) -> String {
+    let mut paragraphs = Vec::new();
+    for para in explain.trim().split("\n\n") {
+        let mut o = String::new();
+        let mut keep_break = false;
+        for line in para.lines().filter(|l| !l.trim().is_empty()) {
+            let indented = line.starts_with([' ', '\t']);
+            if !o.is_empty() {
+                o.push(if indented || keep_break { '\n' } else { ' ' });
+            }
+            o.push_str(if indented { line.trim_end() } else { line.trim() });
+            keep_break = indented;
+        }
+        if !o.is_empty() {
+            paragraphs.push(o);
+        }
+    }
+    paragraphs.join("\n\n")
+}
+
 pub fn render_adml(d: &Definitions) -> String {
     let e = escape_xml;
     let mut o = String::new();
@@ -143,7 +167,7 @@ pub fn render_adml(d: &Definitions) -> String {
     }
     for p in &d.policies {
         let _ = writeln!(o, r#"      <string id="{}">{}</string>"#, e(&p.id), e(&p.name));
-        let _ = writeln!(o, r#"      <string id="{}_Help">{}</string>"#, e(&p.id), e(p.explain.trim_end()));
+        let _ = writeln!(o, r#"      <string id="{}_Help">{}</string>"#, e(&p.id), e(&help_text(&p.explain)));
         for el in &p.elements {
             if let Element::Enum { items, .. } = el {
                 for (i, it) in items.iter().enumerate() {
@@ -204,6 +228,42 @@ mod tests {
         // Balanced tags (cheap well-formedness check).
         assert_eq!(admx.matches("<policy ").count(), admx.matches("</policy>").count());
         assert_eq!(adml.matches("<presentation ").count(), adml.matches("</presentation>").count());
+    }
+
+    /// The committed `admx/` files are generated, never edited by hand: they must equal
+    /// what `lgp admx` writes for the built-in definitions.
+    #[test]
+    fn committed_admx_files_match_builtin_definitions() {
+        let d = Definitions::builtin();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../admx");
+        let stem = file_stem(d);
+        for (path, want) in [(root.join(format!("{stem}.admx")), render_admx(d)), (root.join("en-US").join(format!("{stem}.adml")), render_adml(d))] {
+            let got = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if got != want {
+                let at = match got.lines().zip(want.lines()).position(|(a, b)| a != b) {
+                    Some(i) => format!("line {}", i + 1),
+                    None => "the end of the file".to_owned(),
+                };
+                panic!(
+                    "{} differs from the built-in definitions (first difference at {at}). The admx/ files are generated from \
+                     policies/linux.yaml: run `lgp admx --out admx` (cargo run -p lgp -- admx --out admx) and commit the result.",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_text_joins_wrapped_lines_and_keeps_paragraphs_and_examples() {
+        let src = "If you enable this policy, the original /etc/motd is\nrestored when the policy is removed.\n\nEach entry opens a port:\n  443\n  8000-8100\nApplies when enabled.\n";
+        assert_eq!(
+            help_text(src),
+            "If you enable this policy, the original /etc/motd is restored when the policy is removed.\n\nEach entry opens a port:\n  443\n  8000-8100\nApplies when enabled."
+        );
+        // In the ADML, no help text breaks a sentence over two lines.
+        let adml = render_adml(Definitions::builtin());
+        let motd = adml.lines().find(|l| l.contains(r#"<string id="Motd_Help">"#)).unwrap();
+        assert!(motd.contains("The original /etc/motd is restored when the policy is removed.</string>"), "{motd}");
     }
 
     #[test]
