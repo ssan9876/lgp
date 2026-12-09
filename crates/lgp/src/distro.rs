@@ -4,6 +4,13 @@ use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 
+/// apt waits up to 10 minutes for the dpkg lock instead of failing at once: the
+/// package's postinst restarts lgp.service during an `apt upgrade`, and that
+/// refresh's Packages policy must wait for the upgrade to release the lock (also
+/// unattended-upgrades during a join). Last on the command line, so the commands
+/// still start with `apt-get install -y ...`; apt reads options anywhere.
+const APT_WAIT_FOR_LOCK: [&str; 2] = ["-o", "DPkg::Lock::Timeout=600"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Debian,
@@ -110,11 +117,13 @@ impl Distro {
         }
         match self.family {
             Family::Debian => {
-                let _ = sys.exec(Cmd::new("apt-get").args(["update", "-qq"]).env("DEBIAN_FRONTEND", "noninteractive").timeout_secs(600));
+                let _ =
+                    sys.exec(Cmd::new("apt-get").args(["update", "-qq"]).args(APT_WAIT_FOR_LOCK).env("DEBIAN_FRONTEND", "noninteractive").timeout_secs(600));
                 sys.exec_ok(
                     Cmd::new("apt-get")
                         .args(["install", "-y", "-q", "-o", "Dpkg::Options::=--force-confold"])
                         .args(pkgs.iter().cloned())
+                        .args(APT_WAIT_FOR_LOCK)
                         .env("DEBIAN_FRONTEND", "noninteractive")
                         .timeout_secs(1800),
                 )?;
@@ -140,7 +149,12 @@ impl Distro {
         match self.family {
             Family::Debian => {
                 sys.exec_ok(
-                    Cmd::new("apt-get").args(["remove", "-y", "-q"]).args(pkgs.iter().cloned()).env("DEBIAN_FRONTEND", "noninteractive").timeout_secs(1800),
+                    Cmd::new("apt-get")
+                        .args(["remove", "-y", "-q"])
+                        .args(pkgs.iter().cloned())
+                        .args(APT_WAIT_FOR_LOCK)
+                        .env("DEBIAN_FRONTEND", "noninteractive")
+                        .timeout_secs(1800),
                 )?;
             }
             Family::RedHat => {
@@ -172,5 +186,18 @@ mod tests {
         assert_eq!(Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"").family, Family::Suse);
         assert_eq!(Distro::from_os_release("ID=endeavouros\nID_LIKE=arch").family, Family::Arch);
         assert_eq!(Distro::from_os_release("ID=alpine").family, Family::Unknown);
+    }
+
+    #[test]
+    fn apt_waits_for_the_dpkg_lock() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let debian = Distro::from_os_release("ID=debian");
+        debian.install_packages(&sys, &["htop".into()]).unwrap();
+        debian.remove_packages(&sys, &["htop".into()]).unwrap();
+        let cmds = fake.commands();
+        assert_eq!(cmds.len(), 3, "{cmds:?}");
+        for c in &cmds {
+            assert!(c.starts_with("apt-get ") && c.ends_with(" -o DPkg::Lock::Timeout=600"), "{c}");
+        }
     }
 }
