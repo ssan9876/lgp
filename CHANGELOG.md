@@ -15,9 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   units in `/usr/lib/systemd/system`, the ADMX templates in `/usr/share/lgp/admx` and
   the dependencies `lgp join` needs (on Debian, `krb5-user` is left to join so that
   `apt install` asks nothing). The package enables and starts nothing; `lgp join` does.
-  Removing it while joined warns to run `lgp leave` first, stops the service and keeps
-  logins working. Built with nfpm (`packaging/`); CI builds the packages on every push
-  and installs and removes them on Ubuntu 24.04, Debian 13 and Rocky Linux 9.
+  Removing it while joined warns to run `lgp leave` first, stops and disables the
+  service without running the computer shutdown scripts, and keeps logins working.
+  Installing or upgrading it restarts a running service onto the package's binary
+  (also on a computer joined with the tarball), and on a joined computer whose service
+  is disabled it says how to turn it back on. Built with nfpm (`packaging/`); CI builds
+  the packages on every push and installs and removes them on Ubuntu 24.04, Debian 13
+  and Rocky Linux 9.
+- On Debian and Ubuntu, lgp's apt calls (join and the Packages policy) wait up to 10
+  minutes for the dpkg lock instead of failing while another apt or dpkg runs.
 - `lgp join` on a package install no longer copies the binary or writes its own units
   to `/etc/systemd/system`; tarball installs work as before. Join also compares files,
   not paths, before copying itself, so it no longer tries to copy `/usr/sbin/lgp` onto

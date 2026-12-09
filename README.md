@@ -100,7 +100,12 @@ The packages install `/usr/sbin/lgp`, the `lgp` and `lgp-scripts` systemd units 
 `/usr/lib/systemd/system`, and the ADMX templates in `/usr/share/lgp/admx`. The .deb
 leaves out the MIT Kerberos client (`krb5-user`), whose setup would ask for a default
 realm during `apt install`; `lgp join` installs it without asking. Run `sudo lgp leave`
-before removing the package: removal only stops the service (logins keep working).
+before removing the package: removal only stops and disables the service (logins keep
+working). It does not run the computer shutdown scripts, then or at the next shutdown.
+
+A computer joined with the tarball moves to the package by installing it: the running
+service restarts on the package's `/usr/sbin/lgp`. The unit files that join wrote to
+`/etc/systemd/system` (same text) stay in front of the package's until `lgp leave`.
 
 Elsewhere (SUSE, Arch, others), use the static binary from the release tarball:
 `lgp join` copies itself to `/usr/sbin/lgp`, writes the units to `/etc/systemd/system`

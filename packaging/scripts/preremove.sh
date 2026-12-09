@@ -23,11 +23,15 @@ if [ -f /etc/lgp/lgp.toml ]; then
     } >&2
 fi
 
-# Same as `lgp leave`: stop and disable the units (join enabled them).
+# Disable both units (join enabled them) and stop the daemon. lgp-scripts.service
+# is not stopped: it is a oneshot with no process, and stopping it would run the
+# domain's computer shutdown scripts now, holding up the package manager for up
+# to 15 minutes. Once its unit file is gone and systemd reloaded (postrm), systemd
+# drops its ExecStop, so nothing runs for it at the next shutdown either.
 if command -v systemctl >/dev/null 2>&1; then
     systemctl disable lgp.service lgp-scripts.service >/dev/null 2>&1 || true
     if [ -d /run/systemd/system ]; then
-        systemctl stop lgp.service lgp-scripts.service >/dev/null 2>&1 || true
+        systemctl stop lgp.service >/dev/null 2>&1 || true
     fi
 fi
 exit 0

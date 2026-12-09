@@ -210,7 +210,7 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 14 | `sudo lgp update --force` | `ls -la /var/cache/lgp/gpo/` | GPOs re-downloaded |
 | 15 | *Environment > System environment variables*: `LGP_TEST` = `hello world`; *Proxy server*: `http://proxy.corp.example.com:3128` | `ssh jdoe@ubu01 'echo $LGP_TEST'`; `sudo systemd-run --wait -P sh -c 'echo $LGP_TEST $http_proxy'` | `hello world` both times (the second with the proxy); a service already running sees it only after a restart |
 | 16 | `sudo lgp leave -U Administrator` | **DC** `Get-ADComputer ubu01`; `id jdoe`; `/etc/sudoers.d/lgp` | computer account gone, domain users unknown, lgp files gone |
-| 17 | `sudo apt remove lgp` / `sudo dnf remove lgp` (join again first to see the warning) | output; `ssh admin@localhost`, `ssh jdoe@localhost` | warns that the computer is still joined, removal succeeds, both logins still work |
+| 17 | `sudo apt remove lgp` / `sudo dnf remove lgp` (join again first to see the warning) | output; `ssh admin@localhost`, `ssh jdoe@localhost` | warns that the computer is still joined, removal succeeds at once without running computer shutdown scripts (nor at the next reboot), both logins still work; installing the package again prints how to re-enable the service |
 
 Things worth watching closely because they are guesses until tested:
 * **Group name case** (row 1, 8): SSSD reports AD names in lower case (`linux admins`)
