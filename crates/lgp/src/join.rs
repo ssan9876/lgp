@@ -4,7 +4,7 @@
 
 use crate::ad::discover;
 use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY, STATE_DIR};
-use crate::cse::CseStatus;
+use crate::cse::{CseStatus, UserInfo};
 use crate::distro::{Distro, Family};
 use crate::engine::Engine;
 use crate::pam_setup::{self, Before};
@@ -14,6 +14,7 @@ use crate::units;
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::BufRead;
 
 const OWNER: &str = "join";
@@ -288,6 +289,11 @@ fn clear_sssd(sys: &Sys, domain: &str, all: bool, warnings: &mut Vec<String>) {
     }
 }
 
+/// Users some user-scope CSE still holds files or state for.
+fn users_with_state(st: &State) -> BTreeSet<String> {
+    crate::cse::all().iter().filter(|c| c.scope() == Scope::User).flat_map(|c| st.users_of(c.id())).collect()
+}
+
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
@@ -299,7 +305,13 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         step("Reverting Group Policy settings");
         let _lock = crate::engine::lock(sys)?;
         let engine = Engine::new(sys, Some(&cfg));
-        for r in engine.revert_all(Scope::Machine, None)? {
+        let mut results = engine.revert_all(Scope::Machine, None)?;
+        // User policy too (logon scripts): every user the state still holds something for.
+        for name in users_with_state(&State::load(sys)?) {
+            let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
+            results.extend(engine.revert_all(Scope::User, Some(&user))?);
+        }
+        for r in results {
             if r.status == CseStatus::Error {
                 println!("    {}: {}", r.name, r.detail.unwrap_or_default());
             }
@@ -342,7 +354,17 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
     }
     st.cse.remove(OWNER);
-    st.save(sys)?;
+    // Without --keep-policy every managed file has been released, so nothing in the
+    // state is needed any more; with it, the state is what lets a later leave revert.
+    let remaining: Vec<&String> = st.files.keys().collect();
+    if args.keep_policy || !remaining.is_empty() {
+        if !args.keep_policy {
+            warnings.push(format!("{} still manages {remaining:?}; kept it so a later `lgp leave` can retry", state::STATE_FILE));
+        }
+        st.save(sys)?;
+    } else {
+        State::delete(sys)?;
+    }
     if !js.keytab_existed {
         sys.remove_file("/etc/krb5.keytab")?;
     }
@@ -358,6 +380,8 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/scripts")));
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
         let _ = std::fs::remove_file(sys.path(format!("{STATE_DIR}/machine.ccache")));
+        // Only when nothing else is left in it (a kept state.json, a file of the admin's).
+        let _ = std::fs::remove_dir(sys.path(STATE_DIR));
     }
     for w in &warnings {
         println!("    warning: {w}");
@@ -418,6 +442,48 @@ mod tests {
     }
 
     const KEEP_POLICY: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: true };
+    const REVERT: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: false };
+
+    /// A joined machine whose state also holds a join file with a backup, a user's
+    /// logon script, an RSOP and the machine ccache, as after a real session.
+    fn joined_with_policy_state(sys: &Sys) {
+        joined(sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        std::fs::write(sys.path("/etc/krb5.conf"), "original\n").unwrap();
+        let mut st = State::load(sys).unwrap();
+        let mut ch = Vec::new();
+        state::sync_files(sys, &mut st, OWNER, &[DesiredFile::new("/etc/krb5.conf", "joined\n", 0o644)], &mut ch, None).unwrap();
+        let script = DesiredFile::new(format!("{STATE_DIR}/scripts/user/jdoe/Logon/a.sh"), "#!/bin/sh\n", 0o755);
+        state::sync_files(sys, &mut st, "user-scripts:jdoe", &[script], &mut ch, None).unwrap();
+        st.save(sys).unwrap();
+        for f in ["rsop/machine.json", "rsop/user-jdoe.json", "machine.ccache"] {
+            std::fs::create_dir_all(sys.path(format!("{STATE_DIR}/{f}")).parent().unwrap()).unwrap();
+            std::fs::write(sys.path(format!("{STATE_DIR}/{f}")), b"{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn leave_removes_all_of_lgps_state_including_user_scope() {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        assert_eq!(users_with_state(&State::load(&sys).unwrap()), BTreeSet::from(["jdoe".to_owned()]));
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
+        assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived leave");
+        // A join after this starts from an empty state.
+        let st = State::load(&sys).unwrap();
+        assert!(st.files.is_empty() && st.cse.is_empty());
+    }
+
+    #[test]
+    fn leave_keep_policy_keeps_the_state() {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        leave(&sys, &KEEP_POLICY).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
+        let st = State::load(&sys).unwrap();
+        assert_eq!(st.owned_by("user-scripts:jdoe").len(), 1, "a later leave needs the state to revert");
+        assert!(!st.cse.contains_key(OWNER));
+    }
 
     #[test]
     fn leave_on_debian_removes_what_join_added_and_clears_sssd() {

@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `lgp leave` left lgp's state behind: `/var/lib/lgp/state.json` still listed users'
+  logon scripts and `/var/lib/lgp/backup` stayed as an empty folder. Leave now
+  reverts user policy too (every user lgp holds logon scripts for), then deletes
+  the state, the empty backup folder and `/var/lib/lgp` itself, so a later join
+  starts clean. If a file could not be released, the state is kept (with a warning)
+  so that running `lgp leave` again can retry. `--keep-policy` keeps the state as before.
 - WMI filters created in GPMC were ignored and the GPO applied on every machine:
   lgp read msWMI-Parm2 in a format of its own instead of the one GPMC writes
   (`<count>;` then `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`
