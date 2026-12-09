@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `.deb` and `.rpm` packages for x86_64 and aarch64 on every release, listed in
+  `SHA256SUMS`: `sudo apt install ./lgp_<version>-1_amd64.deb` or
+  `sudo dnf install ./lgp-<version>-1.x86_64.rpm` installs `/usr/sbin/lgp`, the systemd
+  units in `/usr/lib/systemd/system`, the ADMX templates in `/usr/share/lgp/admx` and
+  the dependencies `lgp join` needs (on Debian, `krb5-user` is left to join so that
+  `apt install` asks nothing). The package enables and starts nothing; `lgp join` does.
+  Removing it while joined warns to run `lgp leave` first, stops the service and keeps
+  logins working. Built with nfpm (`packaging/`); CI builds the packages on every push
+  and installs and removes them on Ubuntu 24.04, Debian 13 and Rocky Linux 9.
+- `lgp join` on a package install no longer copies the binary or writes its own units
+  to `/etc/systemd/system`; tarball installs work as before. Join also compares files,
+  not paths, before copying itself, so it no longer tries to copy `/usr/sbin/lgp` onto
+  itself where `/usr/sbin` links to `/usr/bin` (Fedora 42 and later).
+
 ### Fixed
 
 - WMI filters created in GPMC were ignored and the GPO applied on every machine:

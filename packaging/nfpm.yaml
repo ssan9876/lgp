@@ -1,0 +1,133 @@
+# The lgp .deb and .rpm, built with nfpm (https://nfpm.goreleaser.com) from the
+# static musl binary the release builds. Build them with packaging/build.sh: it
+# sets LGP_VERSION and LGP_ARCH, fills in @LGP_BINARY@ and runs nfpm from the
+# repository root, which the other source paths are relative to.
+#
+# Depends lists are checked against what `lgp join` installs (required_packages
+# in crates/lgp/src/join.rs) by a unit test in crates/lgp/src/units.rs.
+name: lgp
+arch: ${LGP_ARCH}
+platform: linux
+# Cargo version, e.g. 0.1.0-alpha.3: nfpm writes 0.1.0~alpha.3-1, so a
+# prerelease sorts before the final release in dpkg and rpm.
+version: ${LGP_VERSION}
+version_schema: semver
+release: 1
+section: admin
+priority: optional
+maintainer: lgp developers <https://github.com/ssan9876/lgp/issues>
+vendor: lgp
+homepage: https://github.com/ssan9876/lgp
+license: MIT OR Apache-2.0
+description: |-
+  Linux Group Policy: join Linux to Active Directory and apply GPOs
+  lgp joins a Linux computer to an Active Directory domain (adcli and SSSD) and
+  applies Group Policy Objects from the domain's SYSVOL: computer and user
+  policy from its own ADMX templates, security filtering, WMI filters, startup,
+  shutdown, logon and logoff scripts. Run `lgp join <domain>` after installing.
+
+contents:
+  - src: "@LGP_BINARY@"
+    dst: /usr/sbin/lgp
+    file_info:
+      mode: 0755
+  # Not enabled by the package: `lgp join` enables them, `lgp leave` disables them.
+  - src: packaging/systemd/lgp.service
+    dst: /usr/lib/systemd/system/lgp.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/lgp-scripts.service
+    dst: /usr/lib/systemd/system/lgp-scripts.service
+    file_info:
+      mode: 0644
+  - src: admx/LinuxGP.admx
+    dst: /usr/share/lgp/admx/LinuxGP.admx
+    file_info:
+      mode: 0644
+  - src: admx/en-US/LinuxGP.adml
+    dst: /usr/share/lgp/admx/en-US/LinuxGP.adml
+    file_info:
+      mode: 0644
+  # Plain files: nfpm's deb packager leaves out entries typed doc or license.
+  - src: README.md
+    dst: /usr/share/doc/lgp/README.md
+    file_info:
+      mode: 0644
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/lgp/CHANGELOG.md
+    file_info:
+      mode: 0644
+  - src: LICENSE-MIT
+    dst: /usr/share/doc/lgp/LICENSE-MIT
+    file_info:
+      mode: 0644
+  - src: LICENSE-APACHE
+    dst: /usr/share/doc/lgp/LICENSE-APACHE
+    file_info:
+      mode: 0644
+  - src: packaging/deb/copyright
+    dst: /usr/share/doc/lgp/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+  # The rpm owns its directories too, so erasing it leaves none behind (dpkg
+  # removes empty directories by itself).
+  - dst: /usr/share/lgp
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - dst: /usr/share/lgp/admx
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - dst: /usr/share/lgp/admx/en-US
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - dst: /usr/share/doc/lgp
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+
+# Only the firewall policy needs nftables.
+recommends:
+  - nftables
+
+overrides:
+  deb:
+    # krb5-user is left out: its krb5-config dependency asks for the default
+    # realm through debconf, which would stop `apt install` for input. `lgp join`
+    # installs it non-interactively and writes /etc/krb5.conf itself
+    # (DEB_JOIN_ONLY in crates/lgp/src/join.rs).
+    depends:
+      - adcli
+      - sssd
+      - sssd-ad
+      - sssd-tools
+      - libnss-sss
+      - libpam-sss
+      - ldap-utils
+      - smbclient
+  rpm:
+    depends:
+      - adcli
+      - sssd
+      - sssd-ad
+      - sssd-tools
+      - krb5-workstation
+      - openldap-clients
+      - samba-client
+      - oddjob
+      - oddjob-mkhomedir
+      - authselect
+
+# The package never enables, starts or configures anything, SSSD included:
+# `lgp join` does. See the scripts for what they do on install and removal.
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh

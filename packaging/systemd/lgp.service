@@ -1,0 +1,15 @@
+[Unit]
+Description=Linux Group Policy client
+Wants=network-online.target
+After=network-online.target sssd.service time-sync.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/sbin/lgp update
+ExecStart=/usr/sbin/lgp daemon
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

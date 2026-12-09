@@ -60,7 +60,7 @@ copy admx\en-US\LinuxGP.adml  \\corp.example.com\SYSVOL\corp.example.com\Policie
 On each Linux computer (its DNS must point at the domain controllers):
 
 ```bash
-sudo ./lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=example,DC=com"
+sudo lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=example,DC=com"
 ```
 
 Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
@@ -80,19 +80,44 @@ background refresh). `lgp result` shows what applied.
 Computer policy works everywhere systemd does. **Nothing has been tested against a
 real domain controller yet** — see [docs/LAB.md](docs/LAB.md) to set one up.
 
-## Building
+## Installing
 
-Prebuilt static binaries for x86_64 and aarch64 (any distribution, no dependencies) are
-on the [Releases page](https://github.com/ssan9876/lgp/releases), with a `SHA256SUMS`
-file. To build from source:
+Each [release](https://github.com/ssan9876/lgp/releases) has `.deb` and `.rpm` packages
+for x86_64 and aarch64 (one static binary for every distribution of a family), with a
+`SHA256SUMS` file. Installing one pulls in the dependencies; it does not enable or start
+anything until `lgp join`:
+
+```bash
+sudo apt install ./lgp_0.1.0-alpha.3-1_amd64.deb      # Debian 12/13, Ubuntu 22.04/24.04
+sudo dnf install ./lgp-0.1.0-alpha.3-1.x86_64.rpm     # RHEL, Rocky, Alma 9/10, Fedora
+sudo lgp join corp.example.com -U Administrator
+```
+
+The packages install `/usr/sbin/lgp`, the `lgp` and `lgp-scripts` systemd units in
+`/usr/lib/systemd/system`, and the ADMX templates in `/usr/share/lgp/admx`. The .deb
+leaves out the MIT Kerberos client (`krb5-user`), whose setup would ask for a default
+realm during `apt install`; `lgp join` installs it without asking. Run `sudo lgp leave`
+before removing the package: removal only stops the service (logins keep working).
+
+Elsewhere (SUSE, Arch, others), use the static binary from the release tarball:
+`lgp join` copies itself to `/usr/sbin/lgp`, writes the units to `/etc/systemd/system`
+and installs the dependencies: adcli, sssd (AD provider), MIT Kerberos client (`kinit`),
+OpenLDAP client (`ldapsearch`), Samba client (`smbclient`).
+
+```bash
+tar xf lgp-v0.1.0-alpha.3-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
+sudo ./lgp join corp.example.com -U Administrator
+```
+
+## Building
 
 ```bash
 cargo build --release      # target/release/lgp, needs Rust 1.85+
-cargo test                 # 85 tests, no domain needed
+cargo test                 # no domain needed
 ```
 
-Runtime dependencies (installed by `lgp join`): adcli, sssd (AD provider), MIT
-Kerberos client (`kinit`), OpenLDAP client (`ldapsearch`), Samba client (`smbclient`).
+To build the packages, install nfpm (`packaging/install-nfpm.sh` fetches the pinned
+version) and run `packaging/build.sh <version> <x86_64|aarch64> <lgp binary> <output dir>`.
 
 ## Documentation
 

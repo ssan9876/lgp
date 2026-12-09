@@ -1,0 +1,15 @@
+[Unit]
+Description=Linux Group Policy startup and shutdown scripts
+Wants=network-online.target
+After=network-online.target lgp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/lgp scripts startup
+ExecStop=/usr/sbin/lgp scripts shutdown
+TimeoutStartSec=15min
+TimeoutStopSec=15min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag such as v0.2.0 (or v0.2.0-rc.1 for a prerelease) to build static
-# binaries and publish them as a GitHub release.
+# binaries, .deb and .rpm packages (AC1: x86_64 and aarch64, all listed in
+# SHA256SUMS) and publish them as a GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -60,9 +61,59 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  packages:
+    name: .deb and .rpm packages
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lgp-*-linux-musl
+          path: tarballs
+          merge-multiple: true
+      - name: Install nfpm (pinned, checksum checked) and rpm
+        run: |
+          sudo packaging/install-nfpm.sh /usr/local/bin
+          sudo apt-get update -qq
+          sudo apt-get install -y -q rpm
+      - name: Build the packages
+        # From the binaries in the release tarballs, so both carry the same build.
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for arch in x86_64 aarch64; do
+            name="lgp-$GITHUB_REF_NAME-$arch-unknown-linux-musl"
+            tar -C tarballs -xzf "tarballs/$name.tar.gz"
+            packaging/build.sh "$version" "$arch" "tarballs/$name/lgp" dist
+          done
+          ls -l dist
+      - name: List them
+        run: |
+          for p in dist/*.deb; do dpkg-deb -I "$p"; dpkg-deb -c "$p"; done
+          for p in dist/*.rpm; do rpm -qpi "$p"; rpm -qplv "$p"; rpm -qpR "$p"; done
+          # The package version is the tag's, with ~ before a prerelease.
+          version="${GITHUB_REF_NAME#v}"
+          case "$version" in
+            *-*) want="${version%%-*}~${version#*-}" ;;
+            *) want="$version" ;;
+          esac
+          test "$(dpkg-deb -f dist/*_amd64.deb Version)" = "$want-1"
+          test "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' dist/*.x86_64.rpm)" = "$want-1"
+      - name: Install and remove them in containers (x86_64)
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src ubuntu:24.04 sh packaging/smoke-test.sh dist/*_amd64.deb
+          docker run --rm -v "$PWD:/src:ro" -w /src rockylinux/rockylinux:9 sh packaging/smoke-test.sh dist/*.x86_64.rpm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lgp-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+
   release:
     name: publish release
-    needs: build
+    needs: [build, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -75,12 +126,14 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz *.deb *.rpm > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
             dist/SHA256SUMS
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

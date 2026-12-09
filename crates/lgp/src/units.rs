@@ -1,50 +1,28 @@
 //! Files lgp installs at join time.
+//!
+//! The systemd units are real files under `packaging/systemd/`: the .deb and
+//! .rpm install them to [`PACKAGE_UNIT_DIR`], and `lgp join` writes the same
+//! text to [`JOIN_UNIT_DIR`] only on tarball installs, where they are missing.
 
-pub const LGP_SERVICE_PATH: &str = "/etc/systemd/system/lgp.service";
-pub const SCRIPTS_SERVICE_PATH: &str = "/etc/systemd/system/lgp-scripts.service";
+/// Where the .deb and .rpm put the units (owned by the package manager).
+pub const PACKAGE_UNIT_DIR: &str = "/usr/lib/systemd/system";
+/// Where `lgp join` writes the units when no package provides them.
+pub const JOIN_UNIT_DIR: &str = "/etc/systemd/system";
 pub const DEBIAN_PAM_PROFILE_PATH: &str = "/usr/share/pam-configs/lgp";
 
 /// Computer policy: applied at boot (before startup scripts), then refreshed
 /// in the background every 90 minutes plus a random offset, like Windows.
-pub const LGP_SERVICE: &str = "\
-[Unit]
-Description=Linux Group Policy client
-Wants=network-online.target
-After=network-online.target sssd.service time-sync.target
-
-[Service]
-Type=simple
-ExecStartPre=-/usr/sbin/lgp update
-ExecStart=/usr/sbin/lgp daemon
-Restart=on-failure
-RestartSec=60
-TimeoutStartSec=30min
-
-[Install]
-WantedBy=multi-user.target
-";
+pub const LGP_SERVICE: &str = include_str!("../../../packaging/systemd/lgp.service");
 
 /// Computer startup and shutdown scripts from GPOs.
-pub const SCRIPTS_SERVICE: &str = "\
-[Unit]
-Description=Linux Group Policy startup and shutdown scripts
-Wants=network-online.target
-After=network-online.target lgp.service
+pub const SCRIPTS_SERVICE: &str = include_str!("../../../packaging/systemd/lgp-scripts.service");
 
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/sbin/lgp scripts startup
-ExecStop=/usr/sbin/lgp scripts shutdown
-TimeoutStartSec=15min
-TimeoutStopSec=15min
-
-[Install]
-WantedBy=multi-user.target
-";
+/// The units by file name.
+pub const UNITS: [(&str, &str); 2] = [("lgp.service", LGP_SERVICE), ("lgp-scripts.service", SCRIPTS_SERVICE)];
 
 /// pam_exec hook for user policy and logon/logoff scripts. Optional: a
-/// failure never blocks a login.
+/// failure never blocks a login, and neither does a missing /usr/sbin/lgp
+/// after the package was removed.
 pub const PAM_LINE: &str = "session     optional      pam_exec.so quiet /usr/sbin/lgp pam";
 
 pub const DEBIAN_PAM_PROFILE: &str = "\
@@ -55,3 +33,58 @@ Session-Type: Additional
 Session:
 \toptional\t\t\tpam_exec.so quiet /usr/sbin/lgp pam
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distro::Family;
+    use crate::join::{required_packages, DEB_JOIN_ONLY};
+
+    const NFPM: &str = include_str!("../../../packaging/nfpm.yaml");
+    const PREREMOVE: &str = include_str!("../../../packaging/scripts/preremove.sh");
+
+    /// The `depends:` list under `overrides: <format>:` in nfpm.yaml.
+    fn nfpm_depends(format: &str) -> Vec<String> {
+        let mut lines = NFPM.lines().skip_while(|l| *l != "overrides:").skip_while(|l| l.trim_end() != format!("  {format}:"));
+        lines.by_ref().find(|l| l.trim() == "depends:").unwrap_or_else(|| panic!("no depends for {format} in nfpm.yaml"));
+        lines.map_while(|l| l.strip_prefix("      - ")).map(|p| p.trim().to_owned()).collect()
+    }
+
+    #[test]
+    fn ac2_packages_ship_the_units_join_writes() {
+        for (name, text) in UNITS {
+            assert!(NFPM.contains(&format!("src: packaging/systemd/{name}\n    dst: {PACKAGE_UNIT_DIR}/{name}\n")), "{name} is not in nfpm.yaml");
+            assert!(text.contains("ExecStart=/usr/sbin/lgp ") && text.ends_with("WantedBy=multi-user.target\n"));
+        }
+        assert!(NFPM.contains(&format!("dst: {}\n", crate::config::INSTALLED_BINARY)));
+    }
+
+    #[test]
+    fn ac4_package_dependencies_are_what_join_installs() {
+        let deb = nfpm_depends("deb");
+        let rpm = nfpm_depends("rpm");
+        assert!(!deb.is_empty() && !rpm.is_empty());
+        let mut deb_and_join_only: Vec<String> = deb.iter().cloned().chain(DEB_JOIN_ONLY.iter().map(|p| p.to_string())).collect();
+        deb_and_join_only.sort();
+        let mut join_deb: Vec<String> = required_packages(Family::Debian).into_iter().map(str::to_owned).collect();
+        join_deb.sort();
+        assert_eq!(deb_and_join_only, join_deb, "packaging/nfpm.yaml deb depends + DEB_JOIN_ONLY must equal what join installs on Debian");
+        let mut join_rpm: Vec<String> = required_packages(Family::RedHat).into_iter().map(str::to_owned).collect();
+        join_rpm.sort();
+        let mut rpm = rpm;
+        rpm.sort();
+        assert_eq!(rpm, join_rpm, "packaging/nfpm.yaml rpm depends must equal what join installs on RHEL");
+        assert!(NFPM.contains("recommends:\n  - nftables\n"), "nftables is a weak dependency (only the firewall policy needs it)");
+    }
+
+    #[test]
+    fn ac5_preremove_warns_when_joined_and_never_fails() {
+        assert!(PREREMOVE.contains(crate::config::CONFIG_PATH), "prerm must look for the join config");
+        assert!(PREREMOVE.contains("lgp leave"));
+        assert!(PREREMOVE.trim_end().ends_with("exit 0"));
+        assert!(!PREREMOVE.lines().any(|l| l.trim_start().starts_with("set -e")), "prerm must not stop on the first failing command");
+        for (name, _) in UNITS {
+            assert!(PREREMOVE.contains(name));
+        }
+    }
+}

@@ -55,3 +55,41 @@ jobs:
         with:
           key: ${{ matrix.toolchain }}
       - run: cargo test --locked
+
+  packages:
+    name: packages (.deb, .rpm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Install nfpm (pinned, checksum checked), rpm and lintian
+        run: |
+          sudo packaging/install-nfpm.sh /usr/local/bin
+          sudo apt-get update -qq
+          sudo apt-get install -y -q rpm lintian
+      - name: Build the packages
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/lgp
+          packaging/build.sh "$("$bin" --version | cut -d' ' -f2)" x86_64 "$bin" dist
+      - name: List them
+        run: |
+          for p in dist/*.deb; do dpkg-deb -I "$p"; dpkg-deb -c "$p"; done
+          for p in dist/*.rpm; do rpm -qpi "$p"; rpm -qplv "$p"; rpm -qpR "$p"; rpm -qp --recommends "$p"; done
+      - name: Lintian (report only)
+        run: lintian --info --tag-display-limit 0 dist/*.deb || true
+      - name: Install and remove them in containers
+        run: |
+          for image in ubuntu:24.04 debian:trixie; do
+            docker run --rm -v "$PWD:/src:ro" -w /src "$image" sh packaging/smoke-test.sh dist/*.deb
+          done
+          docker run --rm -v "$PWD:/src:ro" -w /src rockylinux/rockylinux:9 sh packaging/smoke-test.sh dist/*.rpm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lgp-packages-ci
+          path: dist/*
+          retention-days: 7
+          if-no-files-found: error

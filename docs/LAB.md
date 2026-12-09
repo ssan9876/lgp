@@ -145,23 +145,34 @@ Do this for UBU01 (Ubuntu Server 24.04 LTS ISO) and ROCKY01 (Rocky Linux 9 minim
    If the clock is off: point chrony at the DC (`server 192.168.50.10 iburst` in
    `/etc/chrony/chrony.conf` or `/etc/chrony.conf`, then restart chronyd).
 
-4. **Linux** — get lgp. From a GitHub release (once one exists):
+4. **Linux** — install the lgp package from a GitHub release (`<version>` is the tag
+   without the `v`, e.g. `0.1.0-alpha.3`):
 
    ```bash
-   curl -LO https://github.com/ssan9876/lgp/releases/download/<tag>/lgp-<tag>-x86_64-unknown-linux-musl.tar.gz
-   tar xf lgp-*.tar.gz && cd lgp-*/
+   # Ubuntu / Debian
+   curl -LO https://github.com/ssan9876/lgp/releases/download/v<version>/lgp_<version>-1_amd64.deb
+   sudo apt install ./lgp_<version>-1_amd64.deb
+   # Rocky / RHEL
+   curl -LO https://github.com/ssan9876/lgp/releases/download/v<version>/lgp-<version>-1.x86_64.rpm
+   sudo dnf install ./lgp-<version>-1.x86_64.rpm
    ```
 
-   Or build it yourself in WSL and copy it over (`scp` works from WSL with mirrored
-   networking): `cargo build --release --target x86_64-unknown-linux-musl`, then
-   `scp target/x86_64-unknown-linux-musl/release/lgp admin@192.168.50.21:`.
+   Expected: the dependencies (adcli, sssd, ...) come with it, `apt` asks no
+   questions, and `systemctl is-enabled lgp` says `disabled` until the join.
+
+   Or build the packages yourself in WSL and copy them over (`scp` works from WSL with
+   mirrored networking): `cargo build --release --target x86_64-unknown-linux-musl`,
+   `packaging/install-nfpm.sh`, then `packaging/build.sh <version> x86_64
+   target/x86_64-unknown-linux-musl/release/lgp dist` and `scp dist/lgp*
+   admin@192.168.50.21:`. The release tarball (`lgp-v<version>-x86_64-unknown-linux-musl.tar.gz`,
+   run as `sudo ./lgp join ...`) still works without a package.
 
 📸 each client "before join".
 
 ## 4. Join
 
 ```bash
-sudo ./lgp join corp.example.com -U Administrator --ou "OU=Servers,OU=Linux,DC=corp,DC=example,DC=com"
+sudo lgp join corp.example.com -U Administrator --ou "OU=Servers,OU=Linux,DC=corp,DC=example,DC=com"
 ```
 
 Expected: it installs packages, asks for the Administrator password, joins, and ends
@@ -198,6 +209,7 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 13 | Disconnect: **Host** `Disconnect-VMNetworkAdapter UBU01`; on the client `echo x \| sudo tee /etc/motd`; `sudo lgp update` | `cat /etc/motd`; `sudo lgp result` | motd restored from cache, report says OFFLINE. Reconnect with `Connect-VMNetworkAdapter UBU01 -SwitchName LabNAT` |
 | 14 | `sudo lgp update --force` | `ls -la /var/cache/lgp/gpo/` | GPOs re-downloaded |
 | 15 | `sudo lgp leave -U Administrator` | **DC** `Get-ADComputer ubu01`; `id jdoe`; `/etc/sudoers.d/lgp` | computer account gone, domain users unknown, lgp files gone |
+| 16 | `sudo apt remove lgp` / `sudo dnf remove lgp` (join again first to see the warning) | output; `ssh admin@localhost`, `ssh jdoe@localhost` | warns that the computer is still joined, removal succeeds, both logins still work |
 
 Things worth watching closely because they are guesses until tested:
 * **Group name case** (row 1, 8): SSSD reports AD names in lower case (`linux admins`)
@@ -221,7 +233,7 @@ Collect this and open an issue (https://github.com/ssan9876/lgp/issues, "Bug rep
 sudo lgp -vv update 2>&1 | tee lgp-debug.txt          # the failing refresh with debug output
 sudo lgp result --json > lgp-result.json
 journalctl -u lgp -u lgp-scripts -u sssd -b --no-pager > journal.txt
-cat /etc/os-release; ./lgp --version
+cat /etc/os-release; lgp --version
 ```
 
 Add the GPO setup from GPMC (Settings report: right-click the GPO > Save Report).

@@ -1,0 +1,11 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: lgp
+Source: https://github.com/ssan9876/lgp
+
+Files: *
+Copyright: 2026 lgp contributors
+License: MIT or Apache-2.0
+ lgp is dual-licensed under the MIT license and the Apache License 2.0; you
+ may use it under either. The full texts are in /usr/share/doc/lgp/LICENSE-MIT
+ and /usr/share/doc/lgp/LICENSE-APACHE (the Apache License is also in
+ /usr/share/common-licenses/Apache-2.0).

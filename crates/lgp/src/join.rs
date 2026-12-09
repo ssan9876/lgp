@@ -85,6 +85,12 @@ pub fn required_packages(family: Family) -> Vec<&'static str> {
     }
 }
 
+/// Installed by join on Debian but not a .deb dependency (AC4): krb5-user pulls
+/// krb5-config, whose debconf question about the default realm would stop
+/// `apt install ./lgp*.deb` for input. Join installs it non-interactively.
+#[cfg(test)]
+pub const DEB_JOIN_ONLY: &[&str] = &["krb5-user"];
+
 /// NetBIOS-style computer name: upper case, at most 15 characters.
 pub fn default_computer_name(hostname: &str) -> String {
     let short = hostname.split('.').next().unwrap_or(hostname);
@@ -194,11 +200,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
 
-    // Install ourselves where the units expect us.
-    let exe = std::env::current_exe().context("cannot locate the lgp binary")?;
-    if exe != sys.path(INSTALLED_BINARY) && !sys.dry_run {
-        std::fs::copy(&exe, sys.path(INSTALLED_BINARY)).with_context(|| format!("cannot install {INSTALLED_BINARY}"))?;
-    }
+    install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?)?;
 
     js.pam = pam_setup::configure(sys, &distro)?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
@@ -241,14 +243,39 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     Ok(())
 }
 
-/// The files join writes (and leave restores).
+/// True when the lgp .deb or .rpm is installed: it ships the units.
+fn packaged(sys: &Sys) -> bool {
+    units::UNITS.iter().all(|(name, _)| sys.exists(format!("{}/{name}", units::PACKAGE_UNIT_DIR)))
+}
+
+/// Puts the running binary where the units expect it (tarball installs). A
+/// package install already has it there: nothing is copied, and a binary run
+/// from elsewhere does not replace the package's file.
+fn install_binary(sys: &Sys, exe: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let target = sys.path(INSTALLED_BINARY);
+    // Same inode, not same path: /usr/sbin may be a link to /usr/bin.
+    let same = matches!((std::fs::metadata(exe), std::fs::metadata(&target)), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino());
+    if same {
+        return Ok(());
+    }
+    if packaged(sys) {
+        println!("    the service runs {INSTALLED_BINARY} from the lgp package, not {}", exe.display());
+    } else if !sys.dry_run {
+        std::fs::copy(exe, &target).with_context(|| format!("cannot install {INSTALLED_BINARY}"))?;
+    }
+    Ok(())
+}
+
+/// The files join writes (and leave restores). Units come from the package
+/// when it is installed; join writes its own copies only when they are missing.
 fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<DesiredFile>> {
-    let mut desired = vec![
-        DesiredFile::new("/etc/krb5.conf", krb5, 0o644),
-        DesiredFile::new("/etc/sssd/sssd.conf", sssd, 0o600),
-        DesiredFile::new(units::LGP_SERVICE_PATH, units::LGP_SERVICE, 0o644),
-        DesiredFile::new(units::SCRIPTS_SERVICE_PATH, units::SCRIPTS_SERVICE, 0o644),
-    ];
+    let mut desired = vec![DesiredFile::new("/etc/krb5.conf", krb5, 0o644), DesiredFile::new("/etc/sssd/sssd.conf", sssd, 0o600)];
+    for (name, text) in units::UNITS {
+        if !sys.exists(format!("{}/{name}", units::PACKAGE_UNIT_DIR)) {
+            desired.push(DesiredFile::new(format!("{}/{name}", units::JOIN_UNIT_DIR), text, 0o644));
+        }
+    }
     // Writing nsswitch.conf on an authselect system would replace its symlink
     // with a file; the custom/lgp profile adds sss there instead.
     if !pam_setup::uses_authselect(sys, distro) {
@@ -379,6 +406,71 @@ mod tests {
         let s = sssd_conf("corp.example.com", "CORP.EXAMPLE.COM", "web01.corp.example.com", false);
         assert!(s.contains("[domain/corp.example.com]\nid_provider = ad\n"));
         assert!(s.contains("use_fully_qualified_names = False\nfallback_homedir = /home/%u\n"));
+    }
+
+    /// What the lgp .deb or .rpm installs, as far as join and leave care.
+    fn install_package(sys: &Sys) {
+        for (name, text) in units::UNITS {
+            sys.write_file(format!("{}/{name}", units::PACKAGE_UNIT_DIR), text.as_bytes(), 0o644).unwrap();
+        }
+        sys.write_file(INSTALLED_BINARY, b"packaged lgp", 0o755).unwrap();
+    }
+
+    fn unit_files(sys: &Sys) -> Vec<String> {
+        let arch = Distro::from_os_release("ID=arch");
+        join_files(sys, &arch, "", "").unwrap().into_iter().map(|f| f.path).filter(|p| p.ends_with(".service")).collect()
+    }
+
+    #[test]
+    fn ac3_join_writes_units_only_when_no_package_ships_them() {
+        let (_d, sys, _fake) = testing::sys();
+        assert_eq!(unit_files(&sys), ["/etc/systemd/system/lgp.service", "/etc/systemd/system/lgp-scripts.service"], "tarball install");
+        install_package(&sys);
+        assert!(unit_files(&sys).is_empty(), "package install: no duplicates in /etc/systemd/system");
+    }
+
+    #[test]
+    fn ac3_join_copies_the_binary_only_on_tarball_installs() {
+        let (d, sys, _fake) = testing::sys();
+        let installed = || std::fs::read_to_string(sys.path(INSTALLED_BINARY)).unwrap();
+        let download = d.path().join("home/admin/lgp");
+        std::fs::create_dir_all(download.parent().unwrap()).unwrap();
+        std::fs::write(&download, "tarball lgp").unwrap();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        install_binary(&sys, &download).unwrap();
+        assert_eq!(installed(), "tarball lgp");
+        // Running the installed binary through another path (/sbin -> /usr/sbin, or
+        // /usr/sbin -> bin): a copy onto itself would truncate it.
+        std::os::unix::fs::symlink(sys.path("/usr/sbin"), sys.path("/sbin")).unwrap();
+        install_binary(&sys, &sys.path("/sbin/lgp")).unwrap();
+        assert_eq!(installed(), "tarball lgp");
+        // A package install keeps the package's binary, whichever lgp runs join.
+        install_package(&sys);
+        install_binary(&sys, &download).unwrap();
+        assert_eq!(installed(), "packaged lgp");
+    }
+
+    #[test]
+    fn ac3_leave_removes_units_join_wrote_and_keeps_package_files() {
+        for package in [false, true] {
+            let (_d, sys, _fake) = testing::sys();
+            if package {
+                install_package(&sys);
+            }
+            joined(&sys, &JoinState { pam: "manual".into(), sssd_was_enabled: true, ..Default::default() });
+            let mut st = State::load(&sys).unwrap();
+            let arch = Distro::from_os_release("ID=arch");
+            state::sync_files(&sys, &mut st, OWNER, &join_files(&sys, &arch, "sssd", "krb5").unwrap(), &mut Vec::new(), None).unwrap();
+            st.save(&sys).unwrap();
+            assert_eq!(sys.exists("/etc/systemd/system/lgp.service"), !package);
+
+            leave(&sys, &KEEP_POLICY).unwrap();
+            assert!(!sys.exists("/etc/systemd/system/lgp.service") && !sys.exists("/etc/systemd/system/lgp-scripts.service"));
+            assert!(!sys.exists("/etc/sssd/sssd.conf"));
+            assert_eq!(sys.exists("/usr/lib/systemd/system/lgp.service"), package, "leave never removes package files");
+            assert_eq!(sys.exists("/usr/lib/systemd/system/lgp-scripts.service"), package);
+            assert_eq!(sys.exists(INSTALLED_BINARY), package);
+        }
     }
 
     #[test]
