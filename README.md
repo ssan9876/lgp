@@ -2,8 +2,10 @@
 
 [![CI](https://github.com/ssan9876/lgp/actions/workflows/ci.yml/badge.svg)](https://github.com/ssan9876/lgp/actions/workflows/ci.yml)
 
-> **Experimental.** lgp is unit-tested only and has not yet been validated against a
-> real domain. Try it in a lab first ([docs/LAB.md](docs/LAB.md)), not in production.
+> **Alpha.** lgp has been tested against Windows Server 2025 (domain functional level
+> 2025) with a Debian 13 client, and against Samba 4.19 with Ubuntu 24.04 and Rocky
+> Linux 9 clients. It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
+> not in production.
 
 Join Linux computers to Active Directory and manage them with **Group Policy, the
 same way you manage Windows**: the same domain controllers, the same GPMC, the same
@@ -71,14 +73,15 @@ background refresh). `lgp result` shows what applied.
 
 | Family | Tested as | Join | PAM hook (user policy, logon scripts) |
 |---|---|---|---|
-| Debian, Ubuntu, Mint, ... | Ubuntu 26.04 (unit tests) | automatic | automatic (`pam-auth-update`) |
-| RHEL, Rocky, Alma, Fedora, CentOS Stream | — | automatic | automatic (`authselect` custom profile) |
+| Debian, Ubuntu, Mint, ... | Debian 13, Ubuntu 24.04 | automatic | automatic (`pam-auth-update`) |
+| RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9 | automatic | automatic (`authselect` custom profile) |
 | SUSE, openSUSE | — | automatic | manual line in the session stack |
 | Arch and derivatives | — | automatic | manual line in the session stack |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
 
-Computer policy works everywhere systemd does. **Nothing has been tested against a
-real domain controller yet** — see [docs/LAB.md](docs/LAB.md) to set one up.
+Computer policy works everywhere systemd does. Tested domain controllers: Windows
+Server 2025 (Debian 13 client) and Samba 4.19 (Ubuntu 24.04 and Rocky Linux 9
+clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
 
 ## Building
 

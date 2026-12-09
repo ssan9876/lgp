@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- README: the notice and the distribution table now say what lgp has been tested
+  against (Windows Server 2025 with Debian 13; Samba 4.19 with Ubuntu 24.04 and
+  Rocky Linux 9) instead of "not yet tested against a real domain". Still alpha.
+- A unit test pins the committed `admx/` files to `lgp admx` output, so a hand edit
+  or a forgotten regeneration fails CI.
+
 ### Fixed
 
 - WMI filters created in GPMC were ignored and the GPO applied on every machine:

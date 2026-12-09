@@ -206,6 +206,29 @@ mod tests {
         assert_eq!(adml.matches("<presentation ").count(), adml.matches("</presentation>").count());
     }
 
+    /// The committed `admx/` files are generated, never edited by hand: they must equal
+    /// what `lgp admx` writes for the built-in definitions.
+    #[test]
+    fn committed_admx_files_match_builtin_definitions() {
+        let d = Definitions::builtin();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../admx");
+        let stem = file_stem(d);
+        for (path, want) in [(root.join(format!("{stem}.admx")), render_admx(d)), (root.join("en-US").join(format!("{stem}.adml")), render_adml(d))] {
+            let got = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if got != want {
+                let at = match got.lines().zip(want.lines()).position(|(a, b)| a != b) {
+                    Some(i) => format!("line {}", i + 1),
+                    None => "the end of the file".to_owned(),
+                };
+                panic!(
+                    "{} differs from the built-in definitions (first difference at {at}). The admx/ files are generated from \
+                     policies/linux.yaml: run `lgp admx --out admx` (cargo run -p lgp -- admx --out admx) and commit the result.",
+                    path.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn escapes_xml() {
         assert_eq!(escape_xml(r#"<a & "b">"#), "&lt;a &amp; &quot;b&quot;&gt;");
