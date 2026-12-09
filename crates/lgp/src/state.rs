@@ -89,6 +89,23 @@ impl State {
     }
 }
 
+/// Whether a CSE's state (`State::cse` value) still records something to undo. A CSE
+/// saves its default struct after a full revert, so empty lists and maps, `None` and
+/// plain options (booleans, numbers) do not count; a non-empty field does.
+pub fn holds_records(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let filled = |f: &Value| match f {
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    };
+    match v {
+        Value::Object(fields) => fields.values().any(filled),
+        other => filled(other),
+    }
+}
+
 /// A file a CSE wants to exist with exactly this content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesiredFile {
@@ -289,6 +306,22 @@ mod tests {
         assert!(!sys.path("/etc/new.conf").exists());
         assert!(st.files.is_empty());
         assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn cse_records_left_after_a_revert() {
+        use serde_json::json;
+        // What the CSEs save once everything is reverted.
+        for empty in [json!({"installed_by_lgp": [], "uninstall_when_removed": true}), json!({"original": {}}), json!({"ruleset": null}), json!(null)] {
+            assert!(!holds_records(&empty), "{empty}");
+        }
+        for left in [
+            json!({"installed_by_lgp": ["htop"], "uninstall_when_removed": false}),
+            json!({"original": {"cron": {"enabled": "enabled"}}}),
+            json!({"ruleset": "table inet lgp {}"}),
+        ] {
+            assert!(holds_records(&left), "{left}");
+        }
     }
 
     #[test]

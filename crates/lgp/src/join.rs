@@ -314,6 +314,8 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let mut results = engine.revert_all(Scope::Machine, None)?;
         // User policy too (logon scripts): every user the state still holds something for.
         for name in users_with_state(&State::load(sys)?) {
+            // Name-only fallback is enough because the only user-scope CSE (logon scripts)
+            // reverts by name; uid, gid and home are unset for users SSSD cannot resolve.
             let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
             results.extend(engine.revert_all(Scope::User, Some(&user))?);
         }
@@ -359,18 +361,30 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings) {
         warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
     }
-    st.cse.remove(OWNER);
+    // Without --keep-policy every policy change should be undone by now. If something
+    // is left (a file not released, a CSE record such as packages lgp installed), keep
+    // what another `lgp leave` needs to finish the job: the state with join's own
+    // record, and lgp.toml (leave refuses to run without it).
+    let unfinished: Vec<String> =
+        st.files.keys().cloned().chain(st.cse.iter().filter(|(k, v)| k.as_str() != OWNER && state::holds_records(v)).map(|(k, _)| k.clone())).collect();
+    let retry = !args.keep_policy && !unfinished.is_empty();
+    if !retry {
+        st.cse.remove(OWNER);
+    }
     // Join's placeholder for pam_env, unless the Environment policy still manages it (--keep-policy).
     if !st.files.contains_key(PAM_ENV_FILE) {
         sys.remove_file(PAM_ENV_FILE)?;
     }
-    // Without --keep-policy every managed file has been released, so nothing in the
-    // state is needed any more; with it, the state is what lets a later leave revert.
-    let remaining: Vec<&String> = st.files.keys().collect();
-    if args.keep_policy || !remaining.is_empty() {
-        if !args.keep_policy {
-            warnings.push(format!("{} still manages {remaining:?}; kept it so a later `lgp leave` can retry", state::STATE_FILE));
-        }
+    if retry {
+        warnings.push(format!(
+            "policy was not fully reverted ({}); kept {} and {} so that running `lgp leave` again can finish it",
+            unfinished.join(", "),
+            state::STATE_FILE,
+            crate::config::CONFIG_PATH
+        ));
+        st.save(sys)?;
+    } else if args.keep_policy {
+        // The state is what lets the policy be reverted later.
         st.save(sys)?;
     } else {
         State::delete(sys)?;
@@ -384,8 +398,12 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     } else {
         let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "sssd"]));
     }
-    sys.remove_file(crate::config::CONFIG_PATH)?;
+    if !retry {
+        sys.remove_file(crate::config::CONFIG_PATH)?;
+    }
     if !sys.dry_run {
+        // Only when empty: /etc/lgp/local (Local Group Policy) stays.
+        let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/rsop")));
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/scripts")));
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
@@ -396,7 +414,11 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     for w in &warnings {
         println!("    warning: {w}");
     }
-    println!("Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+    if retry {
+        println!("Left {} with policy still to revert: fix the warnings above, then run `lgp leave` again.", cfg.domain);
+    } else {
+        println!("Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+    }
     Ok(())
 }
 
@@ -486,6 +508,66 @@ mod tests {
         // A join after this starts from an empty state.
         let st = State::load(&sys).unwrap();
         assert!(st.files.is_empty() && st.cse.is_empty());
+        assert!(!sys.exists("/etc/lgp"), "an empty /etc/lgp survived leave");
+    }
+
+    #[test]
+    fn leave_keeps_local_group_policy() {
+        let (_d, sys, _fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(sys.exists("/etc/lgp/local/Machine/Registry.pol"));
+    }
+
+    /// Something the revert could not undo: a file or a CSE record no CSE of this
+    /// version releases (standing in for a failed `apt-get remove`, a busy file...).
+    fn leave_twice_with_something_left(stray: impl Fn(&mut State), fixed: impl Fn(&mut State)) {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        let mut st = State::load(&sys).unwrap();
+        stray(&mut st);
+        st.save(&sys).unwrap();
+
+        leave(&sys, &REVERT).unwrap();
+        // Everything needed to try again is still there.
+        let st = State::load(&sys).unwrap();
+        assert!(sys.exists(state::STATE_FILE), "state.json was deleted");
+        assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
+        assert_eq!(st.cse_get::<JoinState>(OWNER).pam, "manual", "join's record was dropped");
+        assert!(st.owned_by("user-scripts:jdoe").is_empty(), "what could be reverted was reverted");
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
+
+        // The cause is fixed; the second leave finishes.
+        let mut st = State::load(&sys).unwrap();
+        fixed(&mut st);
+        st.save(&sys).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived the second leave");
+    }
+
+    #[test]
+    fn leave_keeps_state_and_config_when_a_file_was_not_released() {
+        leave_twice_with_something_left(
+            |st| {
+                st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
+            },
+            |st| {
+                st.files.remove("/etc/retired.conf");
+            },
+        );
+    }
+
+    #[test]
+    fn leave_keeps_state_and_config_when_a_cse_record_is_left() {
+        leave_twice_with_something_left(
+            |st| st.cse_set("retired", &serde_json::json!({"installed_by_lgp": ["htop"]})),
+            |st| {
+                st.cse.remove("retired");
+            },
+        );
     }
 
     #[test]

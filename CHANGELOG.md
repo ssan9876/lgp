@@ -25,7 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on RHEL), and to `/etc/systemd/system.conf.d/90-lgp.conf` (`DefaultEnvironment=`,
   followed by `systemctl daemon-reload`) for services started from then on. A value
   containing `#` cannot be carried by pam_env and is left out of PAM sessions with a
-  warning. The PAM line is added at join: computers joined with an earlier version get
+  warning. `%` is written as `%%` for systemd (it expands specifiers there) and `$` as
+  `$$` in environment.d (it expands variables), so values arrive unchanged; until now
+  a `$` in a value was lost in systemd user sessions. The PAM line is added at join: computers joined with an earlier version get
   it after leaving and joining again.
 - Policy help texts in the GPMC editor broke lines mid-sentence: the line wrapping of
   `policies/linux.yaml` was carried into the ADML, and GPMC shows every newline. `lgp
@@ -40,9 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lgp leave` left lgp's state behind: `/var/lib/lgp/state.json` still listed users'
   logon scripts and `/var/lib/lgp/backup` stayed as an empty folder. Leave now
   reverts user policy too (every user lgp holds logon scripts for), then deletes
-  the state, the empty backup folder and `/var/lib/lgp` itself, so a later join
-  starts clean. If a file could not be released, the state is kept (with a warning)
-  so that running `lgp leave` again can retry. `--keep-policy` keeps the state as before.
+  the state, the empty backup folder, `/var/lib/lgp` itself and an empty `/etc/lgp`
+  (`/etc/lgp/local` stays), so a later join starts clean. If something could not be
+  reverted (a file not released, or a record such as packages lgp installed), leave
+  says so and keeps the state and `/etc/lgp/lgp.toml`, so that running `lgp leave`
+  again finishes the job. `--keep-policy` keeps the state as before.
 - WMI filters created in GPMC were ignored and the GPO applied on every machine:
   lgp read msWMI-Parm2 in a format of its own instead of the one GPMC writes
   (`<count>;` then `<len(lang)>;<len(namespace)>;<len(query)>;<lang>;<namespace>;<query>;`

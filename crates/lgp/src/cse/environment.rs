@@ -27,12 +27,16 @@ fn valid_var(n: &str) -> bool {
     n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// environment.d(5): shell-like, double quotes with `\`, `"`, `$` and `` ` `` escaped.
+/// environment.d(5): double-quoted, with `\`, `"` and `` ` `` backslash-escaped. The
+/// generator expands `$VAR` after unquoting, so a backslash does not protect `$`:
+/// `$$` is its literal dollar. No `%` specifiers are expanded there.
 fn envd_quote(v: &str) -> String {
     let mut o = String::from("\"");
     for c in v.chars() {
-        if matches!(c, '"' | '\\' | '$' | '`') {
-            o.push('\\');
+        match c {
+            '"' | '\\' | '`' => o.push('\\'),
+            '$' => o.push('$'),
+            _ => {}
         }
         o.push(c);
     }
@@ -50,12 +54,15 @@ fn pam_env_line(k: &str, v: &str) -> Option<String> {
 }
 
 /// One `DefaultEnvironment=` word for systemd: double-quoted, with `\` and `"`
-/// C-escaped. Manager settings are not expanded (no `$` or `%` specifiers).
+/// C-escaped. systemd expands `%` specifiers there (systemd-system.conf(5), v248+),
+/// so `%` is written `%%`; `$` is not expanded.
 fn systemd_word(k: &str, v: &str) -> String {
     let mut o = String::from("\"");
     for c in format!("{k}={v}").chars() {
-        if matches!(c, '"' | '\\') {
-            o.push('\\');
+        match c {
+            '"' | '\\' => o.push('\\'),
+            '%' => o.push('%'),
+            _ => {}
         }
         o.push(c);
     }
@@ -164,7 +171,7 @@ mod tests {
         assert!(prof.contains("export http_proxy='http://proxy:3128'\nexport HTTP_PROXY='http://proxy:3128'\n"));
         assert!(prof.contains("export no_proxy='localhost,127.0.0.1,::1'\n"));
         assert!(!prof.contains("https_proxy"));
-        assert!(h.file(ENVIRONMENT_D).unwrap().contains("COMPANY=\"Acme's \\\"Corp\\\" \\$x\"\n"));
+        assert!(h.file(ENVIRONMENT_D).unwrap().contains("COMPANY=\"Acme's \\\"Corp\\\" $$x\"\n"));
         let pam = h.file(PAM_ENV_FILE).unwrap();
         assert!(pam.starts_with("# Managed by Linux Group Policy"));
         assert!(pam.contains("\nCOMPANY=\"Acme's \"Corp\" $x\"\nhttp_proxy=\"http://proxy:3128\"\nHTTP_PROXY=\"http://proxy:3128\"\n"), "{pam}");
@@ -189,23 +196,53 @@ mod tests {
     #[test]
     fn tricky_values_are_written_safely_or_left_out_with_a_warning() {
         let mut h = Harness::new();
-        const VARS: &[(&str, &str)] =
-            &[("SPACES", " a  b "), ("EQ", "a=b;c"), ("HASH", "a#b"), ("BS", "C:\\dir\\"), ("Q", "\"quoted\""), ("TAB", "a\tb"), ("NL", "a\nb")];
-        let vars = VARS;
-        h.enable("EnvironmentVariables", &[("Variables", Val::Pairs(vars))]);
+        const VARS: &[(&str, &str)] = &[
+            ("SPACES", " a  b "),
+            ("EQ", "a=b;c"),
+            ("HASH", "a#b"),
+            ("BS", "C:\\dir\\"),
+            ("Q", "\"quoted\""),
+            ("TAB", "a\tb"),
+            ("NL", "a\nb"),
+            ("PCT", "%PATH%;http://u:p%40ss@proxy %H"),
+            ("DOLLAR", "$HOME ${X}"),
+        ];
+        h.enable("EnvironmentVariables", &[("Variables", Val::Pairs(VARS))]);
         let r = h.run(&Environment);
         assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
         assert!(r.warnings.iter().any(|w| w.contains("\"NL\"")));
         assert!(r.warnings.iter().any(|w| w.starts_with("HASH contains '#'")));
+        // pam_env: no escapes and no expansion, so everything but '#' is written as is.
         let pam = h.file(PAM_ENV_FILE).unwrap();
         let body: Vec<&str> = pam.lines().filter(|l| !l.starts_with('#')).collect();
         // (The policy layer sorts the list by name and trims the values.)
-        assert_eq!(body, ["BS=\"C:\\dir\\\"", "EQ=\"a=b;c\"", "Q=\"\"quoted\"\"", "SPACES=\"a  b\"", "TAB=\"a\tb\""]);
+        assert_eq!(
+            body,
+            [
+                "BS=\"C:\\dir\\\"",
+                "DOLLAR=\"$HOME ${X}\"",
+                "EQ=\"a=b;c\"",
+                "PCT=\"%PATH%;http://u:p%40ss@proxy %H\"",
+                "Q=\"\"quoted\"\"",
+                "SPACES=\"a  b\"",
+                "TAB=\"a\tb\""
+            ]
+        );
         // '#' is only a comment at the start of a line in the other formats.
         assert!(h.file(PROFILE).unwrap().contains("export HASH='a#b'\n"));
-        assert!(h.file(ENVIRONMENT_D).unwrap().contains("BS=\"C:\\\\dir\\\\\"\nEQ=\"a=b;c\"\nHASH=\"a#b\"\nQ=\"\\\"quoted\\\"\"\n"));
+        assert!(h.file(PROFILE).unwrap().contains("export DOLLAR='$HOME ${X}'\nexport EQ"));
+        // environment.d: `$` doubled (the generator expands variables), `%` literal.
+        assert!(h.file(ENVIRONMENT_D).unwrap().contains(
+            "BS=\"C:\\\\dir\\\\\"\nDOLLAR=\"$$HOME $${X}\"\nEQ=\"a=b;c\"\nHASH=\"a#b\"\nPCT=\"%PATH%;http://u:p%40ss@proxy %H\"\nQ=\"\\\"quoted\\\"\"\n"
+        ));
+        // systemd: `%` doubled (specifiers), `$` literal.
         let sd = h.file(SYSTEMD_CONF).unwrap();
-        assert!(sd.contains("DefaultEnvironment=\"BS=C:\\\\dir\\\\\" \"EQ=a=b;c\" \"HASH=a#b\" \"Q=\\\"quoted\\\"\" \"SPACES=a  b\" \"TAB=a\tb\"\n"), "{sd}");
+        assert!(
+            sd.contains(
+                "DefaultEnvironment=\"BS=C:\\\\dir\\\\\" \"DOLLAR=$HOME ${X}\" \"EQ=a=b;c\" \"HASH=a#b\" \"PCT=%%PATH%%;http://u:p%%40ss@proxy %%H\" \"Q=\\\"quoted\\\"\" \"SPACES=a  b\" \"TAB=a\tb\"\n"
+            ),
+            "{sd}"
+        );
         assert!(!h.file(PROFILE).unwrap().contains("NL"));
         assert!(!h.fake.ran("systemctl"), "systemctl is not installed");
     }
