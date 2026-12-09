@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- "System environment variables" and "Proxy server" only reached login shells and
+  systemd user sessions: `ssh host 'command'`, su, cron and system services did not
+  see them, unlike a Windows system variable. lgp now also writes them to
+  `/etc/lgp/environment`, read by a new optional `pam_env` session line in lgp's PAM
+  profile (pam-auth-update profile on Debian/Ubuntu, `custom/lgp` authselect profile
+  on RHEL), and to `/etc/systemd/system.conf.d/90-lgp.conf` (`DefaultEnvironment=`,
+  followed by `systemctl daemon-reload`) for services started from then on. A value
+  containing `#` cannot be carried by pam_env and is left out of PAM sessions with a
+  warning. The PAM line is added at join: computers joined with an earlier version get
+  it after leaving and joining again.
 - Policy help texts in the GPMC editor broke lines mid-sentence: the line wrapping of
   `policies/linux.yaml` was carried into the ADML, and GPMC shows every newline. `lgp
   admx` now joins wrapped lines into paragraphs, keeps blank lines as paragraph breaks

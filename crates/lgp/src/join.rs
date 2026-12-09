@@ -4,6 +4,7 @@
 
 use crate::ad::discover;
 use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY, STATE_DIR};
+use crate::cse::environment::{self, PAM_ENV_FILE};
 use crate::cse::{CseStatus, UserInfo};
 use crate::distro::{Distro, Family};
 use crate::engine::Engine;
@@ -201,6 +202,10 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         std::fs::copy(&exe, sys.path(INSTALLED_BINARY)).with_context(|| format!("cannot install {INSTALLED_BINARY}"))?;
     }
 
+    // The pam_env line reads this file; without it pam_env logs an error at every session.
+    if !sys.exists(PAM_ENV_FILE) {
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
+    }
     js.pam = pam_setup::configure(sys, &distro)?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
@@ -235,7 +240,8 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     if js.pam == "manual" {
         println!(
             "\nThis distribution needs manual PAM setup. Add pam_sss (auth, account, password, session), pam_mkhomedir \
-             (session) and this line to the session stack:\n    {}",
+             (session) and these lines to the session stack:\n    {}\n    {}",
+            units::PAM_ENV_LINE,
             units::PAM_LINE
         );
     }
@@ -354,6 +360,10 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
     }
     st.cse.remove(OWNER);
+    // Join's placeholder for pam_env, unless the Environment policy still manages it (--keep-policy).
+    if !st.files.contains_key(PAM_ENV_FILE) {
+        sys.remove_file(PAM_ENV_FILE)?;
+    }
     // Without --keep-policy every managed file has been released, so nothing in the
     // state is needed any more; with it, the state is what lets a later leave revert.
     let remaining: Vec<&String> = st.files.keys().collect();
@@ -454,6 +464,9 @@ mod tests {
         state::sync_files(sys, &mut st, OWNER, &[DesiredFile::new("/etc/krb5.conf", "joined\n", 0o644)], &mut ch, None).unwrap();
         let script = DesiredFile::new(format!("{STATE_DIR}/scripts/user/jdoe/Logon/a.sh"), "#!/bin/sh\n", 0o755);
         state::sync_files(sys, &mut st, "user-scripts:jdoe", &[script], &mut ch, None).unwrap();
+        // Join's pam_env placeholder, replaced by the Environment policy's variables.
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644).unwrap();
+        state::sync_files(sys, &mut st, "environment", &[DesiredFile::new(PAM_ENV_FILE, "A=\"1\"\n", 0o644)], &mut ch, None).unwrap();
         st.save(sys).unwrap();
         for f in ["rsop/machine.json", "rsop/user-jdoe.json", "machine.ccache"] {
             std::fs::create_dir_all(sys.path(format!("{STATE_DIR}/{f}")).parent().unwrap()).unwrap();
@@ -469,6 +482,7 @@ mod tests {
         leave(&sys, &REVERT).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
         assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived leave");
+        assert!(!sys.exists(PAM_ENV_FILE), "the pam_env file survived leave");
         // A join after this starts from an empty state.
         let st = State::load(&sys).unwrap();
         assert!(st.files.is_empty() && st.cse.is_empty());
@@ -483,6 +497,16 @@ mod tests {
         let st = State::load(&sys).unwrap();
         assert_eq!(st.owned_by("user-scripts:jdoe").len(), 1, "a later leave needs the state to revert");
         assert!(!st.cse.contains_key(OWNER));
+        assert_eq!(std::fs::read_to_string(sys.path(PAM_ENV_FILE)).unwrap(), "A=\"1\"\n", "policy kept");
+    }
+
+    #[test]
+    fn leave_removes_the_unused_pam_env_placeholder() {
+        let (_d, sys, _fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644).unwrap();
+        leave(&sys, &KEEP_POLICY).unwrap();
+        assert!(!sys.exists(PAM_ENV_FILE));
     }
 
     #[test]

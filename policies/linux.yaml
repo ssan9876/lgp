@@ -387,9 +387,16 @@ policies:
     key: Environment
     name: System environment variables
     explain: |
-      If you enable this policy, each entry defines an environment variable for every login shell and
-      systemd user session: the value name is the variable name and the value is its value. Written to
-      /etc/profile.d/lgp-environment.sh and /etc/environment.d/90-lgp.conf.
+      If you enable this policy, each entry defines an environment variable for every new process, like a
+      Windows system environment variable: the value name is the variable name and the value is its value.
+
+      Written to /etc/profile.d/lgp-environment.sh (login shells), /etc/environment.d/90-lgp.conf (systemd
+      user sessions), /etc/lgp/environment (every PAM session through pam_env: ssh commands, su, cron) and
+      /etc/systemd/system.conf.d/90-lgp.conf (system services). Services already running keep their old
+      environment until they are restarted.
+
+      A value containing # is not set for PAM sessions (pam_env reads it as a comment); values with line
+      breaks are ignored.
     elements:
       - { type: list, id: Variables, label: "Variables:", explicit_value: true }
 
@@ -400,7 +407,8 @@ policies:
     name: Proxy server
     explain: |
       If you enable this policy, the http_proxy, https_proxy and no_proxy variables (both cases) are set for
-      every login shell and systemd user session.
+      every new process, in the same files as "System environment variables": login shells, systemd user
+      sessions, PAM sessions (ssh commands, su, cron) and system services started after the refresh.
     elements:
       - { type: text, id: HttpProxy, label: "HTTP proxy (http://host:port):" }
       - { type: text, id: HttpsProxy, label: "HTTPS proxy (http://host:port):" }
