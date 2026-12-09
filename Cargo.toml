@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/lgp-core", "crates/lgp"]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ssan9876/lgp"

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-08
+
 ### Added
 
 - `.deb` and `.rpm` packages for x86_64 and aarch64 on every release, listed in
@@ -49,8 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   containing `#` cannot be carried by pam_env and is left out of PAM sessions with a
   warning. `%` is written as `%%` for systemd (it expands specifiers there) and `$` as
   `$$` in environment.d (it expands variables), so values arrive unchanged; until now
-  a `$` in a value was lost in systemd user sessions. The PAM line is added at join: computers joined with an earlier version get
-  it after leaving and joining again.
+  a `$` in a value was lost in systemd user sessions. The PAM line is added at join:
+  computers joined with an earlier version get it after leaving and joining again.
 - Policy help texts in the GPMC editor broke lines mid-sentence: the line wrapping of
   `policies/linux.yaml` was carried into the ADML, and GPMC shows every newline. `lgp
   admx` now joins wrapped lines into paragraphs, keeps blank lines as paragraph breaks
@@ -145,6 +147,7 @@ domain controller.
   release workflow that publishes static musl binaries for x86_64 and aarch64 with
   SHA256 checksums. Building from source needs Rust 1.85 or newer.
 
-[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/ssan9876/lgp/releases/tag/v0.1.0-alpha.1
