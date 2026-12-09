@@ -85,15 +85,18 @@ mod tests {
         assert!(NFPM.contains("recommends:\n  - nftables\n"), "nftables is a weak dependency (only the firewall policy needs it)");
     }
 
+    /// Only the script's text. What it does on removal (the warning, exit 0, the
+    /// systemctl calls, logins afterwards) is checked by packaging/smoke-test.sh.
     #[test]
-    fn ac5_preremove_warns_when_joined_and_never_fails() {
+    fn ac5_preremove_text_names_the_join_config_has_no_set_e_and_stops_only_the_daemon() {
         assert!(PREREMOVE.contains(crate::config::CONFIG_PATH), "prerm must look for the join config");
         assert!(PREREMOVE.contains("lgp leave"));
         assert!(PREREMOVE.trim_end().ends_with("exit 0"));
         assert!(!PREREMOVE.lines().any(|l| l.trim_start().starts_with("set -e")), "prerm must not stop on the first failing command");
-        for (name, _) in UNITS {
-            assert!(PREREMOVE.contains(name));
-        }
+        assert!(PREREMOVE.contains("systemctl disable lgp.service lgp-scripts.service "));
+        // Stopping lgp-scripts.service would run the computer shutdown scripts.
+        let stops: Vec<&str> = PREREMOVE.lines().filter(|l| l.contains("systemctl stop")).collect();
+        assert_eq!(stops, ["        systemctl stop lgp.service >/dev/null 2>&1 || true"]);
     }
 
     #[test]

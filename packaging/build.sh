@@ -32,10 +32,15 @@ binary=$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")
 cd "$(dirname "$0")/.."
 
 # nfpm expands variables in version and arch but not in file sources, so the
-# binary's path is filled in here.
+# binary's path is filled in here, with sed's special characters (\ | &) escaped.
 config=$(mktemp)
 trap 'rm -f "$config"' EXIT
-sed "s|@LGP_BINARY@|$binary|" packaging/nfpm.yaml >"$config"
+escaped=$(printf '%s\n' "$binary" | sed 's/[\\|&]/\\&/g')
+sed "s|@LGP_BINARY@|$escaped|" packaging/nfpm.yaml >"$config"
+grep -qF "\"$binary\"" "$config" || {
+    echo "$0: cannot put $binary into the nfpm configuration" >&2
+    exit 1
+}
 export LGP_VERSION="$version" LGP_ARCH="$deb_arch"
 nfpm package --config "$config" --packager deb --target "$out/lgp_${version}-1_${deb_arch}.deb"
 nfpm package --config "$config" --packager rpm --target "$out/lgp-${version}-1.${arch}.rpm"

@@ -97,8 +97,12 @@ jobs:
             *-*) want="${version%%-*}~${version#*-}" ;;
             *) want="$version" ;;
           esac
-          test "$(dpkg-deb -f dist/*_amd64.deb Version)" = "$want-1"
-          test "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' dist/*.x86_64.rpm)" = "$want-1"
+          for arch in amd64 arm64; do
+            test "$(dpkg-deb -f "dist/lgp_${version}-1_$arch.deb" Version Architecture)" = "$(printf 'Version: %s-1\nArchitecture: %s' "$want" "$arch")"
+          done
+          for arch in x86_64 aarch64; do
+            test "$(rpm -qp --qf '%{VERSION}-%{RELEASE} %{ARCH}' "dist/lgp-${version}-1.$arch.rpm")" = "$want-1 $arch"
+          done
       - name: Install and remove them in containers (x86_64)
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src ubuntu:24.04 sh packaging/smoke-test.sh dist/*_amd64.deb
