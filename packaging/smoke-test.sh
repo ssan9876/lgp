@@ -35,8 +35,9 @@ else
 fi
 
 lgp --version
+# Not /usr/share/doc: Ubuntu's container images tell dpkg to skip it.
 for f in /usr/sbin/lgp /usr/lib/systemd/system/lgp.service /usr/lib/systemd/system/lgp-scripts.service \
-    /usr/share/lgp/admx/LinuxGP.admx /usr/share/lgp/admx/en-US/LinuxGP.adml /usr/share/doc/lgp/README.md; do
+    /usr/share/lgp/admx/LinuxGP.admx /usr/share/lgp/admx/en-US/LinuxGP.adml; do
     [ -f "$f" ] || fail "$f is missing"
 done
 for f in /etc/systemd/system/multi-user.target.wants/lgp.service /etc/systemd/system/multi-user.target.wants/lgp-scripts.service /etc/lgp/lgp.toml; do
