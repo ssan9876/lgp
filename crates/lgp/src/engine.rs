@@ -2,7 +2,7 @@
 //! merge Registry.pol -> run CSEs -> save RSoP.
 
 use crate::ad::sysvol::{find_case_insensitive, gpo_cache_dir};
-use crate::config::{Config, LOCAL_POLICY_DIR};
+use crate::config::{Config, CACHE_DIR, LOCAL_POLICY_DIR};
 use crate::cse::{self, CseCtx, CseResult, GpoDir, UserInfo};
 use crate::distro::Distro;
 use crate::rsop::{self, NativeSettings, Rsop};
@@ -71,6 +71,42 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
             _ => anyhow::bail!("cannot lock {}: {err}", p.display()),
         }
     }
+}
+
+/// Deletes the cached GPOs (`/var/cache/lgp/gpo/<GUID>`) that no stored RSOP refers
+/// to, applied or denied, so the cache does not keep every GPO ever downloaded.
+/// Users' RSOPs count: their offline logons re-apply from the cache. Run under the
+/// refresh lock; leaves the cache alone if an RSOP cannot be read. Returns the
+/// GUIDs removed.
+pub fn prune_gpo_cache(sys: &Sys) -> Vec<String> {
+    if sys.dry_run {
+        return Vec::new();
+    }
+    let rsops = match rsop::load_all(sys) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("not pruning the GPO cache: {e:#}");
+            return Vec::new();
+        }
+    };
+    let in_use: HashSet<String> =
+        rsops.iter().flat_map(|r| r.applied.iter().map(|a| &a.guid).chain(r.denied.iter().map(|d| &d.guid))).map(|g| g.to_ascii_lowercase()).collect();
+    let Ok(entries) = std::fs::read_dir(sys.path(format!("{CACHE_DIR}/gpo"))) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let guid = entry.file_name().to_string_lossy().into_owned();
+        if in_use.contains(&guid.to_ascii_lowercase()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => {
+                log::info!("removed cached GPO {guid}: no longer applies to the computer or any user");
+                removed.push(guid);
+            }
+            Err(e) => log::warn!("cannot remove cached GPO {}: {e}", entry.path().display()),
+        }
+    }
+    removed
 }
 
 fn dedupe_keep_last(list: Vec<AppliedGpo>) -> Vec<AppliedGpo> {
@@ -149,6 +185,10 @@ impl<'a> Engine<'a> {
         };
         if !self.sys.dry_run {
             rsop::save(self.sys, &key, &rsop)?;
+            // Only after an online refresh: offline, the cache is all there is.
+            if scope == Scope::Machine && rsop.online {
+                prune_gpo_cache(self.sys);
+            }
         }
         Ok(rsop)
     }
@@ -427,6 +467,69 @@ mod tests {
 
         engine.revert_all(Scope::Machine, None).unwrap();
         assert_eq!(read_motd(), None);
+    }
+
+    #[test]
+    fn online_machine_refresh_prunes_cached_gpos_nothing_refers_to() {
+        let (_d, mut sys, _fake) = testing::sys();
+        let mut snap = Snapshot {
+            dc: "dc1.corp.example.com".into(),
+            principal_dn: "CN=LINUX01,DC=corp,DC=example,DC=com".into(),
+            sids: vec![Sid::well_known(AUTHENTICATED_USERS)],
+            ..Default::default()
+        };
+        let machine = add_gpo(&sys, &mut snap, "Machine GPO", None, &motd("machine"));
+        let user = add_gpo(&sys, &mut snap, "User GPO", None, &motd("user"));
+        let unlinked = add_gpo(&sys, &mut snap, "Unlinked GPO", None, &motd("gone"));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![machine.clone()], block_inheritance: false }];
+        let cached = |sys: &Sys, l: &GpLink| sys.exists(gpo_cache_dir(&l.guid));
+
+        // A user's last logon applied "User GPO": the cache must keep it for offline logons.
+        let user_rsop = Rsop {
+            scope: Scope::User,
+            principal: "jdoe".into(),
+            principal_dn: None,
+            time: String::new(),
+            online: true,
+            dc: None,
+            site: None,
+            applied: vec![AppliedGpo { guid: user.guid.to_ascii_lowercase(), name: "User GPO".into(), som: "corp".into(), enforced: false, version: 1 }],
+            denied: vec![],
+            extensions: vec![],
+            settings: vec![],
+            native: NativeSettings::default(),
+            errors: vec![],
+            dry_run: false,
+        };
+        rsop::save(&sys, "user-jdoe", &user_rsop).unwrap();
+
+        sys.dry_run = true;
+        Engine::new(&sys, None)
+            .refresh(Some(&Fixture { sys: &sys, snap: snap.clone(), wmi: HashMap::new(), fail: false }), &Principal::Machine, None, vec![])
+            .unwrap();
+        assert!(cached(&sys, &unlinked), "dry-run removed a cached GPO");
+        sys.dry_run = false;
+
+        let offline = Engine::new(&sys, None).refresh(
+            Some(&Fixture { sys: &sys, snap: snap.clone(), wmi: HashMap::new(), fail: true }),
+            &Principal::Machine,
+            None,
+            vec![],
+        );
+        assert!(!offline.unwrap().online);
+        assert!(cached(&sys, &unlinked), "an offline refresh removed a cached GPO");
+
+        let r =
+            Engine::new(&sys, None).refresh(Some(&Fixture { sys: &sys, snap, wmi: HashMap::new(), fail: false }), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.online);
+        assert!(cached(&sys, &machine) && cached(&sys, &user));
+        assert!(!cached(&sys, &unlinked), "the unlinked GPO is still cached");
+
+        // An RSOP that cannot be read stops pruning: it might have referred to anything.
+        std::fs::write(sys.path(format!("{}/rsop/user-broken.json", crate::config::STATE_DIR)), b"{").unwrap();
+        std::fs::remove_file(sys.path(format!("{}/rsop/user-jdoe.json", crate::config::STATE_DIR))).unwrap();
+        assert!(prune_gpo_cache(&sys).is_empty());
+        assert!(cached(&sys, &user));
     }
 
     #[test]

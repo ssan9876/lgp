@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `/var/cache/lgp/gpo` kept every GPO ever downloaded, including unlinked ones. After
+  an online computer policy refresh, lgp now deletes the cached GPOs that neither the
+  computer's nor any user's last policy result refers to (applied or denied), and logs
+  each one. Never after an offline refresh or in `--dry-run`, and users' cached GPOs
+  stay so their offline logons keep working.
 - `lgp leave` left lgp's state behind: `/var/lib/lgp/state.json` still listed users'
   logon scripts and `/var/lib/lgp/backup` stayed as an empty folder. Leave now
   reverts user policy too (every user lgp holds logon scripts for), then deletes

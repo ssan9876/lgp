@@ -67,6 +67,25 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     }
 }
 
+/// Every stored RSOP (the machine's and each user's). Fails if one cannot be read,
+/// so a caller deciding what is still in use never works from a partial list.
+pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
+    let dir = sys.path(format!("{STATE_DIR}/rsop"));
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot list {}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if let Some(key) = name.strip_suffix(".json") {
+            out.extend(load(sys, key)?);
+        }
+    }
+    Ok(out)
+}
+
 pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
     sys.write_file(path(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
