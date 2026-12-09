@@ -48,7 +48,9 @@ policies:
       Controls whether the root account may log in over SSH (sshd PermitRootLogin).
 
       If you enable this policy, choose No, Only with keys, or Yes.
+
       If you disable this policy, root login over SSH is denied (PermitRootLogin no).
+
       If you do not configure this policy, the distribution's sshd configuration applies.
 
       Written to /etc/ssh/sshd_config.d/00-lgp.conf and validated with `sshd -t` before sshd is reloaded.
@@ -69,8 +71,10 @@ policies:
     name: Allow password authentication over SSH
     explain: |
       If you enable this policy, users may log in over SSH with a password (Kerberos/AD passwords included).
+
       If you disable this policy, SSH requires keys, certificates or GSSAPI (PasswordAuthentication no,
       KbdInteractiveAuthentication no).
+
       If you do not configure this policy, the distribution's default applies.
 
   - id: SshAllowGroups
@@ -256,6 +260,7 @@ policies:
       If you enable this policy, the USB mass-storage drivers (usb_storage, uas) are blocked, like
       "Removable Storage Access: All Removable Storage classes: Deny all access" on Windows. Devices already
       mounted stay available until they are removed or the computer restarts.
+
       If you disable or do not configure this policy, USB storage is allowed.
 
   # ---------------------------------------------------------------- Software
@@ -360,6 +365,7 @@ policies:
         8000-8100
         5432 10.0.0.0/8
         22 2001:db8::/32
+
       Applies when "Turn on the lgp firewall" is enabled.
     elements:
       - { type: list, id: Rules, label: "Ports:" }

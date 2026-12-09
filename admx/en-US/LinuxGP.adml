@@ -22,7 +22,9 @@
       <string id="SshPermitRootLogin_Help">Controls whether the root account may log in over SSH (sshd PermitRootLogin).
 
 If you enable this policy, choose No, Only with keys, or Yes.
+
 If you disable this policy, root login over SSH is denied (PermitRootLogin no).
+
 If you do not configure this policy, the distribution&apos;s sshd configuration applies.
 
 Written to /etc/ssh/sshd_config.d/00-lgp.conf and validated with `sshd -t` before sshd is reloaded.</string>
@@ -31,108 +33,72 @@ Written to /etc/ssh/sshd_config.d/00-lgp.conf and validated with `sshd -t` befor
       <string id="SshPermitRootLogin_Mode_2">Yes</string>
       <string id="SshPasswordAuthentication">Allow password authentication over SSH</string>
       <string id="SshPasswordAuthentication_Help">If you enable this policy, users may log in over SSH with a password (Kerberos/AD passwords included).
-If you disable this policy, SSH requires keys, certificates or GSSAPI (PasswordAuthentication no,
-KbdInteractiveAuthentication no).
+
+If you disable this policy, SSH requires keys, certificates or GSSAPI (PasswordAuthentication no, KbdInteractiveAuthentication no).
+
 If you do not configure this policy, the distribution&apos;s default applies.</string>
       <string id="SshAllowGroups">Restrict SSH logins to groups</string>
-      <string id="SshAllowGroups_Help">If you enable this policy, only members of the listed groups may log in over SSH (sshd AllowGroups).
-Enter group names as Linux sees them (for example &quot;linux admins&quot; or &quot;linux admins@corp.example.com&quot;
-when fully qualified names are in use).
+      <string id="SshAllowGroups_Help">If you enable this policy, only members of the listed groups may log in over SSH (sshd AllowGroups). Enter group names as Linux sees them (for example &quot;linux admins&quot; or &quot;linux admins@corp.example.com&quot; when fully qualified names are in use).
 
-Local accounts are restricted too, root included: to keep local administrators&apos; SSH access, also
-list a local group such as &quot;sudo&quot; (Debian/Ubuntu) or &quot;wheel&quot; (RHEL).
+Local accounts are restricted too, root included: to keep local administrators&apos; SSH access, also list a local group such as &quot;sudo&quot; (Debian/Ubuntu) or &quot;wheel&quot; (RHEL).
 
-Leave the list empty to impose no restriction. If you disable or do not configure this policy, sshd
-does not restrict logins by group.</string>
+Leave the list empty to impose no restriction. If you disable or do not configure this policy, sshd does not restrict logins by group.</string>
       <string id="SshMaxAuthTries">Maximum SSH authentication attempts</string>
-      <string id="SshMaxAuthTries_Help">If you enable this policy, sshd disconnects a client after this many failed authentication attempts
-(MaxAuthTries).</string>
+      <string id="SshMaxAuthTries_Help">If you enable this policy, sshd disconnects a client after this many failed authentication attempts (MaxAuthTries).</string>
       <string id="SshX11Forwarding">Allow X11 forwarding</string>
-      <string id="SshX11Forwarding_Help">If you enable this policy, X11 forwarding over SSH is allowed. If you disable it, X11 forwarding is
-turned off. If you do not configure it, the distribution&apos;s default applies.</string>
+      <string id="SshX11Forwarding_Help">If you enable this policy, X11 forwarding over SSH is allowed. If you disable it, X11 forwarding is turned off. If you do not configure it, the distribution&apos;s default applies.</string>
       <string id="SshIdleTimeout">Disconnect idle SSH sessions</string>
-      <string id="SshIdleTimeout_Help">If you enable this policy, sshd checks idle clients every N seconds and disconnects them after the
-given number of unanswered checks (ClientAliveInterval / ClientAliveCountMax).</string>
+      <string id="SshIdleTimeout_Help">If you enable this policy, sshd checks idle clients every N seconds and disconnects them after the given number of unanswered checks (ClientAliveInterval / ClientAliveCountMax).</string>
       <string id="SshBanner">SSH pre-login banner</string>
       <string id="SshBanner_Help">If you enable this policy, this text is shown to SSH clients before authentication (sshd Banner).</string>
       <string id="SshCustomDirectives">Additional sshd directives</string>
-      <string id="SshCustomDirectives_Help">If you enable this policy, each list entry is added as one line of sshd configuration, for example
-&quot;AllowTcpForwarding no&quot;. The result is validated with `sshd -t`; if validation fails, the previous
-configuration is kept and the error is reported by `lgp result`.</string>
+      <string id="SshCustomDirectives_Help">If you enable this policy, each list entry is added as one line of sshd configuration, for example &quot;AllowTcpForwarding no&quot;. The result is validated with `sshd -t`; if validation fails, the previous configuration is kept and the error is reported by `lgp result`.</string>
       <string id="SudoAdmins">Grant full sudo rights</string>
-      <string id="SudoAdmins_Help">If you enable this policy, the listed groups and users may run any command as any user with sudo.
-This is the Linux counterpart of adding them to the local Administrators group.
+      <string id="SudoAdmins_Help">If you enable this policy, the listed groups and users may run any command as any user with sudo. This is the Linux counterpart of adding them to the local Administrators group.
 
-Enter names as Linux sees them, for example &quot;Linux Admins&quot; or &quot;jdoe&quot;. Written to /etc/sudoers.d/lgp
-and validated with `visudo -c` first.
+Enter names as Linux sees them, for example &quot;Linux Admins&quot; or &quot;jdoe&quot;. Written to /etc/sudoers.d/lgp and validated with `visudo -c` first.
 
 If you disable or do not configure this policy, lgp grants no sudo rights.</string>
       <string id="SudoRules">Additional sudoers rules</string>
-      <string id="SudoRules_Help">If you enable this policy, each entry is added as one line of sudoers syntax, for example
-&quot;%helpdesk ALL=(root) /usr/bin/systemctl restart nginx&quot;. The file is validated with `visudo -c`;
-if validation fails, nothing is changed and the error is reported.</string>
+      <string id="SudoRules_Help">If you enable this policy, each entry is added as one line of sudoers syntax, for example &quot;%helpdesk ALL=(root) /usr/bin/systemctl restart nginx&quot;. The file is validated with `visudo -c`; if validation fails, nothing is changed and the error is reported.</string>
       <string id="LogonRestrict">Restrict which domain accounts can log on</string>
-      <string id="LogonRestrict_Help">If you enable this policy, only members of the allowed groups, or the allowed users, can log on to
-this computer with a domain account, and members of the denied groups cannot. Names are looked up in
-Active Directory (nested groups count).
+      <string id="LogonRestrict_Help">If you enable this policy, only members of the allowed groups, or the allowed users, can log on to this computer with a domain account, and members of the denied groups cannot. Names are looked up in Active Directory (nested groups count).
 
-This adds to the Windows logon rights SSSD already enforces from your GPOs (&quot;Allow log on locally&quot;,
-&quot;Deny log on through Remote Desktop Services&quot;, ...). Local accounts such as root are not affected.
+This adds to the Windows logon rights SSSD already enforces from your GPOs (&quot;Allow log on locally&quot;, &quot;Deny log on through Remote Desktop Services&quot;, ...). Local accounts such as root are not affected.
 
-If an allowed group cannot be found in the directory, the previous configuration is kept and an error
-is reported, so a typo cannot lock everyone out.</string>
+If an allowed group cannot be found in the directory, the previous configuration is kept and an error is reported, so a typo cannot lock everyone out.</string>
       <string id="LogonBanner">Pre-login message (/etc/issue)</string>
-      <string id="LogonBanner_Help">If you enable this policy, this text is shown on the console and to network logins before the user
-signs in, like &quot;Interactive logon: Message text for users attempting to log on&quot; on Windows.
-Written to /etc/issue and /etc/issue.net; the originals are restored when the policy is removed.</string>
+      <string id="LogonBanner_Help">If you enable this policy, this text is shown on the console and to network logins before the user signs in, like &quot;Interactive logon: Message text for users attempting to log on&quot; on Windows. Written to /etc/issue and /etc/issue.net; the originals are restored when the policy is removed.</string>
       <string id="Motd">Message of the day (/etc/motd)</string>
-      <string id="Motd_Help">If you enable this policy, this text is shown to users after they log in. The original /etc/motd is
-restored when the policy is removed.</string>
+      <string id="Motd_Help">If you enable this policy, this text is shown to users after they log in. The original /etc/motd is restored when the policy is removed.</string>
       <string id="SysctlSettings">Kernel parameters (sysctl)</string>
-      <string id="SysctlSettings_Help">If you enable this policy, each entry sets a kernel parameter: the value name is the sysctl key (for
-example net.ipv4.ip_forward) and the value is its setting (for example 0). Written to
-/etc/sysctl.d/90-lgp.conf and applied immediately.
+      <string id="SysctlSettings_Help">If you enable this policy, each entry sets a kernel parameter: the value name is the sysctl key (for example net.ipv4.ip_forward) and the value is its setting (for example 0). Written to /etc/sysctl.d/90-lgp.conf and applied immediately.
 
 When an entry is removed, the value the kernel had before lgp changed it is restored.</string>
       <string id="BlockedKernelModules">Prevent kernel modules from loading</string>
-      <string id="BlockedKernelModules_Help">If you enable this policy, the listed kernel modules cannot be loaded (for example &quot;firewire_core&quot;,
-&quot;bluetooth&quot;, &quot;cramfs&quot;). Written to /etc/modprobe.d/lgp.conf.</string>
+      <string id="BlockedKernelModules_Help">If you enable this policy, the listed kernel modules cannot be loaded (for example &quot;firewire_core&quot;, &quot;bluetooth&quot;, &quot;cramfs&quot;). Written to /etc/modprobe.d/lgp.conf.</string>
       <string id="BlockUsbStorage">Deny all access to USB storage devices</string>
-      <string id="BlockUsbStorage_Help">If you enable this policy, the USB mass-storage drivers (usb_storage, uas) are blocked, like
-&quot;Removable Storage Access: All Removable Storage classes: Deny all access&quot; on Windows. Devices already
-mounted stay available until they are removed or the computer restarts.
+      <string id="BlockUsbStorage_Help">If you enable this policy, the USB mass-storage drivers (usb_storage, uas) are blocked, like &quot;Removable Storage Access: All Removable Storage classes: Deny all access&quot; on Windows. Devices already mounted stay available until they are removed or the computer restarts.
+
 If you disable or do not configure this policy, USB storage is allowed.</string>
       <string id="SoftwareInstall">Install packages</string>
-      <string id="SoftwareInstall_Help">If you enable this policy, the listed packages are installed with the distribution&apos;s package manager
-(apt, dnf, zypper or pacman). Use the package names of your distributions; use WMI filters on the GPO
-to target a distribution.
+      <string id="SoftwareInstall_Help">If you enable this policy, the listed packages are installed with the distribution&apos;s package manager (apt, dnf, zypper or pacman). Use the package names of your distributions; use WMI filters on the GPO to target a distribution.
 
-&quot;Uninstall packages when they leave this list&quot; mirrors the Windows option &quot;Uninstall this application
-when it falls out of the scope of management&quot;: packages lgp installed are removed again when they are
-no longer listed or the GPO no longer applies. Packages that were already installed are never removed.</string>
+&quot;Uninstall packages when they leave this list&quot; mirrors the Windows option &quot;Uninstall this application when it falls out of the scope of management&quot;: packages lgp installed are removed again when they are no longer listed or the GPO no longer applies. Packages that were already installed are never removed.</string>
       <string id="SoftwareRemove">Remove packages</string>
-      <string id="SoftwareRemove_Help">If you enable this policy, the listed packages are removed if they are installed. A package listed in
-both &quot;Install packages&quot; and &quot;Remove packages&quot; is left installed.</string>
+      <string id="SoftwareRemove_Help">If you enable this policy, the listed packages are removed if they are installed. A package listed in both &quot;Install packages&quot; and &quot;Remove packages&quot; is left installed.</string>
       <string id="ServicesEnable">Services that must run</string>
-      <string id="ServicesEnable_Help">If you enable this policy, the listed systemd units are enabled and started (startup type Automatic).
-When a unit leaves the list, it is returned to the state it had before lgp changed it.</string>
+      <string id="ServicesEnable_Help">If you enable this policy, the listed systemd units are enabled and started (startup type Automatic). When a unit leaves the list, it is returned to the state it had before lgp changed it.</string>
       <string id="ServicesDisable">Services that must not run</string>
-      <string id="ServicesDisable_Help">If you enable this policy, the listed systemd units are stopped and disabled (startup type Manual).
-When a unit leaves the list, it is returned to the state it had before lgp changed it.</string>
+      <string id="ServicesDisable_Help">If you enable this policy, the listed systemd units are stopped and disabled (startup type Manual). When a unit leaves the list, it is returned to the state it had before lgp changed it.</string>
       <string id="ServicesMask">Services that are prohibited</string>
-      <string id="ServicesMask_Help">If you enable this policy, the listed systemd units are stopped and masked so that nothing can start
-them (startup type Disabled). When a unit leaves the list it is unmasked and returned to its previous
-state.</string>
+      <string id="ServicesMask_Help">If you enable this policy, the listed systemd units are stopped and masked so that nothing can start them (startup type Disabled). When a unit leaves the list it is unmasked and returned to its previous state.</string>
       <string id="FirewallEnable">Turn on the lgp firewall</string>
-      <string id="FirewallEnable_Help">If you enable this policy, lgp manages an nftables firewall (table &quot;inet lgp&quot;) for inbound traffic.
-Established connections, loopback and IPv6 neighbor discovery are always allowed. Allowed ports come
-from &quot;Allow inbound TCP ports&quot; and &quot;Allow inbound UDP ports&quot;.
+      <string id="FirewallEnable_Help">If you enable this policy, lgp manages an nftables firewall (table &quot;inet lgp&quot;) for inbound traffic. Established connections, loopback and IPv6 neighbor discovery are always allowed. Allowed ports come from &quot;Allow inbound TCP ports&quot; and &quot;Allow inbound UDP ports&quot;.
 
-&quot;Always allow SSH&quot; keeps TCP port 22 open even when the default is to block, so a policy mistake
-cannot lock administrators out of remote servers.
+&quot;Always allow SSH&quot; keeps TCP port 22 open even when the default is to block, so a policy mistake cannot lock administrators out of remote servers.
 
-If you disable this policy, the lgp table is removed. Other firewalls (firewalld, ufw) keep working
-alongside it: traffic must be allowed by all of them.</string>
+If you disable this policy, the lgp table is removed. Other firewalls (firewalld, ufw) keep working alongside it: traffic must be allowed by all of them.</string>
       <string id="FirewallEnable_DefaultInbound_0">Block (default)</string>
       <string id="FirewallEnable_DefaultInbound_1">Allow</string>
       <string id="FirewallAllowTcp">Allow inbound TCP ports</string>
@@ -141,28 +107,22 @@ alongside it: traffic must be allowed by all of them.</string>
   8000-8100
   5432 10.0.0.0/8
   22 2001:db8::/32
+
 Applies when &quot;Turn on the lgp firewall&quot; is enabled.</string>
       <string id="FirewallAllowUdp">Allow inbound UDP ports</string>
       <string id="FirewallAllowUdp_Help">Same format as &quot;Allow inbound TCP ports&quot;, for UDP. Applies when &quot;Turn on the lgp firewall&quot; is enabled.</string>
       <string id="EnvironmentVariables">System environment variables</string>
-      <string id="EnvironmentVariables_Help">If you enable this policy, each entry defines an environment variable for every login shell and
-systemd user session: the value name is the variable name and the value is its value. Written to
-/etc/profile.d/lgp-environment.sh and /etc/environment.d/90-lgp.conf.</string>
+      <string id="EnvironmentVariables_Help">If you enable this policy, each entry defines an environment variable for every login shell and systemd user session: the value name is the variable name and the value is its value. Written to /etc/profile.d/lgp-environment.sh and /etc/environment.d/90-lgp.conf.</string>
       <string id="Proxy">Proxy server</string>
-      <string id="Proxy_Help">If you enable this policy, the http_proxy, https_proxy and no_proxy variables (both cases) are set for
-every login shell and systemd user session.</string>
+      <string id="Proxy_Help">If you enable this policy, the http_proxy, https_proxy and no_proxy variables (both cases) are set for every login shell and systemd user session.</string>
       <string id="PasswordQuality">Password quality for local accounts</string>
-      <string id="PasswordQuality_Help">If you enable this policy, new passwords for local Linux accounts must meet these requirements
-(pam_pwquality, /etc/security/pwquality.conf.d/90-lgp.conf).
+      <string id="PasswordQuality_Help">If you enable this policy, new passwords for local Linux accounts must meet these requirements (pam_pwquality, /etc/security/pwquality.conf.d/90-lgp.conf).
 
 Domain account passwords are governed by your domain password policy, not by this setting.</string>
       <string id="GnomeScreenLock">Screen lock</string>
-      <string id="GnomeScreenLock_Help">If you enable this policy, GNOME locks the screen after the user is idle, and users cannot change these
-settings. This is the counterpart of the Windows screen saver timeout and &quot;Password protect the screen
-saver&quot; policies. Applied with dconf system databases; ignored on computers without dconf.</string>
+      <string id="GnomeScreenLock_Help">If you enable this policy, GNOME locks the screen after the user is idle, and users cannot change these settings. This is the counterpart of the Windows screen saver timeout and &quot;Password protect the screen saver&quot; policies. Applied with dconf system databases; ignored on computers without dconf.</string>
       <string id="GnomeSettings">GNOME settings (dconf)</string>
-      <string id="GnomeSettings_Help">If you enable this policy, each entry sets a dconf key for all users. The value name is the full key
-path and the value is a GVariant literal, for example:
+      <string id="GnomeSettings_Help">If you enable this policy, each entry sets a dconf key for all users. The value name is the full key path and the value is a GVariant literal, for example:
   org/gnome/desktop/background/picture-uri   &apos;file:///usr/share/backgrounds/corp.png&apos;
   org/gnome/desktop/interface/clock-format   &apos;24h&apos;
   org/gnome/desktop/media-handling/automount false

@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Policy help texts in the GPMC editor broke lines mid-sentence: the line wrapping of
+  `policies/linux.yaml` was carried into the ADML, and GPMC shows every newline. `lgp
+  admx` now joins wrapped lines into paragraphs, keeps blank lines as paragraph breaks
+  and indented example lines (port lists, dconf keys) on lines of their own.
+  Regenerate the ADMX/ADML in your Central Store to get the new texts.
 - `/var/cache/lgp/gpo` kept every GPO ever downloaded, including unlinked ones. After
   an online computer policy refresh, lgp now deletes the cached GPOs that neither the
   computer's nor any user's last policy result refers to (applied or denied), and logs
