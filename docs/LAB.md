@@ -132,6 +132,16 @@ Do this for UBU01 (Ubuntu Server 24.04 LTS ISO) and ROCKY01 (Rocky Linux 9 minim
    timedatectl                                   # clock must be within 5 minutes of the DC
    ```
 
+   **Domain ends in `.local`?** systemd-resolved (Debian 13, Ubuntu) sends `.local`
+   names to multicast DNS, so the SRV lookup fails with "No appropriate name servers".
+   Route the domain to the DC:
+
+   ```bash
+   sudo mkdir -p /etc/systemd/resolved.conf.d
+   printf '[Resolve]\nDNS=192.168.50.10\nDomains=corp.local\nMulticastDNS=no\n' | sudo tee /etc/systemd/resolved.conf.d/ad.conf
+   sudo systemctl restart systemd-resolved
+   ```
+
    If the clock is off: point chrony at the DC (`server 192.168.50.10 iburst` in
    `/etc/chrony/chrony.conf` or `/etc/chrony.conf`, then restart chronyd).
 
@@ -180,7 +190,7 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 5 | "Linux Base" > Delegation/Scope: remove *Authenticated Users* from Security Filtering, add ROCKY01 (keep *Authenticated Users* Read on the Delegation tab) | `sudo lgp result` on both | applied on ROCKY01, "Denied (Security)" on UBU01 |
 | 6 | WMI filter: namespace `root\LinuxGP`, query `SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'ubuntu'`, attach to a GPO | `sudo lgp result` on both | applies on UBU01, "Denied (WMI filter)" on ROCKY01 |
 | 7 | *Firewall > Turn on the lgp firewall* (Block) + *Allow inbound TCP ports*: `443` | `sudo nft list table inet lgp`; ssh from the other client | rules present; SSH still works; other ports blocked |
-| 8 | *SSH Server > Restrict SSH logins to groups*: `Linux Admins` | `ssh jdoe@ubu01`, `ssh asmith@ubu01` | jdoe in, asmith refused |
+| 8 | *SSH Server > Restrict SSH logins to groups*: `Linux Admins` (add `sudo`, or `wheel` on Rocky, too: the restriction applies to local accounts as well, so your local admin is locked out otherwise) | `ssh jdoe@ubu01`, `ssh asmith@ubu01` | jdoe in, asmith refused |
 | 9 | *Software > Install packages*: `htop`; *Services > Services that must not run*: `cron` (Rocky: `crond`) | `which htop`; `systemctl is-enabled cron` | installed; disabled |
 | 10 | Computer Configuration > Policies > Windows Settings > Scripts > Startup > Show Files: drop in `hello.sh` (`#!/bin/sh` + `echo hi > /tmp/startup-ran`), add it | reboot; `cat /tmp/startup-ran`; `journalctl -u lgp-scripts` | file exists |
 | 11 | User Configuration > ... > Scripts > Logon: a `.sh` script, GPO linked to an OU holding jdoe (move jdoe into OU=Linux first: `CN=Users` is a container and cannot have GPO links) | log in as jdoe | script ran as jdoe |
@@ -195,6 +205,11 @@ Things worth watching closely because they are guesses until tested:
   that is the cause — report it.
 * **Server 2025 LDAP signing / channel binding**: lgp uses Kerberos with sealing,
   which should satisfy it; an LDAP error 8 ("strongerAuthRequired") would say otherwise.
+  Tested on 2026-12-08 against Windows Server 2025 (domain level 2025, LDAP signing
+  "negotiate"): join, LDAP and SYSVOL all worked; "require signing" is untested.
+* **Security filtering that removes sudo** (row 5): when the GPO granting sudo stops
+  applying, the sudo rule goes with it at the next refresh. Keep another way in (a
+  local admin key, the console) before testing it.
 * **SYSVOL over SMB**: `smbclient` must negotiate SMB3 with Kerberos. A
   `NT_STATUS_ACCESS_DENIED` or `LOGON_FAILURE` on download is a bug to report.
 
