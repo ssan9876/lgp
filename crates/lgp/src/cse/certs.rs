@@ -101,6 +101,11 @@ pub fn accept(sys: &Sys, der: &[u8], expected_thumbprint: Option<&str>) -> Resul
             bail!("its SHA-1 is {thumbprint}, not the thumbprint it is stored under");
         }
     }
+    // OpenSSL reads the first DER element and may ignore what follows; the file lgp
+    // writes holds all of `der`, so it must be exactly the element OpenSSL checks.
+    if der[0] != 0x30 || der_element_len(der) != Some(der.len()) {
+        bail!("certificate {thumbprint} does not parse as a DER certificate: it is not exactly one DER SEQUENCE");
+    }
     let out = sys.query(tool("openssl", &["x509", "-inform", "DER", "-noout", "-subject", "-nameopt", "RFC2253", "-ext", "basicConstraints"]))?;
     let subject = out.stdout.lines().find_map(|l| l.strip_prefix("subject=")).map(|s| s.trim().to_owned());
     let Some(subject) = subject.filter(|_| out.ok()) else {
@@ -114,6 +119,21 @@ pub fn accept(sys: &Sys, der: &[u8], expected_thumbprint: Option<&str>) -> Resul
         bail!("certificate {thumbprint} ({subject}) has expired");
     }
     Ok(Accepted { der: der.to_vec(), thumbprint, subject })
+}
+
+/// The length of the DER element `der` starts with (tag, length, contents), if its
+/// length field is well-formed (definite, at most four length bytes).
+fn der_element_len(der: &[u8]) -> Option<usize> {
+    let first = *der.get(1)?;
+    if first < 0x80 {
+        return Some(2 + first as usize);
+    }
+    let n = (first & 0x7F) as usize;
+    if n == 0 || n > 4 {
+        return None;
+    }
+    let len = der.get(2..2 + n)?.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+    (2 + n).checked_add(len)
 }
 
 /// Whether `openssl x509 -ext basicConstraints` printed CA:TRUE: the value is the

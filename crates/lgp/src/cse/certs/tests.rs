@@ -136,7 +136,14 @@ fn accept_takes_a_ca_and_refuses_the_rest() {
     assert!(a.pem().starts_with("-----BEGIN CERTIFICATE-----\n") && a.pem().ends_with("\n-----END CERTIFICATE-----\n"));
     assert!(a.pem().lines().all(|l| l.len() <= 64));
     assert_eq!(accept(&h.sys, ENTERPRISE, None).unwrap().thumbprint(), ENTERPRISE_SHA1);
+    // Bytes after the certificate would go into the trust store unchecked.
+    let trailing = [ROOT, b"\x00"].concat();
+    let two = [ROOT, ENTERPRISE].concat();
     for (der, why) in [
+        (&trailing[..], "not exactly one DER SEQUENCE"),
+        (&two[..], "not exactly one DER SEQUENCE"),
+        (&b"\x30\x80\x00\x00"[..], "not exactly one DER SEQUENCE"),
+        (&b"\x30\x89\xff\xff\xff\xff\xff\xff\xff\xff\xff"[..], "not exactly one DER SEQUENCE"),
         (LEAF, "not a CA"),
         (NO_EXTENSIONS, "not a CA"),
         (EXPIRED, "expired"),
