@@ -72,11 +72,11 @@ impl Facts for Lab {
     fn computer_name(&self, netbios: bool) -> Option<String> {
         Some(if netbios { "LINUX01".into() } else { self.dns.into() })
     }
-    fn member_of(&self, user_context: bool, sid: &str, _name: &str, _local: bool) -> bool {
-        !user_context && self.in_linux_servers && sid == format!("{DOMAIN_SID}-1110")
+    fn member_of(&self, user_context: bool, sid: &str, _name: &str, _local: bool) -> Option<bool> {
+        Some(!user_context && self.in_linux_servers && sid == format!("{DOMAIN_SID}-1110"))
     }
-    fn user_is(&self, _sid: &str, _name: &str) -> bool {
-        false
+    fn user_is(&self, _sid: &str, _name: &str) -> Option<bool> {
+        Some(false)
     }
     fn dn(&self, _user_context: bool) -> Option<String> {
         None

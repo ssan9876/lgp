@@ -69,6 +69,9 @@ pub struct Target {
     pub user: Option<Identity>,
     /// The computer's AD site.
     pub site: Option<String>,
+    /// The domain was not reached: the GPO list comes from the last refresh and
+    /// the cache, so a GPO missing from `gpo_dirs` may still apply.
+    pub offline: bool,
 }
 
 pub struct CseCtx<'a> {
@@ -248,6 +251,7 @@ pub mod testing {
                     },
                     user: None,
                     site: Some("Default-First-Site-Name".into()),
+                    offline: false,
                 },
             }
         }

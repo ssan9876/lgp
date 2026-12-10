@@ -281,10 +281,14 @@ pub mod testing {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
     #[derive(Clone, Default)]
     pub struct FakeRunner {
         pub log: Arc<Mutex<Vec<String>>>,
         pub rules: Arc<Mutex<Vec<(String, CmdOut)>>>,
+        /// Side effects of commands (prefix, effect), e.g. editing a fake `/etc/group`.
+        pub hooks: Arc<Mutex<Vec<(String, Hook)>>>,
     }
 
     impl FakeRunner {
@@ -297,12 +301,20 @@ pub mod testing {
         pub fn ran(&self, prefix: &str) -> bool {
             self.commands().iter().any(|c| c.starts_with(prefix))
         }
+        /// Runs `effect` whenever a command starting with `prefix` runs.
+        pub fn on_run(&self, prefix: &str, effect: impl Fn() + Send + Sync + 'static) {
+            self.hooks.lock().unwrap().push((prefix.to_owned(), Arc::new(effect)));
+        }
     }
 
     impl Runner for FakeRunner {
         fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
             let line = cmd.display();
             self.log.lock().unwrap().push(line.clone());
+            let hooks: Vec<Hook> = self.hooks.lock().unwrap().iter().filter(|(p, _)| line.starts_with(p.as_str())).map(|(_, h)| h.clone()).collect();
+            for hook in hooks {
+                hook();
+            }
             let rules = self.rules.lock().unwrap();
             // Most recently added matching rule wins.
             Ok(rules.iter().rev().find(|(p, _)| line.starts_with(p.as_str())).map(|(_, o)| o.clone()).unwrap_or_default())

@@ -28,17 +28,23 @@
 //! with a warning.
 //!
 //! **Safety rails**: root and accounts outside UID_MIN..UID_MAX (login.defs)
-//! are never changed, locked or deleted; root is never removed from a group;
-//! a group that is some user's primary group, a system group (below GID_MIN)
-//! and the admin and users groups are never deleted; members are added before
-//! any are removed, and members that stay are never touched, so the admin group
-//! is never without the members a refresh keeps or adds; and the admin group is
-//! never emptied of every member and every sudo group. Membership changes are
-//! batched over the refresh and written per group at the end. Every write is a
-//! single `gpasswd`/`useradd`/`usermod`/`chage`/`groupmod` call (which lock and
-//! rewrite the account files atomically) or an atomic sudoers file write.
+//! are never changed, renamed, locked or deleted; root is never removed from a
+//! group; the admin and users groups, system groups (outside GID_MIN..GID_MAX),
+//! a group that is some user's primary group and a group sudoers names are
+//! never deleted or renamed; members are added before any are removed, and
+//! members that stay are never touched, so the admin group is never without the
+//! members a refresh keeps or adds; the admin group is never emptied of every
+//! member and every sudo group (which count only when sudo reads
+//! `/etc/sudoers.d`), by removals or by deleting its last member; a domain
+//! member (`CORP\name`) is never matched to a local account, also when it is to
+//! be removed and NSS cannot find it; and an item with a member that cannot be
+//! resolved changes nothing. Membership changes are batched over the refresh and
+//! written per group at the end, against the group as it is then. Every write is
+//! a single `gpasswd`/`useradd`/`usermod`/`chage`/`groupmod` call (which lock and
+//! rewrite the account files atomically) or a sudoers file checked with
+//! `visudo` before it is renamed into place.
 
-use super::{process, Handler, ItemOutcome, ItemResult, PrefItem};
+use super::{process, Handler, ItemOutcome, ItemResult, PrefItem, Unfinished};
 use crate::cse::groups::nss_name;
 use crate::cse::{header, sudo, Cse, CseCtx, Outcome};
 use crate::distro::{Distro, Family};
@@ -48,7 +54,7 @@ use lgp_core::gpo::Scope;
 use lgp_core::gpp::targeting::strip_domain;
 use lgp_core::gpp::{Action, Item};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const USER_CLSID: &str = "{DF5F1855-51E5-4d24-8B1A-D9BDE98BA1D1}";
 pub const GROUP_CLSID: &str = "{6D4A79E4-529C-4481-ABD0-F5BD7EA93BA7}";
@@ -71,6 +77,9 @@ pub struct Record {
 pub struct UserRecord {
     /// The account's current name.
     pub name: String,
+    /// The account the item targets (`userName`): a record is about one target.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     /// lgp created it: removing the item deletes it.
     #[serde(default)]
     pub created: bool,
@@ -93,6 +102,9 @@ pub struct UserRecord {
 pub struct GroupRecord {
     /// The group's current name.
     pub name: String,
+    /// The group the item targets: the built-in SID, or `groupName`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     #[serde(default)]
     pub created: bool,
     #[serde(default)]
@@ -319,26 +331,108 @@ fn sudo_file(groups: &[String]) -> String {
     s
 }
 
-/// Members of one group, changed in memory during the refresh and written at the end.
+/// Whether `/etc/sudoers` reads `/etc/sudoers.d` (so [`ADMIN_SUDOERS`] counts).
+fn sudoers_reads_dropins(sys: &Sys) -> bool {
+    let text = sys.read_string_opt("/etc/sudoers").ok().flatten().unwrap_or_default();
+    text.lines().any(|l| {
+        let mut w = l.split_whitespace();
+        matches!(w.next(), Some("#includedir" | "@includedir")) && w.next().map(|d| d.trim_end_matches('/')) == Some("/etc/sudoers.d")
+    })
+}
+
+/// The groups a sudoers file names (`%name`, `%:name`), escapes resolved.
+fn sudoers_groups(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with('#') && !line.starts_with("#include") {
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                continue;
+            }
+            if chars.peek() == Some(&':') {
+                chars.next();
+            }
+            let mut name = String::new();
+            while let Some(&c) = chars.peek() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                        name.extend(chars.next());
+                    }
+                    c if c.is_whitespace() || ",:=()!".contains(c) => break,
+                    c => {
+                        name.push(c);
+                        chars.next();
+                    }
+                }
+            }
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `/etc/sudoers` or a file in `/etc/sudoers.d` names group `name`.
+fn sudoers_name_group(sys: &Sys, name: &str) -> bool {
+    let mut files = vec!["/etc/sudoers".to_owned()];
+    if let Ok(dir) = std::fs::read_dir(sys.path("/etc/sudoers.d")) {
+        files.extend(dir.flatten().map(|e| format!("/etc/sudoers.d/{}", e.file_name().to_string_lossy())));
+    }
+    files.iter().any(|f| sudoers_groups(&sys.read_string_opt(f).ok().flatten().unwrap_or_default()).iter().any(|g| g == name))
+}
+
+/// Members of one group (or the groups with the administrators' sudo rights),
+/// changed in memory during the refresh and written at the end.
 #[derive(Debug, Default)]
 struct Plan {
     original: Vec<String>,
     current: Vec<String>,
     keys: Vec<String>,
+    /// Which item removed which member: a refusal names those items.
+    removed_by: Vec<(String, String)>,
 }
 
-/// The groups with the administrators' sudo rights, same idea.
-#[derive(Debug, Default)]
-struct SudoPlan {
-    original: Vec<String>,
-    current: Vec<String>,
-    keys: Vec<String>,
+impl Plan {
+    fn new(members: Vec<String>) -> Self {
+        Plan { original: members.clone(), current: members, ..Default::default() }
+    }
+
+    fn touch(&mut self, key: &str) {
+        if !self.keys.iter().any(|k| k == key) {
+            self.keys.push(key.to_owned());
+        }
+    }
+
+    /// Adds back every member a removal took out; returns the items that removed them.
+    fn keep_all(&mut self) -> BTreeSet<String> {
+        let keys = self.removed_by.iter().filter(|(m, _)| !self.current.contains(m)).map(|(_, k)| k.clone()).collect();
+        for m in self.original.clone() {
+            if !self.current.contains(&m) {
+                self.current.push(m);
+            }
+        }
+        keys
+    }
 }
 
 enum Member {
     User(String),
     Group(String),
     Unknown(String),
+}
+
+/// A member of an item, resolved before anything changes.
+enum Change {
+    Add(Member),
+    Remove(Member),
+    /// A local account NSS does not know: removed by name.
+    RemoveName(String),
 }
 
 struct Lug {
@@ -349,8 +443,10 @@ struct Lug {
     gid_max: u32,
     computer: String,
     domain: String,
+    /// Sudo is installed and reads `/etc/sudoers.d`: the groups in [`ADMIN_SUDOERS`] are administrators.
+    sudo_counts: bool,
     plans: BTreeMap<String, Plan>,
-    sudo: Option<SudoPlan>,
+    sudo: Option<Plan>,
 }
 
 impl Lug {
@@ -364,6 +460,7 @@ impl Lug {
             gid_max: login_defs(sys, "GID_MAX", 60000),
             computer: ctx.cfg.map(|c| c.computer_account.trim_end_matches('$').to_owned()).unwrap_or_default(),
             domain: ctx.cfg.map(|c| c.domain.clone()).unwrap_or_default(),
+            sudo_counts: sys.have("sudo") && sudoers_reads_dropins(sys),
             plans: BTreeMap::new(),
             sudo: None,
         }
@@ -384,25 +481,48 @@ impl Lug {
         None
     }
 
-    fn plan(&mut self, sys: &Sys, group: &str, key: &str) -> &mut Plan {
-        let plan = self.plans.entry(group.to_owned()).or_insert_with(|| {
-            let members = local_group(sys, group).map(|g| g.members).unwrap_or_default();
-            Plan { original: members.clone(), current: members, keys: Vec::new() }
-        });
-        if !plan.keys.iter().any(|k| k == key) {
-            plan.keys.push(key.to_owned());
+    /// Why this local group must not be deleted or renamed, if so.
+    fn protected_group(&self, sys: &Sys, g: &GrEntry) -> Option<String> {
+        let name = g.name.as_str();
+        if self.is_admin(name) || name == "users" || name == "root" || g.gid == 0 {
+            return Some(format!("{name} is never deleted or renamed"));
         }
+        if g.gid < self.gid_min || g.gid > self.gid_max {
+            return Some(format!("{name} is a system group (gid {} is outside GID_MIN..GID_MAX {}..{})", g.gid, self.gid_min, self.gid_max));
+        }
+        if let Some(u) = passwd(sys).into_iter().find(|u| u.gid == g.gid) {
+            return Some(format!("{name} is the primary group of user {}", u.name));
+        }
+        if sudoers_name_group(sys, name) {
+            return Some(format!("sudoers names group {name}, so it is never deleted or renamed"));
+        }
+        None
+    }
+
+    /// Why deleting `user` would leave the administrators group with nobody in it
+    /// (root aside): counts only the members and sudo groups that stay.
+    fn last_admin(&self, sys: &Sys, user: &str) -> Option<String> {
+        let admin = self.admin.as_ref()?;
+        let live = local_group(sys, admin)?.members;
+        if !live.iter().any(|m| m == user) {
+            return None;
+        }
+        let stays = |m: &String| self.plans.get(admin).is_none_or(|p| p.current.contains(m));
+        let others = live.iter().filter(|m| m.as_str() != user && m.as_str() != "root" && stays(m)).count();
+        let groups =
+            if self.sudo_counts { read_sudo_groups(sys).iter().filter(|g| self.sudo.as_ref().is_none_or(|p| p.current.contains(g))).count() } else { 0 };
+        (others + groups == 0).then(|| format!("{user} is the last member of the administrators group {admin}; nobody would be left with administrator rights"))
+    }
+
+    fn plan(&mut self, sys: &Sys, group: &str, key: &str) -> &mut Plan {
+        let plan = self.plans.entry(group.to_owned()).or_insert_with(|| Plan::new(local_group(sys, group).map(|g| g.members).unwrap_or_default()));
+        plan.touch(key);
         plan
     }
 
-    fn sudo_plan(&mut self, sys: &Sys, key: &str) -> &mut SudoPlan {
-        let plan = self.sudo.get_or_insert_with(|| {
-            let groups = read_sudo_groups(sys);
-            SudoPlan { original: groups.clone(), current: groups, keys: Vec::new() }
-        });
-        if !plan.keys.iter().any(|k| k == key) {
-            plan.keys.push(key.to_owned());
-        }
+    fn sudo_plan(&mut self, sys: &Sys, key: &str) -> &mut Plan {
+        let plan = self.sudo.get_or_insert_with(|| Plan::new(read_sudo_groups(sys)));
+        plan.touch(key);
         plan
     }
 
@@ -429,6 +549,7 @@ impl Lug {
         let plan = self.plan(ctx.sys, group, key);
         let Some(i) = plan.current.iter().position(|m| m == member) else { return };
         plan.current.remove(i);
+        plan.removed_by.push((member.to_owned(), key.to_owned()));
         if let Some(r) = rec {
             if let Some(i) = r.added.iter().position(|m| m == member) {
                 r.added.remove(i);
@@ -457,6 +578,7 @@ impl Lug {
         let plan = self.sudo_plan(sys, key);
         let Some(i) = plan.current.iter().position(|g| g == group) else { return };
         plan.current.remove(i);
+        plan.removed_by.push((group.to_owned(), key.to_owned()));
         if let Some(r) = rec {
             if let Some(i) = r.sudo_added.iter().position(|g| g == group) {
                 r.sudo_added.remove(i);
@@ -474,11 +596,8 @@ impl Lug {
         if name.is_empty() {
             return Member::Unknown("the member has no name (lgp resolves members by name)".into());
         }
-        let (domain, sam) = match name.rsplit_once('\\') {
-            Some((d, s)) => (Some(d), s),
-            None => (None, name),
-        };
-        let local = domain.is_none_or(|d| d.eq_ignore_ascii_case(&self.computer));
+        let local = self.is_local_name(name);
+        let sam = strip_domain(name);
         // A domain member is looked up qualified first: unqualified, a local account
         // of the same name would win.
         let mut candidates = vec![name.to_owned()];
@@ -501,6 +620,47 @@ impl Lug {
             }
         }
         Member::Unknown("not found by NSS (getent)".into())
+    }
+
+    /// `name` or `COMPUTER\name`: a local account.
+    fn is_local_name(&self, name: &str) -> bool {
+        name.rsplit_once('\\').is_none_or(|(d, _)| d.eq_ignore_ascii_case(&self.computer))
+    }
+
+    /// Resolves every member of a group item. An unresolved addition fails the
+    /// item (before anything changed); an unresolved domain member to remove is
+    /// skipped with a warning, never matched to a local account.
+    fn members(&self, ctx: &mut CseCtx, group: &str, item: &Item) -> Result<Vec<(Change, String)>> {
+        let mut out = Vec::new();
+        let mut errors = Vec::new();
+        let members = item.properties.child("Members").map(|m| m.children_named("Member").cloned().collect::<Vec<_>>()).unwrap_or_default();
+        for m in members {
+            let (name, sid) = (m.attr("name").unwrap_or("").trim(), m.attr("sid").unwrap_or("").trim());
+            let shown = if name.is_empty() {
+                if sid.is_empty() {
+                    "?"
+                } else {
+                    sid
+                }
+            } else {
+                name
+            }
+            .to_owned();
+            let add = !m.attr("action").unwrap_or("ADD").trim().eq_ignore_ascii_case("REMOVE");
+            match self.resolve_member(ctx.sys, name, sid) {
+                Member::Unknown(why) if add => errors.push(format!("{shown} not added: {why}")),
+                Member::Unknown(why) if name.is_empty() || !self.is_local_name(name) => {
+                    ctx.warnings.push(format!("group {group}: {shown} not removed: {why}; a domain member is never matched to a local account"));
+                }
+                Member::Unknown(_) => out.push((Change::RemoveName(strip_domain(name).to_owned()), shown)),
+                found if add => out.push((Change::Add(found), shown)),
+                found => out.push((Change::Remove(found), shown)),
+            }
+        }
+        if !errors.is_empty() {
+            bail!("group {group}: {}; nothing was changed", errors.join("; "));
+        }
+        Ok(out)
     }
 
     fn group_target(&self, item: &Item) -> Result<std::result::Result<(String, bool), String>> {
@@ -526,23 +686,23 @@ impl Lug {
         Ok(Ok((name.to_owned(), false)))
     }
 
+    /// What a group item's record is keyed to: the built-in SID, or the group name.
+    fn group_key(item: &Item, name: &str, builtin: bool) -> String {
+        if builtin {
+            item.prop("groupSid").trim().to_ascii_uppercase()
+        } else {
+            name.to_owned()
+        }
+    }
+
     /// Deletes a local group unless a rail forbids it (returned as `Some(why)`).
-    fn delete_group(&mut self, ctx: &mut CseCtx, name: &str, expected_gid: Option<u32>) -> Result<Option<String>> {
+    fn delete_group(&mut self, ctx: &mut CseCtx, name: &str) -> Result<Option<String>> {
         let sys = ctx.sys;
         let Some(g) = local_group(sys, name) else {
             return Ok(nss_name(sys, "group", name).map(|_| format!("{name} is not a local group")));
         };
-        if self.is_admin(name) || name == "users" || name == "root" || g.gid == 0 {
-            return Ok(Some(format!("{name} is never deleted")));
-        }
-        if g.gid < self.gid_min || g.gid > self.gid_max {
-            return Ok(Some(format!("{name} is a system group (gid {} is outside GID_MIN..GID_MAX {}..{})", g.gid, self.gid_min, self.gid_max)));
-        }
-        if let Some(u) = passwd(sys).into_iter().find(|u| u.gid == g.gid) {
-            return Ok(Some(format!("{name} is the primary group of user {}", u.name)));
-        }
-        if expected_gid.is_some_and(|gid| gid != g.gid) {
-            return Ok(Some(format!("{name} has another gid than the group lgp created")));
+        if let Some(why) = self.protected_group(sys, &g) {
+            return Ok(Some(why));
         }
         self.plans.remove(name);
         sys.exec_ok(Cmd::new("groupdel").args(["--", name]))?;
@@ -551,47 +711,73 @@ impl Lug {
     }
 
     /// Deletes a local user unless a rail forbids it (returned as `Some(why)`).
-    fn delete_user(&mut self, ctx: &mut CseCtx, name: &str, expected_uid: Option<u32>) -> Result<Option<String>> {
+    fn delete_user(&mut self, ctx: &mut CseCtx, name: &str) -> Result<Option<String>> {
         let sys = ctx.sys;
         let Some(u) = local_user(sys, name) else {
             return Ok(nss_name(sys, "passwd", name).map(|_| format!("{name} is not a local account")));
         };
-        if let Some(why) = self.protected_user(&u) {
+        if let Some(why) = self.protected_user(&u).or_else(|| self.last_admin(sys, name)) {
             return Ok(Some(why));
-        }
-        if expected_uid.is_some_and(|uid| uid != u.uid) {
-            return Ok(Some(format!("{name} has another uid than the account lgp created")));
         }
         sys.exec_ok(Cmd::new("userdel").args(["--", name]))?;
         ctx.changes.push(format!("deleted local user {name} (home directory kept)"));
         Ok(None)
     }
 
-    fn rename_group(&mut self, ctx: &mut CseCtx, from: &str, to: &str) -> Result<()> {
+    /// Renames a local group unless a rail forbids it (returned as `Some(why)`).
+    fn rename_group(&mut self, ctx: &mut CseCtx, from: &str, to: &str) -> Result<Option<String>> {
+        if let Some(why) = local_group(ctx.sys, from).and_then(|g| self.protected_group(ctx.sys, &g)) {
+            return Ok(Some(why));
+        }
         self.flush_group(ctx, from)?;
         ctx.sys.exec_ok(Cmd::new("groupmod").args(["-n", to, "--", from]))?;
         ctx.changes.push(format!("renamed group {from} to {to}"));
-        Ok(())
+        Ok(None)
     }
 
     fn apply_group(&mut self, ctx: &mut CseCtx, pi: &PrefItem, rec: &mut Record) -> Result<Option<String>> {
         let item = &pi.item;
         let sys = ctx.sys;
-        let (mut name, builtin) = match self.group_target(item)? {
+        let (target, builtin) = match self.group_target(item)? {
             Ok(t) => t,
             Err(skip) => return Ok(Some(skip)),
         };
         let new_name = item.prop("newName").trim().to_owned();
         if item.action == Action::Delete {
             if builtin {
-                return Ok(Some(format!("refused: {name} stands for a Windows built-in group and is never deleted")));
+                return Ok(Some(format!("refused: {target} stands for a Windows built-in group and is never deleted")));
             }
-            return Ok(self.delete_group(ctx, &name, None)?.map(|why| format!("refused to delete group {name}: {why}")));
+            return Ok(self.delete_group(ctx, &target)?.map(|why| format!("refused to delete group {target}: {why}")));
         }
-        if local_group(sys, &name).is_none() && !new_name.is_empty() && local_group(sys, &new_name).is_some() {
-            name = new_name.clone(); // renamed by an earlier refresh
+        // The record changes only once the item changes something: until then an
+        // early return or error leaves it as it was.
+        let mut g = rec.group.clone().unwrap_or_default();
+        let mut name = target.clone();
+        if local_group(sys, &name).is_none() && !g.name.is_empty() && g.name != name {
+            // lgp renamed it at an earlier refresh (the record says so, and the gid still matches).
+            if local_group(sys, &g.name).is_some_and(|e| g.gid.is_none_or(|gid| gid == e.gid)) {
+                name = g.name.clone();
+            }
         }
-        if local_group(sys, &name).is_none() {
+        let exists = local_group(sys, &name).is_some();
+        if exists && item.action == Action::Create {
+            return Ok(None); // Create leaves an existing group alone.
+        }
+        // Everything is checked before anything changes: an item that cannot be
+        // applied whole changes nothing.
+        let changes = self.members(ctx, &target, item)?;
+        if !builtin && !new_name.is_empty() && new_name != name {
+            if !valid_account(&new_name) {
+                bail!("{new_name:?} is not a valid Linux group name");
+            }
+            if local_group(sys, &new_name).is_some() || nss_name(sys, "group", &new_name).is_some() {
+                if !exists {
+                    return Ok(Some(format!("group {name} does not exist and {new_name} does; lgp has no record of renaming it, so it is left alone")));
+                }
+                bail!("cannot rename group {name} to {new_name}: that group exists");
+            }
+        }
+        if !exists {
             if builtin {
                 bail!("group {name} does not exist on this computer");
             }
@@ -600,17 +786,19 @@ impl Lug {
             }
             sys.exec_ok(Cmd::new("groupadd").args(["--", &name]))?;
             ctx.changes.push(format!("created group {name}"));
-            rec.group = Some(GroupRecord { name: name.clone(), created: true, gid: local_group(sys, &name).map(|g| g.gid), ..Default::default() });
-        } else if item.action == Action::Create {
-            return Ok(None); // Create leaves an existing group alone.
+            g = GroupRecord { name: name.clone(), created: true, gid: local_group(sys, &name).map(|e| e.gid), ..Default::default() };
         }
-        let mut g = rec.group.take().unwrap_or_default();
+        g.target = Self::group_key(item, &target, builtin);
         g.name = name.clone();
-        let result = self.change_group(ctx, pi, &mut name, builtin, &new_name, &mut g);
+        if g.gid.is_none() {
+            g.gid = local_group(sys, &name).map(|e| e.gid);
+        }
+        let result = self.change_group(ctx, pi, &mut name, builtin, &new_name, changes, &mut g);
         rec.group = Some(g);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn change_group(
         &mut self,
         ctx: &mut CseCtx,
@@ -618,6 +806,7 @@ impl Lug {
         name: &mut String,
         builtin: bool,
         new_name: &str,
+        changes: Vec<(Change, String)>,
         g: &mut GroupRecord,
     ) -> Result<Option<String>> {
         let item = &pi.item;
@@ -627,14 +816,10 @@ impl Lug {
             if builtin {
                 ctx.warnings.push(format!("group {name} stands for a Windows built-in group; it is not renamed to {new_name}"));
             } else {
-                if !valid_account(new_name) {
-                    bail!("{new_name:?} is not a valid Linux group name");
+                if let Some(why) = self.rename_group(ctx, name, new_name)? {
+                    return Ok(Some(format!("refused to rename group {name} to {new_name}: {why}; the item is not applied")));
                 }
-                if local_group(sys, new_name).is_some() || nss_name(sys, "group", new_name).is_some() {
-                    bail!("cannot rename group {name} to {new_name}: that group exists");
-                }
-                self.rename_group(ctx, name, new_name)?;
-                if !g.created && g.renamed_from.is_none() {
+                if g.renamed_from.is_none() {
                     g.renamed_from = Some(name.clone());
                 }
                 *name = new_name.to_owned();
@@ -655,31 +840,19 @@ impl Lug {
                 self.remove_sudo(sys, &s, key, Some(&mut *g));
             }
         }
-        let mut errors = Vec::new();
-        let members = item.properties.child("Members").map(|m| m.children_named("Member").cloned().collect::<Vec<_>>()).unwrap_or_default();
-        for m in members {
-            let shown = m.attr("name").filter(|n| !n.is_empty()).or(m.attr("sid")).unwrap_or("?").to_owned();
-            let add = !m.attr("action").unwrap_or("ADD").trim().eq_ignore_ascii_case("REMOVE");
-            match self.resolve_member(sys, m.attr("name").unwrap_or("").trim(), m.attr("sid").unwrap_or("").trim()) {
-                Member::User(u) if add => self.add_member(sys, name, &u, key, Some(&mut *g)),
-                Member::User(u) => self.remove_member(ctx, name, &u, key, Some(&mut *g)),
-                Member::Group(grp) if is_admin && add => self.add_sudo(sys, &grp, key, Some(&mut *g)),
-                Member::Group(grp) if is_admin => self.remove_sudo(sys, &grp, key, Some(&mut *g)),
-                Member::Group(grp) => {
+        for (change, shown) in changes {
+            match change {
+                Change::Add(Member::User(u)) => self.add_member(sys, name, &u, key, Some(&mut *g)),
+                Change::Remove(Member::User(u)) => self.remove_member(ctx, name, &u, key, Some(&mut *g)),
+                Change::Add(Member::Group(grp)) if is_admin => self.add_sudo(sys, &grp, key, Some(&mut *g)),
+                Change::Remove(Member::Group(grp)) if is_admin => self.remove_sudo(sys, &grp, key, Some(&mut *g)),
+                Change::Add(Member::Group(grp)) | Change::Remove(Member::Group(grp)) => {
                     ctx.warnings.push(format!("group {name}: {shown} ({grp}) is a group, and Linux groups cannot contain groups; skipped"));
                 }
-                Member::Unknown(why) if add => errors.push(format!("{shown} not added: {why}")),
-                Member::Unknown(why) => {
-                    // Removal needs no lookup: drop the names it can be written as.
-                    let sam = strip_domain(&shown).to_owned();
-                    let forms = [sam.clone(), format!("{sam}@{}", self.domain)];
-                    let current = self.plans[name.as_str()].current.clone();
-                    let hits: Vec<String> = current.into_iter().filter(|c| forms.iter().any(|f| f.eq_ignore_ascii_case(c))).collect();
-                    if hits.is_empty() {
-                        log::debug!("group {name}: {shown} not removed ({why}): not a member");
-                    }
-                    for h in hits {
-                        self.remove_member(ctx, name, &h, key, Some(&mut *g));
+                Change::Add(Member::Unknown(_)) | Change::Remove(Member::Unknown(_)) => {}
+                Change::RemoveName(n) => {
+                    if self.plans[name.as_str()].current.contains(&n) {
+                        self.remove_member(ctx, name, &n, key, Some(&mut *g));
                     }
                 }
             }
@@ -687,24 +860,23 @@ impl Lug {
         if !item.prop("description").trim().is_empty() {
             log::debug!("group {name}: the description is ignored (Linux groups have none)");
         }
-        if errors.is_empty() {
-            Ok(None)
-        } else {
-            bail!("group {name}: {}", errors.join("; "))
-        }
+        Ok(None)
     }
 
-    /// Writes one group's membership: additions first, then removals.
+    /// Writes one group's membership: additions first, then removals. Diffs
+    /// against the group as it is now, so a member that is already in (or
+    /// already gone, e.g. with its deleted account) is not touched again.
     fn write_members(&self, ctx: &mut CseCtx, group: &str, plan: &Plan, add: bool, remove: bool) -> Result<()> {
         let sys = ctx.sys;
+        let live = local_group(sys, group).map(|g| g.members).unwrap_or_default();
         if add {
-            for m in plan.current.iter().filter(|m| !plan.original.contains(m)) {
+            for m in plan.current.iter().filter(|m| !plan.original.contains(m) && !live.contains(m)) {
                 sys.exec_ok(Cmd::new("gpasswd").args(["-a", m, group]))?;
                 ctx.changes.push(format!("added {m} to group {group}"));
             }
         }
         if remove {
-            for m in plan.original.iter().filter(|m| !plan.current.contains(m) && m.as_str() != "root") {
+            for m in plan.original.iter().filter(|m| !plan.current.contains(m) && live.contains(m) && m.as_str() != "root") {
                 sys.exec_ok(Cmd::new("gpasswd").args(["-d", m, group]))?;
                 ctx.changes.push(format!("removed {m} from group {group}"));
             }
@@ -719,32 +891,40 @@ impl Lug {
         }
     }
 
-    fn write_sudo(&self, ctx: &mut CseCtx, plan: &SudoPlan) -> Result<()> {
+    /// Writes [`ADMIN_SUDOERS`]: a temporary file next to it, checked with
+    /// `visudo`, then renamed into place. `Ok(Some(why))`: not written.
+    fn write_sudo(&self, ctx: &mut CseCtx, plan: &Plan) -> Result<Option<String>> {
         if plan.current == plan.original {
-            return Ok(());
+            return Ok(None);
         }
         let sys = ctx.sys;
-        if !plan.current.is_empty() && !sys.have("sudo") {
-            bail!("sudo is not installed, so groups cannot be given administrator rights");
-        }
-        let previous = sys.read_opt(ADMIN_SUDOERS)?;
         if plan.current.is_empty() {
             sys.remove_file(ADMIN_SUDOERS)?;
-        } else if !sys.dry_run {
-            let path = sys.path(ADMIN_SUDOERS);
-            write_atomic(&path, sudo_file(&plan.current).as_bytes(), 0o440)?;
-            if sys.have("visudo") {
-                let out = sys.query(Cmd::new("visudo").args(["-c", "-q", "-f", &path.display().to_string()]))?;
-                if !out.ok() {
-                    match &previous {
-                        Some(old) => write_atomic(&path, old, 0o440)?,
-                        None => std::fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?,
-                    }
-                    bail!("visudo rejected {ADMIN_SUDOERS}, kept the previous one: {}", out.error_text());
-                }
+        } else {
+            if !sys.have("sudo") {
+                bail!("sudo is not installed, so groups cannot be given administrator rights");
             }
-            let sudoers = sys.read_string_opt("/etc/sudoers")?.unwrap_or_default();
-            if !sudoers.lines().any(|l| l.contains("includedir /etc/sudoers.d")) {
+            if !sys.have("visudo") {
+                return Ok(Some(format!("visudo is not installed, so {ADMIN_SUDOERS} cannot be checked; it was not written")));
+            }
+            if !sys.dry_run {
+                let path = sys.path(ADMIN_SUDOERS);
+                // sudo skips files with a '.' in /etc/sudoers.d, so the temporary file is never read.
+                let tmp = sys.path("/etc/sudoers.d/.lgp-admins.new");
+                write_atomic(&tmp, sudo_file(&plan.current).as_bytes(), 0o440)?;
+                let checked = sys.query(Cmd::new("visudo").args(["-c", "-q", "-f", &tmp.display().to_string()]));
+                let rejected = match checked {
+                    Ok(out) if out.ok() => None,
+                    Ok(out) => Some(out.error_text()),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                if let Some(why) = rejected {
+                    let _ = std::fs::remove_file(&tmp);
+                    bail!("visudo rejected {ADMIN_SUDOERS}, kept the previous one: {why}");
+                }
+                std::fs::rename(&tmp, &path).with_context(|| format!("cannot replace {}", path.display()))?;
+            }
+            if !sudoers_reads_dropins(sys) {
                 ctx.warnings.push(format!("/etc/sudoers has no `@includedir /etc/sudoers.d`, so sudo ignores {ADMIN_SUDOERS}"));
             }
         }
@@ -754,7 +934,7 @@ impl Lug {
         for gname in plan.original.iter().filter(|g| !plan.current.contains(g)) {
             ctx.changes.push(format!("took administrator rights (sudo) from group {gname}"));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn user_target(&self, item: &Item) -> Result<std::result::Result<String, String>> {
@@ -772,10 +952,11 @@ impl Lug {
     fn apply_user(&mut self, ctx: &mut CseCtx, pi: &PrefItem, rec: &mut Record) -> Result<Option<String>> {
         let item = &pi.item;
         let sys = ctx.sys;
-        let mut name = match self.user_target(item)? {
+        let target = match self.user_target(item)? {
             Ok(n) => n,
             Err(skip) => return Ok(Some(skip)),
         };
+        let mut name = target.clone();
         if !item.prop("cpassword").is_empty() {
             ctx.warnings.push(format!(
                 "user {name}: the password in the GPO is ignored: Group Policy Preferences passwords can be decrypted by every domain user (MS14-025)"
@@ -788,24 +969,36 @@ impl Lug {
         }
         let new_name = item.prop("newName").trim().to_owned();
         if item.action == Action::Delete {
-            return Ok(self.delete_user(ctx, &name, None)?.map(|why| format!("refused to delete user {name}: {why}")));
+            return Ok(self.delete_user(ctx, &name)?.map(|why| format!("refused to delete user {name}: {why}")));
         }
         let mut entry = local_user(sys, &name);
-        if entry.is_none() && !new_name.is_empty() {
-            if let Some(e) = local_user(sys, &new_name) {
-                name = new_name.clone(); // renamed by an earlier refresh
-                entry = Some(e);
+        if entry.is_none() {
+            if let Some(u) = rec.user.as_ref().filter(|u| u.name != name) {
+                // lgp renamed it at an earlier refresh (the record says so, and the uid still matches).
+                if let Some(e) = local_user(sys, &u.name).filter(|e| u.uid.is_none_or(|uid| uid == e.uid)) {
+                    name = u.name.clone();
+                    entry = Some(e);
+                }
             }
         }
         let expire = expire_days(item)?;
+        let rename = !new_name.is_empty() && new_name != name;
+        if rename {
+            if !valid_account(&new_name) {
+                bail!("{new_name:?} is not a valid Linux user name");
+            }
+            if local_user(sys, &new_name).is_some() || nss_name(sys, "passwd", &new_name).is_some() {
+                if entry.is_none() {
+                    return Ok(Some(format!("user {name} does not exist and {new_name} does; lgp has no record of renaming it, so it is left alone")));
+                }
+                bail!("cannot rename user {name} to {new_name}: that account exists");
+            }
+        }
         let Some(entry) = entry else {
             if nss_name(sys, "passwd", &name).is_some() {
                 return Ok(Some(format!("{name} is a domain account; Local Users and Groups manages local accounts only")));
             }
             let create_as = if new_name.is_empty() { name.clone() } else { new_name.clone() };
-            if !valid_account(&create_as) {
-                bail!("{create_as:?} is not a valid Linux user name");
-            }
             let mut cmd = Cmd::new("useradd");
             if let Some(gecos) = gecos(item, "", true).filter(|g| !g.is_empty()) {
                 cmd = cmd.args(["-c", &gecos]);
@@ -815,7 +1008,8 @@ impl Lug {
             }
             sys.exec_ok(cmd.args(["--", &create_as]))?;
             ctx.changes.push(format!("created local user {create_as} (password locked)"));
-            rec.user = Some(UserRecord { name: create_as.clone(), created: true, uid: local_user(sys, &create_as).map(|u| u.uid), ..Default::default() });
+            rec.user =
+                Some(UserRecord { name: create_as.clone(), target, created: true, uid: local_user(sys, &create_as).map(|u| u.uid), ..Default::default() });
             if item.prop_bool("neverExpires") {
                 sys.exec_ok(Cmd::new("chage").args(["-M", "-1", &create_as]))?;
             }
@@ -827,8 +1021,10 @@ impl Lug {
         if item.action == Action::Create {
             return Ok(None); // Create leaves an existing account alone.
         }
-        let r = rec.user.get_or_insert_with(|| UserRecord { name: name.clone(), ..Default::default() });
+        let r = rec.user.get_or_insert_with(UserRecord::default);
         r.name = name.clone();
+        r.target = target;
+        r.uid = r.uid.or(Some(entry.uid));
         if let Some(want) = gecos(item, &entry.gecos, item.action == Action::Replace) {
             if want != entry.gecos {
                 if !r.created && r.gecos.is_none() {
@@ -858,13 +1054,7 @@ impl Lug {
             sys.exec_ok(Cmd::new("chage").args(["-M", "-1", &name]))?;
             ctx.changes.push(format!("user {name}: password never expires"));
         }
-        if !new_name.is_empty() && new_name != name {
-            if !valid_account(&new_name) {
-                bail!("{new_name:?} is not a valid Linux user name");
-            }
-            if local_user(sys, &new_name).is_some() || nss_name(sys, "passwd", &new_name).is_some() {
-                bail!("cannot rename user {name} to {new_name}: that account exists");
-            }
+        if rename {
             sys.exec_ok(Cmd::new("usermod").args(["-l", &new_name, "--", &name]))?;
             ctx.changes.push(format!("renamed user {name} to {new_name} (home directory and group unchanged)"));
             if !r.created && r.renamed_from.is_none() {
@@ -875,49 +1065,47 @@ impl Lug {
         Ok(None)
     }
 
-    fn revert_user(&mut self, ctx: &mut CseCtx, r: &UserRecord) -> Result<()> {
+    fn revert_user(&mut self, ctx: &mut CseCtx, r: &UserRecord) -> Result<Option<String>> {
         let sys = ctx.sys;
+        let Some(entry) = local_user(sys, &r.name) else { return Ok(None) }; // gone already
+        if r.uid.is_some_and(|uid| uid != entry.uid) {
+            ctx.warnings.push(format!("local user {} has another uid than the account lgp changed; left alone", r.name));
+            return Ok(None);
+        }
         if r.created {
-            if let Some(why) = self.delete_user(ctx, &r.name, r.uid)? {
-                ctx.warnings.push(format!("local user {} was not deleted: {why}; lgp no longer manages it", r.name));
-            }
-            return Ok(());
+            return Ok(self.delete_user(ctx, &r.name)?.map(|why| format!("local user {} was not deleted: {why}", r.name)));
         }
-        let Some(entry) = local_user(sys, &r.name) else { return Ok(()) };
         if let Some(why) = self.protected_user(&entry) {
-            ctx.warnings.push(format!("user {} was not restored: {why}", r.name));
-            return Ok(());
+            return Ok(Some(format!("user {} was not restored: {why}", r.name)));
         }
-        if let Some(gecos) = &r.gecos {
+        if let Some(gecos) = r.gecos.as_ref().filter(|g| **g != entry.gecos) {
             sys.exec_ok(Cmd::new("usermod").args(["-c", gecos, "--", &r.name]))?;
         }
-        if let Some(e) = &r.expire {
+        if let Some(e) = r.expire.as_ref().filter(|e| **e != shadow_field(sys, &r.name, 7)) {
             sys.exec_ok(Cmd::new("chage").args(["-E", if e.is_empty() { "-1" } else { e }, &r.name]))?;
         }
-        if let Some(m) = &r.max_days {
+        if let Some(m) = r.max_days.as_ref().filter(|m| **m != shadow_field(sys, &r.name, 4)) {
             sys.exec_ok(Cmd::new("chage").args(["-M", if m.is_empty() { "-1" } else { m }, &r.name]))?;
         }
-        if let Some(old) = &r.renamed_from {
-            if local_user(sys, old).is_none() {
-                sys.exec_ok(Cmd::new("usermod").args(["-l", old, "--", &r.name]))?;
-            } else {
-                ctx.warnings.push(format!("user {} was not renamed back to {old}: that account exists", r.name));
+        if let Some(old) = r.renamed_from.as_ref().filter(|old| **old != r.name) {
+            if local_user(sys, old).is_some() || nss_name(sys, "passwd", old).is_some() {
+                return Ok(Some(format!("user {} was not renamed back to {old}: that account exists", r.name)));
             }
+            sys.exec_ok(Cmd::new("usermod").args(["-l", old, "--", &r.name]))?;
         }
         ctx.changes.push(format!("restored user {}", r.renamed_from.as_ref().unwrap_or(&r.name)));
-        Ok(())
+        Ok(None)
     }
 
-    fn revert_group(&mut self, ctx: &mut CseCtx, key: &str, g: &GroupRecord) -> Result<()> {
+    fn revert_group(&mut self, ctx: &mut CseCtx, key: &str, g: &GroupRecord) -> Result<Option<String>> {
         let sys = ctx.sys;
-        if g.created {
-            if let Some(why) = self.delete_group(ctx, &g.name, g.gid)? {
-                ctx.warnings.push(format!("group {} was not deleted: {why}; lgp no longer manages it", g.name));
-            }
-            return Ok(());
+        let Some(entry) = local_group(sys, &g.name) else { return Ok(None) }; // gone already
+        if g.gid.is_some_and(|gid| gid != entry.gid) {
+            ctx.warnings.push(format!("group {} has another gid than the group lgp changed; left alone", g.name));
+            return Ok(None);
         }
-        if local_group(sys, &g.name).is_none() {
-            return Ok(());
+        if g.created {
+            return Ok(self.delete_group(ctx, &g.name)?.map(|why| format!("group {} was not deleted: {why}", g.name)));
         }
         for m in &g.added {
             self.remove_member(ctx, &g.name, m, key, None);
@@ -937,14 +1125,15 @@ impl Lug {
                 self.add_sudo(sys, s, key, None);
             }
         }
-        if let Some(old) = &g.renamed_from {
-            if local_group(sys, old).is_none() {
-                self.rename_group(ctx, &g.name, old)?;
-            } else {
-                ctx.warnings.push(format!("group {} was not renamed back to {old}: that group exists", g.name));
+        if let Some(old) = g.renamed_from.as_ref().filter(|old| **old != g.name) {
+            if local_group(sys, old).is_some() || nss_name(sys, "group", old).is_some() {
+                return Ok(Some(format!("group {} was not renamed back to {old}: that group exists", g.name)));
+            }
+            if let Some(why) = self.rename_group(ctx, &g.name, old)? {
+                return Ok(Some(format!("group {} was not renamed back to {old}: {why}", g.name)));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -984,6 +1173,27 @@ impl Handler for Lug {
         kind(&item.tag, &item.clsid)
     }
 
+    fn same_target(&self, ctx: &CseCtx, pi: &PrefItem, record: &Record) -> bool {
+        let sys = ctx.sys;
+        match item_type(&pi.item.tag, &pi.item.clsid) {
+            Some("User") => {
+                let (Some(u), Ok(Ok(name))) = (&record.user, self.user_target(&pi.item)) else { return true };
+                let same = if u.target.is_empty() { u.name == name || u.renamed_from.as_deref() == Some(name.as_str()) } else { u.target == name };
+                same && u.uid.is_none_or(|uid| local_user(sys, &u.name).is_none_or(|e| e.uid == uid))
+            }
+            Some(_) => {
+                let (Some(g), Ok(Ok((name, builtin)))) = (&record.group, self.group_target(&pi.item)) else { return true };
+                let same = if g.target.is_empty() {
+                    g.name == name || g.renamed_from.as_deref() == Some(name.as_str())
+                } else {
+                    g.target == Self::group_key(&pi.item, &name, builtin)
+                };
+                same && g.gid.is_none_or(|gid| local_group(sys, &g.name).is_none_or(|e| e.gid == gid))
+            }
+            None => true,
+        }
+    }
+
     fn apply(&mut self, ctx: &mut CseCtx, pi: &PrefItem, record: &mut Record) -> Result<Option<String>> {
         match item_type(&pi.item.tag, &pi.item.clsid) {
             Some("User") => self.apply_user(ctx, pi, record),
@@ -992,78 +1202,87 @@ impl Handler for Lug {
         }
     }
 
-    fn revert(&mut self, ctx: &mut CseCtx, key: &str, record: &Record) -> Result<()> {
+    fn revert(&mut self, ctx: &mut CseCtx, key: &str, record: &Record) -> Result<Option<String>> {
         if let Some(u) = &record.user {
-            self.revert_user(ctx, u)?;
+            if let Some(why) = self.revert_user(ctx, u)? {
+                return Ok(Some(why));
+            }
         }
         if let Some(g) = &record.group {
-            self.revert_group(ctx, key, g)?;
+            return self.revert_group(ctx, key, g);
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn finish(&mut self, ctx: &mut CseCtx) -> Vec<(String, String)> {
-        let mut failed = Vec::new();
+    fn finish(&mut self, ctx: &mut CseCtx) -> Vec<(String, Unfinished)> {
+        let sys = ctx.sys;
+        let mut out = Vec::new();
         let mut plans = std::mem::take(&mut self.plans);
-        let admin_plan = self.admin.as_ref().and_then(|a| plans.remove(a).map(|p| (a.clone(), p)));
+        let admin_plan = self.admin.as_ref().and_then(|a| plans.remove(a));
         for (group, plan) in &plans {
             if let Err(e) = self.write_members(ctx, group, plan, true, true) {
-                failed.extend(plan.keys.iter().map(|k| (k.clone(), format!("group {group}: {e:#}"))));
+                out.extend(plan.keys.iter().map(|k| (k.clone(), Unfinished::Failed(format!("group {group}: {e:#}")))));
             }
         }
         let mut sudo_plan = self.sudo.take();
-        if admin_plan.is_none() && sudo_plan.is_none() {
-            return failed;
+        let Some(admin) = self.admin.clone().filter(|_| admin_plan.is_some() || sudo_plan.is_some()) else { return out };
+        let live = local_group(sys, &admin).map(|g| g.members).unwrap_or_default();
+        // Only the sudo groups change: the members, unchanged, still count for the rail below.
+        let mut plan = admin_plan.unwrap_or_else(|| Plan::new(live.clone()));
+
+        // Never leave the administrators group with nobody in it (root aside),
+        // counting what it will hold once written: the members now, plus the
+        // additions, minus the removals; and the sudo groups if sudo reads them.
+        fn humans<'a>(m: impl Iterator<Item = &'a String>) -> usize {
+            m.filter(|m| m.as_str() != "root").count()
         }
-        let (admin, mut plan) = match admin_plan {
-            Some((a, p)) => (a, p),
-            None => {
-                // Only the sudo groups change: the members, unchanged, still count for the rail below.
-                let admin = self.admin.clone().unwrap_or_default();
-                let members = local_group(ctx.sys, &admin).map(|g| g.members).unwrap_or_default();
-                (admin, Plan { original: members.clone(), current: members, keys: Vec::new() })
-            }
-        };
-        // Never leave the administrators group with nobody in it (root aside).
-        let humans = |m: &[String]| m.iter().filter(|m| m.as_str() != "root").count();
-        let (before, after) = match &sudo_plan {
-            Some(s) => (humans(&plan.original) + s.original.len(), humans(&plan.current) + s.current.len()),
-            None => (humans(&plan.original) + read_sudo_groups(ctx.sys).len(), humans(&plan.current) + read_sudo_groups(ctx.sys).len()),
-        };
-        if after == 0 && before > 0 {
-            ctx.warnings.push(format!(
+        let removed = |p: &Plan, m: &String| p.original.contains(m) && !p.current.contains(m);
+        let after_members = humans(live.iter().filter(|m| !removed(&plan, m)).chain(plan.current.iter().filter(|m| !live.contains(m))));
+        let sudo_now = if self.sudo_counts { read_sudo_groups(sys).len() } else { 0 };
+        let sudo_after = if self.sudo_counts { sudo_plan.as_ref().map_or(sudo_now, |s| s.current.len()) } else { 0 };
+        if after_members + sudo_after == 0 && humans(live.iter()) + sudo_now > 0 {
+            let why = format!(
                 "refused to remove every member of the administrators group {admin}: nobody would be left with administrator rights; its members were kept"
-            ));
-            for m in plan.original.clone() {
-                if !plan.current.contains(&m) {
-                    plan.current.push(m);
-                }
-            }
+            );
+            let mut keys = plan.keep_all();
             if let Some(s) = &mut sudo_plan {
-                for g in s.original.clone() {
-                    if !s.current.contains(&g) {
-                        s.current.push(g);
-                    }
-                }
+                keys.extend(s.keep_all());
             }
+            if keys.is_empty() {
+                ctx.warnings.push(why.clone());
+            }
+            out.extend(keys.into_iter().map(|k| (k, Unfinished::Refused(why.clone()))));
         }
+
         let keys: Vec<String> = plan.keys.iter().chain(sudo_plan.iter().flat_map(|s| s.keys.iter())).cloned().collect();
-        let fail = |e: anyhow::Error, failed: &mut Vec<(String, String)>| failed.extend(keys.iter().map(|k| (k.clone(), format!("group {admin}: {e:#}"))));
+        let fail = |e: anyhow::Error, out: &mut Vec<(String, Unfinished)>| {
+            out.extend(keys.iter().map(|k| (k.clone(), Unfinished::Failed(format!("group {admin}: {e:#}")))))
+        };
         // Additions, then the sudo groups, then removals: the members that stay are never touched.
         if let Err(e) = self.write_members(ctx, &admin, &plan, true, false) {
-            fail(e, &mut failed);
-            return failed;
+            fail(e, &mut out);
+            return out;
         }
         if let Some(s) = &sudo_plan {
-            if let Err(e) = self.write_sudo(ctx, s) {
-                fail(e, &mut failed);
-                return failed;
+            match self.write_sudo(ctx, s) {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    // The removals may have counted on these sudo rights: none is made.
+                    let mut refused: BTreeSet<String> = s.keys.iter().cloned().collect();
+                    refused.extend(plan.removed_by.iter().map(|(_, k)| k.clone()));
+                    out.extend(refused.into_iter().map(|k| (k, Unfinished::Refused(why.clone()))));
+                    return out;
+                }
+                Err(e) => {
+                    fail(e, &mut out);
+                    return out;
+                }
             }
         }
         if let Err(e) = self.write_members(ctx, &admin, &plan, false, true) {
-            fail(e, &mut failed);
+            fail(e, &mut out);
         }
-        failed
+        out
     }
 }
 

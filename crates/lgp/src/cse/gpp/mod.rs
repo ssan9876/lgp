@@ -14,10 +14,16 @@
 //!    item deleted or disabled, targeting now false. Their per-item records in
 //!    the state say exactly what lgp changed. Items without that option are
 //!    never reverted ("tattooed"), as on Windows; `lgp leave` therefore reverts
-//!    only removePolicy items.
-//! 4. Applies the others in order, and records what each removePolicy item
-//!    changed ([`Records`]), then lets the handler write batched changes
-//!    ([`Handler::finish`]).
+//!    only removePolicy items. Nothing is reverted when lgp cannot tell whether
+//!    the item still applies: its GPO could not be read (or the refresh is
+//!    offline and the GPO is not in the cache), or its targeting depends on a
+//!    fact lgp does not know. An item whose target changed (another group or
+//!    account) has its old target reverted first.
+//! 4. Applies the others in order, and records what each item changed
+//!    ([`Records`]), then lets the handler write batched changes
+//!    ([`Handler::finish`]). A record goes only once its revert was written;
+//!    a revert that failed, or that a safety rail refused, keeps its record and
+//!    is tried again (and reported) at every refresh.
 //!
 //! Every item's outcome (applied, skipped, failed, removed) goes to
 //! `lgp result` as an [`ItemResult`].
@@ -112,6 +118,10 @@ pub struct Recorded<R> {
     pub name: String,
     /// Order of first application: removals run newest first.
     pub seq: u64,
+    /// The item has no removePolicy: the record only remembers its target
+    /// (renames), and is dropped, not reverted, when the item goes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tattoo: bool,
     pub record: R,
 }
 
@@ -131,6 +141,14 @@ impl<R> Default for Records<R> {
     }
 }
 
+/// Why an item's part of the batched changes was not written ([`Handler::finish`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unfinished {
+    Failed(String),
+    /// A safety rail refused it.
+    Refused(String),
+}
+
 /// One preference type.
 pub trait Handler {
     /// What the type records per item to revert it exactly.
@@ -141,20 +159,30 @@ pub trait Handler {
         item.tag.clone()
     }
 
+    /// Whether `record` is about the object `item` targets now. When not (the
+    /// item was edited to target another group, or the account was replaced),
+    /// the old record is reverted as if its item had gone, and the item starts
+    /// a fresh one.
+    fn same_target(&self, _ctx: &CseCtx, _item: &PrefItem, _record: &Self::Record) -> bool {
+        true
+    }
+
     /// Applies one item, updating `record` with every change it makes (also
     /// when it then fails, so a partial change can still be reverted).
     /// `Ok(Some(why))`: deliberately not applied (a safety rail, an
     /// unsupported setting); `why` becomes a warning.
     fn apply(&mut self, ctx: &mut CseCtx, item: &PrefItem, record: &mut Self::Record) -> Result<Option<String>>;
 
-    /// Undoes what `record` says the item `key` changed. `Ok` drops the record
-    /// (also when a safety rail refuses, with a warning); an error keeps it so
-    /// the next refresh tries again.
-    fn revert(&mut self, ctx: &mut CseCtx, key: &str, record: &Self::Record) -> Result<()>;
+    /// Undoes what `record` says the item `key` changed. `Ok(None)`: undone,
+    /// or queued for [`Handler::finish`]; the record goes once `finish`
+    /// reports nothing for `key`. `Ok(Some(why))`: a safety rail refused; the
+    /// record is kept and `why` is reported at every refresh. An error keeps the
+    /// record so the next refresh tries again.
+    fn revert(&mut self, ctx: &mut CseCtx, key: &str, record: &Self::Record) -> Result<Option<String>>;
 
-    /// Writes changes batched over the whole refresh. Returns the items whose
-    /// part failed: `(key, error)`.
-    fn finish(&mut self, _ctx: &mut CseCtx) -> Vec<(String, String)> {
+    /// Writes changes batched over the whole refresh (applies and reverts).
+    /// Returns the items whose part was not written: `(key, why)`.
+    fn finish(&mut self, _ctx: &mut CseCtx) -> Vec<(String, Unfinished)> {
         Vec::new()
     }
 }
@@ -196,6 +224,8 @@ enum Decision {
     Skip(String),
     Unsupported(String),
     AppliedOnce,
+    /// Targeting depends on unknown facts: neither applied nor reverted.
+    Unknown(String),
 }
 
 /// Runs one preference type: decide, revert what stopped applying, apply, finish.
@@ -204,7 +234,13 @@ pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &
     let mut records: Records<H::Record> = ctx.state.cse_get(&owner);
     let once_key = runonce_key(ctx.user.map(|u| u.name.as_str()));
     let mut ran_once: BTreeSet<String> = ctx.state.cse_get(&once_key);
-    let (items, unreadable) = load(ctx, scope, rel);
+    let (items, mut unreadable) = load(ctx, scope, rel);
+    if ctx.target.offline {
+        // The GPO list comes from the cache: a GPO that was not read (not cached, or
+        // stale) may well still apply, so what its items did stays.
+        let read: BTreeSet<String> = ctx.gpo_dirs.iter().map(|g| g.applied.guid.to_ascii_uppercase()).collect();
+        unreadable.extend(records.items.values().map(|r| r.gpo.clone()).filter(|g| !read.contains(g)));
+    }
 
     let decisions: Vec<Decision> = {
         let facts = SysFacts::new(ctx, &ran_once);
@@ -218,13 +254,36 @@ pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &
                     Targeting::Apply => Decision::Apply,
                     Targeting::NotTargeted => Decision::Skip("item-level targeting is false".into()),
                     Targeting::AppliedOnce => Decision::AppliedOnce,
+                    Targeting::Unknown(why) => Decision::Unknown(why),
                     Targeting::Unsupported(f) => Decision::Unsupported(f),
                 }
             })
             .collect()
     };
-    let keep: BTreeSet<&str> =
-        items.iter().zip(&decisions).filter(|(_, d)| matches!(d, Decision::Apply | Decision::AppliedOnce)).map(|(pi, _)| pi.key.as_str()).collect();
+    let keep: BTreeSet<String> = items
+        .iter()
+        .zip(&decisions)
+        .filter(|(_, d)| matches!(d, Decision::Apply | Decision::AppliedOnce | Decision::Unknown(_)))
+        .map(|(pi, _)| pi.key.clone())
+        .collect();
+
+    // An item edited to target something else: its old record is reverted below
+    // (under a key of its own), and the item starts afresh.
+    for (pi, decision) in items.iter().zip(&decisions) {
+        let Some(rec) = records.items.get(&pi.key) else { continue };
+        if !matches!(decision, Decision::Apply) || handler.same_target(ctx, pi, &rec.record) {
+            continue;
+        }
+        let rec = records.items.remove(&pi.key).expect("present");
+        if !rec.tattoo {
+            ctx.warnings.push(format!(
+                "{} {:?} (GPO {}): the item now targets something else; what it did to its old target is removed first",
+                rec.kind, pi.item.name, pi.gpo_name
+            ));
+            records.next += 1;
+            records.items.insert(format!("{}#{}", pi.key, records.next), rec);
+        }
+    }
 
     let mut errors = 0usize;
     let mut by_key: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -233,11 +292,19 @@ pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &
     let mut stale: Vec<(String, Recorded<H::Record>)> =
         records.items.iter().filter(|(k, r)| !keep.contains(k.as_str()) && !unreadable.contains(&r.gpo)).map(|(k, r)| (k.clone(), r.clone())).collect();
     stale.sort_by_key(|(_, r)| std::cmp::Reverse(r.seq));
+    let mut reverted = Vec::new();
     for (key, rec) in stale {
+        if rec.tattoo {
+            records.items.remove(&key);
+            continue;
+        }
         let mut result = ItemResult { gpo: rec.gpo_name.clone(), kind: rec.kind.clone(), name: rec.name.clone(), outcome: ItemOutcome::Removed, detail: None };
         match handler.revert(ctx, &key, &rec.record) {
-            Ok(()) => {
-                records.items.remove(&key);
+            Ok(None) => reverted.push(key.clone()),
+            Ok(Some(why)) => {
+                ctx.warnings.push(format!("{} {:?} (GPO {}): not removed: {why}; tried again at the next refresh", rec.kind, rec.name, rec.gpo_name));
+                result.outcome = ItemOutcome::Skipped;
+                result.detail = Some(format!("not removed: {why}"));
             }
             Err(e) => {
                 errors += 1;
@@ -263,25 +330,35 @@ pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &
                 ));
                 result.detail = Some(format!("unsupported targeting: {filter}"));
             }
+            Decision::Unknown(why) => {
+                ctx.warnings.push(format!(
+                    "{kind} {:?} (GPO {}): item-level targeting cannot be evaluated: {why}; the item is neither applied nor removed",
+                    pi.item.name, pi.gpo_name
+                ));
+                result.detail = Some(format!("targeting not known: {why}"));
+            }
             Decision::Apply => {
-                let mut record = records.items.get(&pi.key).map(|r| r.record.clone()).unwrap_or_default();
+                let existing = records.items.get(&pi.key);
+                let mut record = existing.map(|r| r.record.clone()).unwrap_or_default();
+                let seq = existing.map(|r| r.seq);
                 let outcome = handler.apply(ctx, pi, &mut record);
-                if pi.item.remove_policy {
-                    let seq = match records.items.get(&pi.key) {
-                        Some(r) => r.seq,
-                        None => {
-                            records.next += 1;
-                            records.next
-                        }
-                    };
-                    records.items.insert(
-                        pi.key.clone(),
-                        Recorded { gpo: pi.gpo_guid.clone(), gpo_name: pi.gpo_name.clone(), kind, name: pi.item.name.clone(), seq, record },
-                    );
-                } else {
-                    // Not to be removed later: forget what it changed (tattoo).
-                    records.items.remove(&pi.key);
-                }
+                let seq = seq.unwrap_or_else(|| {
+                    records.next += 1;
+                    records.next
+                });
+                // Tattooed items are recorded too (their target, for renames); they are never reverted.
+                records.items.insert(
+                    pi.key.clone(),
+                    Recorded {
+                        gpo: pi.gpo_guid.clone(),
+                        gpo_name: pi.gpo_name.clone(),
+                        kind,
+                        name: pi.item.name.clone(),
+                        seq,
+                        tattoo: !pi.item.remove_policy,
+                        record,
+                    },
+                );
                 match outcome {
                     Ok(None) => {
                         result.outcome = ItemOutcome::Applied;
@@ -308,21 +385,42 @@ pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &
         ctx.items.push(result);
     }
 
-    for (key, err) in handler.finish(ctx) {
-        match by_key.get(&key) {
-            Some(&(i, bypass)) if ctx.items[i].outcome != ItemOutcome::Failed => {
-                ctx.items[i].outcome = ItemOutcome::Failed;
-                ctx.items[i].detail = Some(failure(&err, bypass));
+    let mut unfinished = BTreeSet::new();
+    for (key, why) in handler.finish(ctx) {
+        unfinished.insert(key.clone());
+        let Some(&(i, bypass)) = by_key.get(&key) else {
+            match why {
+                Unfinished::Failed(e) => {
+                    errors += 1;
+                    ctx.warnings.push(e);
+                }
+                Unfinished::Refused(w) => ctx.warnings.push(w),
+            }
+            continue;
+        };
+        let item = &mut ctx.items[i];
+        let removal = item.outcome == ItemOutcome::Removed;
+        match why {
+            Unfinished::Failed(_) if item.outcome == ItemOutcome::Failed => {}
+            Unfinished::Failed(e) => {
+                item.outcome = ItemOutcome::Failed;
+                item.detail = Some(if removal { format!("not removed (tried again at the next refresh): {e}") } else { failure(&e, bypass) });
                 if !bypass {
                     errors += 1;
                 }
             }
-            Some(_) => {}
-            None => {
-                errors += 1;
-                ctx.warnings.push(err);
+            Unfinished::Refused(w) if matches!(item.outcome, ItemOutcome::Applied | ItemOutcome::Removed) => {
+                let w = if removal { format!("not removed: {w}") } else { w };
+                ctx.warnings.push(format!("{} {:?} (GPO {}): {w}", item.kind, item.name, item.gpo));
+                item.outcome = ItemOutcome::Skipped;
+                item.detail = Some(w);
             }
+            Unfinished::Refused(_) => {}
         }
+    }
+    // A revert counts once it is written: only then does its record go.
+    for key in reverted.iter().filter(|k| !unfinished.contains(*k)) {
+        records.items.remove(key);
     }
     for (key, ids) in once_pending {
         if by_key.get(&key).is_some_and(|&(i, _)| ctx.items[i].outcome == ItemOutcome::Applied) {
@@ -419,29 +517,28 @@ impl Facts for SysFacts<'_> {
         })
     }
 
-    fn member_of(&self, user_context: bool, sid: &str, name: &str, local: bool) -> bool {
+    fn member_of(&self, user_context: bool, sid: &str, name: &str, local: bool) -> Option<bool> {
         if local {
             // A group of this computer (BUILTIN\Administrators...): only users are members, through NSS.
-            let (Some(user), true) = (self.user, user_context) else { return false };
-            let Some(group) = local_users_groups::linux_group_for(self.sys, self.distro, sid, name) else { return false };
-            let out = self.sys.query(Cmd::new("id").args(["-nG", &user.name]).timeout_secs(30));
-            return out.is_ok_and(|o| o.ok() && o.stdout.split_whitespace().any(|g| g == group));
+            let (Some(user), true) = (self.user, user_context) else { return Some(false) };
+            let Some(group) = local_users_groups::linux_group_for(self.sys, self.distro, sid, name) else { return Some(false) };
+            let out = self.sys.query(Cmd::new("id").args(["-nG", &user.name]).timeout_secs(30)).ok().filter(|o| o.ok())?;
+            return Some(out.stdout.split_whitespace().any(|g| g == group));
         }
-        let Some(id) = self.identity(user_context) else { return false };
-        if sid.is_empty() {
-            log::debug!("FilterGroup {name:?} has no SID; lgp matches groups by SID");
-            return false;
-        }
-        let Ok(sid) = sid.parse::<Sid>() else { return false };
-        id.sids.as_ref().is_some_and(|sids| sids.contains(&sid))
+        // No user (a computer refresh), no SID (lgp matches groups by SID), a SID that
+        // does not parse, or a token never read from the domain: not known.
+        let id = self.identity(user_context)?;
+        let sid = sid.parse::<Sid>().ok()?;
+        Some(id.sids.as_ref()?.contains(&sid))
     }
 
-    fn user_is(&self, sid: &str, name: &str) -> bool {
-        let Some(user) = &self.target.user else { return false };
+    fn user_is(&self, sid: &str, name: &str) -> Option<bool> {
+        let user = self.target.user.as_ref()?;
         if !sid.is_empty() {
-            return sid.parse::<Sid>().ok().is_some_and(|s| user.sid.as_ref() == Some(&s));
+            let sid = sid.parse::<Sid>().ok()?;
+            return Some(user.sid.as_ref()? == &sid);
         }
-        !name.is_empty() && strip_domain(name).eq_ignore_ascii_case(crate::source::Principal::sam_account_name(&user.name))
+        Some(!name.is_empty() && strip_domain(name).eq_ignore_ascii_case(crate::source::Principal::sam_account_name(&user.name)))
     }
 
     fn dn(&self, user_context: bool) -> Option<String> {
@@ -513,8 +610,8 @@ mod tests {
             ctx.sys.write_file(&record.path, value.as_bytes(), 0o644)?;
             Ok(None)
         }
-        fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &ThingRecord) -> Result<()> {
-            ctx.sys.remove_file(&record.path)
+        fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &ThingRecord) -> Result<Option<String>> {
+            ctx.sys.remove_file(&record.path).map(|_| None)
         }
     }
 
@@ -570,7 +667,8 @@ mod tests {
         h.run(&ThingsCse);
         assert!(h.file("/etc/things/kept").is_some() && h.file("/etc/things/removed").is_some());
         let st: Records<ThingRecord> = h.state.cse_get("gpp-things");
-        assert_eq!(st.items.len(), 1, "only removePolicy items are recorded");
+        let tattoo: Vec<_> = st.items.values().map(|r| (r.name.as_str(), r.tattoo)).collect();
+        assert_eq!(tattoo, vec![("kept", true), ("removed", false)]);
         assert!(crate::state::holds_records(&h.state.cse["gpp-things"]));
 
         // GPO unlinked.
@@ -618,6 +716,65 @@ mod tests {
         std::fs::remove_file(h.sys.path("/etc/things/in")).unwrap();
         h.run(&ThingsCse);
         assert!(h.file("/etc/things/in").is_none());
+    }
+
+    #[test]
+    fn unknown_targeting_neither_applies_nor_removes() {
+        // A removePolicy item for computers NOT in group X, and one for computers in Y.
+        let group = |sid: &str, not: &str| {
+            format!(r#"<FilterGroup bool="AND" not="{not}" name="CORP\X" sid="{sid}" userContext="0" primaryGroup="0" localGroup="0"/>"#)
+        };
+        let mut h = Harness::new();
+        let items = [
+            thing("not-in-x", "1", "v", r#"removePolicy="1""#, &group("S-1-5-21-1-2-3-999", "1")),
+            thing("in-y", "2", "v", r#"removePolicy="1""#, &group("S-1-5-21-1-2-3-515", "0")),
+        ];
+        gpo(&mut h, "G", &things(&items));
+        h.run(&ThingsCse);
+        assert!(h.file("/etc/things/not-in-x").is_some() && h.file("/etc/things/in-y").is_some());
+
+        // First offline refresh after an upgrade: the old RSoP had no token.
+        h.target.computer.sids = None;
+        std::fs::write(h.sys.path("/etc/things/in-y"), "changed locally").unwrap();
+        let r = h.run(&ThingsCse);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(h.file("/etc/things/not-in-x").is_some(), "not removed");
+        assert_eq!(h.file("/etc/things/in-y").as_deref(), Some("changed locally"), "not applied");
+        assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Skipped && i.detail.as_deref().unwrap().starts_with("targeting not known")), "{:?}", r.items);
+        assert_eq!(r.warnings.iter().filter(|w| w.contains("neither applied nor removed")).count(), 2, "{:?}", r.warnings);
+        let st: Records<ThingRecord> = h.state.cse_get("gpp-things");
+        assert_eq!(st.items.len(), 2, "records kept");
+
+        // A group filter without a SID is not known either, negated or not.
+        h.target.computer.sids = Some(vec![Sid::well_known("S-1-5-21-1-2-3-515")]);
+        h.gpo_dirs.clear();
+        gpo(&mut h, "G", &things(&[thing("not-in-x", "1", "v", r#"removePolicy="1""#, &group("", "1"))]));
+        let r = h.run(&ThingsCse);
+        assert!(h.file("/etc/things/not-in-x").is_some());
+        assert_eq!(
+            r.items.iter().map(|i| (i.name.as_str(), i.outcome)).collect::<Vec<_>>(),
+            vec![("in-y", ItemOutcome::Removed), ("not-in-x", ItemOutcome::Skipped)]
+        );
+    }
+
+    #[test]
+    fn offline_refresh_keeps_what_uncached_gpos_did() {
+        let mut h = Harness::new();
+        gpo(&mut h, "A", &things(&[thing("a", "1", "v", r#"removePolicy="1""#, "")]));
+        gpo(&mut h, "B", &things(&[thing("b", "2", "v", r#"removePolicy="1""#, "")]));
+        h.run(&ThingsCse);
+        // Offline, and GPO B is not in the cache (or its copy is stale): it may still apply.
+        h.target.offline = true;
+        h.gpo_dirs.retain(|g| g.applied.name == "A");
+        let r = h.run(&ThingsCse);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(h.file("/etc/things/b").is_some(), "{:?}", r.items);
+        let st: Records<ThingRecord> = h.state.cse_get("gpp-things");
+        assert_eq!(st.items.len(), 2);
+        // Online again, B really is gone: now it is removed.
+        h.target.offline = false;
+        h.run(&ThingsCse);
+        assert!(h.file("/etc/things/b").is_none());
     }
 
     #[test]
@@ -693,10 +850,12 @@ mod tests {
         assert_eq!(f.computer_name(true).as_deref(), Some("LINUX01"));
         assert_eq!(f.computer_name(false).as_deref(), Some("linux01.corp.example.com"));
         assert_eq!(f.addresses().len(), 3);
-        assert!(f.member_of(false, "S-1-5-21-1-2-3-515", "", false));
-        assert!(!f.member_of(true, "S-1-5-21-1-2-3-515", "", false), "the user's token is unknown");
-        assert!(f.user_is("S-1-5-21-1-2-3-1500", ""));
-        assert!(f.user_is("", "CORP\\JDOE"));
+        assert_eq!(f.member_of(false, "S-1-5-21-1-2-3-515", "", false), Some(true));
+        assert_eq!(f.member_of(false, "S-1-5-21-1-2-3-999", "", false), Some(false));
+        assert_eq!(f.member_of(true, "S-1-5-21-1-2-3-515", "", false), None, "the user's token is unknown");
+        assert_eq!(f.member_of(false, "", "CORP\\Domain Computers", false), None, "lgp matches groups by SID");
+        assert_eq!(f.user_is("S-1-5-21-1-2-3-1500", ""), Some(true));
+        assert_eq!(f.user_is("", "CORP\\JDOE"), Some(true));
         assert!(f.path_exists("/proc/sys/kernel/hostname", false));
         assert!(!f.path_exists("C:\\Windows", true));
         assert_eq!(f.dn(false).as_deref(), Some("CN=LINUX01,OU=Servers,OU=Linux,DC=corp,DC=example,DC=com"));

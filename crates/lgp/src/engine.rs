@@ -216,7 +216,7 @@ impl<'a> Engine<'a> {
         let me = |name: String| Identity { name, dn: g.dn.clone(), sid: g.sid.clone(), sids: g.sids.clone() };
         let computer_account = self.cfg.map(|c| c.computer_account.clone()).unwrap_or_default();
         match principal {
-            Principal::Machine => Target { computer: me(computer_account), user: None, site: g.site.clone() },
+            Principal::Machine => Target { computer: me(computer_account), user: None, site: g.site.clone(), offline: !g.online },
             Principal::User { name, .. } => {
                 let machine = rsop::load(self.sys, "machine").ok().flatten();
                 let computer = Identity {
@@ -225,7 +225,7 @@ impl<'a> Engine<'a> {
                     sid: machine.as_ref().and_then(|m| m.principal_sid.as_deref()?.parse().ok()),
                     sids: machine.as_ref().filter(|m| !m.sids.is_empty()).map(|m| m.sids.iter().filter_map(|s| s.parse().ok()).collect()),
                 };
-                Target { computer, user: Some(me(Principal::sam_account_name(name).to_owned())), site: g.site.clone() }
+                Target { computer, user: Some(me(Principal::sam_account_name(name).to_owned())), site: g.site.clone(), offline: !g.online }
             }
         }
     }

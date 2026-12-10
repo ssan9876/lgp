@@ -13,25 +13,32 @@
 //! item is not applied. That is the safe default; `not` cannot turn an unknown
 //! into a "yes".
 //!
+//! Facts lgp does not know (a group filter without a SID, a token never read
+//! from the domain, no DN or site yet) are neither true nor false: the filters
+//! use three-valued logic, so `not` keeps an unknown unknown, `false AND
+//! unknown` is false and `true OR unknown` is true. A list that stays unknown
+//! makes the item [`Targeting::Unknown`]: neither applied nor removed.
+//!
 //! The facts come from a [`Facts`] implementation, so this module stays I/O-free.
 
 use super::Filter;
 use crate::dn::split_dn;
 use std::net::IpAddr;
 
-/// What the system looks like to the filters.
+/// What the system looks like to the filters. `None` means "not known".
 pub trait Facts {
     /// The computer's NetBIOS name (`netbios`) or DNS name.
     fn computer_name(&self, netbios: bool) -> Option<String>;
     /// Whether the computer (`user_context == false`) or the user is a member of
     /// the group with this SID (or, without a SID, this `DOMAIN\name`).
     /// `local`: a group local to the computer (e.g. BUILTIN\Administrators).
-    fn member_of(&self, user_context: bool, sid: &str, name: &str, local: bool) -> bool;
+    fn member_of(&self, user_context: bool, sid: &str, name: &str, local: bool) -> Option<bool>;
     /// Whether the user is this user (SID, or `DOMAIN\name` without one).
-    fn user_is(&self, sid: &str, name: &str) -> bool;
+    fn user_is(&self, sid: &str, name: &str) -> Option<bool>;
     /// The distinguished name of the computer or the user.
     fn dn(&self, user_context: bool) -> Option<String>;
     fn site(&self) -> Option<String>;
+    /// The computer's IP addresses (empty: not known).
     fn addresses(&self) -> Vec<IpAddr>;
     /// Whether `path` exists (as a folder when `folder`).
     fn path_exists(&self, path: &str, folder: bool) -> bool;
@@ -52,6 +59,9 @@ pub enum Targeting {
     /// item was applied once already. It still counts as applied (it is not
     /// removed).
     AppliedOnce,
+    /// The filters depend on facts lgp does not know (named): the item is
+    /// neither applied nor removed; what it did stays as it is.
+    Unknown(String),
     /// A filter lgp does not support (named); the item is not applied.
     Unsupported(String),
 }
@@ -76,12 +86,21 @@ pub fn evaluate(filters: &[Filter], facts: &dyn Facts) -> Targeting {
     if let Some(why) = unsupported(filters) {
         return Targeting::Unsupported(why);
     }
-    if eval_list(filters, facts, false) {
-        Targeting::Apply
-    } else if !run_once_ids(filters).is_empty() && eval_list(filters, facts, true) {
-        Targeting::AppliedOnce
-    } else {
-        Targeting::NotTargeted
+    let mut unknown = Vec::new();
+    let result = match eval_list(filters, facts, false, &mut unknown) {
+        Some(false) if !run_once_ids(filters).is_empty() => match eval_list(filters, facts, true, &mut unknown) {
+            Some(true) => return Targeting::AppliedOnce,
+            other => other,
+        },
+        other => other,
+    };
+    match result {
+        Some(true) => Targeting::Apply,
+        Some(false) => Targeting::NotTargeted,
+        None => {
+            unknown.dedup();
+            Targeting::Unknown(unknown.join(", "))
+        }
     }
 }
 
@@ -123,43 +142,64 @@ pub fn unsupported(filters: &[Filter]) -> Option<String> {
     None
 }
 
-fn eval_list(filters: &[Filter], facts: &dyn Facts, ignore_once: bool) -> bool {
-    let mut result: Option<bool> = None;
+/// `None`: unknown. Left to right, equal precedence, Kleene logic.
+fn eval_list(filters: &[Filter], facts: &dyn Facts, ignore_once: bool, unknown: &mut Vec<String>) -> Option<bool> {
+    let mut result: Option<Option<bool>> = None;
     for f in filters {
-        let v = eval_one(f, facts, ignore_once);
+        let v = eval_one(f, facts, ignore_once, unknown);
         result = Some(match result {
             None => v,
-            Some(r) if f.or => r || v,
-            Some(r) => r && v,
+            Some(r) if f.or => match (r, v) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Some(r) => match (r, v) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
         });
     }
-    result.unwrap_or(true)
+    result.unwrap_or(Some(true))
 }
 
-fn eval_one(f: &Filter, facts: &dyn Facts, ignore_once: bool) -> bool {
+fn eval_one(f: &Filter, facts: &dyn Facts, ignore_once: bool, unknown: &mut Vec<String>) -> Option<bool> {
     let user_ctx = super::is_true(f.attr("userContext"));
-    let v = match f.kind.as_str() {
-        "FilterCollection" => eval_list(&f.children, facts, ignore_once),
+    let whose = if user_ctx { "the user's" } else { "the computer's" };
+    let (v, fact): (Option<bool>, String) = match f.kind.as_str() {
+        "FilterCollection" => (eval_list(&f.children, facts, ignore_once, unknown), String::new()),
         "FilterComputer" => {
             let netbios = !f.attr("type").eq_ignore_ascii_case("DNS");
             let pattern = if netbios { strip_domain(f.attr("name")) } else { f.attr("name") };
-            facts.computer_name(netbios).is_some_and(|n| wildcard(pattern.trim(), n.trim()))
+            (facts.computer_name(netbios).map(|n| wildcard(pattern.trim(), n.trim())), "the computer name".into())
         }
-        "FilterGroup" => facts.member_of(user_ctx, f.attr("sid").trim(), f.attr("name").trim(), super::is_true(f.attr("localGroup"))),
-        "FilterUser" => facts.user_is(f.attr("sid").trim(), f.attr("name").trim()),
-        "FilterOrgUnit" => facts.dn(user_ctx).is_some_and(|dn| in_ou(&dn, f.attr("name"), super::is_true(f.attr("directMember")))),
-        "FilterSite" => facts.site().is_some_and(|s| s.trim().eq_ignore_ascii_case(f.attr("name").trim())),
+        "FilterGroup" => (
+            facts.member_of(user_ctx, f.attr("sid").trim(), f.attr("name").trim(), super::is_true(f.attr("localGroup"))),
+            format!("{whose} membership of {:?}", f.attr("name")),
+        ),
+        "FilterUser" => (facts.user_is(f.attr("sid").trim(), f.attr("name").trim()), format!("whether the user is {:?}", f.attr("name"))),
+        "FilterOrgUnit" => {
+            (facts.dn(user_ctx).map(|dn| in_ou(&dn, f.attr("name"), super::is_true(f.attr("directMember")))), format!("{whose} distinguished name"))
+        }
+        "FilterSite" => (facts.site().map(|s| s.trim().eq_ignore_ascii_case(f.attr("name").trim())), "the computer's site".into()),
         "FilterIpRange" => match ip_range(f) {
-            Some((lo, hi)) => facts.addresses().iter().any(|a| in_range(a, &lo, &hi)),
-            None => false,
+            Some((lo, hi)) => {
+                let addrs = facts.addresses();
+                ((!addrs.is_empty()).then(|| addrs.iter().any(|a| in_range(a, &lo, &hi))), "the computer's IP addresses".into())
+            }
+            None => (Some(false), String::new()),
         },
-        "FilterFile" => facts.path_exists(f.attr("path").trim(), super::is_true(f.attr("folder"))),
-        "FilterVariable" => facts.variable(f.attr("variableName").trim()).is_some_and(|v| v.eq_ignore_ascii_case(f.attr("value"))),
-        "FilterRunOnce" => ignore_once || !facts.ran_once(f.attr("id")),
+        "FilterFile" => (Some(facts.path_exists(f.attr("path").trim(), super::is_true(f.attr("folder")))), String::new()),
+        "FilterVariable" => (Some(facts.variable(f.attr("variableName").trim()).is_some_and(|v| v.eq_ignore_ascii_case(f.attr("value")))), String::new()),
+        "FilterRunOnce" => (Some(ignore_once || !facts.ran_once(f.attr("id"))), String::new()),
         // FilterOs targets Windows versions; Linux is none of them.
-        _ => false,
+        _ => (Some(false), String::new()),
     };
-    v != f.not
+    if v.is_none() && !fact.is_empty() {
+        unknown.push(format!("{} ({fact} is not known)", f.kind));
+    }
+    v.map(|v| v != f.not)
 }
 
 /// `CORP\name` -> `name`.
@@ -231,26 +271,28 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// LINUX01 in corp.example.com, OU=Servers,OU=Linux; member of Linux Servers (-1110).
+    /// `blind`: the token, DN and site are not known (no refresh reached the domain).
     #[derive(Default)]
     struct F {
         ran: BTreeSet<String>,
+        blind: bool,
     }
 
     impl Facts for F {
         fn computer_name(&self, netbios: bool) -> Option<String> {
             Some(if netbios { "LINUX01" } else { "linux01.lab.corp.example.com" }.into())
         }
-        fn member_of(&self, user_context: bool, sid: &str, name: &str, _local: bool) -> bool {
-            !user_context && (sid == "S-1-5-21-1-2-3-1110" || (sid.is_empty() && name.eq_ignore_ascii_case("CORP\\Linux Servers")))
+        fn member_of(&self, user_context: bool, sid: &str, name: &str, _local: bool) -> Option<bool> {
+            (!self.blind).then(|| !user_context && (sid == "S-1-5-21-1-2-3-1110" || (sid.is_empty() && name.eq_ignore_ascii_case("CORP\\Linux Servers"))))
         }
-        fn user_is(&self, sid: &str, _name: &str) -> bool {
-            sid == "S-1-5-21-1-2-3-1500"
+        fn user_is(&self, sid: &str, _name: &str) -> Option<bool> {
+            Some(sid == "S-1-5-21-1-2-3-1500")
         }
         fn dn(&self, user_context: bool) -> Option<String> {
-            (!user_context).then(|| "CN=LINUX01,OU=Servers,OU=Linux,DC=corp,DC=example,DC=com".into())
+            (!user_context && !self.blind).then(|| "CN=LINUX01,OU=Servers,OU=Linux,DC=corp,DC=example,DC=com".into())
         }
         fn site(&self) -> Option<String> {
-            Some("Default-First-Site-Name".into())
+            (!self.blind).then(|| "Default-First-Site-Name".into())
         }
         fn addresses(&self) -> Vec<IpAddr> {
             vec!["10.0.5.20".parse().unwrap(), "fd00::20".parse().unwrap()]
@@ -323,7 +365,11 @@ mod tests {
         yes(r#"<FilterOrgUnit bool="AND" not="0" name="OU=Linux, DC=corp,DC=example,DC=com" userContext="0" directMember="0"/>"#);
         no(r#"<FilterOrgUnit bool="AND" not="0" name="OU=Linux,DC=corp,DC=example,DC=com" userContext="0" directMember="1"/>"#);
         yes(r#"<FilterOrgUnit bool="AND" not="0" name="ou=servers,ou=linux,dc=corp,dc=example,dc=com" userContext="0" directMember="1"/>"#);
-        no(r#"<FilterOrgUnit bool="AND" not="0" name="OU=Linux,DC=corp,DC=example,DC=com" userContext="1" directMember="0"/>"#);
+        // No user DN here: not known, so neither yes nor no.
+        assert!(matches!(
+            t(r#"<FilterOrgUnit bool="AND" not="0" name="OU=Linux,DC=corp,DC=example,DC=com" userContext="1" directMember="0"/>"#, &F::default()),
+            Targeting::Unknown(_)
+        ));
         yes(r#"<FilterSite bool="AND" not="0" name="default-first-site-name"/>"#);
         yes(r#"<FilterIpRange bool="AND" not="0" useIPv6="0" min="10.0.5.1" max="10.0.5.254"/>"#);
         no(r#"<FilterIpRange bool="AND" not="0" useIPv6="0" min="10.0.6.1" max="10.0.6.254"/>"#);
@@ -351,6 +397,30 @@ mod tests {
             assert!(matches!(t(x, &F::default()), Targeting::Unsupported(_)), "{x}");
         }
         assert_eq!(t(r#"<FilterWmi bool="AND" not="0"/>"#, &F::default()), Targeting::Unsupported("FilterWmi".into()));
+    }
+
+    #[test]
+    fn unknown_facts_are_neither_true_nor_false() {
+        let blind = F { blind: true, ..Default::default() };
+        let group = r#"<FilterGroup bool="AND" not="0" name="CORP\Linux Servers" sid="S-1-5-21-1-2-3-1110" userContext="0" primaryGroup="0" localGroup="0"/>"#;
+        let site = r#"<FilterSite bool="AND" not="0" name="Branch"/>"#;
+        let ou = r#"<FilterOrgUnit bool="AND" not="0" name="OU=Linux,DC=corp,DC=example,DC=com" userContext="0" directMember="0"/>"#;
+        let not = |x: &str| x.replace("not=\"0\"", "not=\"1\"");
+        let or = |x: &str| x.replace("bool=\"AND\"", "bool=\"OR\"");
+        let tr = r#"<FilterComputer bool="AND" not="0" type="NETBIOS" name="LINUX01"/>"#;
+        let fa = r#"<FilterComputer bool="AND" not="0" type="NETBIOS" name="WEB01"/>"#;
+        for x in [group.to_string(), not(group), not(site), not(ou), format!("{tr}{group}"), format!("{fa}{}", or(group))] {
+            match t(&x, &blind) {
+                Targeting::Unknown(why) => assert!(why.contains("is not known"), "{why}"),
+                other => panic!("{x}: {other:?}"),
+            }
+        }
+        // Known either way: false AND unknown; true OR unknown.
+        assert_eq!(t(&format!("{fa}{group}"), &blind), Targeting::NotTargeted);
+        assert_eq!(t(&format!("{tr}{}", or(&not(group))), &blind), Targeting::Apply);
+        // The reason names the filter and the group.
+        let r = t(&not(group), &blind);
+        assert!(matches!(&r, Targeting::Unknown(w) if w.contains("FilterGroup") && w.contains("Linux Servers")), "{r:?}");
     }
 
     #[test]
