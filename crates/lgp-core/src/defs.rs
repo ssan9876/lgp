@@ -343,13 +343,27 @@ impl<'a> PolicyView<'a> {
         }
     }
 
-    /// Text and enum elements.
+    /// Text and enum elements. An enum value that is none of the element's
+    /// items (Registry.pol is not checked by anything) reads as the default
+    /// item's: see [`PolicyView::choice`] to tell the two apart.
     pub fn text(&self, id: &str) -> String {
+        match (self.element(id), self.choice(id)) {
+            (Element::Enum { items, default, .. }, Err(_)) => items[*default].value.clone(),
+            (_, Ok(v)) => v,
+            (_, Err(_)) => String::new(),
+        }
+    }
+
+    /// Enum elements: the stored value when it is one of the element's items,
+    /// the default item's when none is stored; `Err` with the stored value
+    /// when it is anything else. Text elements: the value or the default.
+    pub fn choice(&self, id: &str) -> Result<String, String> {
         match (self.element_value(id).and_then(|v| v.as_string()), self.element(id)) {
-            (Some(v), _) => v,
-            (None, Element::Text { default: Some(d), .. }) => d.clone(),
-            (None, Element::Enum { items, default, .. }) => items[*default].value.clone(),
-            _ => String::new(),
+            (Some(v), Element::Enum { items, .. }) if !items.iter().any(|i| i.value == v) => Err(v),
+            (Some(v), _) => Ok(v),
+            (None, Element::Text { default: Some(d), .. }) => Ok(d.clone()),
+            (None, Element::Enum { items, default, .. }) => Ok(items[*default].value.clone()),
+            _ => Err(String::new()),
         }
     }
 
@@ -444,7 +458,18 @@ mod tests {
         let v = s.policy("SshPermitRootLogin");
         assert!(v.enabled());
         assert_eq!(v.text("Mode"), "prohibit-password");
+        assert_eq!(v.choice("Mode"), Ok("prohibit-password".into()));
         assert_eq!(v.source().unwrap().gpo_name, "Linux Baseline");
+
+        // An enum value that is none of the items (Registry.pol is not checked by
+        // anything, and the value may carry a newline): the default item's value.
+        let injected = "no\nPasswordAuthentication yes";
+        reg.apply(&[PolEntry::new(&key, "SshPermitRootLogin_Mode", &RegValue::String(injected.into()))], &src);
+        let s = Settings::new(d, &reg);
+        let v = s.policy("SshPermitRootLogin");
+        assert_eq!(v.choice("Mode"), Err(injected.into()));
+        let Element::Enum { items, default, .. } = &p.elements[0] else { panic!("Mode is an enum") };
+        assert_eq!(v.text("Mode"), items[*default].value);
 
         let sudo = d.policy("SudoAdmins").unwrap();
         let list_key = d.list_key(sudo, &sudo.elements[0]);

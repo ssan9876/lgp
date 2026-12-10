@@ -686,8 +686,8 @@ mod tests {
         let mut st = State::load(&sys).unwrap();
         let mut ch = Vec::new();
         let gnome = [
-            DesiredFile::new("/etc/dconf/db/lgp-user-1500.d/90-lgp", "[org/gnome/shell]\nfavorite-apps=['firefox.desktop']\n", 0o644),
-            DesiredFile::new("/etc/dconf/db/lgp-user-1500.d/locks/90-lgp", "/org/gnome/shell/favorite-apps\n", 0o644),
+            DesiredFile::new("/etc/lgp/dconf/lgp-user-1500.d/90-lgp", "[org/gnome/shell]\nfavorite-apps=['firefox.desktop']\n", 0o644),
+            DesiredFile::new("/etc/lgp/dconf/lgp-user-1500.d/locks/90-lgp", "/org/gnome/shell/favorite-apps\n", 0o644),
             DesiredFile::new("/run/dconf/user/1500", "user-db:user\nsystem-db:lgp-user-1500\n", 0o644),
         ];
         state::sync_files(&sys, &mut st, "gnome-user:jdoe", &gnome, &mut ch, None).unwrap();
@@ -700,15 +700,15 @@ mod tests {
 
         leave(&sys, &REVERT).unwrap();
         for f in [
-            "/etc/dconf/db/lgp-user-1500.d/90-lgp",
-            "/etc/dconf/db/lgp-user-1500.d/locks/90-lgp",
+            "/etc/lgp/dconf/lgp-user-1500.d/90-lgp",
+            "/etc/lgp/dconf/lgp-user-1500.d/locks/90-lgp",
             "/etc/dconf/db/lgp-user-1500",
             "/run/dconf/user/1500",
             "/etc/lgp/user-environment/1500.sh",
         ] {
             assert!(!sys.exists(f), "{f} survived leave");
         }
-        assert!(!sys.exists("/etc/dconf/db/lgp-user-1500.d"));
+        assert!(!sys.exists("/etc/lgp/dconf/lgp-user-1500.d"));
         assert!(!sys.exists(STATE_DIR), "leave left records behind");
     }
 

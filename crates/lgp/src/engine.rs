@@ -578,7 +578,7 @@ mod tests {
         let status = |r: &Rsop, id: &str| r.extensions.iter().find(|x| x.id == id).map(|x| (x.status, x.detail.clone()));
         assert_eq!(status(&r, "gnome-user"), Some((crate::cse::CseStatus::Ok, None)));
         assert_eq!(status(&r, "environment-user"), Some((crate::cse::CseStatus::Ok, None)));
-        assert!(std::fs::read_to_string(sys.path("/etc/dconf/db/lgp-user-1500.d/90-lgp"))
+        assert!(std::fs::read_to_string(sys.path("/etc/lgp/dconf/lgp-user-1500.d/90-lgp"))
             .unwrap()
             .contains("picture-uri='file:///usr/share/backgrounds/corp.png'"));
         assert!(std::fs::read_to_string(sys.path("/etc/lgp/user-environment/1500.sh")).unwrap().contains("export EDITOR='nano'\n"));
@@ -596,7 +596,7 @@ mod tests {
         src.snap.soms.clear();
         let r = engine.refresh(Some(&src), &principal, Some(&user), vec![]).unwrap();
         assert!(r.settings.is_empty());
-        for f in ["/etc/dconf/db/lgp-user-1500.d/90-lgp", "/run/dconf/user/1500", "/etc/lgp/user-environment/1500.sh"] {
+        for f in ["/etc/lgp/dconf/lgp-user-1500.d/90-lgp", "/run/dconf/user/1500", "/etc/lgp/user-environment/1500.sh"] {
             assert!(!sys.exists(f), "{f} survived");
         }
     }

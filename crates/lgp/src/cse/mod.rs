@@ -345,6 +345,15 @@ pub mod testing {
         }
 
         pub fn run_with(&mut self, cse: &dyn Cse, dir: Option<&dyn Directory>, user: Option<&UserInfo>) -> CseResult {
+            self.run_as(cse, dir, user, cse.id())
+        }
+
+        /// A user-scope CSE as the engine runs it, with owner `<cse id>:<user>`.
+        pub fn run_owned(&mut self, cse: &dyn Cse, user: Option<&UserInfo>, owner: &str) -> CseResult {
+            self.run_as(cse, None, user, owner)
+        }
+
+        fn run_as(&mut self, cse: &dyn Cse, dir: Option<&dyn Directory>, user: Option<&UserInfo>, owner: &str) -> CseResult {
             let ctx = CseCtx {
                 sys: &self.sys,
                 settings: Settings::new(Definitions::builtin(), &self.reg),
@@ -358,7 +367,7 @@ pub mod testing {
                 changes: Vec::new(),
                 warnings: Vec::new(),
                 items: Vec::new(),
-                owner: cse.id().to_owned(),
+                owner: owner.to_owned(),
             };
             run(cse, ctx)
         }
