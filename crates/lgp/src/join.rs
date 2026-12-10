@@ -719,6 +719,36 @@ mod tests {
         assert!(!sys.exists(STATE_DIR), "leave left records behind");
     }
 
+    /// Security Settings (computer) and user-scope Administrative Templates are
+    /// both reverted by one `lgp leave`, before PAM is restored.
+    #[test]
+    fn leave_reverts_security_settings_and_user_templates() {
+        let (_d, sys, fake) = testing::sys();
+        // Debian: lgp takes its faillock lines out of PAM with pam-auth-update.
+        install(&sys, "pam-auth-update");
+        sys.write_file("/etc/os-release", b"ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n", 0o644).unwrap();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        sys.write_file(crate::cse::security::account::FAILLOCK_CONF, b"# the distribution's\n", 0o644).unwrap();
+        let mut st = State::load(&sys).unwrap();
+        let mut ch = Vec::new();
+        let faillock = DesiredFile::new(crate::cse::security::account::FAILLOCK_CONF, "deny = 3\n", 0o644);
+        state::sync_files(&sys, &mut st, crate::cse::security::ID, &[faillock], &mut ch, None).unwrap();
+        let env = DesiredFile::new("/etc/lgp/user-environment/1500.sh", "# lgp-user: jdoe\nexport EDITOR='nano'\n", 0o600);
+        state::sync_files(&sys, &mut st, "environment-user:jdoe", &[env], &mut ch, None).unwrap();
+        st.cse_set("environment-user:jdoe", &vec!["EDITOR".to_string()]);
+        st.save(&sys).unwrap();
+
+        let (conf, user_file) = (sys.path(crate::cse::security::account::FAILLOCK_CONF), sys.path("/etc/lgp/user-environment/1500.sh"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        fake.on_run("systemctl disable --now lgp.service", move || {
+            *s.lock().unwrap() = Some((std::fs::read_to_string(&conf).unwrap(), user_file.exists()));
+        });
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(("# the distribution's\n".to_owned(), false)), "both reverted before PAM is restored");
+        assert!(!sys.exists(STATE_DIR), "leave left records behind");
+    }
+
     /// The daemon stops before the revert, with the refresh lock held, and the
     /// lock is kept until lgp's PAM hook is gone: a background user refresh
     /// waiting for the lock cannot write policy back after the revert.
