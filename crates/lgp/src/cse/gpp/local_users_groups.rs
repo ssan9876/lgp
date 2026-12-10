@@ -1017,7 +1017,12 @@ impl Handler for Lug {
         }
         let (admin, mut plan) = match admin_plan {
             Some((a, p)) => (a, p),
-            None => (self.admin.clone().unwrap_or_default(), Plan::default()),
+            None => {
+                // Only the sudo groups change: the members, unchanged, still count for the rail below.
+                let admin = self.admin.clone().unwrap_or_default();
+                let members = local_group(ctx.sys, &admin).map(|g| g.members).unwrap_or_default();
+                (admin, Plan { original: members.clone(), current: members, keys: Vec::new() })
+            }
         };
         // Never leave the administrators group with nobody in it (root aside).
         let humans = |m: &[String]| m.iter().filter(|m| m.as_str() != "root").count();

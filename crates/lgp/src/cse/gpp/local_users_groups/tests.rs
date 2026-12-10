@@ -281,6 +281,19 @@ fn rail_admin_group_delete_all_users_has_no_window_and_is_never_emptied() {
     assert!(h.file(ADMIN_SUDOERS).unwrap().contains("%linux\\ admins"));
     assert!(r.warnings.iter().any(|w| w.contains("refused to remove every member of the administrators group sudo")), "{:?}", r.warnings);
 
+    // Removing a removePolicy item takes sudo from its domain group; the local members
+    // that remain count, so this is not "emptying" the group.
+    let mut h = lab();
+    let item = group_item("2", r#"removePolicy="1""#, r#"groupSid="S-1-5-32-544" groupName="Administrators (built-in)""#, &member("CORP\\Linux Admins", "ADD", 1104));
+    gpo(&mut h, "G", &groups_xml(&item));
+    run(&mut h);
+    assert!(h.file(ADMIN_SUDOERS).is_some());
+    h.gpo_dirs.clear();
+    let r = run(&mut h);
+    assert!(h.file(ADMIN_SUDOERS).is_none(), "{:?}", r.warnings);
+    assert!(changes(&h).is_empty());
+    assert_eq!(r.items[0].outcome, ItemOutcome::Removed);
+
     // Moving administrators from users to a domain group in one refresh: the group's
     // sudo rights are written before the users are removed.
     let mut h = lab();
