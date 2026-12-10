@@ -9,6 +9,10 @@ pub struct DomainInfo {
     pub domain_name: String,
     pub domain_short: String,
     pub domain_controller: String,
+    /// The site of `domain_controller`.
+    pub domain_controller_site: Option<String>,
+    /// Every domain controller adcli found (`domain-controllers`), in its order.
+    pub domain_controllers: Vec<String>,
     pub computer_site: Option<String>,
 }
 
@@ -34,7 +38,6 @@ pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>) -> Result<DomainInf
 
 pub fn parse_info(text: &str) -> DomainInfo {
     let mut info = DomainInfo::default();
-    let mut dc_site = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim().to_owned();
@@ -42,13 +45,14 @@ pub fn parse_info(text: &str) -> DomainInfo {
             "domain-name" => info.domain_name = v,
             "domain-short" => info.domain_short = v,
             "domain-controller" => info.domain_controller = v,
-            "domain-controller-site" => dc_site = Some(v),
+            "domain-controller-site" if !v.is_empty() => info.domain_controller_site = Some(v),
+            "domain-controllers" => info.domain_controllers = v.split_whitespace().map(str::to_owned).collect(),
             "computer-site" if !v.is_empty() => info.computer_site = Some(v),
             _ => {}
         }
     }
     if info.computer_site.is_none() {
-        info.computer_site = dc_site.filter(|s| !s.is_empty());
+        info.computer_site = info.domain_controller_site.clone();
     }
     info
 }
@@ -61,9 +65,12 @@ mod tests {
     fn parses_adcli_info() {
         let t = "[domain]\ndomain-name = corp.example.com\ndomain-short = CORP\ndomain-forest = corp.example.com\n\
                  domain-controller = dc1.corp.example.com\ndomain-controller-site = HQ\ndomain-controller-flags = gc ldap ds kdc\n\
+                 domain-controller-usable = yes\ndomain-controllers = dc1.corp.example.com dc2.corp.example.com\n\
                  [computer]\ncomputer-site = Branch\n";
         let i = parse_info(t);
         assert_eq!(i.domain_controller, "dc1.corp.example.com");
+        assert_eq!(i.domain_controller_site.as_deref(), Some("HQ"));
+        assert_eq!(i.domain_controllers, ["dc1.corp.example.com", "dc2.corp.example.com"]);
         assert_eq!(i.domain_short, "CORP");
         assert_eq!(i.computer_site.as_deref(), Some("Branch"));
         assert_eq!(parse_info("domain-controller = dc\ndomain-controller-site = HQ").computer_site.as_deref(), Some("HQ"));
