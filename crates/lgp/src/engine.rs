@@ -44,6 +44,58 @@ pub struct Engine<'a> {
     pub defs: &'a Definitions,
     /// A user refresh at the user's logon (the PAM session hook).
     pub logon: Option<Logon>,
+    /// A background refresh: asked after gathering and between extensions
+    /// whether to stop (a logon waits for the lock), failing with [`Yielded`].
+    pub yield_to: Option<&'a dyn Fn() -> bool>,
+}
+
+/// A background refresh stopped to let a logon go first: the extensions it
+/// ran are recorded, the others keep what the last refresh did, and the
+/// previous RSOP stays; the refresh is due again shortly.
+#[derive(Debug)]
+pub struct Yielded;
+
+impl std::fmt::Display for Yielded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped to let a logon go first")
+    }
+}
+
+impl std::error::Error for Yielded {}
+
+/// Where a logon waiting for the refresh lock says so (a file named by its pid),
+/// so that a background user refresh lets it go first.
+const LOGON_PENDING_DIR: &str = "/run/lgp/logon-pending";
+/// A mark older than this is left over (a logon waits 15 seconds at most).
+const LOGON_PENDING_STALE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A logon waiting for the refresh lock, from [`LogonPending::new`] until dropped.
+pub struct LogonPending {
+    path: std::path::PathBuf,
+}
+
+impl LogonPending {
+    pub fn new(sys: &Sys) -> Option<LogonPending> {
+        if sys.dry_run {
+            return None;
+        }
+        let path = sys.path(format!("{LOGON_PENDING_DIR}/{}", std::process::id()));
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, b"").ok()?;
+        Some(LogonPending { path })
+    }
+}
+
+impl Drop for LogonPending {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether a logon is waiting for the refresh lock.
+pub fn logon_pending(sys: &Sys) -> bool {
+    let Ok(dir) = std::fs::read_dir(sys.path(LOGON_PENDING_DIR)) else { return false };
+    dir.flatten().any(|e| e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < LOGON_PENDING_STALE))
 }
 
 /// Serializes refreshes (daemon, `lgp update`, PAM) with an exclusive flock.
@@ -144,7 +196,11 @@ fn native_settings(defs: &Definitions, reg: &PolicyRegistry, scope: Scope) -> Na
 
 impl<'a> Engine<'a> {
     pub fn new(sys: &'a Sys, cfg: Option<&'a Config>) -> Self {
-        Engine { sys, cfg, distro: Distro::detect(sys), defs: Definitions::builtin(), logon: None }
+        Engine { sys, cfg, distro: Distro::detect(sys), defs: Definitions::builtin(), logon: None, yield_to: None }
+    }
+
+    fn should_yield(&self) -> bool {
+        self.yield_to.is_some_and(|f| f())
     }
 
     /// One complete policy refresh for `principal`. `source` is `None` when
@@ -172,9 +228,15 @@ impl<'a> Engine<'a> {
         let (reg, has_local) = self.merge(scope, &gathered.dirs, &mut errors);
         let directory = if gathered.online { source.and_then(|s| s.directory()) } else { None };
         let target = self.target(principal, &gathered);
+        if self.should_yield() {
+            return Err(Yielded.into());
+        }
         let mut state = State::load(self.sys)?;
-        let results = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, (user, &target));
+        let (results, stopped) = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, (user, &target));
         state.save(self.sys)?;
+        if stopped {
+            return Err(Yielded.into());
+        }
 
         let mut applied = gathered.resolution.applied.clone();
         if has_local {
@@ -217,7 +279,7 @@ impl<'a> Engine<'a> {
     pub fn revert_all(&self, scope: Scope, user: Option<&UserInfo>) -> Result<Vec<CseResult>> {
         let reg = PolicyRegistry::new();
         let mut state = State::load(self.sys)?;
-        let results = self.run_cses(scope, &reg, &mut state, None, &[], (user, &Target { leaving: true, ..Default::default() }));
+        let (results, _) = self.run_cses(scope, &reg, &mut state, None, &[], (user, &Target { leaving: true, ..Default::default() }));
         state.save(self.sys)?;
         Ok(results)
     }
@@ -257,10 +319,13 @@ impl<'a> Engine<'a> {
         directory: Option<&dyn crate::source::Directory>,
         dirs: &[GpoDir],
         (user, target): (Option<&UserInfo>, &Target),
-    ) -> Vec<CseResult> {
+    ) -> (Vec<CseResult>, bool) {
         let settings = Settings::new(self.defs, reg);
         let mut results = Vec::new();
-        for c in cse::all().into_iter().filter(|c| c.scope() == scope) {
+        for (i, c) in cse::all().into_iter().filter(|c| c.scope() == scope).enumerate() {
+            if i > 0 && self.should_yield() {
+                return (results, true);
+            }
             let owner = match (scope, user) {
                 (Scope::User, Some(u)) => format!("{}:{}", c.id(), u.name),
                 _ => c.id().to_owned(),
@@ -282,7 +347,7 @@ impl<'a> Engine<'a> {
             };
             results.push(cse::run(c.as_ref(), ctx));
         }
-        results
+        (results, false)
     }
 
     fn gather_online(&self, src: &dyn PolicySource, principal: &Principal, scope: Scope) -> Result<Gathered> {
@@ -451,6 +516,74 @@ mod tests {
         let p = d.policy("Motd").unwrap();
         let k = d.policy_key(p);
         vec![PolEntry::new(&k, "Motd", &RegValue::Dword(1)), PolEntry::new(&k, "Motd_Text", &RegValue::MultiString(vec![text.into()]))]
+    }
+
+    /// A background refresh lets a waiting logon go first: before it applies
+    /// anything, or between extensions; the previous RSOP stays.
+    #[test]
+    fn a_background_refresh_yields_to_a_logon() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Base", None, &motd("hello"));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+        let src = Fixture { sys: &sys, snap, wmi: HashMap::new(), fail: false };
+        let (always, never) = (|| true, || false);
+        let asked = std::cell::Cell::new(0);
+        let after_one = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+        let yielded = |e: anyhow::Error| e.downcast_ref::<Yielded>().is_some();
+
+        let mut engine = Engine::new(&sys, None);
+        engine.yield_to = Some(&always);
+        assert!(yielded(engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap_err()));
+        assert!(!sys.exists("/etc/motd") && rsop::load(&sys, "machine").unwrap().is_none());
+        // Asked after gathering and before every extension but the first: a logon
+        // comes while the second runs, and the third is not started.
+        engine.yield_to = Some(&after_one);
+        assert!(yielded(engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap_err()));
+        assert_eq!(asked.get(), 3);
+        assert!(rsop::load(&sys, "machine").unwrap().is_none());
+        engine.yield_to = Some(&never);
+        engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(sys.exists("/etc/motd") && rsop::load(&sys, "machine").unwrap().is_some());
+    }
+
+    /// "Set Group Policy refresh interval for users" (GroupPolicy.admx,
+    /// GroupPolicyRefreshRateUser: class User, the System policies key):
+    /// interval and offset both come from the user's GPOs and both count.
+    #[test]
+    fn the_windows_user_refresh_interval_and_offset() {
+        let mut reg = PolicyRegistry::new();
+        let entries = [
+            PolEntry::new(SYSTEM_POLICIES, "GroupPolicyRefreshTime", &RegValue::Dword(20)),
+            PolEntry::new(SYSTEM_POLICIES, "GroupPolicyRefreshTimeOffset", &RegValue::Dword(10)),
+        ];
+        reg.apply(&entries, &Source::new("{G}", "Staff"));
+        let n = native_settings(Definitions::builtin(), &reg, Scope::User);
+        assert_eq!((n.refresh_minutes, n.refresh_offset_minutes), (Some(20), Some(10)));
+        let none = NativeSettings::default();
+        assert_eq!(crate::daemon::user_delay(&none, Some(&n), 600), Some(30 * 60), "the whole offset");
+        assert_eq!(crate::daemon::user_delay(&none, Some(&n), 601), Some(20 * 60));
+        assert_eq!(crate::daemon::user_delay(&none, Some(&n), 300), Some(25 * 60));
+    }
+
+    #[test]
+    fn logon_pending_marks() {
+        let (_d, sys, _fake) = testing::sys();
+        assert!(!logon_pending(&sys));
+        let mark = LogonPending::new(&sys).unwrap();
+        assert!(logon_pending(&sys));
+        drop(mark);
+        assert!(!logon_pending(&sys));
+        // One left by a logon that was killed: ignored after a minute.
+        let old = sys.path(format!("{LOGON_PENDING_DIR}/99999"));
+        std::fs::write(&old, b"").unwrap();
+        assert!(logon_pending(&sys));
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
+        assert!(!logon_pending(&sys));
     }
 
     #[test]

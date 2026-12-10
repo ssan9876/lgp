@@ -63,10 +63,35 @@ pub fn run(sys: &Sys) -> Result<()> {
         Err(e) => log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}"),
     }
     std::thread::scope(|scope| {
-        scope.spawn(|| crate::sessions::watch(sys));
-        scope.spawn(|| user_refresh_loop(sys));
+        scope.spawn(|| supervise("the session watch", RESTART_PAUSE, None, || crate::sessions::watch(sys)));
+        scope.spawn(|| supervise("the background refresh of user policy", RESTART_PAUSE, None, || user_refresh_loop(sys)));
         refresh_loop(sys)
     })
+}
+
+/// How long a thread that stopped waits before it starts again.
+const RESTART_PAUSE: Duration = Duration::from_secs(60);
+
+/// Runs `work` (a loop that should never end) again after `pause` whenever it
+/// panics or returns, so that a bug in one part does not stop the daemon's
+/// others; `runs` limits the runs (tests). Returns how many runs there were.
+fn supervise(what: &str, pause: Duration, runs: Option<usize>, mut work: impl FnMut()) -> usize {
+    let mut n = 0;
+    loop {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut work)) {
+            Ok(()) => log::error!("{what} stopped; starting it again in {} seconds", pause.as_secs()),
+            Err(p) => log::error!("{what} failed ({}); starting it again in {} seconds", panic_text(&*p), pause.as_secs()),
+        }
+        n += 1;
+        if runs.is_some_and(|max| n >= max) {
+            return n;
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
 }
 
 fn refresh_loop(sys: &Sys) -> Result<()> {
@@ -93,6 +118,44 @@ fn refresh_loop(sys: &Sys) -> Result<()> {
 const USER_POLL: Duration = Duration::from_secs(60);
 /// How long a user refresh waits for the refresh lock (a machine refresh).
 const USER_LOCK_WAIT_SECS: u64 = 600;
+/// A refresh that gave way to a logon is due again after this.
+const YIELD_RETRY: Duration = Duration::from_secs(120);
+/// A uid that is no domain user, or could not be looked up, is looked up again
+/// after this, doubled each time up to [`LOOKUP_RETRY_MAX`].
+const LOOKUP_RETRY: Duration = Duration::from_secs(5 * 60);
+const LOOKUP_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// What the refresh knows of a logged-on uid.
+#[derive(Debug, Default)]
+pub struct Known {
+    /// The domain user; `None` when the uid is not one (or the lookup failed).
+    user: Option<UserInfo>,
+    /// When to look a uid that is not (yet) a domain user up again.
+    retry: Option<Instant>,
+    backoff: Duration,
+    looked_up: bool,
+}
+
+impl Known {
+    fn needs_lookup(&self, now: Instant) -> bool {
+        !self.looked_up || self.retry.is_some_and(|t| t <= now)
+    }
+
+    fn record(&mut self, uid: u32, found: Result<Option<UserInfo>>, now: Instant) {
+        self.looked_up = true;
+        match found {
+            Ok(Some(u)) => {
+                *self = Known { user: Some(u), looked_up: true, ..Default::default() };
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("cannot tell whether uid {uid} is a domain user ({e:#}); asking again later"),
+        }
+        self.user = None;
+        self.backoff = (self.backoff * 2).clamp(LOOKUP_RETRY, LOOKUP_RETRY_MAX);
+        self.retry = Some(now + self.backoff);
+    }
+}
 
 /// When each logged-on user's next background refresh is due, by uid.
 #[derive(Debug, Default)]
@@ -149,13 +212,12 @@ fn delay_for(sys: &Sys, machine: &NativeSettings, user: Option<&UserInfo>) -> Op
 /// The background refresh of user policy (see the module).
 fn user_refresh_loop(sys: &Sys) {
     let mut schedule = UserSchedule::default();
-    // uid -> the domain user, `None` for a local account; looked up when first
-    // seen and before each refresh.
-    let mut users: BTreeMap<u32, Option<UserInfo>> = BTreeMap::new();
+    // uid -> the domain user, looked up when first seen and before each refresh.
+    let mut users: BTreeMap<u32, Known> = BTreeMap::new();
     loop {
         std::thread::sleep(USER_POLL);
         user_tick(sys, &mut schedule, &mut users, &mut |user| {
-            let r = crate::update_user(sys, user, None, USER_LOCK_WAIT_SECS)?;
+            let r = crate::update_user_background(sys, user, USER_LOCK_WAIT_SECS)?;
             let errors = r.errors.len() + r.extensions.iter().filter(|x| x.status == crate::cse::CseStatus::Error).count();
             log::info!("user policy refresh for {}: {} GPO(s) applied, {errors} error(s)", user.name, r.applied.len());
             Ok(())
@@ -164,8 +226,12 @@ fn user_refresh_loop(sys: &Sys) {
 }
 
 /// One look at who is logged on: refreshes the users that are due with
-/// `refresh`. A failure is logged, and the next user's turn comes all the same.
-pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u32, Option<UserInfo>>, refresh: &mut dyn FnMut(&UserInfo) -> Result<()>) {
+/// `refresh`, one after the other (each takes the refresh lock on its own, so
+/// a logon waiting for it gets it in between). A failure, even a panic, is
+/// logged, and the next user's turn comes all the same; a refresh that gave
+/// way to a logon is due again in two minutes; a lookup that failed is tried
+/// again later.
+pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u32, Known>, refresh: &mut dyn FnMut(&UserInfo) -> Result<()>) {
     let present = match crate::sessions::logged_on_uids(sys) {
         Ok(p) => p,
         Err(e) => {
@@ -175,28 +241,40 @@ pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u3
     };
     users.retain(|uid, _| present.contains(uid));
     let machine = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
-    let due = schedule.tick(Instant::now(), &present, |uid| {
-        let user = users.entry(uid).or_insert_with(|| crate::pam::domain_user(sys, uid));
-        let delay = delay_for(sys, &machine, user.as_ref());
-        if let (Some(u), Some(d)) = (user.as_ref(), delay) {
+    let now = Instant::now();
+    let due = schedule.tick(now, &present, |uid| {
+        let known = users.entry(uid).or_default();
+        if known.needs_lookup(now) {
+            known.record(uid, crate::pam::domain_user(sys, uid), now);
+        }
+        let delay = delay_for(sys, &machine, known.user.as_ref());
+        if let (Some(u), Some(d)) = (known.user.as_ref(), delay) {
             log::info!("{} is logged on: next background refresh of their policy in {} minutes", u.name, d.as_secs() / 60);
         }
         delay
     });
     for uid in due {
         // Looked up again: the name may have changed, the account may be gone.
-        let user = crate::pam::domain_user(sys, uid);
-        users.insert(uid, user.clone());
-        if let Some(u) = &user {
-            if delay_for(sys, &machine, Some(u)).is_some() {
-                if let Err(e) = refresh(u) {
-                    log::warn!("user policy for {} not refreshed: {e:#}", u.name);
+        let found = crate::pam::domain_user(sys, uid);
+        let failed = found.is_err();
+        let known = users.entry(uid).or_default();
+        known.record(uid, found, Instant::now());
+        let (user, backoff) = (known.user.clone(), known.backoff);
+        let mut again = failed.then_some(backoff);
+        if let Some(u) = user.as_ref().filter(|u| delay_for(sys, &machine, Some(u)).is_some()) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refresh(u))) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if e.downcast_ref::<crate::engine::Yielded>().is_some() => {
+                    log::info!("background refresh of {}'s policy {e}; again in {} minutes", u.name, YIELD_RETRY.as_secs() / 60);
+                    again = Some(YIELD_RETRY);
                 }
+                Ok(Err(e)) => log::warn!("user policy for {} not refreshed: {e:#}", u.name),
+                Err(p) => log::error!("user policy refresh for {} failed ({}); going on with the others", u.name, panic_text(&*p)),
             }
         }
         // The user's own RSOP may have changed the interval.
         let machine = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
-        schedule.done(uid, Instant::now(), delay_for(sys, &machine, user.as_ref()));
+        schedule.done(uid, Instant::now(), again.or_else(|| delay_for(sys, &machine, user.as_ref())));
     }
 }
 
@@ -267,6 +345,95 @@ mod tests {
         sys.write_file(format!("/run/systemd/sessions/{id}"), format!("UID={uid}\nUSER=u{uid}\nSTATE={state}\nCLASS={class}\n").as_bytes(), 0o644).unwrap();
     }
 
+    /// SSSD knows these users, and the system resolves their uids to them.
+    fn domain_users(fake: &testing::FakeRunner, users: &[(u32, &str)]) {
+        for (uid, name) in users {
+            let line = format!("{name}:*:{uid}:{uid}::/home/{name}:/bin/bash\n");
+            fake.respond(&format!("getent -s sss passwd {uid}"), 0, &line);
+            fake.respond(&format!("getent passwd {uid}"), 0, &line);
+        }
+    }
+
+    /// A lookup that failed (SSSD not answering) is not taken for "no domain
+    /// user" for the rest of the session: it is tried again, less and less often.
+    #[test]
+    fn failed_lookups_are_tried_again() {
+        let (_d, sys, fake) = testing::sys();
+        logind(&sys, "2", 1500, "user", "active");
+        fake.respond("getent -s sss passwd 1500", 1, "");
+        let (mut s, mut users) = (UserSchedule::default(), BTreeMap::new());
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        assert!(s.next(1500).is_none() && users[&1500].user.is_none());
+        let first = users[&1500].retry.unwrap();
+        assert!(first > Instant::now() + Duration::from_secs(4 * 60));
+        // Not before the retry is due.
+        domain_users(&fake, &[(1500, "jdoe")]);
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        assert!(s.next(1500).is_none());
+        // Due, and failing again: twice the wait.
+        fake.respond("getent -s sss passwd 1500", 1, "");
+        users.get_mut(&1500).unwrap().retry = Some(Instant::now() - Duration::from_secs(1));
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        assert_eq!(users[&1500].backoff, 2 * LOOKUP_RETRY);
+        // SSSD answers: scheduled.
+        domain_users(&fake, &[(1500, "jdoe")]);
+        users.get_mut(&1500).unwrap().retry = Some(Instant::now() - Duration::from_secs(1));
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        assert!(s.next(1500).is_some() && users[&1500].user.is_some());
+        // Failing right before a refresh: no refresh, tried again after the wait.
+        fake.respond("getent -s sss passwd 1500", 1, "");
+        s.due.values_mut().for_each(|t| *t = Instant::now() - Duration::from_secs(1));
+        let mut refreshed = 0;
+        user_tick(&sys, &mut s, &mut users, &mut |_| {
+            refreshed += 1;
+            Ok(())
+        });
+        assert_eq!(refreshed, 0);
+        let next = s.next(1500).unwrap();
+        assert!(next > Instant::now() + Duration::from_secs(4 * 60) && next < Instant::now() + Duration::from_secs(6 * 60));
+    }
+
+    /// A refresh that panics is logged and the next user's goes on; one that
+    /// gave way to a logon is due again in two minutes.
+    #[test]
+    fn a_panic_or_a_logon_does_not_stop_the_others() {
+        let (_d, sys, fake) = testing::sys();
+        domain_users(&fake, &[(1500, "jdoe"), (1600, "asmith"), (1700, "bob")]);
+        logind(&sys, "2", 1500, "user", "active");
+        logind(&sys, "3", 1600, "user", "active");
+        logind(&sys, "4", 1700, "user", "active");
+        let (mut s, mut users) = (UserSchedule::default(), BTreeMap::new());
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        s.due.values_mut().for_each(|t| *t = Instant::now() - Duration::from_secs(1));
+        let mut refreshed = Vec::new();
+        user_tick(&sys, &mut s, &mut users, &mut |u| {
+            refreshed.push(u.name.clone());
+            match u.name.as_str() {
+                "jdoe" => panic!("a bug"),
+                "asmith" => Err(crate::engine::Yielded.into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(refreshed, ["jdoe", "asmith", "bob"]);
+        let soon = Instant::now() + Duration::from_secs(3 * 60);
+        assert!(s.next(1500).unwrap() > soon, "jdoe: the usual interval");
+        assert!(s.next(1600).unwrap() < soon, "asmith: again shortly");
+        assert!(s.next(1700).unwrap() > soon);
+    }
+
+    #[test]
+    fn a_thread_that_stops_is_started_again() {
+        let mut calls = 0;
+        let runs = supervise("test", Duration::ZERO, Some(3), || {
+            calls += 1;
+            if calls < 3 {
+                panic!("run {calls}");
+            }
+        });
+        assert_eq!((runs, calls), (3, 3));
+        assert_eq!(panic_text(&*std::panic::catch_unwind(|| panic!("x {}", 1)).unwrap_err()), "x 1");
+    }
+
     /// Domain users with an open session are refreshed when due; local
     /// accounts, closing and background sessions are not; one user's failure
     /// does not stop the next.
@@ -274,9 +441,7 @@ mod tests {
     fn only_logged_on_domain_users_are_refreshed() {
         let (_d, sys, fake) = testing::sys();
         sys.write_file("/etc/passwd", b"admin:x:1000:1000::/home/admin:/bin/bash\n", 0o644).unwrap();
-        for (uid, name) in [(1000, "admin"), (1500, "jdoe"), (1600, "asmith"), (1700, "bob"), (1800, "carol")] {
-            fake.respond(&format!("getent -s sss passwd {uid}"), 0, &format!("{name}:*:{uid}:{uid}::/home/{name}:/bin/bash\n"));
-        }
+        domain_users(&fake, &[(1000, "admin"), (1500, "jdoe"), (1600, "asmith"), (1700, "bob"), (1800, "carol")]);
         logind(&sys, "1", 1000, "user", "active");
         logind(&sys, "2", 1500, "user", "online");
         logind(&sys, "3", 1600, "user", "active");
