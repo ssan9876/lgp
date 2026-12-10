@@ -1,20 +1,29 @@
 //! The system journal: storage and limits for journald, from the Linux policy
 //! "System journal (journald)", in a drop-in that holds only the settings the
-//! policy gives.
+//! policy gives. A restart that failed is tried again at the next refresh.
 
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use crate::sys::Cmd;
 use anyhow::{bail, Result};
 use lgp_core::gpo::Scope;
+use serde::{Deserialize, Serialize};
 
 pub const JOURNALD_DROPIN: &str = "/etc/systemd/journald.conf.d/60-lgp.conf";
+const ID: &str = "journald";
 
 pub struct Journald;
 
+#[derive(Default, Serialize, Deserialize)]
+struct JournaldState {
+    /// Restarting journald failed: try again at the next refresh.
+    #[serde(default)]
+    restart_pending: bool,
+}
+
 impl Cse for Journald {
     fn id(&self) -> &'static str {
-        "journald"
+        ID
     }
     fn name(&self) -> &'static str {
         "System Journal"
@@ -54,8 +63,12 @@ impl Cse for Journald {
             let body: String = keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
             vec![DesiredFile::new(JOURNALD_DROPIN, format!("{}[Journal]\n{body}", header("#", "system journal")), 0o644)]
         };
-        if ctx.sync_files(&desired)? {
+        let changed = ctx.sync_files(&desired)?;
+        let mut st: JournaldState = ctx.state.cse_get(ID);
+        if changed || st.restart_pending {
             let out = ctx.sys.exec(Cmd::new("systemctl").args(["restart", "systemd-journald"]))?;
+            st.restart_pending = !out.ok();
+            ctx.state.cse_set(ID, &st);
             if !out.ok() {
                 bail!("cannot restart systemd-journald: {}", out.error_text());
             }
@@ -92,6 +105,21 @@ mod tests {
         assert!(h.file(JOURNALD_DROPIN).is_none());
         assert!(!h.sys.exists("/etc/systemd/journald.conf.d"));
         assert_eq!(h.fake.commands().len(), 2);
+    }
+
+    /// A restart that failed is tried again at the next refresh, though nothing changed.
+    #[test]
+    fn a_failed_restart_is_retried() {
+        let mut h = Harness::new();
+        h.enable("JournaldLimits", &[("Storage", Val::Str("volatile"))]);
+        h.fake.respond("systemctl restart systemd-journald", 1, "");
+        assert_eq!(h.run(&Journald).status, CseStatus::Error);
+        h.fake.respond("systemctl restart systemd-journald", 0, "");
+        let r = h.run(&Journald);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(r.changes.is_empty());
+        h.run(&Journald);
+        assert_eq!(h.fake.commands().len(), 2, "retried once, then done");
     }
 
     /// Enabled with every value left at the default: nothing to write.
