@@ -1,10 +1,13 @@
 //! Software: install / remove packages with the distribution's package manager.
 
-use super::{valid_name, Cse, CseCtx, Outcome};
+use super::{valid_name, Cse, CseCtx, Outcome, SlowLink};
 use anyhow::Result;
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Windows' Software Installation extension (GroupPolicy.admx `CSE_AppMgmt`).
+pub const SOFTWARE_INSTALLATION_CSE: &str = "{c6dc5466-785a-11d2-84d0-00c04fb169f7}";
 
 pub struct Packages;
 
@@ -25,6 +28,9 @@ impl Cse for Packages {
     }
     fn scope(&self) -> Scope {
         Scope::Machine
+    }
+    fn slow_link(&self) -> SlowLink {
+        SlowLink::Skip(SOFTWARE_INSTALLATION_CSE)
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {

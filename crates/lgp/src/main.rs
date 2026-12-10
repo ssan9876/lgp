@@ -10,6 +10,7 @@ mod daemon;
 mod distro;
 mod engine;
 mod join;
+mod link;
 mod pam;
 mod pam_setup;
 mod rsop;

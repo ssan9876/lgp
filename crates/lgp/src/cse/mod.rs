@@ -129,6 +129,17 @@ pub enum Outcome {
     NotApplicable(String),
 }
 
+/// Whether an extension runs over a slow link to the DC (see
+/// [`crate::engine::slow_link_skips`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlowLink {
+    Process,
+    /// Not run at all on a slow link, keeping what it applied before, unless
+    /// "Allow processing across a slow network connection" is checked for the
+    /// Windows extension with this GUID (its `NoSlowLink` = 0).
+    Skip(&'static str),
+}
+
 pub trait Cse {
     /// Stable short id (state keys, logs).
     fn id(&self) -> &'static str;
@@ -136,6 +147,10 @@ pub trait Cse {
     fn name(&self) -> &'static str;
     fn scope(&self) -> Scope;
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome>;
+    /// Heavy extensions (installing software, running scripts) wait for a fast link.
+    fn slow_link(&self) -> SlowLink {
+        SlowLink::Process
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,6 +3,7 @@
 
 use crate::config::STATE_DIR;
 use crate::cse::{CseResult, CseStatus};
+use crate::link::LinkInfo;
 use crate::source::Principal;
 use crate::sys::Sys;
 use anyhow::{Context, Result};
@@ -34,6 +35,14 @@ pub struct NativeSettings {
     /// ...Disabled: user policy is applied at logon only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_refresh_disabled: bool,
+    /// "Configure Group Policy slow link detection" (computer): "Always treat
+    /// WWAN connections as a slow link". User refreshes read it from here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow_link_wwan: bool,
+    /// The Windows extensions (lowercase GUIDs) whose "Allow processing across
+    /// a slow network connection" is checked (computer; user refreshes too).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slow_link_allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +60,9 @@ pub struct Rsop {
     pub online: bool,
     pub dc: Option<String>,
     pub site: Option<String>,
+    /// The link to the DC; `None` offline, where nothing is skipped.
+    #[serde(default)]
+    pub link: Option<LinkInfo>,
     pub applied: Vec<AppliedGpo>,
     pub denied: Vec<DeniedGpo>,
     pub extensions: Vec<CseResult>,
@@ -107,6 +119,22 @@ pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
     sys.write_file(path(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
+/// "1000000 kbps via eth0 (fast; threshold 500 kbps)". Nothing for an online
+/// RSOP saved before lgp measured the link.
+fn link_line(r: &Rsop) -> Option<String> {
+    let Some(l) = &r.link else { return (!r.online).then(|| "unknown (offline)".to_owned()) };
+    let speed = l.kbps.map(|k| format!("{k} kbps")).unwrap_or_else(|| "unknown speed".into());
+    let via = l.device.as_deref().map(|d| format!(" via {d}")).unwrap_or_default();
+    let verdict = if l.slow {
+        format!("SLOW: {}", l.why_slow())
+    } else if l.threshold_kbps == 0 {
+        "fast; slow link detection is off".to_owned()
+    } else {
+        format!("fast; threshold {} kbps", l.threshold_kbps)
+    };
+    Some(format!("{speed}{via} ({verdict})"))
+}
+
 pub fn render(r: &Rsop, verbose: bool) -> String {
     let mut o = String::new();
     let who = match r.scope {
@@ -128,6 +156,9 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     let _ = writeln!(o, "  Last refresh:        {}  ({from})", r.time);
     if let Some(site) = &r.site {
         let _ = writeln!(o, "  Site:                {site}");
+    }
+    if let Some(link) = link_line(r) {
+        let _ = writeln!(o, "  Link to DC:          {link}");
     }
     if let Some(m) = r.native.loopback_mode {
         let _ = writeln!(o, "  Loopback processing: {}", if m == 2 { "Replace" } else { "Merge" });
