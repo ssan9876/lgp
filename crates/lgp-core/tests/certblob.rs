@@ -7,7 +7,7 @@
 //! A Registry.pol exported from GPMC in the lab replaces it once captured
 //! (anonymized: import a self-made test CA, never a real one).
 
-use lgp_core::certblob::{der_certificate, root_thumbprint, CertBlobError, BLOB_VALUE};
+use lgp_core::certblob::{der_certificate, parse, root_thumbprint, unsupported_property, CertBlobError, BLOB_VALUE};
 use lgp_core::registry::{PolicyRegistry, Source};
 use lgp_core::regpol::{self, RegValue};
 
@@ -95,5 +95,21 @@ fn ac1_truncated_or_malformed_blobs_are_rejected_without_panic() {
         b.extend(len.to_le_bytes());
         b.extend(&der);
         assert_eq!(der_certificate(&b), Err(CertBlobError::Truncated(12)));
+    }
+}
+
+/// AC1: the blob's property ids come back, so GPMC's "Certificate purposes"
+/// (property 9, "Enable only the following purposes"; 122, disabled purposes)
+/// are seen; the plain fixture carries only harmless cached properties.
+#[test]
+fn ac1_purpose_restrictions_in_the_blob_are_named() {
+    let plain = parse(&fixture("root-ca.blob")).unwrap();
+    assert_eq!(plain.properties, [3, 4, 20, 15, 32]);
+    assert_eq!(unsupported_property(&plain.properties), None);
+    for (name, props, refused) in [("root-ca-eku.blob", [3, 20, 9, 32], 9), ("root-ca-disallowed.blob", [3, 20, 122, 32], 122)] {
+        let b = parse(&fixture(name)).unwrap();
+        assert_eq!(b.der, fixture("root-ca.der"), "{name}");
+        assert_eq!(b.properties, props, "{name}");
+        assert_eq!(unsupported_property(&b.properties).map(|p| p.0), Some(refused), "{name}");
     }
 }

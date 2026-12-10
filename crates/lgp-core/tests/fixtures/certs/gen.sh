@@ -35,6 +35,10 @@ openssl x509 -req -in leaf.csr -CA <(openssl x509 -inform DER -in "$OUT/root-ca.
 openssl req -new -newkey rsa:2048 -nodes -keyout old.key -subj "/O=example/CN=lgp test expired CA" -out old.csr 2>/dev/null
 openssl x509 -req -in old.csr -signkey old.key -not_before 20200101000000Z -not_after 20210101000000Z -extfile ca.ext -outform DER -out "$OUT/expired-ca.der"
 
+# A CA that is not valid before 2099.
+openssl req -new -newkey rsa:2048 -nodes -keyout fut.key -subj "/O=example/CN=lgp test future CA" -out fut.csr 2>/dev/null
+openssl x509 -req -in fut.csr -signkey fut.key -not_before 20990101000000Z -not_after 21990101000000Z -extfile ca.ext -outform DER -out "$OUT/future-ca.der"
+
 # A self-signed certificate without extensions (no basicConstraints).
 openssl req -new -newkey rsa:2048 -nodes -keyout v1.key -subj "/O=example/CN=lgp test no extensions" -out v1.csr 2>/dev/null
 openssl x509 -req -in v1.csr -signkey v1.key -days 36500 -outform DER -out "$OUT/no-extensions.der"
@@ -57,6 +61,13 @@ blob = (prop(3, hashlib.sha1(der).digest())          # CERT_SHA1_HASH_PROP_ID
         + prop(15, hashlib.md5(b"sig").digest())      # CERT_SIGNATURE_HASH_PROP_ID
         + prop(32, der))                              # CERT_CERT_PROP_ID
 open(f"{out}/root-ca.blob", "wb").write(blob)
+
+# The same root with GPMC's "Certificate purposes": property 9 ("Enable only the
+# following purposes": Client Authentication) or 122 (that purpose disabled).
+client_auth = bytes.fromhex("300a06082b06010505070302")  # SEQUENCE OF OID 1.3.6.1.5.5.7.3.2
+base = prop(3, hashlib.sha1(der).digest()) + prop(20, hashlib.sha1(b"key-id").digest())
+open(f"{out}/root-ca-eku.blob", "wb").write(base + prop(9, client_auth) + prop(32, der))
+open(f"{out}/root-ca-disallowed.blob", "wb").write(base + prop(122, client_auth) + prop(32, der))
 
 def u16(s):
     return (s + "\0").encode("utf-16-le")

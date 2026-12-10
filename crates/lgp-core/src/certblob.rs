@@ -14,15 +14,31 @@
 //! [length] data
 //! ```
 //!
-//! The DER certificate itself is property 32 (`CERT_CERT_PROP_ID`); the other
-//! properties (hashes, key identifier, friendly name) are cached values the
-//! certificate does not depend on, and are ignored.
+//! The DER certificate itself is property 32 (`CERT_CERT_PROP_ID`). The other
+//! properties are not all harmless: some are cached values (hashes, key
+//! identifier, friendly name), but others restrict how Windows trusts the
+//! certificate, such as GPMC's "Certificate purposes" (property 9, "Enable only
+//! the following purposes", and 122, disabled purposes). The Linux trust store
+//! cannot express those, so [`parse`] returns every property id and
+//! [`unsupported_property`] names the first one a root may not carry.
 //!
 //! This only takes the bytes out. Whether they are a certificate worth trusting
 //! is decided by the agent (`certs::accept`), never here.
 
 /// `CERT_CERT_PROP_ID`: the encoded certificate.
 pub const CERT_CERT_PROP_ID: u32 = 32;
+/// `CERT_ENHKEY_USAGE_PROP_ID`: the purposes Windows limits the certificate to.
+pub const CERT_ENHKEY_USAGE_PROP_ID: u32 = 9;
+/// `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID`: purposes Windows disables for it.
+pub const CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID: u32 = 122;
+
+/// Properties (wincrypt.h `CERT_*_PROP_ID`) that only cache or describe what the
+/// certificate already says, so trusting the certificate alone loses nothing:
+/// SHA-1 (3), MD5 (4), friendly name (11), description (13), signature hash (15),
+/// key identifier (20), issuer public key MD5 (24), subject public key MD5 (25),
+/// issuer and serial MD5 (28), subject name MD5 (29), public key bit length (92),
+/// SHA-256 (107). Any other property may change how Windows trusts it, and is refused.
+pub const HARMLESS_PROPERTIES: &[u32] = &[3, 4, 11, 13, 15, 20, 24, 25, 28, 29, 92, 107];
 
 /// Registry key (under HKLM) of the GPO's Trusted Root Certification Authorities.
 pub const ROOT_CERTIFICATES_KEY: &str = r"Software\Policies\Microsoft\SystemCertificates\Root\Certificates";
@@ -42,12 +58,22 @@ pub enum CertBlobError {
     Empty,
 }
 
-/// The DER certificate (property 32) of a serialized certificate blob. Every
-/// property must be complete: a blob cut short anywhere, or with a length that
-/// runs past its end, is rejected rather than read in part.
-pub fn der_certificate(blob: &[u8]) -> Result<Vec<u8>, CertBlobError> {
+/// A parsed certificate blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertBlob {
+    /// The DER certificate (property 32).
+    pub der: Vec<u8>,
+    /// Every property id in the blob, in order, 32 included.
+    pub properties: Vec<u32>,
+}
+
+/// Parses a serialized certificate blob. Every property must be complete: a blob
+/// cut short anywhere, or with a length that runs past its end, is rejected
+/// rather than read in part.
+pub fn parse(blob: &[u8]) -> Result<CertBlob, CertBlobError> {
     let mut pos = 0usize;
     let mut cert: Option<&[u8]> = None;
+    let mut properties = Vec::new();
     while pos < blob.len() {
         let header = blob.get(pos..pos + 12).ok_or(CertBlobError::Truncated(pos))?;
         let id = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -60,13 +86,31 @@ pub fn der_certificate(blob: &[u8]) -> Result<Vec<u8>, CertBlobError> {
             }
             cert = Some(&blob[start..end]);
         }
+        properties.push(id);
         pos = end;
     }
     match cert {
         None => Err(CertBlobError::NoCertificate),
         Some([]) => Err(CertBlobError::Empty),
-        Some(der) => Ok(der.to_vec()),
+        Some(der) => Ok(CertBlob { der: der.to_vec(), properties }),
     }
+}
+
+/// The DER certificate (property 32) of a serialized certificate blob ([`parse`]).
+pub fn der_certificate(blob: &[u8]) -> Result<Vec<u8>, CertBlobError> {
+    parse(blob).map(|b| b.der)
+}
+
+/// The first property in `properties` that a trusted root may not carry, with
+/// why: purpose restrictions (9, 122) and anything not in [`HARMLESS_PROPERTIES`].
+pub fn unsupported_property(properties: &[u32]) -> Option<(u32, &'static str)> {
+    properties.iter().find_map(|&id| match id {
+        CERT_ENHKEY_USAGE_PROP_ID => Some((id, "Windows trusts it only for the purposes the GPO selected, which the Linux trust store cannot limit")),
+        CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID => Some((id, "the GPO disables purposes for it, which the Linux trust store cannot express")),
+        CERT_CERT_PROP_ID => None,
+        _ if HARMLESS_PROPERTIES.contains(&id) => None,
+        _ => Some((id, "it is a property that may change how Windows trusts the certificate")),
+    })
 }
 
 /// The thumbprint a `Root\Certificates\<thumbprint>` key names, lower case, if
@@ -118,6 +162,19 @@ mod tests {
         b.extend(u32::MAX.to_le_bytes());
         b.extend([0x30; 8]);
         assert_eq!(der_certificate(&b), Err(CertBlobError::Truncated(12)));
+    }
+
+    #[test]
+    fn properties_are_returned_and_restrictions_named() {
+        let mut b = prop(3, &[0xAA; 20]);
+        b.extend(prop(9, b"\x30\x00"));
+        b.extend(prop(32, b"\x30\x00"));
+        assert_eq!(parse(&b).unwrap().properties, [3, 9, 32]);
+        assert_eq!(unsupported_property(&[3, 4, 11, 15, 20, 25, 32]), None);
+        assert_eq!(unsupported_property(&[3, 9, 32]).map(|p| p.0), Some(9));
+        assert_eq!(unsupported_property(&[122, 32]).map(|p| p.0), Some(122));
+        assert_eq!(unsupported_property(&[32, 83]).map(|p| p.0), Some(83), "root program name constraints");
+        assert_eq!(unsupported_property(&[2, 32]).map(|p| p.0), Some(2), "not on the list: refused");
     }
 
     #[test]
