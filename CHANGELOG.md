@@ -46,17 +46,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`sec=krb5,cruid=<uid>`, the user's uid/gid, files 0600, folders 0700, `vers=3`,
   `nosuid,nodev`) at `/media/<user>/<label, letter or share>`, with a link in the home
   folder (`~/H`, `~/Home Drive`; none for "Hide this drive"). The drives are unmounted
-  when the user's last session closes, and with the link when the item is removed
-  (removePolicy) or deleted. A logon without a ticket (SSH with a key) skips them with
+  when the user has no session left (lgp records each logon's logind session; when
+  logind cannot be read they stay), and with the link when the item is removed
+  (removePolicy) or deleted; `lgp leave` disconnects every drive and removes the links,
+  tattooed items' too. `mount.cifs`, `umount` and `klist` run with a clean environment;
+  a mount the user stacks on a share is unmounted first. A logon without a ticket (SSH with a key) skips them with
   that reason. Passwords in the GPO are ignored with a warning (MS14-025). lgp never
   mounts over a folder that is not empty or a mount it did not make, never writes
   through an existing file or link in the home folder, and refuses paths with commas,
   line breaks or `..`. `lgp join` and the packages now install `cifs-utils`.
 - Preferences: **Scheduled Tasks** (Computer Configuration): Task and Immediate Task
   (Windows 7 and Windows XP formats) become systemd units
-  `lgp-task-<name>-<uid>.service` with a `.timer` (one time, daily, weekly, monthly,
-  monthly day-of-week, random delay, run when missed) and a `-boot.timer` (at startup),
-  checked with `systemd-analyze verify`. Programs run as root, a DynamicUser (LOCAL
+  `lgp-task-<name>-<hash>.service` with a `.timer` (one time, daily, weekly, monthly,
+  monthly day-of-week, random delay, run when missed, synchronized across time zones)
+  and a `-boot.timer` (at startup), checked with `systemd-analyze verify`; start and end
+  dates become `ExecCondition=`. Tasks are keyed by name: of same-named tasks the one
+  with precedence wins. A task lgp does not apply stops its earlier schedule; root tasks
+  refuse programs and start folders others can change; local accounts come from
+  `/etc/passwd` only; `lgp leave` removes every lgp task unit. Programs run as root, a DynamicUser (LOCAL
   SERVICE, NETWORK SERVICE) or the task's user, with their arguments split as on Windows
   and passed as an argv; the time limit, Enabled, run-on-demand and delete-when-expired
   settings are honoured. Immediate tasks run once per version of the item. Windows
@@ -65,7 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are listed as not supported yet.
 - Preference variables (`%LogonUser%`, `%ComputerName%`, `%SystemDrive%`, ...) and the
   mapping of Windows paths without a drive letter to Linux paths, shared by the
-  preference types.
+  preference types. `%Temp%` is known in user scope only.
+- Logoff work (logoff scripts, disconnecting drives) is done by the lgp daemon when the
+  PAM hook cannot read lgp's files at logoff: on RHEL-family systems with SELinux
+  enforcing, sshd runs the hook in `sshd_t`. There logoff scripts run right after the
+  session ends instead of inside it. Each session's logoff work runs once.
 
 ### Changed
 

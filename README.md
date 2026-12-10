@@ -161,29 +161,43 @@ authenticate.
 | Connect as (user name and password) | ignored with a warning: the password in a GPO is readable by every user (MS14-025); the user's ticket is used |
 | Create / Update, Replace / Delete | connect, leave a connected drive / connect, reconnect if the share changed / disconnect and remove the link |
 
-The drives are unmounted when the user's **last** session closes (logind decides which
-sessions are open), and when an item with "Remove this item when it is no longer
-applied" stops applying; the link stays after logoff, like a disconnected drive letter,
-and goes with the item. A logon without a ticket (SSH with a key) skips the drives with
-that reason in `lgp result --user <name>`; `lgp update --user` connects nothing.
-lgp never mounts over a folder that is not empty or a mount it did not make, never
-writes through an existing `~/<name>` (only its own link is replaced or removed), and
-needs `/media` and `/media/<user>` to be root's. Paths are checked before anything runs:
-a host name or IPv4 address, a share name, folders without `..`; commas and line breaks
-are refused (they would end the mount options). GPMC has no computer Drive Maps.
+The drives are unmounted when the user has **no session left**: no session lgp
+recorded at logon (open or still logging off) and no open logind session of class user.
+The PAM hook decides at the last logoff; where it cannot read lgp's files (RHEL with
+SELinux enforcing, see [Logoff under SELinux](#logoff-under-selinux)) the lgp daemon does
+it a few seconds after logind ends the session. When logind's sessions cannot be read the
+drives stay mounted; a drive mapped in a logon logind does not know (no `XDG_SESSION_ID`)
+stays until reboot. They also go when an item with "Remove this item when it is no
+longer applied" stops applying, and `lgp leave` disconnects every drive lgp mapped and
+removes the links, also for items without that option. The link stays after logoff,
+like a disconnected drive letter, and goes with the item. A logon without a ticket (SSH
+with a key) skips the drives with that reason in `lgp result --user <name>`;
+`lgp update --user` connects nothing. lgp never mounts over a folder that is not empty
+or a mount it did not make, never writes through an existing `~/<name>` (only its own
+link is replaced or removed), and needs `/media` and `/media/<user>` to be root's. A
+mount the user stacks on the share (FUSE) is unmounted first; lgp keeps its record until
+its own CIFS mount is really gone. `mount.cifs`, `umount` and `klist` run with a clean
+environment (`PATH`, `LANG` and the session's `KRB5CCNAME` only). Paths are checked
+before anything runs: a host name or IPv4 address, a share name, folders without `..`;
+commas and line breaks are refused (they would end the mount options). GPMC has no
+computer Drive Maps.
 
 ### Scheduled Tasks
 
 Computer Configuration > Preferences > Control Panel Settings > Scheduled Tasks: Task
 (At least Windows 7), Immediate Task (At least Windows 7), and the Windows XP Task and
-Immediate Task. Each becomes systemd units in `/etc/systemd/system`,
-`lgp-task-<name>-<first 8 hex digits of the item's uid>.service` plus a `.timer` for the
-schedule and a `-boot.timer` for "At startup", checked with `systemd-analyze verify`
-when it is installed.
+Immediate Task. Each task becomes systemd units in `/etc/systemd/system`,
+`lgp-task-<name>-<hash of the name>.service` plus a `.timer` for the schedule and a
+`-boot.timer` for "At startup", checked with `systemd-analyze verify` when it is
+installed. Task Scheduler keys tasks by name (without case): when several GPOs or items
+define a task of the same name, the one with precedence is the task, the others are
+listed as overridden, and the unit names stay the same whichever wins.
 
 | Task Scheduler | systemd |
 |---|---|
 | One time | `OnCalendar=2026-12-24 18:00:00` (`UTC` when synchronized across time zones) |
+| Synchronize across time zones (recurring) | the start's zone: `02:00:00 Etc/GMT+5` for `-05:00` (a fixed offset, as Task Scheduler keeps it), `UTC`, or a zone such as `Asia/Kolkata` for `+05:30` |
+| Activate / Expire (start and end dates; Windows XP: begin and end dates) | `ExecCondition=` on the dates when every trigger has one (systemd timers have no such bounds); otherwise a warning |
 | Daily (every day), Weekly (every week, days), Monthly (months, days, Last) | `OnCalendar=*-*-* 02:00:00`, `Mon,Fri *-*-* ...`, `*-01,07-01,15 ...` / `*-*~01 ...` |
 | Monthly on (first...fourth, last) (days of the week) | `OnCalendar=Mon *-*-01..07 ...` / `Mon *-*~07/1 ...` |
 | At startup (delay) | `OnBootSec=` in `-boot.timer`, enabled for the next boot (never started at once) |
@@ -206,14 +220,33 @@ preference variables (`%SystemDrive%` is empty: `%SystemDrive%\opt\backup.sh` is
 `/opt/backup.sh`). Anything else (`C:\Windows\...\x.exe`), and the Send an e-mail,
 Display a message and COM actions, is skipped with a warning. Triggers lgp cannot map
 (At log on, On an event, On idle, On workstation lock/unlock, every N days or weeks,
-repetition, end dates) are skipped or ignored with a warning naming them; a task with
-no trigger lgp supports is not applied. "Run with highest privileges", power, idle and
-network conditions have no Linux meaning and are ignored. A task for a domain or local
-user runs as that user without their password, so it has **no Kerberos ticket** (a
-warning says so); a domain user is never matched to a local account of the same name.
-Delete removes the lgp units of every task with that name. Removing an item with
-"Remove this item when it is no longer applied" disables the timers and deletes the
-units; a run in progress finishes.
+repetition) are skipped or ignored with a warning naming them; a task with no trigger
+lgp supports is not applied. "Run with highest privileges", power, idle and network
+conditions have no Linux meaning and are ignored. A task for a domain or local user runs
+as that user without their password, so it has **no Kerberos ticket** (a warning says
+so); a domain user is never matched to a local account of the same name, and a local one
+(`.\name`, `<computer>\name`, `%ComputerName%\name`) comes from `/etc/passwd` only. A
+task that runs as root may only run a program, and start in a folder, that root alone
+can change: the file (where its links lead too) and every folder above it must be root's
+and writable by nobody else, or the task is not applied; `%Temp%` is not known in
+computer scope (`/tmp` is anyone's). A task lgp does not apply (refused, or not
+understood) never keeps running in an earlier version: its timers are stopped until lgp
+can apply it. Delete removes the lgp units of every task with that name. Removing an
+item with "Remove this item when it is no longer applied" disables the timers and
+deletes the units; a run in progress finishes. `lgp leave` removes every lgp task unit,
+also those of items without that option: leaving the domain leaves no domain-defined
+task running.
+
+### Logoff under SELinux
+
+On RHEL, Rocky and Alma with SELinux enforcing, sshd runs the PAM hook at logoff in its
+own SELinux domain (`sshd_t`), which may not read lgp's files in `/run/lgp` and
+`/var/lib/lgp`. The hook then exits quietly and the lgp daemon (`lgp.service`), which
+watches logind's sessions, does the logoff work instead: **logoff scripts run right
+after the session ends** rather than inside it, and the user's drives are disconnected
+when no session is left. No policy module or permissive mode is needed. Elsewhere (Debian,
+Ubuntu, SELinux off) the hook does it inside the session, as on Windows. Either way each
+session's logoff work runs once.
 
 ## Supported distributions
 
