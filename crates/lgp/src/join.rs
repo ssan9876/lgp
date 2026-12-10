@@ -675,6 +675,43 @@ mod tests {
         assert!(!sys.exists("/etc/lgp"), "an empty /etc/lgp survived leave");
     }
 
+    /// User-scope Administrative Templates: each user's dconf database, its
+    /// compiled file and runtime profile, and the user's variable file go, also
+    /// for a user SSSD no longer resolves (uid unknown).
+    #[test]
+    fn leave_reverts_user_templates() {
+        let (_d, sys, _fake) = testing::sys();
+        install(&sys, "dconf");
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        let mut st = State::load(&sys).unwrap();
+        let mut ch = Vec::new();
+        let gnome = [
+            DesiredFile::new("/etc/dconf/db/lgp-user-1500.d/90-lgp", "[org/gnome/shell]\nfavorite-apps=['firefox.desktop']\n", 0o644),
+            DesiredFile::new("/etc/dconf/db/lgp-user-1500.d/locks/90-lgp", "/org/gnome/shell/favorite-apps\n", 0o644),
+            DesiredFile::new("/run/dconf/user/1500", "user-db:user\nsystem-db:lgp-user-1500\n", 0o644),
+        ];
+        state::sync_files(&sys, &mut st, "gnome-user:jdoe", &gnome, &mut ch, None).unwrap();
+        sys.write_file("/etc/dconf/db/lgp-user-1500", b"compiled", 0o644).unwrap();
+        let env = DesiredFile::new("/etc/lgp/user-environment/1500.sh", "# lgp-user: jdoe\nexport EDITOR='nano'\n", 0o600);
+        state::sync_files(&sys, &mut st, "environment-user:jdoe", &[env], &mut ch, None).unwrap();
+        st.cse_set("environment-user:jdoe", &vec!["EDITOR".to_string()]);
+        st.save(&sys).unwrap();
+        assert_eq!(users_with_state(&st), BTreeSet::from(["jdoe".to_owned()]));
+
+        leave(&sys, &REVERT).unwrap();
+        for f in [
+            "/etc/dconf/db/lgp-user-1500.d/90-lgp",
+            "/etc/dconf/db/lgp-user-1500.d/locks/90-lgp",
+            "/etc/dconf/db/lgp-user-1500",
+            "/run/dconf/user/1500",
+            "/etc/lgp/user-environment/1500.sh",
+        ] {
+            assert!(!sys.exists(f), "{f} survived leave");
+        }
+        assert!(!sys.exists("/etc/dconf/db/lgp-user-1500.d"));
+        assert!(!sys.exists(STATE_DIR), "leave left records behind");
+    }
+
     #[test]
     fn login_names_as_windows_admins_type_them() {
         assert_eq!(login_name("SSANDER\\svc-lgp"), "svc-lgp");
