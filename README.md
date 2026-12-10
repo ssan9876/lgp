@@ -37,19 +37,23 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it; `lgp result --html` writes it as one HTML file, like `gpresult /h`.
-* **38 Linux policies** in 12 areas (see `lgp policies`): SSH server, sudo, logon
+* **41 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
   quality and password ages of existing local accounts, GNOME settings and screen
-  lock; and in User Configuration, per user: GNOME wallpaper, screen saver, screen
-  lock, favorite applications, network proxy and dconf keys, and user environment
-  variables.
+  lock, and System: time servers (chrony or systemd-timesyncd: the site's domain
+  controllers or a list), automatic updates (unattended-upgrades or dnf-automatic:
+  off, download only, security or all updates, run and restart times) and the
+  system journal (journald storage, size, retention); and in User Configuration, per
+  user: GNOME wallpaper, screen saver, screen lock, favorite applications, network
+  proxy and dconf keys, and user environment variables.
 * **Native Windows features that just work** — GPMC's Scripts extension
   (Startup/Shutdown/Logon/Logoff: `.sh` scripts run on Linux, `.bat`/`.ps1` are
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
   "Deny log on through Remote Desktop Services" → SSH) via SSSD, the Group
-  Policy refresh / loopback settings, and slow link detection (no software
-  installs or scripts over a slow link: [Slow links](#slow-links)).
+  Policy refresh / loopback settings, slow link detection (no software installs or
+  scripts over a slow link: [Slow links](#slow-links)), and "Configure Windows NTP
+  Client" (the time servers, when the Linux policy *Time servers* is not configured).
 * **Group Policy Preferences** — Local Users and Groups and Scheduled Tasks
   (computer: accounts, groups, `sudo`, systemd timers), Drive Maps (user: SMB shares
   mounted at logon with the user's Kerberos ticket), Environment, Files, Folders and

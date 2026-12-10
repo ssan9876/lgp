@@ -31,6 +31,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Installation policy processing* runs them anyway. Offline refreshes and `lgp leave`
   skip nothing. `lgp result` shows `Link to DC: <kbps> via <device> (fast|SLOW ...)`,
   and the RSOP JSON has `link`.
+- New category **Linux > System** with three Computer Configuration policies, each
+  reverted when unset and on `lgp leave`:
+  - **Time servers**: up to four domain controllers of the domain, found with `adcli
+    info` at each refresh (the one in the computer's site first), or a list of servers,
+    for the time service in use. For domain controllers lgp allows a root distance of
+    16 s (chrony `maxdistance 16`, timesyncd `RootDistanceMaxSec=16`), which a DC on its
+    local clock needs; listed servers keep the defaults. chrony gets `lgp.sources` in its sourcedir (else
+    `lgp.conf` in its confdir, else the servers appended to chrony.conf) and a reload;
+    systemd-timesyncd gets `/etc/systemd/timesyncd.conf.d/60-lgp.conf` and a restart.
+    The distribution's servers are turned off unless asked to stay: chrony's `pool` and
+    `server` lines are commented out with `#lgp-off:` and restored byte for byte.
+    When the policy is not configured, the Windows policy **Configure Windows NTP
+    Client** applies: `NT5DS`/`AllSync` = the domain controllers, `NTP` = the hosts of
+    `NtpServer` without their flags, `NoSync` = left alone.
+  - **Automatic updates**: Off, Download only, Install security updates or Install
+    all updates, a daily run time and an optional restart time. Debian and Ubuntu:
+    `/etc/apt/apt.conf.d/52lgp-unattended-upgrades` (the origins replace those of
+    50unattended-upgrades) and a drop-in for `apt-daily-upgrade.timer`; RHEL family:
+    `/etc/dnf/automatic.conf` (restored byte for byte) and `dnf-automatic.timer` with a
+    drop-in, enabled by lgp and disabled again only if lgp enabled it. "Off" also stops
+    Ubuntu's default security updates. A missing unattended-upgrades or dnf-automatic
+    is a warning naming the package.
+  - **System journal (journald)**: storage, maximum disk use, space to keep free,
+    retention, forwarding to syslog and compression, in
+    `/etc/systemd/journald.conf.d/60-lgp.conf` with only the settings given.
 
 ## [0.1.0-alpha.5] - 2026-12-10
 

@@ -10,6 +10,7 @@ pub mod firewall;
 pub mod gnome;
 pub mod gpp;
 pub mod groups;
+pub mod journald;
 pub mod kernel;
 pub mod logon;
 pub mod messages;
@@ -20,6 +21,8 @@ pub mod security;
 pub mod services;
 pub mod ssh;
 pub mod sudo;
+pub mod time;
+pub mod updates;
 
 use crate::config::Config;
 use crate::distro::Distro;
@@ -122,6 +125,36 @@ impl<'a> CseCtx<'a> {
         let check = || validate(sys);
         state::sync_files(sys, self.state, &self.owner, desired, &mut self.changes, Some(&check))
     }
+
+    /// Like [`CseCtx::sync_files`], but returns the paths whose content changed, so
+    /// that a CSE reloads only the services that read them.
+    pub fn sync_files_changed(&mut self, desired: &[DesiredFile]) -> Result<Vec<String>> {
+        let paths: std::collections::BTreeSet<String> = desired.iter().map(|d| d.path.clone()).chain(self.state.owned_by(&self.owner)).collect();
+        let before = paths.iter().map(|p| self.sys.read_opt(p)).collect::<Result<Vec<_>>>()?;
+        self.sync_files(desired)?;
+        let mut changed = Vec::new();
+        for (p, b) in paths.into_iter().zip(before) {
+            if self.sys.read_opt(&p)? != b {
+                changed.push(p);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The file at `path` as it was before lgp managed it: lgp's backup while it
+    /// manages the file (`None` if lgp created it), otherwise the file as it is now.
+    /// A CSE that edits a distribution's file builds its managed copy from this, so
+    /// releasing the file restores the original byte for byte.
+    pub fn original(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        match self.state.files.get(path).map(|m| m.backup.as_deref()) {
+            Some(None) => Ok(None),
+            Some(Some(backup)) => match self.sys.read_opt(backup)? {
+                Some(b) => Ok(Some(b)),
+                None => self.sys.read_opt(path),
+            },
+            None => self.sys.read_opt(path),
+        }
+    }
 }
 
 pub enum Outcome {
@@ -206,6 +239,9 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(security::SecuritySettings),
         Box::new(gnome::Gnome),
         Box::new(gnome::GnomeUser),
+        Box::new(time::TimeSync),
+        Box::new(updates::AutomaticUpdates),
+        Box::new(journald::Journald),
         Box::new(firewall::Firewall),
         Box::new(gpp::scheduled_tasks::ScheduledTasks),
         Box::new(gpp::scheduled_tasks::ScheduledTasksUser),

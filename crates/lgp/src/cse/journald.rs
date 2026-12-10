@@ -1,0 +1,140 @@
+//! The system journal: storage and limits for journald, from the Linux policy
+//! "System journal (journald)", in a drop-in that holds only the settings the
+//! policy gives. A restart that failed is tried again at the next refresh.
+
+use super::{header, Cse, CseCtx, Outcome};
+use crate::state::DesiredFile;
+use crate::sys::Cmd;
+use anyhow::{bail, Result};
+use lgp_core::gpo::Scope;
+use serde::{Deserialize, Serialize};
+
+pub const JOURNALD_DROPIN: &str = "/etc/systemd/journald.conf.d/60-lgp.conf";
+const ID: &str = "journald";
+
+pub struct Journald;
+
+#[derive(Default, Serialize, Deserialize)]
+struct JournaldState {
+    /// Restarting journald failed: try again at the next refresh.
+    #[serde(default)]
+    restart_pending: bool,
+}
+
+impl Cse for Journald {
+    fn id(&self) -> &'static str {
+        ID
+    }
+    fn name(&self) -> &'static str {
+        "System Journal"
+    }
+    fn scope(&self) -> Scope {
+        Scope::Machine
+    }
+
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        let p = ctx.settings.policy("JournaldLimits");
+        let mut keys: Vec<(&str, String)> = Vec::new();
+        if p.enabled() {
+            for (id, key, values) in [
+                ("Storage", "Storage", &["auto", "persistent", "volatile"][..]),
+                ("ForwardToSyslog", "ForwardToSyslog", &["yes", "no"][..]),
+                ("Compress", "Compress", &["yes", "no"][..]),
+            ] {
+                match p.choice(id) {
+                    Ok(v) if values.contains(&v.as_str()) => keys.push((key, v)),
+                    Ok(_) => {}
+                    Err(v) => ctx.warnings.push(format!("ignored {key}={v:?}")),
+                }
+            }
+            for (id, key, unit) in [("MaxUseMB", "SystemMaxUse", "M"), ("KeepFreeMB", "SystemKeepFree", "M"), ("MaxRetentionDays", "MaxRetentionSec", "day")] {
+                let n = p.decimal(id);
+                if n > 0 {
+                    keys.push((key, format!("{n}{unit}")));
+                }
+            }
+            // journald.conf's order, for whoever reads the file.
+            let order = ["Storage", "Compress", "SystemMaxUse", "SystemKeepFree", "MaxRetentionSec", "ForwardToSyslog"];
+            keys.sort_by_key(|(k, _)| order.iter().position(|o| o == k));
+        }
+        let desired = if keys.is_empty() {
+            Vec::new()
+        } else {
+            let body: String = keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            vec![DesiredFile::new(JOURNALD_DROPIN, format!("{}[Journal]\n{body}", header("#", "system journal")), 0o644)]
+        };
+        let changed = ctx.sync_files(&desired)?;
+        let mut st: JournaldState = ctx.state.cse_get(ID);
+        if changed || st.restart_pending {
+            let out = ctx.sys.exec(Cmd::new("systemctl").args(["restart", "systemd-journald"]))?;
+            st.restart_pending = !out.ok();
+            ctx.state.cse_set(ID, &st);
+            if !out.ok() {
+                bail!("cannot restart systemd-journald: {}", out.error_text());
+            }
+        }
+        Ok(Outcome::Applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cse::testing::{Harness, Val};
+    use crate::cse::CseStatus;
+
+    /// AC7: only the configured keys, a restart; revert removes the drop-in and restarts again.
+    #[test]
+    fn writes_only_the_configured_keys_and_reverts() {
+        let mut h = Harness::new();
+        h.enable(
+            "JournaldLimits",
+            &[("Storage", Val::Str("persistent")), ("MaxUseMB", Val::Num(500)), ("MaxRetentionDays", Val::Num(30)), ("ForwardToSyslog", Val::Str("no"))],
+        );
+        let r = h.run(&Journald);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        let f = h.file(JOURNALD_DROPIN).unwrap();
+        assert!(f.ends_with("[Journal]\nStorage=persistent\nSystemMaxUse=500M\nMaxRetentionSec=30day\nForwardToSyslog=no\n"), "{f}");
+        assert!(h.fake.ran("systemctl restart systemd-journald"));
+
+        h.run(&Journald);
+        assert_eq!(h.fake.commands().len(), 1, "no restart when nothing changed");
+
+        h.clear();
+        h.run(&Journald);
+        assert!(h.file(JOURNALD_DROPIN).is_none());
+        assert!(!h.sys.exists("/etc/systemd/journald.conf.d"));
+        assert_eq!(h.fake.commands().len(), 2);
+    }
+
+    /// A restart that failed is tried again at the next refresh, though nothing changed.
+    #[test]
+    fn a_failed_restart_is_retried() {
+        let mut h = Harness::new();
+        h.enable("JournaldLimits", &[("Storage", Val::Str("volatile"))]);
+        h.fake.respond("systemctl restart systemd-journald", 1, "");
+        assert_eq!(h.run(&Journald).status, CseStatus::Error);
+        h.fake.respond("systemctl restart systemd-journald", 0, "");
+        let r = h.run(&Journald);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(r.changes.is_empty());
+        h.run(&Journald);
+        assert_eq!(h.fake.commands().len(), 2, "retried once, then done");
+    }
+
+    /// Enabled with every value left at the default: nothing to write.
+    #[test]
+    fn defaults_only_write_nothing() {
+        let mut h = Harness::new();
+        h.enable("JournaldLimits", &[("KeepFreeMB", Val::Num(0)), ("Compress", Val::Str("default"))]);
+        let r = h.run(&Journald);
+        assert!(r.warnings.is_empty() && r.changes.is_empty());
+        assert!(h.file(JOURNALD_DROPIN).is_none());
+        assert!(h.fake.commands().is_empty());
+
+        h.enable("JournaldLimits", &[("KeepFreeMB", Val::Num(2048)), ("Compress", Val::Str("yes")), ("Storage", Val::Str("bogus"))]);
+        let r = h.run(&Journald);
+        assert_eq!(r.warnings, ["ignored Storage=\"bogus\""]);
+        assert!(h.file(JOURNALD_DROPIN).unwrap().ends_with("[Journal]\nCompress=yes\nSystemKeepFree=2048M\n"));
+    }
+}
