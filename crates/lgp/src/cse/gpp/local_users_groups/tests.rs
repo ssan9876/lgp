@@ -186,6 +186,7 @@ fn unsupported_filter_skips_the_item_with_a_warning_in_lgp_result() {
         online: true,
         dc: None,
         site: None,
+        link: None,
         applied: vec![],
         denied: vec![],
         extensions: vec![r],

@@ -47,8 +47,9 @@ Security filtering, WMI filters                                         sshd, su
 * **Native Windows features that just work** — GPMC's Scripts extension
   (Startup/Shutdown/Logon/Logoff: `.sh` scripts run on Linux, `.bat`/`.ps1` are
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
-  "Deny log on through Remote Desktop Services" → SSH) via SSSD, and the Group
-  Policy refresh / loopback settings.
+  "Deny log on through Remote Desktop Services" → SSH) via SSSD, the Group
+  Policy refresh / loopback settings, and slow link detection (no software
+  installs or scripts over a slow link: [Slow links](#slow-links)).
 * **Group Policy Preferences** — Local Users and Groups and Scheduled Tasks
   (computer: accounts, groups, `sudo`, systemd timers), Drive Maps (user: SMB shares
   mounted at logon with the user's Kerberos ticket), Environment, Files, Folders and
@@ -189,6 +190,40 @@ its compiled file and the runtime profile; the user's variable file loses the va
 `lgp leave` does this for every user lgp holds something for, also users SSSD no longer
 knows. It takes the refresh lock, stops the daemon, reverts, and keeps the lock until
 lgp's PAM hook is gone, so no refresh can put policy back.
+
+## Slow links
+
+Like Windows, each refresh that reaches the domain first decides whether the link to the
+domain controller is slow. Over a slow link (a VPN, a mobile modem) lgp does not install
+software or run scripts. lgp measures the link the way Windows Vista and later do: from the
+network adapter, not by timing pings. It finds the interface that routes to the DC
+(`ip route get`) and reads its speed from `/sys/class/net/<dev>/speed`, or for Wi-Fi the
+`iw` "tx bitrate". A speed that cannot be read counts as fast. That covers VPN and other
+virtual devices, tun/tap and WireGuard, and NICs that report `-1`, such as virtio until
+it is given a speed. An offline refresh has no link to measure, so it skips nothing.
+
+* **Threshold.** The link is slow below *Computer Configuration > Administrative
+  Templates > System > Group Policy > Configure Group Policy slow link detection*
+  (`GroupPolicyMinTransferRate`, in kbps; default 500; `0` turns detection off). The same
+  policy in User Configuration sets the threshold for user refreshes. *Always treat WWAN
+  connections as a slow link* (computer) makes a mobile broadband device slow whatever
+  speed it reports. lgp counts a device as mobile broadband if its name starts with `wwan`
+  or the kernel marks it `DEVTYPE=wwan`. Only those are recognised: a modem driven by
+  pppd (`ppp0`) is not, and as it reports no speed it counts as fast.
+* **What waits for a fast link.** Software (`packages`) and both Scripts extensions are
+  not run at all over a slow link, as Windows does not run Software Installation and
+  Scripts. They keep everything they did before: nothing is reverted, and logon scripts
+  already queued still run. *Configure scripts policy processing* and *Configure software
+  Installation policy processing* (same folder, computer) with *Allow processing across a
+  slow network connection* ticked run them anyway. The computer's setting also governs
+  the user's logon and logoff scripts, as on Windows. Everything else runs over any link,
+  and `lgp leave` always reverts everything.
+* **`lgp result`** shows the link, for example
+  `Link to DC: 1000000 kbps via eth0 (fast; threshold 500 kbps)`,
+  `Link to DC: 400 kbps via wlan0 (SLOW: 400 kbps < 500 kbps)` or
+  `Link to DC: unknown (offline)`. A skipped extension is `N/A` with
+  "skipped: slow link (400 kbps < 500 kbps)". `lgp result --json` has the same as
+  `link`: `kbps` (`null` when unknown), `slow`, `threshold_kbps` and `device`.
 
 ## Group Policy Preferences
 

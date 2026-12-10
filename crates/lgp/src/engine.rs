@@ -3,8 +3,9 @@
 
 use crate::ad::sysvol::{find_case_insensitive, gpo_cache_dir};
 use crate::config::{Config, CACHE_DIR, LOCAL_POLICY_DIR};
-use crate::cse::{self, CseCtx, CseResult, GpoDir, Identity, Logon, Target, UserInfo};
+use crate::cse::{self, Cse, CseCtx, CseResult, CseStatus, GpoDir, Identity, Logon, SlowLink, Target, UserInfo};
 use crate::distro::Distro;
+use crate::link::{self, LinkInfo};
 use crate::rsop::{self, NativeSettings, Rsop};
 use crate::source::{PolicySource, Principal};
 use crate::state::State;
@@ -24,6 +25,8 @@ use std::os::fd::AsRawFd;
 /// `Computer Configuration\Administrative Templates\System\Group Policy` values.
 pub const SYSTEM_POLICIES: &str = r"Software\Policies\Microsoft\Windows\System";
 pub const SYSTEM_POLICIES_LEGACY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
+/// Per-extension processing policies (GroupPolicy.admx `CSE_*`): `<key>\{GUID}`.
+pub const EXTENSION_POLICIES: &str = r"Software\Policies\Microsoft\Windows\Group Policy";
 
 struct Gathered {
     online: bool,
@@ -190,8 +193,41 @@ fn native_settings(defs: &Definitions, reg: &PolicyRegistry, scope: Scope) -> Na
             n.user_refresh_offset_minutes = Some(p.decimal("OffsetMinutes"));
         }
         n.user_refresh_disabled = p.disabled();
+        // Computer-only: GPTransferRate_2's WWAN box, and the CSE_* policies,
+        // which on Windows also govern each extension's user half.
+        n.slow_link_wwan = dw(SYSTEM_POLICIES, "SlowLinkDefaultFor3G") == Some(1);
+        let mut allowed: Vec<String> = cse::all()
+            .iter()
+            .filter_map(|c| match c.slow_link() {
+                SlowLink::Skip(guid) => Some(guid.to_ascii_lowercase()),
+                SlowLink::Process => None,
+            })
+            .filter(|guid| dw(&format!(r"{EXTENSION_POLICIES}\{guid}"), "NoSlowLink") == Some(0))
+            .collect();
+        allowed.sort();
+        allowed.dedup();
+        n.slow_link_allowed = allowed;
     }
     n
+}
+
+/// "Configure Group Policy slow link detection" (GPTransferRate_2 for the
+/// computer, GPTransferRate_1 for users): kbps, 0 = never slow.
+fn slow_link_threshold(reg: &PolicyRegistry) -> u32 {
+    reg.get(SYSTEM_POLICIES, "GroupPolicyMinTransferRate").and_then(|s| s.value.as_u32()).unwrap_or(link::DEFAULT_THRESHOLD_KBPS)
+}
+
+/// The one rule for slow links: why `cse` is not run this refresh, or `None`
+/// to run it. Only extensions that wait for a fast link are skipped, unless the
+/// computer's policy allows their Windows extension across a slow link.
+/// `computer` holds the computer's settings (the last computer refresh's, on a
+/// user refresh).
+pub fn slow_link_skips(cse: &dyn Cse, link: &LinkInfo, computer: &NativeSettings) -> Option<String> {
+    let SlowLink::Skip(guid) = cse.slow_link() else { return None };
+    if !link.slow || computer.slow_link_allowed.contains(&guid.to_ascii_lowercase()) {
+        return None;
+    }
+    Some(format!("skipped: slow link ({})", link.why_slow()))
 }
 
 impl<'a> Engine<'a> {
@@ -231,8 +267,14 @@ impl<'a> Engine<'a> {
         if self.should_yield() {
             return Err(Yielded.into());
         }
+        let native = native_settings(self.defs, &reg, scope);
+        let computer = match scope {
+            Scope::Machine => native.clone(),
+            Scope::User => rsop::load(self.sys, "machine").ok().flatten().map(|m| m.native).unwrap_or_default(),
+        };
+        let link = gathered.online.then(|| self.measure_link(gathered.dc.as_deref(), &reg, &computer));
         let mut state = State::load(self.sys)?;
-        let (results, stopped) = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, (user, &target));
+        let (results, stopped) = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, (user, &target, link.as_ref().map(|l| (l, &computer))));
         state.save(self.sys)?;
         if stopped {
             return Err(Yielded.into());
@@ -256,11 +298,12 @@ impl<'a> Engine<'a> {
             online: gathered.online,
             dc: gathered.dc,
             site: gathered.site,
+            link,
             applied,
             denied: gathered.resolution.denied,
             extensions: results,
             settings: Settings::new(self.defs, &reg).summaries(scope),
-            native: native_settings(self.defs, &reg, scope),
+            native,
             errors,
             dry_run: self.sys.dry_run,
         };
@@ -279,9 +322,25 @@ impl<'a> Engine<'a> {
     pub fn revert_all(&self, scope: Scope, user: Option<&UserInfo>) -> Result<Vec<CseResult>> {
         let reg = PolicyRegistry::new();
         let mut state = State::load(self.sys)?;
-        let (results, _) = self.run_cses(scope, &reg, &mut state, None, &[], (user, &Target { leaving: true, ..Default::default() }));
+        // No link: leaving reverts everything, whatever the link.
+        let (results, _) = self.run_cses(scope, &reg, &mut state, None, &[], (user, &Target { leaving: true, ..Default::default() }, None));
         state.save(self.sys)?;
         Ok(results)
+    }
+
+    /// The link to the DC, once per online refresh, judged by this refresh's
+    /// threshold and the computer's WWAN setting.
+    fn measure_link(&self, dc: Option<&str>, reg: &PolicyRegistry, computer: &NativeSettings) -> LinkInfo {
+        let measured = dc.map(|dc| link::measure(self.sys, dc)).unwrap_or_default();
+        let info = link::assess(measured, slow_link_threshold(reg), computer.slow_link_wwan);
+        log::info!(
+            "link to the domain controller: {} kbps via {} ({}; threshold {} kbps)",
+            info.kbps.map_or("unknown".into(), |k| k.to_string()),
+            info.device.as_deref().unwrap_or("an unknown device"),
+            if info.slow { "slow" } else { "fast" },
+            info.threshold_kbps
+        );
+        info
     }
 
     /// What item-level targeting sees: the principal from this refresh, and for a
@@ -318,13 +377,28 @@ impl<'a> Engine<'a> {
         state: &mut State,
         directory: Option<&dyn crate::source::Directory>,
         dirs: &[GpoDir],
-        (user, target): (Option<&UserInfo>, &Target),
+        (user, target, link): (Option<&UserInfo>, &Target, Option<(&LinkInfo, &NativeSettings)>),
     ) -> (Vec<CseResult>, bool) {
         let settings = Settings::new(self.defs, reg);
         let mut results = Vec::new();
         for (i, c) in cse::all().into_iter().filter(|c| c.scope() == scope).enumerate() {
             if i > 0 && self.should_yield() {
                 return (results, true);
+            }
+            // Like Windows, a skipped extension is not called at all: what it
+            // applied before stays, and so does its state.
+            if let Some(why) = link.and_then(|(l, computer)| slow_link_skips(c.as_ref(), l, computer)) {
+                log::info!("{}: {why}", c.name());
+                results.push(CseResult {
+                    id: c.id().into(),
+                    name: c.name().into(),
+                    status: CseStatus::NotApplicable,
+                    changes: Vec::new(),
+                    warnings: Vec::new(),
+                    detail: Some(why),
+                    items: Vec::new(),
+                });
+                continue;
             }
             let owner = match (scope, user) {
                 (Scope::User, Some(u)) => format!("{}:{}", c.id(), u.name),
@@ -463,6 +537,9 @@ impl<'a> Engine<'a> {
 }
 
 #[cfg(test)]
+mod slow_link_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::source::{Directory, Snapshot};
@@ -474,12 +551,12 @@ mod tests {
     use std::path::PathBuf;
 
     /// An in-memory domain whose GPO folders are written straight into lgp's SYSVOL cache.
-    struct Fixture<'a> {
-        sys: &'a Sys,
-        snap: Snapshot,
+    pub(super) struct Fixture<'a> {
+        pub(super) sys: &'a Sys,
+        pub(super) snap: Snapshot,
         /// `gPCWQLFilter` reference -> (msWMI-Name, msWMI-Parm2).
-        wmi: HashMap<String, (String, String)>,
-        fail: bool,
+        pub(super) wmi: HashMap<String, (String, String)>,
+        pub(super) fail: bool,
     }
 
     impl<'a> PolicySource for Fixture<'a> {
@@ -500,7 +577,7 @@ mod tests {
         }
     }
 
-    fn add_gpo(sys: &Sys, snap: &mut Snapshot, name: &str, wmi: Option<&str>, entries: &[PolEntry]) -> GpLink {
+    pub(super) fn add_gpo(sys: &Sys, snap: &mut Snapshot, name: &str, wmi: Option<&str>, entries: &[PolEntry]) -> GpLink {
         let guid = format!("{{{}}}", name.to_ascii_uppercase().replace(' ', "-"));
         let dir = sys.path(gpo_cache_dir(&guid));
         std::fs::create_dir_all(dir.join("Machine")).unwrap();
@@ -511,7 +588,7 @@ mod tests {
         GpLink { gpo_dn: format!("cn={guid},cn=policies"), guid, options: 0 }
     }
 
-    fn motd(text: &str) -> Vec<PolEntry> {
+    pub(super) fn motd(text: &str) -> Vec<PolEntry> {
         let d = Definitions::builtin();
         let p = d.policy("Motd").unwrap();
         let k = d.policy_key(p);
@@ -760,6 +837,7 @@ mod tests {
             online: true,
             dc: None,
             site: None,
+            link: None,
             applied: vec![AppliedGpo { guid: user.guid.to_ascii_lowercase(), name: "User GPO".into(), som: "corp".into(), enforced: false, version: 1 }],
             denied: vec![],
             extensions: vec![],

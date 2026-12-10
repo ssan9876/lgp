@@ -3,6 +3,7 @@
 
 use crate::config::STATE_DIR;
 use crate::cse::{CseResult, CseStatus};
+use crate::link::LinkInfo;
 use crate::source::Principal;
 use crate::sys::Sys;
 use anyhow::{Context, Result};
@@ -34,6 +35,14 @@ pub struct NativeSettings {
     /// ...Disabled: user policy is applied at logon only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_refresh_disabled: bool,
+    /// "Configure Group Policy slow link detection" (computer): "Always treat
+    /// WWAN connections as a slow link". User refreshes read it from here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow_link_wwan: bool,
+    /// The Windows extensions (lowercase GUIDs) whose "Allow processing across
+    /// a slow network connection" is checked (computer; user refreshes too).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slow_link_allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +60,9 @@ pub struct Rsop {
     pub online: bool,
     pub dc: Option<String>,
     pub site: Option<String>,
+    /// The link to the DC; `None` offline, where nothing is skipped.
+    #[serde(default)]
+    pub link: Option<LinkInfo>,
     pub applied: Vec<AppliedGpo>,
     pub denied: Vec<DeniedGpo>,
     pub extensions: Vec<CseResult>,
@@ -107,6 +119,22 @@ pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
     sys.write_file(path(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
+/// "1000000 kbps via eth0 (fast; threshold 500 kbps)". Nothing for an online
+/// RSOP saved before lgp measured the link.
+fn link_line(r: &Rsop) -> Option<String> {
+    let Some(l) = &r.link else { return (!r.online).then(|| "unknown (offline)".to_owned()) };
+    let speed = l.kbps.map(|k| format!("{k} kbps")).unwrap_or_else(|| "unknown speed".into());
+    let via = l.device.as_deref().map(|d| format!(" via {d}")).unwrap_or_default();
+    let verdict = if l.slow {
+        format!("SLOW: {}", l.why_slow())
+    } else if l.threshold_kbps == 0 {
+        "fast; slow link detection is off".to_owned()
+    } else {
+        format!("fast; threshold {} kbps", l.threshold_kbps)
+    };
+    Some(format!("{speed}{via} ({verdict})"))
+}
+
 pub fn render(r: &Rsop, verbose: bool) -> String {
     let mut o = String::new();
     let who = scope_label(r.scope);
@@ -120,6 +148,9 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     let _ = writeln!(o, "  Last refresh:        {}  ({})", r.time, refresh_source(r));
     if let Some(site) = &r.site {
         let _ = writeln!(o, "  Site:                {site}");
+    }
+    if let Some(link) = link_line(r) {
+        let _ = writeln!(o, "  Link to DC:          {link}");
     }
     if let Some(m) = r.native.loopback_mode {
         let _ = writeln!(o, "  Loopback processing: {}", loopback_label(m));
@@ -248,5 +279,50 @@ pub fn state_label(s: PolicyState) -> &'static str {
         PolicyState::Enabled => "Enabled",
         PolicyState::Disabled => "Disabled",
         PolicyState::NotConfigured => "Not Configured",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An RSOP saved by lgp 0.1.0-alpha.5, before slow link detection: no
+    /// `link`, and no slow-link settings in `native`. It still loads, with the
+    /// defaults: no link measured, no WWAN rule, no extension allowed across a
+    /// slow link.
+    #[test]
+    fn an_rsop_from_before_slow_link_detection_loads() {
+        let (_d, sys, _fake) = crate::sys::testing::sys();
+        let old = r#"{
+  "scope": "machine",
+  "principal": "LINUX01$",
+  "principal_dn": "CN=LINUX01,OU=Linux,DC=corp,DC=example,DC=com",
+  "time": "2026-12-10 09:00:00 +00:00",
+  "online": true,
+  "dc": "dc1.corp.example.com",
+  "site": "Default-First-Site-Name",
+  "applied": [],
+  "denied": [],
+  "extensions": [{ "id": "packages", "name": "Software", "status": "ok" }],
+  "settings": [],
+  "native": {
+    "refresh_minutes": null,
+    "refresh_offset_minutes": null,
+    "background_refresh_disabled": false,
+    "loopback_mode": 1
+  },
+  "errors": [],
+  "dry_run": false
+}"#;
+        sys.write_file(format!("{STATE_DIR}/rsop/machine.json"), old.as_bytes(), 0o644).unwrap();
+        let r = load(&sys, "machine").unwrap().unwrap();
+        assert_eq!(r.link, None);
+        assert_eq!(r.native.loopback_mode, Some(1));
+        assert!(!r.native.slow_link_wwan);
+        assert!(r.native.slow_link_allowed.is_empty());
+        assert_eq!(r.extensions[0].status, CseStatus::Ok);
+        // Online but never measured: no link line rather than a wrong one.
+        let shown = render(&r, false);
+        assert!(!shown.contains("Link to DC"), "{shown}");
     }
 }

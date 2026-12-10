@@ -12,7 +12,7 @@
 //! `/var/lib/lgp/scripts/...` with a manifest; `lgp scripts <phase>` runs them
 //! at boot, shutdown, logon and logoff.
 
-use super::{Cse, CseCtx, GpoDir, Outcome};
+use super::{Cse, CseCtx, GpoDir, Outcome, SlowLink};
 use crate::ad::sysvol::find_case_insensitive;
 use crate::config::STATE_DIR;
 use crate::state::DesiredFile;
@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const LINUX_EXTENSIONS: &[&str] = &["sh", "bash", "py", "pl"];
+
+/// Windows' Scripts extension (GroupPolicy.admx `CSE_Scripts`), for all four phases.
+pub const SCRIPTS_CSE: &str = "{42B5FAAE-6536-11d2-AE5A-0000F87571E3}";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -128,6 +131,9 @@ impl Cse for MachineScripts {
     fn scope(&self) -> Scope {
         Scope::Machine
     }
+    fn slow_link(&self) -> SlowLink {
+        SlowLink::Skip(SCRIPTS_CSE)
+    }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
         let phases = ["Startup", "Shutdown"];
         let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &phases, &machine_dir(), &mut ctx.warnings);
@@ -148,6 +154,10 @@ impl Cse for UserScripts {
     }
     fn scope(&self) -> Scope {
         Scope::User
+    }
+    /// A skipped refresh keeps the logon scripts the last one queued.
+    fn slow_link(&self) -> SlowLink {
+        SlowLink::Skip(SCRIPTS_CSE)
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
         let Some(user) = ctx.user else {
