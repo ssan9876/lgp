@@ -37,6 +37,14 @@ fn is_local(sys: &Sys, name: &str) -> bool {
     sys.read_string_opt("/etc/passwd").ok().flatten().is_some_and(|t| t.lines().any(|l| l.split(':').next() == Some(name)))
 }
 
+/// The domain user (from SSSD, `getent -s sss`) with this uid; `None` for root,
+/// system and local accounts, and uids SSSD does not know.
+pub fn domain_user(sys: &Sys, uid: u32) -> Option<UserInfo> {
+    let out = sys.query(Cmd::new("getent").args(["-s", "sss", "passwd", &uid.to_string()]).timeout_secs(30)).ok()?;
+    let u = out.ok().then(|| parse_passwd(out.stdout.lines().next().unwrap_or_default())).flatten()?;
+    (u.uid == uid && u.uid >= 1000 && !is_local(sys, &u.name)).then_some(u)
+}
+
 /// `XDG_SESSION_ID` (pam_systemd), when it is a logind session id.
 fn session_id() -> Option<String> {
     std::env::var("XDG_SESSION_ID").ok().filter(|s| sessions::valid_id(s))
@@ -89,5 +97,19 @@ mod tests {
         let u = parse_passwd("jdoe:*:1668601103:1668600513:John Doe:/home/jdoe:/bin/bash").unwrap();
         assert_eq!((u.uid, u.gid, u.home.as_str()), (1668601103, 1668600513, "/home/jdoe"));
         assert!(parse_passwd("broken").is_none());
+    }
+
+    #[test]
+    fn domain_users_come_from_sssd_only() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        sys.write_file("/etc/passwd", b"root:x:0:0::/root:/bin/bash\nadmin:x:1000:1000::/home/admin:/bin/bash\n", 0o644).unwrap();
+        fake.respond("getent -s sss passwd 1500", 0, "jdoe:*:1500:1500:John Doe:/home/jdoe:/bin/bash\n");
+        fake.respond("getent -s sss passwd 1000", 0, "admin:*:1000:1000::/home/admin:/bin/bash\n");
+        fake.respond("getent -s sss passwd 900", 0, "svc:*:900:900::/:/bin/false\n");
+        fake.respond("getent -s sss passwd 1600", 2, "");
+        assert_eq!(domain_user(&sys, 1500).map(|u| u.name), Some("jdoe".into()));
+        assert!(domain_user(&sys, 1000).is_none(), "a local account");
+        assert!(domain_user(&sys, 900).is_none(), "a system account");
+        assert!(domain_user(&sys, 1600).is_none(), "unknown to SSSD");
     }
 }

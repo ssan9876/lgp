@@ -122,14 +122,24 @@ fn dedupe_keep_last(list: Vec<AppliedGpo>) -> Vec<AppliedGpo> {
     out
 }
 
-fn native_settings(reg: &PolicyRegistry) -> NativeSettings {
+fn native_settings(defs: &Definitions, reg: &PolicyRegistry, scope: Scope) -> NativeSettings {
     let dw = |k: &str, v: &str| reg.get(k, v).and_then(|s| s.value.as_u32());
-    NativeSettings {
+    let mut n = NativeSettings {
         refresh_minutes: dw(SYSTEM_POLICIES, "GroupPolicyRefreshTime"),
         refresh_offset_minutes: dw(SYSTEM_POLICIES, "GroupPolicyRefreshTimeOffset"),
         background_refresh_disabled: dw(SYSTEM_POLICIES_LEGACY, "DisableBkGndGroupPolicy") == Some(1),
         loopback_mode: dw(SYSTEM_POLICIES, "UserPolicyMode").filter(|m| *m == 1 || *m == 2),
+        ..Default::default()
+    };
+    if scope == Scope::Machine {
+        let p = Settings::new(defs, reg).policy("UserPolicyRefresh");
+        if p.enabled() {
+            n.user_refresh_minutes = Some(p.decimal("IntervalMinutes"));
+            n.user_refresh_offset_minutes = Some(p.decimal("OffsetMinutes"));
+        }
+        n.user_refresh_disabled = p.disabled();
     }
+    n
 }
 
 impl<'a> Engine<'a> {
@@ -188,7 +198,7 @@ impl<'a> Engine<'a> {
             denied: gathered.resolution.denied,
             extensions: results,
             settings: Settings::new(self.defs, &reg).summaries(scope),
-            native: native_settings(&reg),
+            native: native_settings(self.defs, &reg, scope),
             errors,
             dry_run: self.sys.dry_run,
         };
@@ -516,6 +526,79 @@ mod tests {
 
         engine.revert_all(Scope::Machine, None).unwrap();
         assert_eq!(read_motd(), None);
+    }
+
+    /// A user refresh without the user's ticket (`lgp update --user`, the daemon's
+    /// background refresh) applies the user's Administrative Templates, which
+    /// `lgp result --user` lists, and reverts them when the GPO stops applying.
+    #[test]
+    fn user_templates_apply_show_in_the_users_result_and_revert() {
+        let (_d, sys, _fake) = testing::sys();
+        crate::sys::testing::install(&sys, "dconf");
+        let d = Definitions::builtin();
+        let mut snap = Snapshot {
+            dc: "dc1.corp.example.com".into(),
+            principal_dn: "CN=John Doe,OU=Staff,DC=corp,DC=example,DC=com".into(),
+            sids: vec![Sid::well_known(AUTHENTICATED_USERS)],
+            ..Default::default()
+        };
+        // Computer half: the user refresh interval. User half: two user templates.
+        let refresh = d.policy("UserPolicyRefresh").unwrap();
+        let k = d.policy_key(refresh);
+        let machine = [
+            PolEntry::new(&k, "UserPolicyRefresh", &RegValue::Dword(1)),
+            PolEntry::new(&k, "UserPolicyRefresh_IntervalMinutes", &RegValue::Dword(45)),
+            PolEntry::new(&k, "UserPolicyRefresh_OffsetMinutes", &RegValue::Dword(5)),
+        ];
+        let link = add_gpo(&sys, &mut snap, "Staff Desktop", None, &machine);
+        let (wp, env) = (d.policy("UserGnomeWallpaper").unwrap(), d.policy("UserEnvironmentVariables").unwrap());
+        let user_pol = [
+            PolEntry::new(d.policy_key(wp), "UserGnomeWallpaper", &RegValue::Dword(1)),
+            PolEntry::new(d.policy_key(wp), "UserGnomeWallpaper_Picture", &RegValue::String("/usr/share/backgrounds/corp.png".into())),
+            PolEntry::new(d.policy_key(env), "UserEnvironmentVariables", &RegValue::Dword(1)),
+            PolEntry::new(d.list_key(env, &env.elements[0]), "EDITOR", &RegValue::String("nano".into())),
+        ];
+        let dir = sys.path(gpo_cache_dir(&link.guid)).join("User");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Registry.pol"), regpol::write(&user_pol)).unwrap();
+        snap.gpos.get_mut(&link.guid).unwrap().version = 1 | (1 << 16); // both halves edited
+        snap.soms = vec![Som { dn: "OU=Staff,DC=corp,DC=example,DC=com".into(), kind: SomKind::Ou, links: vec![link], block_inheritance: false }];
+        let engine = Engine::new(&sys, None);
+        let mut src = Fixture { sys: &sys, snap, wmi: HashMap::new(), fail: false };
+
+        let m = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert_eq!((m.native.user_refresh_minutes, m.native.user_refresh_offset_minutes, m.native.user_refresh_disabled), (Some(45), Some(5), false));
+        assert!(rsop::render(&m, false).contains("User policy refresh: at logon, then every 45 minutes (plus up to 5)"));
+        assert!(m.settings.iter().all(|s| !s.id.starts_with("UserGnome")), "user templates are not computer settings");
+
+        let user = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let principal = Principal::User { name: "jdoe".into(), ccache: None };
+        let r = engine.refresh(Some(&src), &principal, Some(&user), vec![]).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let status = |r: &Rsop, id: &str| r.extensions.iter().find(|x| x.id == id).map(|x| (x.status, x.detail.clone()));
+        assert_eq!(status(&r, "gnome-user"), Some((crate::cse::CseStatus::Ok, None)));
+        assert_eq!(status(&r, "environment-user"), Some((crate::cse::CseStatus::Ok, None)));
+        assert!(std::fs::read_to_string(sys.path("/etc/dconf/db/lgp-user-1500.d/90-lgp"))
+            .unwrap()
+            .contains("picture-uri='file:///usr/share/backgrounds/corp.png'"));
+        assert!(std::fs::read_to_string(sys.path("/etc/lgp/user-environment/1500.sh")).unwrap().contains("export EDITOR='nano'\n"));
+        // `lgp result --user jdoe`: the saved user RSOP lists the user templates.
+        let saved = rsop::load(&sys, &rsop::key_for(&principal)).unwrap().unwrap();
+        let ids: Vec<&str> = saved.settings.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["UserEnvironmentVariables", "UserGnomeWallpaper"]);
+        let shown = rsop::render(&saved, true);
+        assert!(shown.starts_with("Linux Group Policy results for USER jdoe\n"), "{shown}");
+        assert!(shown.contains("  Linux > Desktop (GNOME) > Desktop wallpaper: Enabled    [Winning GPO: Staff Desktop]\n"), "{shown}");
+        assert!(shown.contains("      Picture (path or file:// URI): /usr/share/backgrounds/corp.png\n"), "{shown}");
+        assert!(shown.contains("  Linux > Environment > User environment variables: Enabled"), "{shown}");
+
+        // The user leaves the GPO's scope: at the next user refresh everything goes.
+        src.snap.soms.clear();
+        let r = engine.refresh(Some(&src), &principal, Some(&user), vec![]).unwrap();
+        assert!(r.settings.is_empty());
+        for f in ["/etc/dconf/db/lgp-user-1500.d/90-lgp", "/run/dconf/user/1500", "/etc/lgp/user-environment/1500.sh"] {
+            assert!(!sys.exists(f), "{f} survived");
+        }
     }
 
     #[test]

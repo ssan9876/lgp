@@ -12,10 +12,12 @@ use lgp_core::resolve::{AppliedGpo, DeniedGpo};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
-/// Native Windows settings lgp honors (Administrative Templates > System > Group Policy).
+/// Native Windows settings lgp honors (Administrative Templates > System > Group
+/// Policy), and lgp's own refresh setting for users.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeSettings {
-    /// "Set Group Policy refresh interval for computers": minutes.
+    /// "Set Group Policy refresh interval for computers": minutes. In a user's
+    /// RSOP, "Set Group Policy refresh interval for users" (User Configuration).
     pub refresh_minutes: Option<u32>,
     /// ...and its random offset, minutes.
     pub refresh_offset_minutes: Option<u32>,
@@ -23,6 +25,15 @@ pub struct NativeSettings {
     pub background_refresh_disabled: bool,
     /// "Configure user Group Policy loopback processing mode": 1 = Merge, 2 = Replace.
     pub loopback_mode: Option<u32>,
+    /// Linux > Group Policy > "User Group Policy refresh interval" (computer):
+    /// minutes and random offset when Enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_refresh_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_refresh_offset_minutes: Option<u32>,
+    /// ...Disabled: user policy is applied at logon only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_refresh_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +131,11 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     }
     if let Some(m) = r.native.loopback_mode {
         let _ = writeln!(o, "  Loopback processing: {}", if m == 2 { "Replace" } else { "Merge" });
+    }
+    if r.native.user_refresh_disabled {
+        let _ = writeln!(o, "  User policy refresh: at logon only");
+    } else if let Some(m) = r.native.user_refresh_minutes {
+        let _ = writeln!(o, "  User policy refresh: at logon, then every {m} minutes (plus up to {})", r.native.user_refresh_offset_minutes.unwrap_or(0));
     }
 
     let _ = writeln!(o, "\nApplied Group Policy Objects (in order of application; later ones win)");

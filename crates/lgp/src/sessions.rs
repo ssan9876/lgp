@@ -120,6 +120,12 @@ fn logind_all(sys: &Sys) -> io::Result<Vec<(String, Logind)>> {
     Ok(v)
 }
 
+/// The uids with an open logind session of a person (class `user`, not
+/// closing): who is logged on, for the background refresh of user policy.
+pub fn logged_on_uids(sys: &Sys) -> io::Result<BTreeSet<u32>> {
+    Ok(logind_all(sys)?.into_iter().filter(|(_, s)| s.open_user_session()).filter_map(|(_, s)| s.uid).collect())
+}
+
 fn record_path(id: &str) -> String {
     format!("{SESSIONS_DIR}/{id}")
 }
