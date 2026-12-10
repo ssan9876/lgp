@@ -33,9 +33,11 @@
 //! dropped. Windows paths (`C:\...`), UNC paths (`\\server\...`), relative
 //! paths and paths with `..` are refused.
 
+use super::fsops::{Fs, UserCreds};
 use crate::cse::CseCtx;
 use crate::sys::Sys;
 use lgp_core::gpo::Scope;
+use std::time::Duration;
 
 /// Where computer shortcuts for the application menu go (`%StartMenuDir%`, `%ProgramsDir%`).
 pub const COMPUTER_APPLICATIONS: &str = "/usr/local/share/applications";
@@ -76,7 +78,12 @@ pub struct Vars {
     computer: Option<String>,
     domain: Option<String>,
     user: Option<UserDirs>,
+    /// User scope: whose rights file operations run with.
+    creds: Option<UserCreds>,
 }
+
+/// The most of `~/.config/user-dirs.dirs` lgp reads.
+pub const MAX_USER_DIRS: u64 = 64 * 1024;
 
 impl Vars {
     pub fn new(ctx: &CseCtx, scope: Scope) -> Vars {
@@ -87,19 +94,33 @@ impl Vars {
             .filter(|n| !n.is_empty())
             .or_else(|| read("/proc/sys/kernel/hostname").or_else(|| read("/etc/hostname")).and_then(|h| h.split('.').next().map(str::to_ascii_uppercase)));
         let domain = ctx.cfg.map(|c| c.domain.clone()).filter(|d| !d.is_empty());
+        let creds = match scope {
+            Scope::User => ctx.user.map(|u| UserCreds::of(ctx.sys, u)),
+            Scope::Machine => None,
+        };
         let user = match scope {
             Scope::User => ctx.user.filter(|u| u.home.starts_with('/')).map(|u| {
                 let home = u.home.trim_end_matches('/').to_owned();
+                let dirs = user_dirs(ctx.sys, creds.clone(), &home);
                 UserDirs {
                     name: crate::source::Principal::sam_account_name(&u.name).to_owned(),
-                    desktop: xdg_dir(ctx.sys, &home, "XDG_DESKTOP_DIR", "Desktop"),
-                    documents: xdg_dir(ctx.sys, &home, "XDG_DOCUMENTS_DIR", "Documents"),
+                    desktop: xdg_dir(&dirs, &home, "XDG_DESKTOP_DIR", "Desktop"),
+                    documents: xdg_dir(&dirs, &home, "XDG_DOCUMENTS_DIR", "Documents"),
                     home,
                 }
             }),
             Scope::Machine => None,
         };
-        Vars { scope, computer, domain, user }
+        Vars { scope, computer, domain, user, creds }
+    }
+
+    /// The file operations of this scope: as the user in User Configuration
+    /// (an unknown user refuses them all), as root otherwise.
+    pub fn fs<'a>(&self, sys: &'a Sys) -> Fs<'a> {
+        match self.scope {
+            Scope::User => Fs::new(sys, Some(self.creds.clone().unwrap_or(UserCreds { uid: 0, gid: 0, groups: Vec::new() }))),
+            Scope::Machine => Fs::new(sys, None),
+        }
     }
 
     /// What `%name%` is on Linux.
@@ -257,14 +278,27 @@ fn clean(p: &str) -> Result<String, &'static str> {
     Ok(format!("/{}", parts.join("/")))
 }
 
-/// `XDG_*_DIR` from `~/.config/user-dirs.dirs` (only `$HOME/...` or absolute
-/// values), or `~/<default>`. A symbolic link there is not read.
-fn xdg_dir(sys: &Sys, home: &str, key: &str, default: &str) -> String {
-    let p = sys.path(format!("{home}/.config/user-dirs.dirs"));
-    let text = match std::fs::symlink_metadata(&p) {
-        Ok(m) if m.is_file() => std::fs::read_to_string(&p).unwrap_or_default(),
-        _ => String::new(),
-    };
+/// `~/.config/user-dirs.dirs`, read as the user (never as root), without
+/// following a link below the home folder, at most [`MAX_USER_DIRS`] bytes,
+/// within a few seconds; empty when that fails.
+fn user_dirs(sys: &Sys, creds: Option<UserCreds>, home: &str) -> String {
+    let Some(creds) = creds else { return String::new() };
+    let mut fs = Fs::new(sys, Some(creds));
+    fs.timeout = Duration::from_secs(10);
+    let Ok(home) = fs.resolve(home) else { return String::new() };
+    match fs.read(&format!("{home}/.config/user-dirs.dirs"), MAX_USER_DIRS) {
+        Ok(Some((bytes, _))) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(None) => String::new(),
+        Err(e) => {
+            log::warn!("{home}/.config/user-dirs.dirs not read: {e:#}");
+            String::new()
+        }
+    }
+}
+
+/// `XDG_*_DIR` from the text of `~/.config/user-dirs.dirs` (only `$HOME/...`
+/// or absolute values), or `~/<default>`.
+fn xdg_dir(text: &str, home: &str, key: &str, default: &str) -> String {
     for line in text.lines() {
         let Some(v) = line.trim().strip_prefix(key).and_then(|r| r.strip_prefix('=')) else { continue };
         let v = v.trim().trim_matches('"');
@@ -329,6 +363,35 @@ mod tests {
             owner: "t".into(),
         };
         Vars::new(&ctx, scope)
+    }
+
+    #[test]
+    fn user_dirs_are_read_carefully() {
+        let h = Harness::new();
+        let user = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let desktop = |h: &Harness| match vars(h, Scope::User, Some(&user)).lookup("DesktopDir") {
+            Lookup::Value(v) => v,
+            other => panic!("{other:?}"),
+        };
+        // Too large: not read (64 KiB at most), so the default.
+        let big = format!("XDG_DESKTOP_DIR=\"$HOME/Big\"\n{}", "#".repeat(MAX_USER_DIRS as usize));
+        h.put("/home/jdoe/.config/user-dirs.dirs", &big);
+        assert_eq!(desktop(&h), "/home/jdoe/Desktop");
+        // ~/.config as a link: not followed.
+        std::fs::remove_dir_all(h.sys.path("/home/jdoe/.config")).unwrap();
+        h.put("/elsewhere/user-dirs.dirs", "XDG_DESKTOP_DIR=\"$HOME/Linked\"\n");
+        std::os::unix::fs::symlink("/elsewhere", h.sys.path("/home/jdoe/.config")).unwrap();
+        assert_eq!(desktop(&h), "/home/jdoe/Desktop");
+        // A FIFO does not block.
+        std::fs::remove_file(h.sys.path("/home/jdoe/.config")).unwrap();
+        std::fs::create_dir_all(h.sys.path("/home/jdoe/.config")).unwrap();
+        let fifo = std::ffi::CString::new(h.sys.path("/home/jdoe/.config/user-dirs.dirs").to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        assert_eq!(desktop(&h), "/home/jdoe/Desktop");
+        // A regular, small file is read.
+        std::fs::remove_file(h.sys.path("/home/jdoe/.config/user-dirs.dirs")).unwrap();
+        h.put("/home/jdoe/.config/user-dirs.dirs", "XDG_DESKTOP_DIR=\"$HOME/Bureau\"\n");
+        assert_eq!(desktop(&h), "/home/jdoe/Bureau");
     }
 
     #[test]

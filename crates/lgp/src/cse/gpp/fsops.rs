@@ -2,33 +2,77 @@
 //! from SYSVOL data (Files, Folders, Shortcuts).
 //!
 //! * **Path rules** ([`refused`]): never under `/proc`, `/sys`, `/dev`, `/run`,
-//!   `/boot`, `/etc/sudoers.d`, `/etc/pam.d`, `/etc/lgp`, `/var/lib/lgp`,
-//!   `/var/cache/lgp`; never `/etc/passwd`, `shadow`, `group`, `gshadow`,
-//!   `sudoers` or their siblings (`passwd-`, `shadow.lock`, `.pwd.lock`...), nor
-//!   `/etc/ssh/sshd_config*`; never delete `/` or anything directly in it.
+//!   `/boot`, `/bin`, `/sbin`, `/lib*`, `/usr` (except `/usr/local`), `/root`,
+//!   `/etc/sudoers.d`, `/etc/pam.d`, `/etc/security`, `/etc/systemd`,
+//!   `/etc/sssd`, `/etc/selinux`, `/etc/apparmor*`, `/etc/cron*`,
+//!   `/var/spool/cron`, `/etc/lgp`, `/var/lib/lgp`, `/var/cache/lgp`; never
+//!   `/etc/passwd`, `shadow`, `group`, `gshadow`, `sudoers`, `krb5.keytab`,
+//!   `krb5.conf` or their siblings (`passwd-`, `shadow.lock`, `krb5.conf.d`...),
+//!   nor `/etc/ssh/sshd_config*`; never delete `/` or anything directly in it.
 //! * **Symbolic links** are resolved before the rules are checked
-//!   ([`Fs::resolve`]), so a link cannot lead around them; the operation then
-//!   walks the resolved path one component at a time with `O_NOFOLLOW`, so a
-//!   link swapped in after the check makes it fail instead of escaping. A
-//!   deletion never follows the last component: a link is removed, not its
-//!   target.
+//!   ([`Fs::resolve`]). In Computer Configuration only a link root owns is
+//!   followed; a link anyone else owns refuses the item (the kernel's
+//!   `protected_symlinks`, made stricter). The operation then walks the
+//!   resolved path one component at a time with `O_NOFOLLOW`, so a link
+//!   swapped in after the check makes it fail instead of escaping. A deletion
+//!   never follows the last component: a link is removed, not its target.
+//! * **Folders other users can write to** (Computer Configuration): lgp works
+//!   only in folders root owns that no one else can write to. In a sticky one
+//!   that root owns (`/tmp`), it also changes entries root owns, which other
+//!   users cannot rename or delete. Anywhere else it only creates new files
+//!   and folders (`O_EXCL`, `O_NOFOLLOW`), and refuses the rest.
 //! * **Writes are atomic**: a temporary file in the same folder, created with
 //!   `O_EXCL|O_NOFOLLOW`, then renamed over the target.
-//! * **User scope**: every operation runs on a thread that has dropped to the
-//!   user's uid and primary gid (the other threads keep root), so the kernel
-//!   checks the user's own rights and new files belong to the user.
+//! * **User scope**: every operation runs on a thread whose file system
+//!   credentials (`setfsuid`, `setfsgid`, supplementary groups) are the user's:
+//!   the kernel checks the user's own rights and new files belong to the user,
+//!   while the real, effective and saved ids stay root, so the user cannot
+//!   signal or `prlimit` the thread (or through it, lgp). Never as uid 0.
+//! * **Bounded**: files are opened with `O_NONBLOCK` (a FIFO does not block),
+//!   reads have a size limit, and every operation has a time limit
+//!   ([`Fs::timeout`]): a hung FUSE or network file system in a home folder
+//!   fails the item instead of stalling the logon.
 
-use crate::sys::Sys;
+use crate::cse::UserInfo;
+use crate::sys::{Cmd, Sys};
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// Folders lgp never writes or deletes in (nor the folder itself).
-pub const NEVER_UNDER: &[&str] = &["/proc", "/sys", "/dev", "/run", "/boot", "/etc/sudoers.d", "/etc/pam.d", "/etc/lgp", "/var/lib/lgp", "/var/cache/lgp"];
-/// Files in `/etc` lgp never writes or deletes, with their siblings (`passwd-`, `shadow.lock`, ...).
-pub const NEVER_ETC_FILES: &[&str] = &["passwd", "shadow", "group", "gshadow", "sudoers"];
+pub const NEVER_UNDER: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/boot",
+    "/bin",
+    "/sbin",
+    "/root",
+    "/etc/sudoers.d",
+    "/etc/pam.d",
+    "/etc/security",
+    "/etc/systemd",
+    "/etc/sssd",
+    "/etc/selinux",
+    "/etc/lgp",
+    "/var/lib/lgp",
+    "/var/cache/lgp",
+    "/var/spool/cron",
+];
+/// Entries of `/etc` lgp never writes or deletes, with their siblings (`passwd-`, `shadow.lock`, `krb5.conf.d`, ...).
+pub const NEVER_ETC_FILES: &[&str] = &["passwd", "shadow", "group", "gshadow", "sudoers", "krb5.keytab", "krb5.conf"];
+/// Every entry of `/etc` whose name starts with one of these (`cron.d`, `crontab`, `apparmor.d`, ...).
+pub const NEVER_ETC_PREFIXES: &[&str] = &["cron", "apparmor"];
+/// The most a backup or a compared file may hold.
+pub const MAX_FILE: u64 = 16 << 20;
+/// How long one file operation may take by default.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why lgp refuses to write (or with `delete`, delete) the resolved absolute
 /// `path`; `None` when it may.
@@ -40,19 +84,63 @@ pub fn refused(path: &str, delete: bool) -> Option<String> {
     if let Some(d) = NEVER_UNDER.iter().find(|d| under(d)) {
         return Some(format!("refused: {path} is under {d}, which lgp never writes or deletes in"));
     }
+    if under("/usr") && !under("/usr/local") {
+        return Some(format!("refused: {path} is under /usr, which belongs to the package manager (/usr/local is allowed)"));
+    }
+    let top = path[1..].split('/').next().unwrap_or_default();
+    if top.starts_with("lib") {
+        return Some(format!("refused: {path} is under /{top}, which belongs to the package manager"));
+    }
     if path.starts_with("/etc/ssh/sshd_config") {
         return Some(format!("refused: {path} is SSH server configuration, which a preference never changes"));
     }
-    if let Some(name) = path.strip_prefix("/etc/").filter(|n| !n.contains('/')) {
+    if let Some(name) = path.strip_prefix("/etc/").and_then(|r| r.split('/').next()) {
         let sibling = |f: &str| name == f || name.strip_prefix(f).is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
         if name == ".pwd.lock" || NEVER_ETC_FILES.iter().any(|f| sibling(f)) {
-            return Some(format!("refused: {path} is an account or sudo database, which a preference never changes"));
+            return Some(format!("refused: {path} is an account, sudo or Kerberos file, which a preference never changes"));
+        }
+        if let Some(p) = NEVER_ETC_PREFIXES.iter().find(|p| name.starts_with(*p)) {
+            return Some(format!("refused: {path} is under /etc/{p}*, which a preference never changes"));
         }
     }
     if delete && path.matches('/').count() == 1 {
         return Some(format!("refused: {path} is directly in /, where lgp never deletes"));
     }
     None
+}
+
+/// A path rule or a folder-trust rule refused the operation: the item is
+/// skipped with this warning (not failed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal(pub String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn refuse<T>(why: String) -> Result<T> {
+    Err(anyhow::Error::new(Refusal(why)))
+}
+
+/// Whether `e` is (or wraps) a [`Refusal`].
+pub fn refusal(e: &anyhow::Error) -> Option<String> {
+    e.downcast_ref::<Refusal>().map(|r| r.0.clone())
+}
+
+/// A handler result where a refusal from the file operations becomes a
+/// skipped item (`Ok(Some(why))`), like a path rule.
+pub fn skip_refusals(r: Result<Option<String>>) -> Result<Option<String>> {
+    match r {
+        Err(e) => match refusal(&e) {
+            Some(why) => Ok(Some(why)),
+            None => Err(e),
+        },
+        ok => ok,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +159,7 @@ pub struct Meta {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    pub size: u64,
 }
 
 impl Meta {
@@ -103,11 +192,47 @@ pub struct Deleted {
     pub errors: Vec<String>,
 }
 
+/// Whose file system credentials a user-scope operation runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCreds {
+    pub uid: u32,
+    pub gid: u32,
+    /// Supplementary groups (the primary one included).
+    pub groups: Vec<u32>,
+}
+
+impl UserCreds {
+    /// The user's ids and groups: `id -G` asks NSS (SSSD included); the
+    /// primary group alone when that fails.
+    pub fn of(sys: &Sys, user: &UserInfo) -> UserCreds {
+        let mut groups: Vec<u32> = match sys.query(Cmd::new("id").args(["-G", user.name.as_str()]).timeout_secs(30)) {
+            Ok(out) if out.ok() => out.stdout.split_whitespace().filter_map(|g| g.parse().ok()).collect(),
+            _ => Vec::new(),
+        };
+        if !groups.contains(&user.gid) {
+            groups.insert(0, user.gid);
+        }
+        groups.truncate(65536);
+        UserCreds { uid: user.uid, gid: user.gid, groups }
+    }
+}
+
 /// Symlink-safe file operations under `sys.root`, optionally as a user.
 pub struct Fs<'a> {
     pub sys: &'a Sys,
-    /// User scope: `(uid, gid)` every operation runs as.
-    pub user: Option<(u32, u32)>,
+    /// User scope: the credentials every operation runs with. `Some` with uid 0
+    /// (a user that could not be resolved) refuses every operation.
+    pub user: Option<UserCreds>,
+    /// The owner trusted like root: root itself (in tests, whoever runs them).
+    pub trusted: u32,
+    /// The longest one operation may take.
+    pub timeout: Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the owner [`Fs::new`] trusts (to play an ordinary user's files).
+    pub static TRUSTED_FOR_TESTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 fn io_ctx<T>(r: io::Result<T>, what: impl FnOnce() -> String) -> Result<T> {
@@ -145,7 +270,7 @@ fn meta_of(st: &libc::stat) -> Meta {
         libc::S_IFLNK => Kind::Symlink,
         _ => Kind::Other,
     };
-    Meta { kind, mode: st.st_mode & 0o7777, uid: st.st_uid, gid: st.st_gid }
+    Meta { kind, mode: st.st_mode & 0o7777, uid: st.st_uid, gid: st.st_gid, size: st.st_size.max(0) as u64 }
 }
 
 fn lstat_at(dir: &OwnedFd, name: &str) -> io::Result<Option<Meta>> {
@@ -168,7 +293,7 @@ fn fstat(fd: &OwnedFd) -> io::Result<Meta> {
     Ok(meta_of(&st))
 }
 
-fn components(path: &str) -> impl Iterator<Item = &str> {
+fn components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split('/').filter(|c| !c.is_empty())
 }
 
@@ -181,45 +306,179 @@ pub fn split(path: &str) -> Result<(&str, &str)> {
     Ok((if p.is_empty() { "/" } else { p }, l))
 }
 
-/// Opens `root` + the directory `path` without following any symbolic link,
-/// creating missing folders with `create` as their mode (their paths go to `created`).
-fn open_dir(root: &Path, path: &str, create: Option<u32>, created: &mut Vec<String>) -> Result<OwnedFd> {
-    let mut fd = io_ctx(openat(libc::AT_FDCWD, &root.to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY, 0), || format!("cannot open {}", root.display()))?;
-    let mut cur = String::new();
-    for comp in components(path) {
-        cur.push('/');
-        cur.push_str(comp);
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-        let next = match openat(fd.as_raw_fd(), comp, flags, 0) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && create.is_some() => {
-                let mode = create.unwrap_or(0o755);
-                let n = cname(comp)?;
-                // SAFETY: valid fd and C string.
-                match check(unsafe { libc::mkdirat(fd.as_raw_fd(), n.as_ptr(), mode as libc::mode_t) }) {
-                    Ok(()) => created.push(cur.clone()),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => bail!("cannot create {cur}: {e}"),
-                }
-                let f = io_ctx(openat(fd.as_raw_fd(), comp, flags, 0), || format!("cannot open {cur}"))?;
-                if created.last() == Some(&cur) {
-                    // The umask may have taken bits away.
-                    // SAFETY: valid fd.
-                    io_ctx(check(unsafe { libc::fchmod(f.as_raw_fd(), mode as libc::mode_t) }), || format!("cannot set the mode of {cur}"))?;
-                }
-                f
-            }
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
-                bail!("{cur} is a symbolic link or not a folder (it changed after it was checked?)")
-            }
-            Err(e) => bail!("cannot open {cur}: {e}"),
-        };
-        fd = next;
-    }
-    Ok(fd)
+fn owned_split(path: &str) -> Result<(String, String)> {
+    let (p, l) = split(path)?;
+    Ok((p.to_owned(), l.to_owned()))
 }
 
-fn read_at(dir: &OwnedFd, name: &str, shown: &str) -> Result<Option<(Vec<u8>, Meta)>> {
+/// How far lgp trusts a folder (Computer Configuration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    /// Root's, and no one else can write to it.
+    Trusted,
+    /// Root's and sticky, but others can write to it (`/tmp`): entries root
+    /// owns cannot be renamed or deleted by them.
+    Shared,
+    /// Someone else's, or writable by others without the sticky bit.
+    Untrusted,
+}
+
+/// What an operation needs to walk paths: the root, and in Computer
+/// Configuration the trusted owner.
+#[derive(Debug, Clone)]
+struct Walk {
+    root: PathBuf,
+    /// Computer Configuration: the uid trusted like root (links and folders
+    /// are checked). `None` in user scope: the kernel checks the user's rights.
+    check: Option<u32>,
+}
+
+impl Walk {
+    fn owned(&self, m: &Meta) -> bool {
+        self.check.is_none_or(|t| m.uid == 0 || m.uid == t)
+    }
+
+    fn trust(&self, m: &Meta) -> Trust {
+        if self.check.is_none() {
+            return Trust::Trusted;
+        }
+        let others = m.mode & 0o002 != 0 || (m.mode & 0o020 != 0 && m.gid != 0);
+        match (self.owned(m), others) {
+            (true, false) => Trust::Trusted,
+            (true, true) if m.mode & 0o1000 != 0 => Trust::Shared,
+            _ => Trust::Untrusted,
+        }
+    }
+
+    /// May an existing entry `m` (at `shown`) of a folder trusted `dir` be changed, replaced or deleted?
+    fn may_change(&self, dir: Trust, m: &Meta, shown: &str) -> Result<()> {
+        match dir {
+            Trust::Trusted => Ok(()),
+            Trust::Shared if self.owned(m) => Ok(()),
+            _ => refuse(format!("refused: {shown} is in a folder other users can write to; lgp only creates new files there")),
+        }
+    }
+
+    /// Opens `root` + the directory `path` without following any symbolic
+    /// link, creating missing folders with `create` as their mode (their paths
+    /// go to `created`), and checking every step against the folder rules.
+    fn open_dir(&self, path: &str, create: Option<u32>, created: &mut Vec<String>) -> Result<(OwnedFd, Trust)> {
+        let root = self.root.to_string_lossy();
+        let mut fd = io_ctx(openat(libc::AT_FDCWD, &root, libc::O_RDONLY | libc::O_DIRECTORY, 0), || format!("cannot open {root}"))?;
+        let mut trust = Trust::Trusted;
+        let mut cur = String::new();
+        for comp in components(path) {
+            cur.push('/');
+            cur.push_str(comp);
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            let (next, made) = match openat(fd.as_raw_fd(), comp, flags, 0) {
+                Ok(f) => (f, false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && create.is_some() => {
+                    let mode = create.unwrap_or(0o755);
+                    let n = cname(comp)?;
+                    // SAFETY: valid fd and C string.
+                    let made = match check(unsafe { libc::mkdirat(fd.as_raw_fd(), n.as_ptr(), mode as libc::mode_t) }) {
+                        Ok(()) => true,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                        Err(e) => bail!("cannot create {cur}: {e}"),
+                    };
+                    (io_ctx(openat(fd.as_raw_fd(), comp, flags, 0), || format!("cannot open {cur}"))?, made)
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                    bail!("{cur} is a symbolic link or not a folder (it changed after it was checked?)")
+                }
+                Err(e) => bail!("cannot open {cur}: {e}"),
+            };
+            let m = io_ctx(fstat(&next), || format!("cannot stat {cur}"))?;
+            if made {
+                if !self.owned(&m) {
+                    return refuse(format!("refused: {cur} was replaced by another user's folder while lgp created it"));
+                }
+                created.push(cur.clone());
+                // The umask may have taken bits away.
+                // SAFETY: valid fd.
+                io_ctx(check(unsafe { libc::fchmod(next.as_raw_fd(), create.unwrap_or(0o755) as libc::mode_t) }), || format!("cannot set the mode of {cur}"))?;
+                trust = Trust::Trusted;
+            } else {
+                if trust == Trust::Untrusted || (trust == Trust::Shared && !self.owned(&m)) {
+                    return refuse(format!("refused: {cur} is in a folder other users can write to, and could be theirs; lgp does not work below it"));
+                }
+                trust = self.trust(&m);
+            }
+            fd = next;
+        }
+        Ok((fd, trust))
+    }
+
+    /// [`Walk::open_dir`] of an existing folder: `None` when it is not there.
+    fn open_existing(&self, path: &str) -> Result<Option<(OwnedFd, Trust)>> {
+        match self.open_dir(path, None, &mut Vec::new()) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if refusal(&e).is_some() => Err(e),
+            Err(_) if std::fs::symlink_metadata(self.root.join(path.trim_start_matches('/'))).is_err() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `path` with every symbolic link resolved, the last component included
+    /// (missing trailing components are kept as they are). In Computer
+    /// Configuration a link not owned by root refuses.
+    fn resolve(&self, path: &str) -> Result<String> {
+        let mut todo: VecDeque<String> = components(path).map(str::to_owned).collect();
+        let mut done: Vec<String> = Vec::new();
+        let mut links = 0;
+        while let Some(c) = todo.pop_front() {
+            match c.as_str() {
+                "." => continue,
+                ".." => {
+                    done.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            let cur = format!("/{}", done.iter().chain([&c]).map(String::as_str).collect::<Vec<_>>().join("/"));
+            let real = self.root.join(cur.trim_start_matches('/'));
+            let m = match std::fs::symlink_metadata(&real) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) => {
+                    done.push(c);
+                    done.extend(todo.drain(..));
+                    break;
+                }
+                Err(e) => bail!("cannot resolve {path}: {cur}: {e}"),
+            };
+            if !m.file_type().is_symlink() {
+                done.push(c);
+                continue;
+            }
+            links += 1;
+            if links > 40 {
+                bail!("cannot resolve {path}: too many symbolic links");
+            }
+            if let Some(t) = self.check {
+                if m.uid() != 0 && m.uid() != t {
+                    return refuse(format!(
+                        "refused: {cur} is a symbolic link owned by uid {} (on the way to {path}); lgp follows only links that root owns",
+                        m.uid()
+                    ));
+                }
+            }
+            let target = std::fs::read_link(&real).with_context(|| format!("cannot read the link {cur}"))?;
+            let target = target.to_string_lossy();
+            if target.starts_with('/') {
+                done.clear();
+            }
+            for x in components(&target).rev() {
+                todo.push_front(x.to_owned());
+            }
+        }
+        super::vars::normalize(&format!("/{}", done.join("/"))).map_err(|e| anyhow!("{path} resolves to {e}"))
+    }
+}
+
+fn read_at(w: &Walk, dir: &OwnedFd, trust: Trust, name: &str, shown: &str, max: u64) -> Result<Option<(Vec<u8>, Meta)>> {
+    let Some(m) = io_ctx(lstat_at(dir, name), || format!("cannot stat {shown}"))? else { return Ok(None) };
+    w.may_change(trust, &m, shown)?;
     let fd = match openat(dir.as_raw_fd(), name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -230,28 +489,41 @@ fn read_at(dir: &OwnedFd, name: &str, shown: &str) -> Result<Option<(Vec<u8>, Me
     if meta.kind != Kind::File {
         bail!("{shown} is not a regular file");
     }
+    let too_big = || refuse(format!("refused: {shown} is larger than {} KiB, more than lgp reads", max / 1024));
+    if meta.size > max {
+        return too_big();
+    }
     let mut buf = Vec::new();
-    io_ctx(std::fs::File::from(fd).read_to_end(&mut buf), || format!("cannot read {shown}"))?;
+    io_ctx(std::fs::File::from(fd).take(max + 1).read_to_end(&mut buf), || format!("cannot read {shown}"))?;
+    if buf.len() as u64 > max {
+        return too_big();
+    }
     Ok(Some((buf, meta)))
 }
 
+fn finish_file(fd: OwnedFd, content: &[u8], mode: u32, owner: Option<(u32, u32)>, shown: &str) -> Result<()> {
+    let raw = fd.as_raw_fd();
+    let mut f = std::fs::File::from(fd);
+    f.write_all(content)?;
+    if let Some((uid, gid)) = owner {
+        // SAFETY: valid fd.
+        io_ctx(check(unsafe { libc::fchown(raw, uid, gid) }), || format!("cannot set the owner of {shown}"))?;
+    }
+    // After chown, which clears set-id bits.
+    // SAFETY: valid fd.
+    io_ctx(check(unsafe { libc::fchmod(raw, mode as libc::mode_t) }), || format!("cannot set the mode of {shown}"))?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Replaces `name` atomically: a temporary file, then a rename (a folder lgp trusts).
 fn write_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, shown: &str) -> Result<()> {
     let tmp = if name.len() > 200 { ".lgp-tmp".to_owned() } else { format!(".{name}.lgp-tmp") };
     let _ = unlink_at(dir, &tmp, false);
     let fd =
         io_ctx(openat(dir.as_raw_fd(), &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600), || format!("cannot write {shown}"))?;
-    let raw = fd.as_raw_fd();
-    let mut f = std::fs::File::from(fd);
     let written = (|| -> Result<()> {
-        f.write_all(content)?;
-        if let Some((uid, gid)) = owner {
-            // SAFETY: valid fd.
-            io_ctx(check(unsafe { libc::fchown(raw, uid, gid) }), || format!("cannot set the owner of {shown}"))?;
-        }
-        // After chown, which clears set-id bits.
-        // SAFETY: valid fd.
-        io_ctx(check(unsafe { libc::fchmod(raw, mode as libc::mode_t) }), || format!("cannot set the mode of {shown}"))?;
-        f.sync_all()?;
+        finish_file(fd, content, mode, owner, shown)?;
         let (t, n) = (cname(&tmp)?, cname(name)?);
         // SAFETY: valid fds and C strings.
         io_ctx(check(unsafe { libc::renameat(dir.as_raw_fd(), t.as_ptr(), dir.as_raw_fd(), n.as_ptr()) }), || format!("cannot replace {shown}"))
@@ -260,6 +532,19 @@ fn write_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<
         let _ = unlink_at(dir, &tmp, false);
     }
     written.with_context(|| format!("cannot write {shown}"))
+}
+
+/// Creates `name`, which must not exist, in place (`O_EXCL|O_NOFOLLOW`): for
+/// folders other users can write to, where a temporary name could be theirs.
+fn create_new_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, shown: &str) -> Result<()> {
+    let fd = match openat(dir.as_raw_fd(), name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return refuse(format!("refused: {shown} appeared while lgp created it, in a folder other users can write to"))
+        }
+        Err(e) => bail!("cannot write {shown}: {e}"),
+    };
+    finish_file(fd, content, mode, owner, shown).with_context(|| format!("cannot write {shown} (it may be left incomplete)"))
 }
 
 fn unlink_at(dir: &OwnedFd, name: &str, is_dir: bool) -> io::Result<()> {
@@ -301,52 +586,85 @@ fn list_at(dir: &OwnedFd) -> io::Result<(Vec<String>, usize)> {
     Ok((names, other))
 }
 
-/// Drops this thread (only) to `uid`/`gid`: raw system calls change the
-/// calling thread's credentials, unlike the libc wrappers that change every thread.
-fn drop_thread_to(uid: u32, gid: u32) -> Result<()> {
-    let groups = [gid as libc::gid_t];
+/// The calling thread's file system uid and gid (`setfs*id` with an invalid
+/// id changes nothing and returns the current one).
+fn fs_ids() -> (u32, u32) {
+    // SAFETY: plain system calls; -1 is never a valid id, so nothing changes.
+    unsafe { (libc::syscall(libc::SYS_setfsuid, -1i64 as libc::c_long) as u32, libc::syscall(libc::SYS_setfsgid, -1i64 as libc::c_long) as u32) }
+}
+
+/// Gives this thread (only: raw system calls, not the libc wrappers that
+/// change every thread) the user's file system credentials. The real,
+/// effective and saved ids stay root, so the user cannot signal the thread or
+/// change its limits; with a non-zero fsuid the kernel takes away the thread's
+/// file capabilities (`CAP_DAC_OVERRIDE`, `CAP_FOWNER`, ...).
+fn switch_fs_creds(c: &UserCreds, set_groups: bool) -> Result<()> {
     // SAFETY: plain system calls with valid arguments.
     unsafe {
-        if libc::syscall(libc::SYS_setgroups, 1 as libc::c_long, groups.as_ptr()) != 0 {
-            bail!("cannot drop supplementary groups: {}", io::Error::last_os_error());
+        if set_groups && libc::syscall(libc::SYS_setgroups, c.groups.len() as libc::c_long, c.groups.as_ptr()) != 0 {
+            bail!("cannot switch to the user's groups: {}", io::Error::last_os_error());
         }
-        if libc::syscall(libc::SYS_setresgid, gid as libc::c_long, gid as libc::c_long, gid as libc::c_long) != 0 {
-            bail!("cannot switch to gid {gid}: {}", io::Error::last_os_error());
-        }
-        if libc::syscall(libc::SYS_setresuid, uid as libc::c_long, uid as libc::c_long, uid as libc::c_long) != 0 {
-            bail!("cannot switch to uid {uid}: {}", io::Error::last_os_error());
-        }
+        libc::syscall(libc::SYS_setfsgid, c.gid as libc::c_long);
+        libc::syscall(libc::SYS_setfsuid, c.uid as libc::c_long);
+    }
+    if fs_ids() != (c.uid, c.gid) {
+        bail!("cannot switch to uid {} gid {} for file access", c.uid, c.gid);
     }
     Ok(())
 }
 
 impl<'a> Fs<'a> {
-    pub fn new(sys: &'a Sys, user: Option<(u32, u32)>) -> Self {
-        Fs { sys, user }
-    }
-
-    /// Runs `f` as the user (user scope, lgp running as root on the real root), else directly.
-    fn run<R: Send>(&self, f: impl FnOnce(&Path) -> Result<R> + Send) -> Result<R> {
-        let root = self.sys.root.as_path();
+    pub fn new(sys: &'a Sys, user: Option<UserCreds>) -> Self {
         // SAFETY: geteuid has no preconditions.
         let euid = unsafe { libc::geteuid() };
-        match self.user {
-            Some((uid, gid)) if euid == 0 && uid != 0 && self.sys.is_real_root() => std::thread::scope(|s| {
-                s.spawn(move || {
-                    drop_thread_to(uid, gid)?;
-                    f(root)
-                })
-                .join()
-                .map_err(|_| anyhow!("a file operation panicked"))?
-            }),
-            _ => f(root),
+        #[cfg(test)]
+        let euid = TRUSTED_FOR_TESTS.with(|t| t.get()).unwrap_or(euid);
+        Fs { sys, user, trusted: euid, timeout: TIMEOUT }
+    }
+
+    fn walk(&self) -> Walk {
+        Walk { root: self.sys.root.clone(), check: if self.user.is_none() { Some(self.trusted) } else { None } }
+    }
+
+    /// Runs `f` on a thread of its own, with the user's file system credentials
+    /// in user scope (lgp running as root on the real root), and gives up
+    /// after [`Fs::timeout`] (the thread is left to finish on its own).
+    fn run<R: Send + 'static>(&self, f: impl FnOnce(&Walk) -> Result<R> + Send + 'static) -> Result<R> {
+        if let Some(u) = &self.user {
+            if u.uid == 0 {
+                bail!("refusing to work on a user's files as root: the user is not known (uid 0)");
+            }
+        }
+        // SAFETY: geteuid has no preconditions.
+        let root_process = unsafe { libc::geteuid() } == 0 && self.sys.is_real_root();
+        let creds = self.user.clone().filter(|_| root_process);
+        let walk = self.walk();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("lgp-files".into())
+            .spawn(move || {
+                let r = match &creds {
+                    Some(c) => switch_fs_creds(c, true).and_then(|_| f(&walk)),
+                    None => f(&walk),
+                };
+                let _ = tx.send(r);
+            })
+            .context("cannot start a thread for a file operation")?;
+        match rx.recv_timeout(self.timeout) {
+            Ok(r) => r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                bail!("a file operation took longer than {} s (a hung network or FUSE file system?) and was abandoned", self.timeout.as_secs_f32())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("a file operation panicked"),
         }
     }
 
     /// `path` with every symbolic link resolved, the last component included
-    /// (missing trailing components are kept as they are).
+    /// (missing trailing components are kept as they are). In Computer
+    /// Configuration, a link that root does not own is refused ([`Refusal`]).
     pub fn resolve(&self, path: &str) -> Result<String> {
-        self.run(|root| resolve_in(root, path))
+        let path = path.to_owned();
+        self.run(move |w| w.resolve(&path))
     }
 
     /// `path` with its folder resolved and its last component kept (for deletions).
@@ -358,49 +676,49 @@ impl<'a> Fs<'a> {
 
     pub fn meta(&self, path: &str) -> Result<Option<Meta>> {
         if path == "/" {
-            return Ok(Some(Meta { kind: Kind::Dir, mode: 0o755, uid: 0, gid: 0 }));
+            return Ok(Some(Meta { kind: Kind::Dir, mode: 0o755, uid: 0, gid: 0, size: 0 }));
         }
-        let (parent, leaf) = split(path)?;
-        self.run(|root| {
-            let dir = match open_dir(root, parent, None, &mut Vec::new()) {
-                Ok(d) => d,
-                Err(_) if !root.join(parent.trim_start_matches('/')).exists() => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            io_ctx(lstat_at(&dir, leaf), || format!("cannot stat {path}"))
+        let (parent, leaf) = owned_split(path)?;
+        let shown = path.to_owned();
+        self.run(move |w| match w.open_existing(&parent)? {
+            Some((dir, _)) => io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}")),
+            None => Ok(None),
         })
     }
 
-    /// A regular file's content and metadata (`None`: missing). A link or anything else is an error.
-    pub fn read(&self, path: &str) -> Result<Option<(Vec<u8>, Meta)>> {
-        let (parent, leaf) = split(path)?;
-        self.run(|root| {
-            let dir = match open_dir(root, parent, None, &mut Vec::new()) {
-                Ok(d) => d,
-                Err(_) if !root.join(parent.trim_start_matches('/')).exists() => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            read_at(&dir, leaf, path)
+    /// A regular file's content and metadata (`None`: missing), at most `max`
+    /// bytes (larger is a [`Refusal`]). A link or anything else is an error.
+    pub fn read(&self, path: &str, max: u64) -> Result<Option<(Vec<u8>, Meta)>> {
+        let (parent, leaf) = owned_split(path)?;
+        let shown = path.to_owned();
+        self.run(move |w| match w.open_existing(&parent)? {
+            Some((dir, trust)) => read_at(w, &dir, trust, &leaf, &shown, max),
+            None => Ok(None),
         })
     }
 
     /// Writes `path` atomically with `mode` (and `owner`), creating missing
-    /// folders (mode 0755); returns the folders it created.
+    /// folders (mode 0755); returns the folders it created. In a folder other
+    /// users can write to, only a new file is created (in place, `O_EXCL`).
     pub fn write(&self, path: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<Vec<String>> {
         if self.sys.dry_run {
             log::info!("dry-run: would write {path}");
             return Ok(Vec::new());
         }
-        let (parent, leaf) = split(path)?;
-        self.run(|root| {
+        let (parent, leaf) = owned_split(path)?;
+        let (shown, content) = (path.to_owned(), content.to_vec());
+        self.run(move |w| {
             let mut created = Vec::new();
-            let dir = open_dir(root, parent, Some(0o755), &mut created)?;
-            if let Some(m) = io_ctx(lstat_at(&dir, leaf), || format!("cannot stat {path}"))? {
-                if m.kind != Kind::File {
-                    bail!("{path} exists and is not a regular file");
+            let (dir, trust) = w.open_dir(&parent, Some(0o755), &mut created)?;
+            match io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))? {
+                Some(m) if m.kind != Kind::File => bail!("{shown} exists and is not a regular file"),
+                Some(m) => {
+                    w.may_change(trust, &m, &shown)?;
+                    write_at(&dir, &leaf, &content, mode, owner, &shown)?
                 }
+                None if trust == Trust::Trusted => write_at(&dir, &leaf, &content, mode, owner, &shown)?,
+                None => create_new_at(&dir, &leaf, &content, mode, owner, &shown)?,
             }
-            write_at(&dir, leaf, content, mode, owner, path)?;
             Ok(created)
         })
     }
@@ -409,34 +727,37 @@ impl<'a> Fs<'a> {
         if self.sys.dry_run {
             return Ok(());
         }
-        let (parent, leaf) = split(path)?;
-        self.run(|root| {
-            let dir = open_dir(root, parent, None, &mut Vec::new())?;
-            let fd = io_ctx(openat(dir.as_raw_fd(), leaf, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0), || format!("cannot open {path}"))?;
+        let (parent, leaf) = owned_split(path)?;
+        let shown = path.to_owned();
+        self.run(move |w| {
+            let (dir, trust) = w.open_dir(&parent, None, &mut Vec::new())?;
+            let m = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?.with_context(|| format!("{shown} is not there"))?;
+            w.may_change(trust, &m, &shown)?;
+            let fd = io_ctx(openat(dir.as_raw_fd(), &leaf, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0), || format!("cannot open {shown}"))?;
             if !matches!(fstat(&fd)?.kind, Kind::File | Kind::Dir) {
-                bail!("{path} is not a file or folder");
+                bail!("{shown} is not a file or folder");
             }
             // SAFETY: valid fd.
-            io_ctx(check(unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) }), || format!("cannot set the mode of {path}"))
+            io_ctx(check(unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) }), || format!("cannot set the mode of {shown}"))
         })
     }
 
     /// Removes a file or symbolic link (never a folder). `Ok(false)`: it was not there.
     pub fn unlink(&self, path: &str) -> Result<bool> {
-        let (parent, leaf) = split(path)?;
-        if self.sys.dry_run {
-            return Ok(self.meta(path)?.is_some());
-        }
-        self.run(|root| {
-            let dir = match open_dir(root, parent, None, &mut Vec::new()) {
-                Ok(d) => d,
-                Err(_) if !root.join(parent.trim_start_matches('/')).exists() => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            match io_ctx(lstat_at(&dir, leaf), || format!("cannot stat {path}"))? {
+        let (parent, leaf) = owned_split(path)?;
+        let (shown, dry) = (path.to_owned(), self.sys.dry_run);
+        self.run(move |w| {
+            let Some((dir, trust)) = w.open_existing(&parent)? else { return Ok(false) };
+            match io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))? {
                 None => Ok(false),
-                Some(m) if m.kind == Kind::Dir => bail!("{path} is a folder"),
-                Some(_) => io_ctx(unlink_at(&dir, leaf, false), || format!("cannot delete {path}")).map(|_| true),
+                Some(m) if m.kind == Kind::Dir => bail!("{shown} is a folder"),
+                Some(m) => {
+                    w.may_change(trust, &m, &shown)?;
+                    if !dry {
+                        io_ctx(unlink_at(&dir, &leaf, false), || format!("cannot delete {shown}"))?;
+                    }
+                    Ok(true)
+                }
             }
         })
     }
@@ -446,9 +767,10 @@ impl<'a> Fs<'a> {
         if self.sys.dry_run {
             return Ok(Vec::new());
         }
-        self.run(|root| {
+        let path = path.to_owned();
+        self.run(move |w| {
             let mut created = Vec::new();
-            open_dir(root, path, Some(mode), &mut created)?;
+            w.open_dir(&path, Some(mode), &mut created)?;
             Ok(created)
         })
     }
@@ -458,29 +780,27 @@ impl<'a> Fs<'a> {
         if self.sys.dry_run {
             return Ok(true);
         }
-        let (parent, leaf) = split(path)?;
-        self.run(|root| {
-            let dir = match open_dir(root, parent, None, &mut Vec::new()) {
-                Ok(d) => d,
-                Err(_) if !root.join(parent.trim_start_matches('/')).exists() => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            match io_ctx(lstat_at(&dir, leaf), || format!("cannot stat {path}"))? {
-                Some(m) if m.kind == Kind::Dir => {}
+        let (parent, leaf) = owned_split(path)?;
+        let shown = path.to_owned();
+        self.run(move |w| {
+            let Some((dir, trust)) = w.open_existing(&parent)? else { return Ok(false) };
+            match io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))? {
+                Some(m) if m.kind == Kind::Dir => w.may_change(trust, &m, &shown)?,
                 _ => return Ok(false),
             }
-            match unlink_at(&dir, leaf, true) {
+            match unlink_at(&dir, &leaf, true) {
                 Ok(()) => Ok(true),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST)) => Ok(false),
-                Err(e) => bail!("cannot delete {path}: {e}"),
+                Err(e) => bail!("cannot delete {shown}: {e}"),
             }
         })
     }
 
     /// The entries of folder `path` (never following a link) with their metadata.
     pub fn list(&self, path: &str) -> Result<Vec<(String, Meta)>> {
-        self.run(|root| {
-            let dir = open_dir(root, path, None, &mut Vec::new())?;
+        let path = path.to_owned();
+        self.run(move |w| {
+            let (dir, _) = w.open_dir(&path, None, &mut Vec::new())?;
             let (names, _) = io_ctx(list_at(&dir), || format!("cannot list {path}"))?;
             let mut out = Vec::new();
             for n in names {
@@ -494,21 +814,23 @@ impl<'a> Fs<'a> {
 
     /// Deletes in folder `path` what `opts` asks for, depth first, never
     /// following a link (a link counts as a file) and checking every path
-    /// against [`refused`]. Errors are collected, not fatal.
+    /// against [`refused`] and the folder rules. Errors are collected, not fatal.
     pub fn delete_tree(&self, path: &str, opts: DeleteOptions) -> Result<Deleted> {
-        let dry = self.sys.dry_run;
-        self.run(|root| {
+        let (dry, path) = (self.sys.dry_run, path.to_owned());
+        self.run(move |w| {
             let mut out = Deleted::default();
-            let dir = open_dir(root, path, None, &mut Vec::new())?;
-            let empty = delete_in(&dir, path, opts, dry, &mut out);
+            let (dir, trust) = w.open_dir(&path, None, &mut Vec::new())?;
+            let empty = delete_in(w, &dir, trust, &path, opts, dry, &mut out);
             if opts.folder && empty {
-                if let Some(why) = refused(path, true) {
+                if let Some(why) = refused(&path, true) {
                     out.refused.push(why);
                 } else {
-                    let (parent, leaf) = split(path)?;
-                    let pdir = open_dir(root, parent, None, &mut Vec::new())?;
+                    let (parent, leaf) = split(&path)?;
+                    let (pdir, ptrust) = w.open_dir(parent, None, &mut Vec::new())?;
                     let m = lstat_at(&pdir, leaf)?;
-                    if m.is_some_and(|m| m.read_only() && !opts.read_only) {
+                    if let Some(Err(e)) = m.map(|m| w.may_change(ptrust, &m, &path)) {
+                        out.refused.push(refusal(&e).unwrap_or_else(|| format!("{e:#}")));
+                    } else if m.is_some_and(|m| m.read_only() && !opts.read_only) {
                         out.errors.push(format!("{path}: read-only, kept"));
                     } else if !dry {
                         match unlink_at(&pdir, leaf, true) {
@@ -525,8 +847,8 @@ impl<'a> Fs<'a> {
     }
 }
 
-/// Deletes in `dir` (at `path`) what `opts` asks for; returns whether it is now empty.
-fn delete_in(dir: &OwnedFd, path: &str, opts: DeleteOptions, dry: bool, out: &mut Deleted) -> bool {
+/// Deletes in `dir` (at `path`, trusted `trust`) what `opts` asks for; returns whether it is now empty.
+fn delete_in(w: &Walk, dir: &OwnedFd, trust: Trust, path: &str, opts: DeleteOptions, dry: bool, out: &mut Deleted) -> bool {
     let (names, other) = match list_at(dir) {
         Ok(x) => x,
         Err(e) => {
@@ -551,13 +873,22 @@ fn delete_in(dir: &OwnedFd, path: &str, opts: DeleteOptions, dry: bool, out: &mu
             empty = false;
             continue;
         }
-        if let Some(why) = refused(&child, true) {
-            out.refused.push(why);
-            empty = false;
-            continue;
+        let rule = refused(&child, true).map(Ok).or_else(|| w.may_change(trust, &meta, &child).err().map(|e| refusal(&e).ok_or(e)));
+        match rule {
+            Some(Ok(why)) => {
+                out.refused.push(why);
+                empty = false;
+                continue;
+            }
+            Some(Err(e)) => {
+                out.errors.push(format!("{e:#}"));
+                empty = false;
+                continue;
+            }
+            None => {}
         }
         if meta.kind == Kind::Dir {
-            let sub = match openat(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0) {
+            let sub = match openat(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
                 Ok(s) => s,
                 Err(e) => {
                     out.errors.push(format!("{child}: {e}"));
@@ -565,7 +896,15 @@ fn delete_in(dir: &OwnedFd, path: &str, opts: DeleteOptions, dry: bool, out: &mu
                     continue;
                 }
             };
-            if !delete_in(&sub, &child, opts, dry, out) {
+            let sub_trust = match fstat(&sub) {
+                Ok(m) => w.trust(&m),
+                Err(e) => {
+                    out.errors.push(format!("{child}: {e}"));
+                    empty = false;
+                    continue;
+                }
+            };
+            if !delete_in(w, &sub, sub_trust, &child, opts, dry, out) {
                 empty = false;
                 continue;
             }
@@ -588,32 +927,6 @@ fn delete_in(dir: &OwnedFd, path: &str, opts: DeleteOptions, dry: bool, out: &mu
         }
     }
     empty
-}
-
-fn resolve_in(root: &Path, path: &str) -> Result<String> {
-    let croot = std::fs::canonicalize(root).with_context(|| format!("cannot resolve {}", root.display()))?;
-    let mut existing: Vec<&str> = components(path).collect();
-    let mut missing: Vec<&str> = Vec::new();
-    let resolved = loop {
-        let real = existing.iter().fold(root.to_path_buf(), |p, c| p.join(c));
-        match std::fs::canonicalize(&real) {
-            Ok(c) => break c,
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound) || e.raw_os_error() == Some(libc::ENOTDIR) => match existing.pop() {
-                Some(c) => missing.insert(0, c),
-                None => bail!("cannot resolve {path}: {e}"),
-            },
-            Err(e) => bail!("cannot resolve {path}: {e}"),
-        }
-    };
-    let rel = resolved.strip_prefix(&croot).map_err(|_| anyhow!("{path} resolves to {}, outside the root", resolved.display()))?;
-    let mut out = format!("/{}", rel.to_string_lossy());
-    for m in missing {
-        if !out.ends_with('/') {
-            out.push('/');
-        }
-        out.push_str(m);
-    }
-    super::vars::normalize(&out).map_err(|e| anyhow!("{path} resolves to {e}"))
 }
 
 /// Whether `name` matches a Windows-style mask with `*` and `?` (case-sensitive).
@@ -670,6 +983,29 @@ mod tests {
             ("/home", true),
             ("/x.txt", true),
             ("relative", false),
+            // The review's additions.
+            ("/etc/krb5.keytab", false),
+            ("/etc/krb5.conf", false),
+            ("/etc/krb5.conf.d/x.conf", false),
+            ("/etc/security/limits.conf", false),
+            ("/etc/crontab", false),
+            ("/etc/cron.d/x", false),
+            ("/etc/cron.daily/x", false),
+            ("/etc/systemd/system/x.service", false),
+            ("/etc/sssd/sssd.conf", false),
+            ("/etc/selinux/config", false),
+            ("/etc/apparmor.d/x", false),
+            ("/etc/apparmor/parser.conf", false),
+            ("/root/.bashrc", false),
+            ("/usr/bin/sudo", false),
+            ("/usr/lib/x", false),
+            ("/usr", false),
+            ("/var/spool/cron/crontabs/root", false),
+            ("/lib/x", false),
+            ("/lib64/ld-linux-x86-64.so.2", false),
+            ("/libx32/x", false),
+            ("/bin/sh", false),
+            ("/sbin/init", false),
         ] {
             assert!(refused(p, delete).is_some(), "{p} {delete}");
         }
@@ -683,6 +1019,12 @@ mod tests {
             ("/x.txt", false),
             ("/home/jdoe/Desktop/a.desktop", true),
             ("/procfs/x", false),
+            ("/usr/local/share/applications/a.desktop", true),
+            ("/usr/local/bin/tool", false),
+            ("/usrx/y", false),
+            ("/etc/xdg/autostart/a.desktop", true),
+            ("/etc/acme/acme.conf", true),
+            ("/var/lib/Acme/x", true),
         ] {
             assert_eq!(refused(p, delete), None, "{p} {delete}");
         }
@@ -704,9 +1046,11 @@ mod tests {
         let fs = Fs::new(&sys, None);
         std::fs::create_dir_all(sys.path("/etc")).unwrap();
         std::fs::create_dir_all(sys.path("/opt")).unwrap();
-        // /opt/app -> /etc (relative, so it stays under the fake root)
+        // /opt/app -> /etc: relative, and absolute (both stay under the root).
         std::os::unix::fs::symlink("../etc", sys.path("/opt/app")).unwrap();
+        std::os::unix::fs::symlink("/etc", sys.path("/opt/abs")).unwrap();
         assert_eq!(fs.resolve("/opt/app/passwd").unwrap(), "/etc/passwd");
+        assert_eq!(fs.resolve("/opt/abs/passwd").unwrap(), "/etc/passwd");
         assert_eq!(fs.resolve("/opt/app/new/dir/f").unwrap(), "/etc/new/dir/f");
         assert_eq!(fs.resolve_parent("/opt/app").unwrap(), "/opt/app");
         // Walking a path with a link in it fails instead of following it.
@@ -716,10 +1060,168 @@ mod tests {
         std::fs::write(sys.path("/etc/target"), "t").unwrap();
         std::os::unix::fs::symlink("../etc/target", sys.path("/opt/link")).unwrap();
         assert_eq!(fs.meta("/opt/link").unwrap().unwrap().kind, Kind::Symlink);
-        assert!(fs.read("/opt/link").is_err());
+        assert!(fs.read("/opt/link", MAX_FILE).is_err());
         assert!(fs.write("/opt/link", b"x", 0o644, None).is_err(), "not written through");
         assert!(fs.unlink("/opt/link").unwrap());
         assert_eq!(std::fs::read_to_string(sys.path("/etc/target")).unwrap(), "t");
+        // A loop ends.
+        std::os::unix::fs::symlink("loop", sys.path("/opt/loop")).unwrap();
+        assert!(fs.resolve("/opt/loop/x").unwrap_err().to_string().contains("too many"));
+    }
+
+    /// Plays the review's attack: an ordinary user's link (here: every file of
+    /// the test run belongs to an "ordinary user", root alone is trusted).
+    #[test]
+    fn computer_scope_follows_only_roots_links() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/var/log")).unwrap();
+        std::fs::write(sys.path("/var/log/syslog.log"), "x").unwrap();
+        std::fs::create_dir_all(sys.path("/tmp")).unwrap();
+        std::os::unix::fs::symlink("/var/log", sys.path("/tmp/build")).unwrap();
+        let mut fs = Fs::new(&sys, None);
+        fs.trusted = 0;
+        let e = fs.resolve("/tmp/build/syslog.log").unwrap_err();
+        assert_eq!(
+            refusal(&e).as_deref(),
+            Some(&*format!(
+                "refused: /tmp/build is a symbolic link owned by uid {} (on the way to /tmp/build/syslog.log); lgp follows only links that root owns",
+                unsafe { libc::geteuid() }
+            ))
+        );
+        assert!(fs.resolve_parent("/tmp/build/x").is_err());
+        // The same link, when its owner is trusted (root), is followed.
+        fs.trusted = unsafe { libc::geteuid() };
+        assert_eq!(fs.resolve("/tmp/build/syslog.log").unwrap(), "/var/log/syslog.log");
+        // A user's own links are theirs to follow in user scope (as the user).
+        let user = Fs::new(&sys, Some(UserCreds { uid: 1500, gid: 1500, groups: vec![1500] }));
+        assert_eq!(user.resolve("/tmp/build/syslog.log").unwrap(), "/var/log/syslog.log");
+    }
+
+    #[test]
+    fn folders_others_can_write_to() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        let chmod = |p: &str, m: u32| std::fs::set_permissions(sys.path(p), std::fs::Permissions::from_mode(m)).unwrap();
+        // A sticky shared folder (/tmp), and a writable one without the sticky bit.
+        fs.mkdirs("/tmp", 0o755).unwrap();
+        chmod("/tmp", 0o1777);
+        fs.mkdirs("/srv/drop", 0o755).unwrap();
+        chmod("/srv/drop", 0o777);
+        std::fs::write(sys.path("/srv/drop/theirs"), "t").unwrap();
+
+        // New files: created in place (no temporary name).
+        fs.write("/tmp/new.txt", b"n", 0o644, None).unwrap();
+        fs.write("/srv/drop/new.txt", b"n", 0o644, None).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/drop/new.txt")).unwrap(), "n");
+        // New folders too; once made, the folder could have been swapped for another, so it is not used again.
+        fs.write("/srv/drop/made/f", b"f", 0o644, None).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/drop/made/f")).unwrap(), "f");
+        assert!(refusal(&fs.write("/srv/drop/made/f", b"g", 0o644, None).unwrap_err())
+            .unwrap()
+            .contains("/srv/drop/made is in a folder other users can write to"));
+        // Existing entries in the non-sticky folder: refused, whoever owns them.
+        for e in [
+            fs.write("/srv/drop/theirs", b"x", 0o644, None).unwrap_err(),
+            fs.unlink("/srv/drop/theirs").unwrap_err(),
+            fs.chmod("/srv/drop/theirs", 0o600).unwrap_err(),
+            fs.read("/srv/drop/theirs", MAX_FILE).unwrap_err(),
+        ] {
+            assert!(refusal(&e).unwrap().contains("/srv/drop/theirs is in a folder other users can write to"), "{e:#}");
+        }
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/drop/theirs")).unwrap(), "t");
+        // The sticky folder: entries the trusted owner has are fine.
+        fs.write("/tmp/new.txt", b"m", 0o644, None).unwrap();
+        assert!(fs.unlink("/tmp/new.txt").unwrap());
+        // Deleting a tree in the non-sticky folder keeps everything.
+        let all = DeleteOptions { folder: true, subfolders: true, files: true, read_only: true };
+        let d = fs.delete_tree("/srv/drop", all).unwrap();
+        assert!(d.removed == 0 && d.refused.len() == 3, "{d:?}");
+        assert!(sys.path("/srv/drop/theirs").exists());
+
+        // An ordinary user's folder (root alone trusted): nothing below it but new entries.
+        let mut strict = Fs::new(&sys, None);
+        strict.trusted = 0;
+        let e = strict.write("/srv/drop/made/f", b"x", 0o644, None).unwrap_err();
+        assert!(refusal(&e).is_some(), "{e:#}");
+        fs.write("/tmp/mine", b"m", 0o644, None).unwrap();
+        assert!(refusal(&strict.read("/tmp/mine", MAX_FILE).unwrap_err()).is_some(), "/tmp is an ordinary user's now");
+    }
+
+    #[test]
+    fn reads_are_bounded() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        fs.write("/srv/big", &[b'x'; 2048], 0o644, None).unwrap();
+        assert_eq!(fs.read("/srv/big", 4096).unwrap().unwrap().0.len(), 2048);
+        let e = fs.read("/srv/big", 1024).unwrap_err();
+        assert!(refusal(&e).unwrap().contains("larger than 1 KiB"), "{e:#}");
+        // A sparse giant is refused from its size, without reading it.
+        let f = std::fs::File::create(sys.path("/srv/sparse")).unwrap();
+        f.set_len(100 << 30).unwrap();
+        assert!(refusal(&fs.read("/srv/sparse", MAX_FILE).unwrap_err()).is_some());
+        // A FIFO does not block (O_NONBLOCK) and is not a file.
+        let fifo = CString::new(sys.path("/srv/fifo").to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let started = std::time::Instant::now();
+        assert!(fs.read("/srv/fifo", MAX_FILE).unwrap_err().to_string().contains("not a regular file"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn operations_have_a_time_limit() {
+        let (_d, sys, _) = testing::sys();
+        let mut fs = Fs::new(&sys, None);
+        fs.timeout = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let e = fs.run(|_| -> Result<()> {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        });
+        assert!(e.unwrap_err().to_string().contains("took longer than"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn never_as_root_for_a_user() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/home/x")).unwrap();
+        std::fs::write(sys.path("/home/x/f"), "f").unwrap();
+        let fs = Fs::new(&sys, Some(UserCreds { uid: 0, gid: 0, groups: vec![] }));
+        assert!(fs.unlink("/home/x/f").unwrap_err().to_string().contains("as root"));
+        assert!(fs.meta("/home/x/f").is_err());
+        assert!(sys.path("/home/x/f").exists());
+    }
+
+    /// The file system ids change, the real/effective/saved ids do not (so the
+    /// user cannot signal or prlimit the thread). As root, the switch is also
+    /// checked against the kernel's permission checks.
+    #[test]
+    fn only_the_file_system_credentials_change() {
+        let getres = || {
+            let (mut r, mut e, mut s) = (0, 0, 0);
+            // SAFETY: valid out pointers.
+            unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+            (r, e, s)
+        };
+        let before = getres();
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let root = euid == 0;
+        let target = if root { UserCreds { uid: 65534, gid: 65534, groups: vec![65534] } } else { UserCreds { uid: euid, gid: egid, groups: vec![egid] } };
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("made-by-user");
+        std::thread::spawn(move || {
+            switch_fs_creds(&target, root).unwrap();
+            assert_eq!(fs_ids(), (target.uid, target.gid));
+            assert_eq!(getres(), before, "real, effective and saved uid unchanged");
+            if root {
+                // Root's tempdir is 0700: the user may not write there.
+                assert!(std::fs::write(&p, "x").is_err());
+            }
+        })
+        .join()
+        .unwrap();
+        // The other threads kept their file system ids.
+        assert_eq!(fs_ids(), (euid, egid));
     }
 
     #[test]
@@ -729,8 +1231,8 @@ mod tests {
         let created = fs.write("/srv/a/b/f.txt", b"one", 0o640, None).unwrap();
         assert_eq!(created, vec!["/srv".to_string(), "/srv/a".into(), "/srv/a/b".into()]);
         assert_eq!(std::fs::metadata(sys.path("/srv/a")).unwrap().permissions().mode() & 0o777, 0o755);
-        let (content, meta) = fs.read("/srv/a/b/f.txt").unwrap().unwrap();
-        assert_eq!((content.as_slice(), meta.mode, meta.kind), (&b"one"[..], 0o640, Kind::File));
+        let (content, meta) = fs.read("/srv/a/b/f.txt", MAX_FILE).unwrap().unwrap();
+        assert_eq!((content.as_slice(), meta.mode, meta.kind, meta.size), (&b"one"[..], 0o640, Kind::File, 3));
         assert!(fs.write("/srv/a/b/f.txt", b"two", 0o444, None).unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(sys.path("/srv/a/b/f.txt")).unwrap(), "two");
         assert!(fs.meta("/srv/a/b/f.txt").unwrap().unwrap().read_only());
@@ -743,7 +1245,7 @@ mod tests {
         assert!(!fs.unlink("/srv/a/b/f.txt").unwrap());
         assert!(fs.rmdir("/srv/a/b").unwrap());
         assert_eq!(fs.meta("/nope/x").unwrap(), None);
-        assert_eq!(fs.read("/nope/x").unwrap(), None);
+        assert_eq!(fs.read("/nope/x", MAX_FILE).unwrap(), None);
     }
 
     #[test]

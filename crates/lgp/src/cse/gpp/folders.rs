@@ -22,8 +22,7 @@
 //!
 //! In User Configuration every operation runs as the user.
 
-use super::files::scope_fs;
-use super::fsops::{refused, DeleteOptions, Fs, Kind};
+use super::fsops::{refused, skip_refusals, DeleteOptions, Fs, Kind};
 use super::vars::Vars;
 use super::{process, Handler, PrefItem};
 use crate::cse::{Cse, CseCtx, Outcome};
@@ -49,7 +48,6 @@ pub struct FolderRecord {
 }
 
 struct FoldersHandler {
-    scope: Scope,
     vars: Vars,
 }
 
@@ -156,19 +154,25 @@ impl Handler for FoldersHandler {
             Err(why) => return Ok(Some(why)),
         };
         record.path = path.clone();
-        let fs = scope_fs(ctx, self.scope);
-        match item.action {
+        let fs = self.vars.fs(ctx.sys);
+        skip_refusals(match item.action {
             Action::Delete => self.delete(ctx, &fs, &path, item),
-            Action::Replace => match self.delete(ctx, &fs, &path, item)? {
-                None => self.create(ctx, &fs, &path, item, record),
-                refusal => Ok(refusal),
+            Action::Replace => match self.delete(ctx, &fs, &path, item) {
+                Ok(None) => self.create(ctx, &fs, &path, item, record),
+                other => other,
             },
             Action::Create | Action::Update => self.create(ctx, &fs, &path, item, record),
-        }
+        })
     }
 
     fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &FolderRecord) -> Result<Option<String>> {
-        let fs = scope_fs(ctx, self.scope);
+        let fs = self.vars.fs(ctx.sys);
+        skip_refusals(self.revert_with(ctx, &fs, record))
+    }
+}
+
+impl FoldersHandler {
+    fn revert_with(&self, ctx: &mut CseCtx, fs: &Fs, record: &FolderRecord) -> Result<Option<String>> {
         if let Some((p, mode)) = &record.moded {
             if let Some(why) = refused(p, false) {
                 return Ok(Some(why));
@@ -208,7 +212,7 @@ impl Cse for Folders {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut h = FoldersHandler { scope: Scope::Machine, vars: Vars::new(ctx, Scope::Machine) };
+        let mut h = FoldersHandler { vars: Vars::new(ctx, Scope::Machine) };
         process(ctx, Scope::Machine, FILE, &mut h)
     }
 }
@@ -230,7 +234,7 @@ impl Cse for FoldersUser {
         if ctx.user.is_none() {
             return Ok(Outcome::NotApplicable("no user".into()));
         }
-        let mut h = FoldersHandler { scope: Scope::User, vars: Vars::new(ctx, Scope::User) };
+        let mut h = FoldersHandler { vars: Vars::new(ctx, Scope::User) };
         process(ctx, Scope::User, FILE, &mut h)
     }
 }

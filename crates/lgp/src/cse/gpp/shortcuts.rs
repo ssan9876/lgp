@@ -31,8 +31,8 @@
 //! The path rules of [`super::fsops`] apply; in User Configuration every
 //! operation runs as the user.
 
-use super::files::{forget, put_file, revert_files, scope_fs, FileRecord};
-use super::fsops::{refused, Kind};
+use super::files::{forget, put_file, revert_files, FileRecord};
+use super::fsops::{refused, skip_refusals, Fs, Kind};
 use super::vars::Vars;
 use super::{process, Handler, PrefItem};
 use crate::cse::{header, Cse, CseCtx, Outcome};
@@ -115,7 +115,6 @@ fn valid_url(u: &str) -> bool {
 }
 
 struct ShortcutsHandler {
-    scope: Scope,
     vars: Vars,
 }
 
@@ -210,9 +209,21 @@ impl Handler for ShortcutsHandler {
             Err(why) => return Ok(Some(why)),
         };
         record.target = path.clone();
-        let fs = scope_fs(ctx, self.scope);
+        let fs = self.vars.fs(ctx.sys);
+        skip_refusals(self.apply_with(ctx, &fs, pi, &path, record))
+    }
+
+    fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &FileRecord) -> Result<Option<String>> {
+        let fs = self.vars.fs(ctx.sys);
+        skip_refusals(revert_files(ctx, &fs, record))
+    }
+}
+
+impl ShortcutsHandler {
+    fn apply_with(&self, ctx: &mut CseCtx, fs: &Fs, pi: &PrefItem, path: &str, record: &mut FileRecord) -> Result<Option<String>> {
+        let item = &pi.item;
         if item.action == Action::Delete {
-            let p = fs.resolve_parent(&path)?;
+            let p = fs.resolve_parent(path)?;
             if let Some(why) = refused(&p, true) {
                 return Ok(Some(why));
             }
@@ -226,22 +237,17 @@ impl Handler for ShortcutsHandler {
                 None => Ok(None),
             };
         }
-        let content = match self.entry(ctx, pi, &path) {
+        let content = match self.entry(ctx, pi, path) {
             Ok(c) => c,
             Err(why) => return Ok(Some(why)),
         };
-        let resolved = fs.resolve(&path)?;
+        let resolved = fs.resolve(path)?;
         if item.action == Action::Create && refused(&resolved, false).is_none() && fs.meta(&resolved)?.is_some() {
             return Ok(None);
         }
         let parent = resolved.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let mode = if parent.ends_with("/applications") || parent.ends_with("/autostart") { 0o644 } else { 0o755 };
-        put_file(ctx, &fs, &resolved, Some(content.as_bytes()), false, mode, record, item.remove_policy)
-    }
-
-    fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &FileRecord) -> Result<Option<String>> {
-        let fs = scope_fs(ctx, self.scope);
-        revert_files(ctx, &fs, record)
+        put_file(ctx, fs, &resolved, Some(content.as_bytes()), false, mode, record, item.remove_policy)
     }
 }
 
@@ -259,7 +265,7 @@ impl Cse for Shortcuts {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut h = ShortcutsHandler { scope: Scope::Machine, vars: Vars::new(ctx, Scope::Machine) };
+        let mut h = ShortcutsHandler { vars: Vars::new(ctx, Scope::Machine) };
         process(ctx, Scope::Machine, FILE, &mut h)
     }
 }
@@ -281,7 +287,7 @@ impl Cse for ShortcutsUser {
         if ctx.user.is_none() {
             return Ok(Outcome::NotApplicable("no user".into()));
         }
-        let mut h = ShortcutsHandler { scope: Scope::User, vars: Vars::new(ctx, Scope::User) };
+        let mut h = ShortcutsHandler { vars: Vars::new(ctx, Scope::User) };
         process(ctx, Scope::User, FILE, &mut h)
     }
 }

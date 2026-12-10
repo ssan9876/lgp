@@ -29,7 +29,7 @@
 //! owner) and restores a mode it changed. In User Configuration every file
 //! operation runs as the user.
 
-use super::fsops::{has_wildcard, refused, split, wildcard_match, Fs, Kind};
+use super::fsops::{has_wildcard, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
 use super::vars::Vars;
 use super::{process, Handler, PrefItem};
 use crate::config::Config;
@@ -83,11 +83,6 @@ fn join(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
-}
-
-/// The file system of a scope: as the user in User Configuration.
-pub(crate) fn scope_fs<'a>(ctx: &CseCtx<'a>, scope: Scope) -> Fs<'a> {
-    Fs::new(ctx.sys, if scope == Scope::User { ctx.user.map(|u| (u.uid, u.gid)) } else { None })
 }
 
 fn save_backup(sys: &Sys, path: &str, content: &[u8]) -> Result<String> {
@@ -150,7 +145,12 @@ pub(crate) fn put_file(
     }
     let current = match fs.meta(&resolved)? {
         None => None,
-        Some(m) if m.kind == Kind::File => fs.read(&resolved)?,
+        Some(m) if m.kind == Kind::File && content.is_none() => Some((Vec::new(), m)),
+        Some(m) if m.kind == Kind::File && m.size > MAX_FILE => {
+            return Ok(Some(format!("{resolved} is larger than {} MiB: lgp does not replace (and back up) a file that large", MAX_FILE >> 20)))
+        }
+        // Read as the scope's user, never more than MAX_FILE.
+        Some(m) if m.kind == Kind::File => fs.read(&resolved, MAX_FILE)?,
         Some(_) => return Ok(Some(format!("{resolved} exists and is not a regular file; it is left as it is"))),
     };
     let known = record.files.iter().any(|w| w.path == resolved);
@@ -282,7 +282,10 @@ fn server_for(sys: &Sys, cfg: &Config, server: &str) -> String {
     server.to_owned()
 }
 
-/// Downloads the files `unc` names: `(name, content)`.
+/// Downloads the files `unc` names: `(name, content)`, with the computer's
+/// Kerberos ticket, in User Configuration too (Windows uses the user's).
+// TODO: use the user's ticket in User Configuration once the logon context
+// carrying the user's KRB5CCNAME (branch feat/gpp-drives-tasks) is merged.
 fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(String, Vec<u8>)>> {
     let sys = ctx.sys;
     let cfg = ctx.cfg.context("the computer is not joined to a domain: no credentials to read a network share")?;
@@ -305,18 +308,15 @@ fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(St
     script.push_str(&format!("mget \"{}\"", unc.mask));
     let server = server_for(sys, cfg, &unc.server);
     let timeout = cfg.network_timeout_secs;
-    let base = |kerberos: &[&str]| {
+    // Kerberos only (no NTLM or guest fallback), and signed, like SYSVOL.
+    let out = sys.query(
         Cmd::new("smbclient")
             .arg(format!("//{server}/{}", unc.share))
-            .args(kerberos.iter().copied())
+            .args(crate::ad::sysvol::SMB_SECURITY)
             .args(["-t", &timeout.to_string(), "-c", &script])
             .env("KRB5CCNAME", ccache)
-            .timeout_secs(timeout * 6 + 30)
-    };
-    let mut out = sys.query(base(&["--use-kerberos=required"]))?;
-    if !out.ok() && out.stderr.contains("use-kerberos") {
-        out = sys.query(base(&["-k"]))?;
-    }
+            .timeout_secs(timeout * 6 + 30),
+    )?;
     let shown_unc = format!("\\\\{}\\{}\\{}{}{}", unc.server, unc.share, unc.dir, if unc.dir.is_empty() { "" } else { "\\" }, unc.mask);
     let result = (|| {
         if !out.ok() || out.stdout.contains("NT_STATUS_") || out.stderr.contains("NT_STATUS_") {
@@ -340,14 +340,13 @@ fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(St
 }
 
 struct FilesHandler {
-    scope: Scope,
     vars: Vars,
     ccache: Option<String>,
 }
 
 impl FilesHandler {
     fn new(ctx: &CseCtx, scope: Scope) -> Self {
-        FilesHandler { scope, vars: Vars::new(ctx, scope), ccache: None }
+        FilesHandler { vars: Vars::new(ctx, scope), ccache: None }
     }
 
     fn target(&self, item: &Item) -> Result<String, String> {
@@ -376,7 +375,10 @@ impl FilesHandler {
                 }
                 match fs.unlink(&p) {
                     Ok(_) => ctx.changes.push(format!("deleted {p}")),
-                    Err(e) => errors.push(format!("{e:#}")),
+                    Err(e) => match super::fsops::refusal(&e) {
+                        Some(why) => refusals.push(why),
+                        None => errors.push(format!("{e:#}")),
+                    },
                 }
             }
             if !errors.is_empty() {
@@ -457,9 +459,9 @@ impl Handler for FilesHandler {
             Err(why) => return Ok(Some(why)),
         };
         record.target = target.clone();
-        let fs = scope_fs(ctx, self.scope);
+        let fs = self.vars.fs(ctx.sys);
         if item.action == Action::Delete {
-            return self.delete(ctx, &fs, &target, item.prop_bool("suppress"));
+            return skip_refusals(self.delete(ctx, &fs, &target, item.prop_bool("suppress")));
         }
         let from = match self.from(item) {
             Ok(f) => f,
@@ -470,14 +472,14 @@ impl Handler for FilesHandler {
             Err(why) => return Ok(Some(format!("{why}; skipped"))),
         };
         if !has_wildcard(&unc.mask) {
-            return self.copy_one(ctx, &fs, pi, &target, None, record);
+            return skip_refusals(self.copy_one(ctx, &fs, pi, &target, None, record));
         }
         // A set of files into the target folder.
         let files = fetch(ctx, &mut self.ccache, &unc)?;
         let suppress = item.prop_bool("suppress");
         let (mut refusals, mut errors) = (Vec::new(), Vec::new());
         for (name, bytes) in files {
-            match self.copy_one(ctx, &fs, pi, &join(&target, &name), Some(&bytes), record) {
+            match skip_refusals(self.copy_one(ctx, &fs, pi, &join(&target, &name), Some(&bytes), record)) {
                 Ok(None) => {}
                 Ok(Some(why)) => refusals.push(why),
                 Err(e) => errors.push(format!("{name}: {e:#}")),
@@ -493,8 +495,8 @@ impl Handler for FilesHandler {
     }
 
     fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &FileRecord) -> Result<Option<String>> {
-        let fs = scope_fs(ctx, self.scope);
-        revert_files(ctx, &fs, record)
+        let fs = self.vars.fs(ctx.sys);
+        skip_refusals(revert_files(ctx, &fs, record))
     }
 }
 
@@ -589,7 +591,10 @@ mod tests {
         let cmds = h.fake.commands();
         assert!(cmds.iter().any(|c| c.starts_with("kinit -k -t /etc/krb5.keytab")), "{cmds:?}");
         let smb = cmds.iter().find(|c| c.starts_with("smbclient")).unwrap();
-        assert!(smb.starts_with("smbclient //dc01.corp.example.com/NETLOGON --use-kerberos=required -t 5 -c prompt OFF; lcd "), "{smb}");
+        assert!(
+            smb.starts_with("smbclient //dc01.corp.example.com/NETLOGON --use-kerberos=required --option=client signing=required -t 5 -c prompt OFF; lcd "),
+            "{smb}"
+        );
         assert!(smb.ends_with("; cd \"apps\"; mget \"app.conf\""), "{smb}");
         assert!(!h.sys.path(DOWNLOAD_DIR).exists(), "download folder cleaned up");
 
@@ -766,6 +771,65 @@ mod tests {
         assert!(!h.sys.path("/home/jdoe").exists(), "the folders it created went too");
         // Without a user (computer refresh) the user CSE does nothing.
         assert_eq!(h.run(&FilesUser).status, CseStatus::NotApplicable);
+    }
+
+    /// The review's attack: `ln -s /var/log /tmp/build` by an ordinary user,
+    /// then a Delete of `/tmp/build/*.log`. (Here every file of the test run
+    /// is an ordinary user's: only root is trusted.)
+    #[test]
+    fn an_ordinary_users_link_refuses_the_item() {
+        let mut h = Harness::new();
+        h.put("/var/log/syslog.log", "keep");
+        std::fs::create_dir_all(h.sys.path("/tmp")).unwrap();
+        std::os::unix::fs::symlink("/var/log", h.sys.path("/tmp/build")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", "", "/tmp/build/*.log", "D", "", ""), file("2", SRC, "/tmp/build/new.log", "R", "", "")]));
+        crate::cse::gpp::fsops::TRUSTED_FOR_TESTS.with(|t| t.set(Some(0)));
+        let r = h.run(&Files);
+        crate::cse::gpp::fsops::TRUSTED_FOR_TESTS.with(|t| t.set(None));
+        for i in &r.items {
+            assert_eq!(i.outcome, ItemOutcome::Skipped, "{i:?}");
+            assert!(i.detail.as_deref().unwrap().contains("/tmp/build is a symbolic link owned by uid"), "{i:?}");
+        }
+        assert_eq!(h.file("/var/log/syslog.log").as_deref(), Some("keep"));
+        assert!(!h.sys.path("/var/log/new.log").exists());
+        assert!(!h.fake.ran("smbclient"));
+    }
+
+    #[test]
+    fn large_files_are_not_replaced_or_backed_up() {
+        let mut h = Harness::new();
+        h.put("/srv/big.img", "");
+        std::fs::OpenOptions::new().write(true).open(h.sys.path("/srv/big.img")).unwrap().set_len(super::MAX_FILE + 1).unwrap();
+        serve(&h, &[("app.conf", "new")]);
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/big.img", "R", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().unwrap().contains("larger than 16 MiB"), "{:?}", r.items);
+        assert!(!h.sys.path(BACKUP_DIR).exists());
+        assert_eq!(std::fs::metadata(h.sys.path("/srv/big.img")).unwrap().len(), super::MAX_FILE + 1);
+    }
+
+    /// `lgp leave` with a user it cannot resolve (uid 0 stands for unknown):
+    /// nothing is done as root; the records stay so leave names them.
+    #[test]
+    fn an_unknown_user_is_never_root() {
+        let mut h = Harness::new();
+        let u = jdoe();
+        serve(&h, &[("app.conf", "mine")]);
+        gpo(&mut h, "G", "User", FILE, &files_xml(&[file("1", SRC, "%UserProfile%\\app.conf", "U", RP, "")]));
+        h.run_with(&FilesUser, None, Some(&u));
+        assert_eq!(h.file("/home/jdoe/app.conf").as_deref(), Some("mine"));
+        h.gpo_dirs.clear();
+        let unknown = crate::cse::UserInfo { name: "jdoe".into(), uid: 0, gid: 0, home: String::new() };
+        h.target = crate::cse::Target { leaving: true, ..Default::default() };
+        let r = h.run_with(&FilesUser, None, Some(&unknown));
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().unwrap().contains("as root"), "{:?}", r.items);
+        assert_eq!(h.file("/home/jdoe/app.conf").as_deref(), Some("mine"));
+        assert!(h.state.cse.keys().any(|k| k.starts_with("gpp-files-user")), "kept for leave to name: {:?}", h.state.cse.keys());
+        // Resolved again, the removal goes through.
+        h.run_with(&FilesUser, None, Some(&u));
+        assert!(h.file("/home/jdoe/app.conf").is_none());
     }
 
     #[test]
