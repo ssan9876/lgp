@@ -36,10 +36,10 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it.
-* **29 Linux policies** in 11 areas (see `lgp policies`): SSH server, sudo, logon
+* **30 Linux policies** in 11 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
-  quality, GNOME settings and screen lock.
+  quality and password ages of existing local accounts, GNOME settings and screen lock.
 * **Native Windows features that just work** — GPMC's Scripts extension
   (Startup/Shutdown/Logon/Logoff: `.sh` scripts run on Linux, `.bat`/`.ps1` are
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
@@ -54,7 +54,7 @@ Security filtering, WMI filters                                         sshd, su
   [Preferences](#group-policy-preferences).
 * **Security Settings** — the password and account lockout policy of Computer
   Configuration > Windows Settings > Security Settings > Account Policies, applied to
-  local accounts (pwquality, `login.defs` and `chage`, pam_pwhistory, pam_faillock).
+  local accounts (pwquality, `login.defs`, pam_pwhistory, pam_faillock; `chage` on request).
   See [Security Settings](#security-settings).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
@@ -434,12 +434,13 @@ controllers.
 |---|---|
 | Minimum password length | pwquality `minlen` |
 | Password must meet complexity requirements | pwquality `minclass = 3` (pwquality also refuses the user name) |
-| Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs`, `chage -M` for existing local accounts; 0 = never (`99999`) |
-| Minimum password age | `PASS_MIN_DAYS`, `chage -m` |
+| Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts); 0 = never (`99999`). Existing accounts: see below |
+| Minimum password age | `PASS_MIN_DAYS` (new accounts) |
 | Enforce password history | pam_pwhistory `remember` |
 | Account lockout threshold | pam_faillock `deny`, local accounts only |
 | Reset account lockout counter after | pam_faillock `fail_interval` |
-| Account lockout duration | pam_faillock `unlock_time`; "until an administrator unlocks it" = `0` (`faillock --user <name> --reset`) |
+| Account lockout duration | pam_faillock `unlock_time`; "until an administrator unlocks it" (`-1` or `0`) = `0` (`faillock --user <name> --reset`) |
+| Allow Administrator account lockout | not set (the default): members of `sudo` (Debian, Ubuntu) or `wheel` (RHEL family) are never locked out (`admin_group`) |
 
 `lgp result` lists each setting under "Security Settings" with its value, what it
 became and the GPO that won it. Settings that mean nothing on Linux (renaming the
@@ -449,34 +450,61 @@ Security Options in the registry, audit policy) are listed as not applied yet, e
 the logon rights ("Allow log on locally", "Deny log on through Remote Desktop
 Services", ...), which SSSD enforces. The minimum length and complexity share
 `/etc/security/pwquality.conf.d/90-lgp.conf` with the Linux policy *Password quality for
-local accounts*: when that policy is enabled it wins, and `lgp result` says so.
+local accounts*: when that policy is enabled it wins, and `lgp result` says so. They are
+enforced only where pam_pwquality is in the PAM password stack: Ubuntu servers lack it
+until `libpam-pwquality` is installed (the lgp package recommends it), and `lgp result`
+says "written, but not enforced" until then.
+
+**Existing local accounts keep their password ages** unless the Linux policy *Apply
+password age policy to existing local accounts* (Local Account Security) is enabled.
+Windows applies the domain's maximum password age to every local account at once,
+except those with "Password never expires"; on Linux that would let the Default Domain
+Policy (42 days) start expiring the passwords of accounts that never expired before. With
+the policy enabled, `chage -M` / `-m` changes local accounts with a password and a uid
+from `UID_MIN` to `UID_MAX`, except:
+
+* root, system accounts, and accounts with a locked password (`!`, `*`: key-only
+  accounts, which an expired password would lock out of SSH);
+* accounts whose password never expires (maximum empty, `-1` or `99999`, the Linux
+  "Password never expires"; Debian and Ubuntu create every account that way), which keep
+  their maximum; `lgp result` gives their number;
+* accounts whose password the new maximum would expire within `PASS_WARN_AGE` days (7
+  by default) or has already: `lgp result` names them, and they get the maximum once
+  their password changes (Windows would make the user change it at the next logon).
 
 Safety rails, since this is the login path:
 
 * **pam_faillock never locks root** (no `even_deny_root`) **and never counts domain
   users** (`local_users_only`, both in `/etc/security/faillock.conf` and on every
-  pam_faillock line, so it holds even without the file).
-* **Every PAM line lgp adds is optional or guarded**: a missing module or file is
+  pam_faillock line, so it holds even without the file). The local administrators
+  (`sudo` or `wheel`) are never locked either, unless a GPO enables *Allow Administrator
+  account lockout*.
+* **The PAM lines lgp writes are optional or guarded**: a missing module or file is
   ignored, never a refused logon. On Debian and Ubuntu the lines are lgp's own
-  pam-auth-update profiles (`lgp-faillock`: `preauth` before pam_unix and pam_sss, and
-  the account line; `lgp-faillock-authfail`: last before pam_deny; `lgp-pwhistory`:
-  before pam_unix), enabled only while a GPO sets the policy. On RHEL, Rocky and Alma
-  they are the `with-faillock` and `with-pwhistory` features of lgp's authselect
-  profile `custom/lgp`, whose pam_faillock lines lgp guards the same way; features
-  that were on before are left on. Other distributions, and RHEL computers with another
-  authselect profile selected, get the password ages and quality but not lockout and
-  history (`lgp result` says why).
-* **Password ages change only local accounts with a password** and a uid from
-  `UID_MIN` to `UID_MAX`: never root, system accounts, or accounts with a locked
-  password (`!`, `*`: key-only accounts, which an expired password would lock out of
-  SSH).
-* **A policy never expires a password.** A maximum password age that an account's
-  password is already older than is not applied to that account: `lgp result` names
-  it, and the maximum applies once its password changes (Windows would make the user
-  change it at the next logon). Likewise a revert that would put back a maximum the
-  password is already older than leaves the current one. pam_pwhistory sees domain
-  users' password changes made on this computer too, but their passwords are not in
-  `/etc/shadow`, so it never refuses theirs.
+  pam-auth-update profiles, enabled only while a GPO sets the policy: `lgp-faillock`
+  (`preauth` before pam_unix and pam_sss), `lgp-faillock-authfail` (`authfail`, last before
+  pam_deny), `lgp-faillock-authsucc` (`authsucc` in the Additional block, which only a
+  logon with the right password reaches: it clears the user's failures) and
+  `lgp-pwhistory` (before pam_unix). There is no pam_faillock account line, so cron and
+  other account checks do not clear the failures.
+* On RHEL, Rocky and Alma they are the `with-faillock` and `with-pwhistory` features of
+  lgp's authselect profile `custom/lgp`. While lgp has `with-faillock` on, it rewrites
+  authselect's three pam_faillock lines (and only those) to the same guarded form, and
+  puts them back when it turns the feature off. Any other pam_faillock line in that
+  profile is left exactly as it is and reported as not managed by lgp; lgp then leaves
+  the feature off. authselect's structure stays: its account line clears a local user's
+  failures at every account check, cron's included, as on any RHEL computer with
+  `with-faillock`. Its pam_pwhistory line (`requisite`, local users only, password
+  changes only) is left as authselect has it; it takes `remember` from
+  `/etc/security/pwhistory.conf`, which pam reads from RHEL 9.2 on (lgp leaves
+  `with-pwhistory` off before that, and says so). Features that were on before are left
+  on. Other distributions, and RHEL computers with another authselect profile selected,
+  get the password ages and quality but not lockout and history (`lgp result` says why).
+* **A policy never expires a password** (see above). A revert that would put back a
+  maximum the password is already older than leaves the current one.
+* pam_pwhistory on Debian and Ubuntu sees domain users' password changes made on this
+  computer too; their passwords are not in `/etc/shadow`, so it never refuses theirs,
+  but it adds a row with a `*` for them to `/etc/security/opasswd`.
 
 **Unlike Windows, lgp reverts these settings** when the GPO no longer applies and on
 `lgp leave`: Windows leaves most security settings in place ("tattooing"). lgp puts

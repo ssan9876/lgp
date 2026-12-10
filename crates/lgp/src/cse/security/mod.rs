@@ -117,7 +117,7 @@ const SYSTEM_ACCESS: &[(&str, &str, &str, bool)] = &[
     ("LockoutDuration", "Account Lockout Policy", "Account lockout duration", true),
     ("LockoutBadCount", "Account Lockout Policy", "Account lockout threshold", true),
     ("ResetLockoutCount", "Account Lockout Policy", "Reset account lockout counter after", true),
-    ("AllowAdministratorLockout", "Account Lockout Policy", "Allow Administrator account lockout", false),
+    ("AllowAdministratorLockout", "Account Lockout Policy", "Allow Administrator account lockout", true),
     ("EnableAdminAccount", "Security Options", "Accounts: Administrator account status", false),
     ("EnableGuestAccount", "Security Options", "Accounts: Guest account status", false),
     ("NewAdministratorName", "Security Options", "Accounts: Rename administrator account", false),

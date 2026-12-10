@@ -4,18 +4,23 @@
 //! | Setting | Linux |
 //! |---|---|
 //! | Minimum password length, complexity | pwquality `minlen`, `minclass = 3` (written by [`crate::cse::pwquality`]) |
-//! | Maximum / minimum password age | `PASS_MAX_DAYS` / `PASS_MIN_DAYS` in `/etc/login.defs`, and `chage -M` / `-m` for existing local accounts |
+//! | Maximum / minimum password age | `PASS_MAX_DAYS` / `PASS_MIN_DAYS` in `/etc/login.defs` (new accounts); `chage -M` / `-m` for existing local accounts only with the Linux policy "Apply password age policy to existing local accounts" |
 //! | Enforce password history | pam_pwhistory `remember` |
 //! | Lockout threshold, reset counter after, lockout duration | pam_faillock `deny`, `fail_interval`, `unlock_time` |
+//! | Allow Administrator account lockout | without it, `admin_group` (sudo or wheel) is never locked |
 //!
-//! Safety rails: pam_faillock never counts domain (SSSD) users (`local_users_only`)
-//! and never locks root (no `even_deny_root`); every PAM line lgp adds is optional
-//! or guarded, so a missing module or file cannot refuse a logon. Password ages
-//! change only accounts with a uid from `UID_MIN` to `UID_MAX` and a password
-//! (locked and key-only accounts are left alone), never root or system accounts,
-//! and **never expire a password**: a maximum age that the password is already
-//! older than is not applied to that account (with a warning) until its password
-//! changes, and is not undone if the old value would expire it.
+//! Safety rails: pam_faillock never counts domain (SSSD) users (`local_users_only`),
+//! never locks root (no `even_deny_root`) and, unless the GPO allows Administrator
+//! lockout, never locks the local administrators (`admin_group`). The PAM lines lgp
+//! writes itself are optional or guarded, so a missing module or file cannot refuse a
+//! logon; on the RedHat family lgp rewrites only the exact pam_faillock lines of
+//! authselect's profile that way, and leaves authselect's `requisite` pam_pwhistory line
+//! (local users only, password changes only) as it is. Existing accounts' password ages
+//! change only on request, only for accounts with a uid from `UID_MIN` to `UID_MAX` and a
+//! password, never root or system accounts, never an account whose password never
+//! expires, and **never so that a password expires** within `PASS_WARN_AGE` days: such an
+//! account is named and keeps its maximum until its password changes; a revert that
+//! would expire it leaves the current value.
 
 use super::{Notes, SecState, Setting, ID};
 use crate::cse::gpp::ItemOutcome;
@@ -55,6 +60,8 @@ pub struct Policy {
     pub min_age: Option<i64>,
     pub history: Option<i64>,
     pub lockout: Option<Lockout>,
+    /// "Allow Administrator account lockout": the local administrators can be locked out too.
+    pub admin_lockout: bool,
 }
 
 impl Policy {
@@ -69,8 +76,10 @@ impl Policy {
             lockout: n("LockoutBadCount").filter(|v| *v > 0).map(|deny| Lockout {
                 deny: deny.min(999),
                 fail_interval: n("ResetLockoutCount").filter(|v| *v > 0).map(|m| m.min(99999) * 60),
+                // GPMC writes -1 for "until an administrator unlocks it"; 0 means the same on Windows.
                 unlock_time: n("LockoutDuration").map(|m| if m <= 0 { 0 } else { m.min(99999) * 60 }),
             }),
+            admin_lockout: n("AllowAdministratorLockout") == Some(1),
         }
     }
 }
@@ -115,14 +124,32 @@ fn note(notes: &mut Notes, key: &str, outcome: ItemOutcome, detail: String) {
     notes.insert(key.to_ascii_lowercase(), (outcome, detail));
 }
 
-fn pwquality_notes(ctx: &CseCtx, p: &Policy, notes: &mut Notes) {
+/// The PAM password stacks that would run pam_pwquality.
+const PASSWORD_STACKS: [&str; 4] = ["/etc/pam.d/common-password", "/etc/pam.d/system-auth", "/etc/pam.d/password-auth", "/etc/pam.d/passwd"];
+
+/// Whether a PAM password stack runs pam_pwquality (Ubuntu and Debian servers
+/// without libpam-pwquality do not: the settings are then written but not enforced).
+pub fn pwquality_enforced(sys: &Sys) -> bool {
+    PASSWORD_STACKS
+        .iter()
+        .any(|f| sys.read_string_opt(f).ok().flatten().is_some_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("pam_pwquality.so"))))
+}
+
+fn pwquality_notes(ctx: &mut CseCtx, p: &Policy, notes: &mut Notes) {
     let template = ctx.settings.policy("PasswordQuality");
     let over = |what: String| format!("overridden by the Linux policy \"Password quality for local accounts\" ({what}), which wins");
+    let unenforced = if (p.min_length.is_some() || p.complexity) && !template.enabled() && !pwquality_enforced(ctx.sys) {
+        let why = "written, but not enforced: pam_pwquality is not in the PAM password stack (install libpam-pwquality)";
+        ctx.warnings.push(format!("Password Policy: {why}"));
+        format!("; {why}")
+    } else {
+        String::new()
+    };
     if let Some(n) = p.min_length {
         let (o, d) = if template.enabled() {
             (ItemOutcome::Skipped, format!("{n}: {}", over(format!("minlen = {}", template.decimal("MinLength")))))
         } else {
-            (ItemOutcome::Applied, format!("{n}: pwquality minlen = {n}"))
+            (ItemOutcome::Applied, format!("{n}: pwquality minlen = {n}{unenforced}"))
         };
         note(notes, "MinimumPasswordLength", o, d);
     }
@@ -130,7 +157,7 @@ fn pwquality_notes(ctx: &CseCtx, p: &Policy, notes: &mut Notes) {
         let (o, d) = if template.enabled() {
             (ItemOutcome::Skipped, format!("enabled: {}", over(format!("minclass = {}", template.decimal("MinClasses")))))
         } else {
-            (ItemOutcome::Applied, "enabled: pwquality minclass = 3".into())
+            (ItemOutcome::Applied, format!("enabled: pwquality minclass = 3{unenforced}"))
         };
         note(notes, "PasswordComplexity", o, d);
     }
@@ -146,12 +173,16 @@ fn days(v: i64) -> String {
 
 // ------------------------------------------------------------------ login.defs
 
-/// The first line of `text` that sets `key` (not a comment): its index and value.
+/// The line of `text` that sets `key` (not a comment): its index and value. The
+/// last one, which is the one shadow-utils' getdef uses.
 fn defs_line(text: &str, key: &str) -> Option<(usize, String)> {
-    text.lines().enumerate().find_map(|(i, l)| {
-        let mut w = l.split_whitespace();
-        (w.next() == Some(key)).then(|| (i, w.next().unwrap_or_default().to_owned()))
-    })
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some(key)).then(|| (i, w.next().unwrap_or_default().to_owned()))
+        })
+        .last()
 }
 
 /// A number from login.defs, or `default`.
@@ -159,8 +190,8 @@ fn defs_number(text: &str, key: &str, default: i64) -> i64 {
     defs_line(text, key).and_then(|(_, v)| v.parse().ok()).unwrap_or(default)
 }
 
-/// `text` with the first line that sets `key` replaced by `line` (None: removed);
-/// `line` is appended when no line sets it.
+/// `text` with the line that sets `key` (the last, the one in effect) replaced by
+/// `line` (None: removed); `line` is appended, so it is the last, when no line sets it.
 pub fn set_defs_line(text: &str, key: &str, line: Option<&str>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     match (defs_line(text, key), line) {
@@ -262,32 +293,54 @@ pub fn local_accounts(passwd: &str, shadow: &str) -> Vec<Account> {
         .collect()
 }
 
-/// Whether a maximum age of `max` days expires the password now.
-pub fn expires_now(last_change: Option<i64>, max: i64, today: i64) -> bool {
+/// Whether an account's password never expires: no maximum (empty, -1) or 99999
+/// and more, the Linux counterpart of Windows' "Password never expires".
+pub fn never_expires(max: &str) -> bool {
+    !matches!(max.trim().parse::<i64>(), Ok(v) if (0..NEVER).contains(&v))
+}
+
+/// Whether a maximum age of `max` days expires the password within `warn` days
+/// (`PASS_WARN_AGE`), or has already.
+pub fn expires_within(last_change: Option<i64>, max: i64, warn: i64, today: i64) -> bool {
     // A last change of 0 means "must change at next logon" already.
-    max < NEVER && last_change.is_some_and(|d| d > 0 && today - d >= max)
+    max < NEVER && last_change.is_some_and(|d| d > 0 && today - d >= max - warn)
 }
 
 fn today() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64 / 86400).unwrap_or(0)
 }
 
-/// `chage -m`/`-M` for the local accounts the policy covers: uid from UID_MIN to
-/// UID_MAX (never root or a system account) with a password. Each account's
-/// previous values are recorded and put back when the setting goes.
+/// The Linux policy that lets the password ages reach existing local accounts.
+pub const EXISTING_ACCOUNTS_POLICY: &str = "PasswordAgeExistingAccounts";
+
+/// `chage -m`/`-M` for existing local accounts, only with the Linux policy
+/// [`EXISTING_ACCOUNTS_POLICY`] enabled: accounts with a uid from UID_MIN to UID_MAX
+/// (never root or a system account) and a password. The maximum skips accounts whose
+/// password never expires, and those it would expire within PASS_WARN_AGE days. Each
+/// account's previous values are recorded and put back when the setting goes.
 fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Result<()> {
-    if p.max_age.is_none() && p.min_age.is_none() && st.aging.is_empty() {
+    let existing = ctx.settings.policy(EXISTING_ACCOUNTS_POLICY).enabled();
+    let (want_min, want_max) = if existing { (p.min_age, p.max_age) } else { (None, None) };
+    let new_only = "existing local accounts are unchanged (the Linux policy \"Apply password age policy to existing local accounts\" changes them)";
+    if let Some(m) = p.max_age {
+        note(notes, "MaximumPasswordAge", ItemOutcome::Applied, format!("{}: PASS_MAX_DAYS {m} for new accounts; {new_only}", days(m)));
+    }
+    if let Some(m) = p.min_age {
+        note(notes, "MinimumPasswordAge", ItemOutcome::Applied, format!("{m} days: PASS_MIN_DAYS {m} for new accounts; {new_only}"));
+    }
+    if want_max.is_none() && want_min.is_none() && st.aging.is_empty() {
         return Ok(());
     }
     let defs = ctx.sys.read_string_opt(LOGIN_DEFS)?.unwrap_or_default();
     let (uid_min, uid_max) = (defs_number(&defs, "UID_MIN", 1000).max(1), defs_number(&defs, "UID_MAX", 60000));
+    let warn = defs_number(&defs, "PASS_WARN_AGE", 7).max(0);
     let passwd = ctx.sys.read_string_opt("/etc/passwd")?.unwrap_or_default();
     let shadow = ctx.sys.read_string_opt("/etc/shadow")?.unwrap_or_default();
     let accounts = local_accounts(&passwd, &shadow);
     let covered = |a: &Account| a.has_password && a.uid != 0 && a.name != "root" && i64::from(a.uid) >= uid_min && i64::from(a.uid) <= uid_max;
     let today = today();
     let have_chage = ctx.sys.have("chage");
-    let (mut changed, mut too_old, mut kept, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut changed, mut never, mut too_old, mut kept, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
     let mut names: Vec<String> = accounts.iter().filter(|a| covered(a)).map(|a| a.name.clone()).collect();
     names.extend(st.aging.keys().filter(|n| !names.contains(n)).cloned().collect::<Vec<_>>());
@@ -297,7 +350,7 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
             st.aging.remove(&name);
             continue;
         };
-        let (want_min, want_max) = if covered(a) { (p.min_age, p.max_age) } else { (None, None) };
+        let (want_min, want_max) = if covered(a) { (want_min, want_max) } else { (None, None) };
         let mut rec = st.aging.get(&name).cloned().unwrap_or_default();
         let mut args: Vec<String> = Vec::new();
         match want_min {
@@ -314,7 +367,12 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
         }
         match want_max {
             Some(m) if a.max != m.to_string() => {
-                if expires_now(a.last_change, m, today) {
+                if rec.max.is_none() && never_expires(&a.max) {
+                    // "Password never expires": left alone, as Windows does.
+                    if m < NEVER {
+                        never.push(name.clone());
+                    }
+                } else if expires_within(a.last_change, m, warn, today) {
                     too_old.push(name.clone());
                 } else {
                     rec.max.get_or_insert(a.max.clone());
@@ -324,7 +382,8 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
             Some(_) => {}
             None => {
                 if let Some(before) = rec.max.take().filter(|b| *b != a.max) {
-                    if expires_now(a.last_change, before.parse().unwrap_or(NEVER), today) {
+                    let before_days = if never_expires(&before) { NEVER } else { before.trim().parse().unwrap_or(NEVER) };
+                    if expires_within(a.last_change, before_days, warn, today) {
                         // Putting the old maximum back would expire the password: lgp forgets it.
                         kept.push(format!("{name} (maximum {before} days)"));
                     } else {
@@ -358,15 +417,20 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
         ctx.changes.push(format!("changed the password ages of {}", changed.join(", ")));
     }
     if !kept.is_empty() {
-        ctx.warnings
-            .push(format!("left the maximum password age of {} as it is: putting the old value back would expire the password at once", kept.join(", ")));
+        ctx.warnings.push(format!(
+            "left the maximum password age of {} as it is: putting the old value back would expire the password within {warn} days",
+            kept.join(", ")
+        ));
     }
-    if let Some(m) = p.max_age {
-        let mut d = format!("{}: PASS_MAX_DAYS {m}, chage -M {m} for local accounts with a password", days(m));
+    if let Some(m) = want_max {
+        let mut d = format!("{}: PASS_MAX_DAYS {m}, chage -M {m} for existing local accounts with a password", days(m));
+        if !never.is_empty() {
+            d.push_str(&format!("; {} left alone: their password never expires", never.len()));
+        }
         if !too_old.is_empty() {
             let w = format!(
-                "{} kept the maximum password age they had: their password is older than {m} days, so the new maximum would expire it at once; \
-                 it applies once they change their password (or run `chage -M {m} <user>`)",
+                "{} left alone: the new maximum would expire their password within {warn} days; it applies once they change \
+                 their password (or run `chage -M {m} <user>`)",
                 too_old.join(", ")
             );
             d.push_str(&format!("; {w}"));
@@ -374,8 +438,13 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
         }
         note(notes, "MaximumPasswordAge", ItemOutcome::Applied, d);
     }
-    if let Some(m) = p.min_age {
-        note(notes, "MinimumPasswordAge", ItemOutcome::Applied, format!("{m} days: PASS_MIN_DAYS {m}, chage -m {m} for local accounts with a password"));
+    if let Some(m) = want_min {
+        note(
+            notes,
+            "MinimumPasswordAge",
+            ItemOutcome::Applied,
+            format!("{m} days: PASS_MIN_DAYS {m}, chage -m {m} for existing local accounts with a password"),
+        );
     }
     if !failed.is_empty() {
         anyhow::bail!("{}", failed.join("; "));
@@ -385,8 +454,9 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
 
 // ----------------------------------------------------------------------- PAM
 
-/// `/etc/security/faillock.conf` for the lockout policy. Never `even_deny_root`.
-pub fn faillock_conf(l: &Lockout) -> String {
+/// `/etc/security/faillock.conf` for the lockout policy. Never `even_deny_root`, so
+/// root, and the members of `admin_group` when it is set, are never locked.
+pub fn faillock_conf(l: &Lockout, admin_group: Option<&str>) -> String {
     let mut s = header("#", "account lockout for local accounts (Security Settings > Account Policies)");
     s.push_str(&format!("deny = {}\n", l.deny));
     if let Some(i) = l.fail_interval {
@@ -396,7 +466,21 @@ pub fn faillock_conf(l: &Lockout) -> String {
         s.push_str(&format!("unlock_time = {u}\n"));
     }
     s.push_str("# Domain (SSSD) users follow the domain's lockout policy on the domain controllers.\nlocal_users_only\n");
+    if let Some(g) = admin_group {
+        s.push_str(&format!(
+            "# The local administrators are treated like root, which is never locked (\"Allow Administrator account lockout\" is not enabled).\nadmin_group = {g}\n"
+        ));
+    }
     s
+}
+
+/// The local administrators' group pam_faillock leaves alone, unless the GPO allows
+/// Administrator lockout.
+fn admin_group(ctx: &CseCtx, p: &Policy) -> Option<&'static str> {
+    if p.admin_lockout {
+        return None;
+    }
+    Some(if ctx.distro.family == Family::RedHat { "wheel" } else { "sudo" })
 }
 
 /// `/etc/security/pwhistory.conf` for the password history policy (RedHat family,
@@ -405,14 +489,24 @@ pub fn pwhistory_conf(remember: i64) -> String {
     format!("{}remember = {remember}\n", header("#", "password history (Security Settings > Account Policies)"))
 }
 
-fn lockout_note(notes: &mut Notes, p: &Policy) {
+fn lockout_note(notes: &mut Notes, p: &Policy, admins: &str, admin_group: Option<&str>) {
     let Some(l) = &p.lockout else {
-        for k in ["ResetLockoutCount", "LockoutDuration"] {
+        for k in ["ResetLockoutCount", "LockoutDuration", "AllowAdministratorLockout"] {
             note(notes, k, ItemOutcome::Skipped, "applies only with an account lockout threshold".into());
         }
         return;
     };
-    note(notes, "LockoutBadCount", ItemOutcome::Applied, format!("{}: pam_faillock deny = {} (local accounts; never root)", l.deny, l.deny));
+    let who = match admin_group {
+        Some(g) => format!("local accounts; never root or members of {g}"),
+        None => "local accounts, administrators too; never root".into(),
+    };
+    note(notes, "LockoutBadCount", ItemOutcome::Applied, format!("{}: pam_faillock deny = {} ({who})", l.deny, l.deny));
+    let (v, d) = if p.admin_lockout {
+        ("1", format!("members of {admins} can be locked out (root never is)"))
+    } else {
+        ("0", format!("members of {admins} are never locked out: admin_group = {admins}"))
+    };
+    note(notes, "AllowAdministratorLockout", ItemOutcome::Applied, format!("{v}: {d}"));
     if let Some(i) = l.fail_interval {
         note(notes, "ResetLockoutCount", ItemOutcome::Applied, format!("{} minutes: fail_interval = {i}", i / 60));
     }
@@ -428,7 +522,7 @@ fn lockout_note(notes: &mut Notes, p: &Policy) {
 /// Marks the lockout and history settings not applied, with why.
 fn pam_not_applied(notes: &mut Notes, p: &Policy, lockout: bool, history: bool, why: &str) {
     if lockout && p.lockout.is_some() {
-        for k in ["LockoutBadCount", "ResetLockoutCount", "LockoutDuration"] {
+        for k in ["LockoutBadCount", "ResetLockoutCount", "LockoutDuration", "AllowAdministratorLockout"] {
             if let Some((o, d)) = notes.get_mut(&k.to_ascii_lowercase()) {
                 *o = ItemOutcome::Skipped;
                 *d = format!("not applied: {why}");
@@ -445,7 +539,8 @@ fn pam_not_applied(notes: &mut Notes, p: &Policy, lockout: bool, history: bool, 
 /// the RedHat family. PAM lines go before their files on the way out, after them
 /// on the way in.
 fn pam(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Result<()> {
-    lockout_note(notes, p);
+    let admins = if ctx.distro.family == Family::RedHat { "wheel" } else { "sudo" };
+    lockout_note(notes, p, admins, admin_group(ctx, p));
     if let Some(n) = p.history {
         note(notes, "PasswordHistorySize", ItemOutcome::Applied, format!("{n}: pam_pwhistory remember = {n}"));
     }
@@ -461,7 +556,23 @@ fn pam(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Re
                 true,
                 "lgp sets up PAM for this only with pam-auth-update (Debian, Ubuntu) or authselect (RHEL, Rocky, Alma, Fedora)",
             );
-            ctx.sync_files(&[])?;
+            // Files from an earlier refresh (pam-auth-update has gone since): a stack
+            // that still names lgp's profiles keeps their values rather than
+            // pam_faillock's defaults, until lgp can take them out.
+            let owned = ctx.state.owned_by(ID);
+            if !owned.is_empty() {
+                let mut keep = Vec::new();
+                for path in &owned {
+                    if let Some(text) = ctx.sys.read_opt(path)? {
+                        keep.push(DesiredFile::new(path.clone(), text, 0o644));
+                    }
+                }
+                ctx.warnings.push(format!(
+                    "lgp cannot take its account policy lines out of PAM here (pam-auth-update or authselect is missing), so {} stay until it can",
+                    owned.join(", ")
+                ));
+                ctx.sync_files(&keep)?;
+            }
             Ok(())
         }
     }
@@ -479,10 +590,10 @@ fn pam_debian(ctx: &mut CseCtx, p: &Policy, notes: &mut Notes) -> Result<()> {
     let mut profiles: Vec<(String, String)> = Vec::new();
     let mut desired = Vec::new();
     if let Some(l) = &p.lockout {
-        for (name, text) in [units::DEBIAN_FAILLOCK_PROFILE, units::DEBIAN_FAILLOCK_AUTHFAIL_PROFILE] {
+        for (name, text) in [units::DEBIAN_FAILLOCK_PROFILE, units::DEBIAN_FAILLOCK_AUTHFAIL_PROFILE, units::DEBIAN_FAILLOCK_AUTHSUCC_PROFILE] {
             profiles.push((name.to_owned(), text.to_owned()));
         }
-        desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l), 0o644));
+        desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l, admin_group(ctx, p)), 0o644));
     }
     if let Some(n) = p.history {
         let (name, text) = units::debian_pwhistory_profile(n as u32);
@@ -575,6 +686,17 @@ fn pam_debian(ctx: &mut CseCtx, p: &Policy, notes: &mut Notes) -> Result<()> {
     Ok(())
 }
 
+/// Whether pam_pwhistory reads [`PWHISTORY_CONF`] (pam 1.5.0 upstream; RHEL 9.2's
+/// 1.5.1-13). True when the module cannot be found to tell.
+fn pwhistory_reads_conf(sys: &Sys) -> bool {
+    for dir in ["/usr/lib64/security", "/lib64/security", "/usr/lib/security", "/usr/lib/x86_64-linux-gnu/security"] {
+        if let Ok(Some(module)) = sys.read_opt(format!("{dir}/pam_pwhistory.so")) {
+            return module.windows(PWHISTORY_CONF.len()).any(|w| w == PWHISTORY_CONF.as_bytes());
+        }
+    }
+    true
+}
+
 fn pam_authselect(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Result<()> {
     let current = pam_setup::authselect_current(ctx.sys)?.unwrap_or_default();
     let ours = current.first().map(String::as_str) == Some(LGP_AUTHSELECT_PROFILE);
@@ -593,24 +715,32 @@ fn pam_authselect(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut N
         if !set {
             continue;
         }
-        if available.contains(&feature) {
+        if feature == "with-pwhistory" && !pwhistory_reads_conf(ctx.sys) {
+            // authselect's line has no `remember`: without the file pam_pwhistory would
+            // keep its default (10) whatever the policy says.
+            pam_not_applied(notes, p, false, true, "this pam_pwhistory does not read /etc/security/pwhistory.conf (pam before 1.5.1-13, RHEL 9.2)");
+        } else if available.contains(&feature) {
             wanted.push(feature);
         } else {
             pam_not_applied(notes, p, lockout, !lockout, &format!("lgp's authselect profile has no {feature} feature (authselect too old)"));
         }
     }
-    // The profile's pam_faillock lines guarded before the feature can be on; with a
-    // line lgp cannot guard, the feature stays off (or goes off below).
+    // authselect's pam_faillock lines guarded before the feature can be on. Lines
+    // someone else put in the profile are not lgp's to change; with one there, the
+    // feature stays off (or goes off below).
     if wanted.contains(&"with-faillock") {
-        let edited = pam_setup::guard_authselect_profile(ctx.sys)?;
-        if !edited.is_empty() {
-            ctx.sys.exec_ok(Cmd::new("authselect").arg("apply-changes"))?;
-            ctx.changes.push(format!("guarded the pam_faillock lines of {}", edited.join(", ")));
-        }
-        let unguarded = if ctx.sys.dry_run { Vec::new() } else { pam_setup::unguarded_faillock_lines(ctx.sys)? };
-        if !unguarded.is_empty() {
-            let why =
-                format!("lgp cannot guard these pam_faillock lines of its authselect profile, so it does not enable with-faillock: {}", unguarded.join("; "));
+        let unmanaged = if ctx.sys.dry_run { Vec::new() } else { pam_setup::unmanaged_faillock_lines(ctx.sys)? };
+        if unmanaged.is_empty() {
+            let edited = pam_setup::guard_authselect_profile(ctx.sys)?;
+            if !edited.is_empty() {
+                ctx.sys.exec_ok(Cmd::new("authselect").arg("apply-changes"))?;
+                ctx.changes.push(format!("guarded the pam_faillock lines of {}", edited.join(", ")));
+            }
+        } else {
+            let why = format!(
+                "lgp's authselect profile has pam_faillock lines not managed by lgp, which it leaves as they are, so it does not enable with-faillock: {}",
+                unmanaged.join("; ")
+            );
             ctx.warnings.push(why.clone());
             pam_not_applied(notes, p, true, false, &why);
             wanted.retain(|f| *f != "with-faillock");
@@ -634,9 +764,17 @@ fn pam_authselect(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut N
         }
         st.authselect_features.retain(|f| *f != feature);
     }
+    // authselect's own pam_faillock lines back, once lgp no longer wants the feature.
+    if !wanted.contains(&"with-faillock") && !held.iter().any(|f| f == "with-faillock") {
+        let edited = pam_setup::unguard_authselect_profile(ctx.sys)?;
+        if !edited.is_empty() {
+            ctx.sys.exec_ok(Cmd::new("authselect").arg("apply-changes"))?;
+            ctx.changes.push(format!("put authselect's pam_faillock lines back in {}", edited.join(", ")));
+        }
+    }
     if let Some(l) = &p.lockout {
         if wanted.contains(&"with-faillock") {
-            desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l), 0o644));
+            desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l, admin_group(ctx, p)), 0o644));
         }
     }
     if let Some(n) = p.history {

@@ -13,35 +13,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applied GPO's security template (`Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`,
   UTF-16LE or 8-bit) and merges it per setting, the GPO with precedence winning.
   Minimum password length and complexity go to pwquality (`minlen`, `minclass = 3`;
-  the Linux policy "Password quality for local accounts" wins when enabled); maximum
+  the Linux policy "Password quality for local accounts" wins when enabled; `lgp result`
+  says "written, but not enforced" where pam_pwquality is not in the PAM stack); maximum
   and minimum password age to `PASS_MAX_DAYS`/`PASS_MIN_DAYS` in `/etc/login.defs`
-  (edited in place) and `chage -M`/`-m` for local accounts with a password and a uid
-  from `UID_MIN` to `UID_MAX`; password history to pam_pwhistory `remember`; the lockout
-  threshold, reset time and duration to pam_faillock (`/etc/security/faillock.conf`).
+  (edited in place, the line in effect); password history to pam_pwhistory `remember`;
+  the lockout threshold, reset time and duration to pam_faillock
+  (`/etc/security/faillock.conf`), with the local administrators (`sudo` or `wheel`,
+  `admin_group`) never locked unless the GPO allows Administrator lockout.
   PAM: on Debian and Ubuntu lgp's own pam-auth-update profiles `lgp-faillock`,
-  `lgp-faillock-authfail` and `lgp-pwhistory`, enabled only while a GPO sets the
-  policy; on RHEL, Rocky and Alma the `with-faillock` and `with-pwhistory` features of
-  lgp's authselect profile. Safety rails: pam_faillock never locks root and never
-  counts domain users (`local_users_only`, also on every pam_faillock line); every PAM
-  line lgp adds is optional or guarded against a missing module; a maximum password
-  age is never applied to an account whose password it would expire at once (a warning
-  names the account until its password changes). `lgp result` lists each setting with
-  its value, what it became and its GPO; Windows-only settings are listed as not
-  applicable on Linux.
+  `lgp-faillock-authfail`, `lgp-faillock-authsucc` (failures cleared only by a logon
+  with the right password, not by cron's account checks) and `lgp-pwhistory`, enabled
+  only while a GPO sets the policy; on RHEL, Rocky and Alma the `with-faillock` and
+  `with-pwhistory` features of lgp's authselect profile, whose three authselect
+  pam_faillock lines lgp guards while it has `with-faillock` on (other pam_faillock lines
+  there are left alone and reported). Safety rails: pam_faillock never locks root and
+  never counts domain users (`local_users_only`, also on every pam_faillock line); the
+  PAM lines lgp writes are optional or guarded against a missing module. `lgp result`
+  lists each setting with its value, what it became and its GPO; Windows-only settings
+  are listed as not applicable on Linux.
+- Linux policy **Apply password age policy to existing local accounts** (Local Account
+  Security): only with it does the password age policy reach existing local accounts
+  (`chage -M`/`-m`, local accounts with a password and a uid from `UID_MIN` to
+  `UID_MAX`), and never an account whose password never expires or would expire within
+  `PASS_WARN_AGE` days (`lgp result` counts and names them). Without it a Default Domain
+  Policy changes only what new accounts get.
 - `lgp-core::inf`: the security template parser and per-setting merge, which keeps
   every section (Restricted Groups and User Rights Assignment come next).
+- The Debian package recommends `libpam-pwquality`.
 
 ### Changed
 
 - Security settings are reverted when their GPO stops applying and on `lgp leave`
   (login.defs lines, each account's password ages, PAM profiles and features,
-  `faillock.conf`, `pwhistory.conf`), where Windows leaves most of them in place.
-- lgp's authselect profile (`custom/lgp`) now has guarded pam_faillock lines: `preauth`
-  refuses only a locked account and ignores a missing module, `authfail` and the
-  account line are `optional`, all with `local_users_only`. The daemon updates the
-  profile of an earlier join at start; a `with-faillock` feature enabled by hand
-  therefore stops counting domain users.
-
+  authselect's pam_faillock lines, `faillock.conf`, `pwhistory.conf`), where Windows
+  leaves most of them in place.
 ## [0.1.0-alpha.4] - 2026-12-10
 
 ### Added

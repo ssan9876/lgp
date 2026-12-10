@@ -60,13 +60,17 @@ pub const FAILLOCK_ARGS: &str = "local_users_only";
 pub const PWHISTORY_CONTROL: &str = "[success=ok ignore=ignore user_unknown=ignore module_unknown=ignore default=die]";
 
 /// The account lockout policy (Security Settings > Account Policies) on Debian, in
-/// two pam-auth-update profiles that the Security Settings extension writes and
-/// enables only while a lockout threshold applies. pam_faillock needs two places
-/// in the auth stack and a profile has one priority: `preauth` before every module
-/// that checks a password (priority 1100, above pam_unix's 256 and pam_sss's 128),
-/// and `authfail` after all of them (priority 0, the last primary module, just
-/// before pam_deny), plus the account line that clears a user's failures after a
-/// successful logon. Every line is optional or guarded ([`FAILLOCK_PREAUTH_CONTROL`]).
+/// three pam-auth-update profiles that the Security Settings extension writes and
+/// enables only while a lockout threshold applies. pam_faillock needs three places
+/// in the auth stack and a profile has one priority and one type: `preauth` before
+/// every module that checks a password (priority 1100, above pam_unix's 256 and
+/// pam_sss's 128), `authfail` after all of them (priority 0, the last primary module,
+/// just before pam_deny), and `authsucc`, which clears a user's failures, in the
+/// Additional block that pam-auth-update puts after `requisite pam_deny` and
+/// `required pam_permit`, so only a logon whose password was right reaches it.
+/// There is no account line: pam_faillock in the account phase clears the failures
+/// on every account check, cron's included, which would undo the threshold. Every
+/// line is optional or guarded ([`FAILLOCK_PREAUTH_CONTROL`]).
 pub const DEBIAN_FAILLOCK_PROFILE: (&str, &str) = (
     "lgp-faillock",
     "\
@@ -76,9 +80,19 @@ Priority: 1100
 Auth-Type: Primary
 Auth:
 \t[success=ok auth_err=die default=ignore]\tpam_faillock.so preauth local_users_only
-Account-Type: Additional
-Account:
-\toptional\t\t\tpam_faillock.so local_users_only
+",
+);
+
+/// See [`DEBIAN_FAILLOCK_PROFILE`]. Reached only after a module accepted the password.
+pub const DEBIAN_FAILLOCK_AUTHSUCC_PROFILE: (&str, &str) = (
+    "lgp-faillock-authsucc",
+    "\
+Name: Linux Group Policy (account lockout of local accounts: clear failures after a logon)
+Default: no
+Priority: 1100
+Auth-Type: Additional
+Auth:
+\toptional\t\t\tpam_faillock.so authsucc local_users_only
 ",
 );
 
@@ -192,7 +206,7 @@ mod tests {
     #[test]
     fn account_policy_profiles_are_guarded_local_only_and_in_stack_order() {
         let (_, history) = debian_pwhistory_profile(24);
-        let profiles = [DEBIAN_FAILLOCK_PROFILE.1, DEBIAN_FAILLOCK_AUTHFAIL_PROFILE.1, history.as_str()];
+        let profiles = [DEBIAN_FAILLOCK_PROFILE.1, DEBIAN_FAILLOCK_AUTHFAIL_PROFILE.1, DEBIAN_FAILLOCK_AUTHSUCC_PROFILE.1, history.as_str()];
         for p in profiles {
             assert!(p.contains("\nDefault: no\n"), "enabled only by lgp, never by a package upgrade: {p}");
             assert!(!p.contains("even_deny_root") && !p.contains("root_unlock_time"), "root is never locked: {p}");
@@ -218,6 +232,15 @@ mod tests {
         assert!((257..1024).contains(&priority(&history)));
         assert!(history.contains("pam_pwhistory.so remember=24 use_authtok\nPassword-Initial:\n"));
         assert!(history.ends_with("pam_pwhistory.so remember=24\n"), "the first password module asks for the password itself");
+        // Failures are cleared only by a logon whose password was right: authsucc in the Additional
+        // block (after pam_deny and pam_permit), never in the account phase, which cron runs too.
+        assert!(DEBIAN_FAILLOCK_AUTHSUCC_PROFILE.1.contains("\nAuth-Type: Additional\n"));
+        let succ = profile_lines(DEBIAN_FAILLOCK_AUTHSUCC_PROFILE.1);
+        assert_eq!(succ.len(), 1);
+        assert_eq!((succ[0].1.as_str(), succ[0].2.as_str()), ("optional", "pam_faillock.so authsucc local_users_only"));
+        for p in profiles {
+            assert!(!p.contains("Account"), "no pam_faillock account line: {p}");
+        }
     }
 
     #[test]

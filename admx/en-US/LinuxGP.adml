@@ -123,6 +123,19 @@ A value containing # is not set for PAM sessions (pam_env reads it as a comment)
       <string id="PasswordQuality_Help">If you enable this policy, new passwords for local Linux accounts must meet these requirements (pam_pwquality, /etc/security/pwquality.conf.d/90-lgp.conf).
 
 Domain account passwords are governed by your domain password policy, not by this setting.</string>
+      <string id="PasswordAgeExistingAccounts">Apply password age policy to existing local accounts</string>
+      <string id="PasswordAgeExistingAccounts_Help">The maximum and minimum password age of the Password Policy (Computer Configuration &gt; Windows Settings &gt; Security Settings &gt; Account Policies) always apply to local Linux accounts created afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs).
+
+If you enable this policy, they also apply to existing local accounts with a password (chage -M and -m), except:
+  - root and system accounts (uid below UID_MIN), and accounts without a password;
+  - accounts whose password never expires (maximum age empty, -1 or 99999), as Windows leaves
+    accounts with &quot;Password never expires&quot;;
+  - accounts whose password the new maximum would expire within PASS_WARN_AGE days (7 by default),
+    or has already: they are named in `lgp result` and get the policy once their password changes.
+
+If you disable or do not configure this policy, existing accounts keep their password ages, and values lgp set before are put back (unless that would expire a password).
+
+Unlike Windows, which applies the domain password policy to every local account at once, lgp changes existing accounts only with this policy, so a Default Domain Policy cannot make the passwords of existing local accounts expire.</string>
       <string id="GnomeScreenLock">Screen lock</string>
       <string id="GnomeScreenLock_Help">If you enable this policy, GNOME locks the screen after the user is idle, and users cannot change these settings. This is the counterpart of the Windows screen saver timeout and &quot;Password protect the screen saver&quot; policies. Applied with dconf system databases; ignored on computers without dconf.</string>
       <string id="GnomeSettings">GNOME settings (dconf)</string>
