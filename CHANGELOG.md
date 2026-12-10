@@ -15,9 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/etc/selinux/config`, marked by a comment. *AppArmor profiles in complain mode* puts
   each listed profile in complain mode with a symlink in
   `/etc/apparmor.d/force-complain` and `apparmor_parser -r -C`. When a policy goes, and
-  on `lgp leave`, lgp puts the original line back byte for byte and `setenforce`s to the
-  mode it names. It also removes only the symlinks it created and reloads those profiles
-  with `apparmor_parser -r`. lgp never enables or disables SELinux or AppArmor and never
+  on `lgp leave`, lgp puts the original line back byte for byte and returns SELinux to
+  the mode it ran in before. It also removes only the symlinks it created and reloads
+  those profiles with `apparmor_parser -r`. Each record is saved before its change. lgp never enables or disables SELinux or AppArmor and never
   writes `SELINUX=disabled`. Profile names with `/` or `..` are refused.
 
 ## [0.1.0-alpha.5] - 2026-12-10

@@ -708,14 +708,20 @@ Security:
 | *SELinux mode*: Enforcing or Permissive (SELinux systems: RHEL, Rocky, Alma, Fedora) | `setenforce 1` or `0`, and the `SELINUX=` line of `/etc/selinux/config` (the line libselinux reads at boot), with a comment above it saying lgp set it |
 | *AppArmor profiles in complain mode*: profile file names in `/etc/apparmor.d`, such as `usr.sbin.cupsd` (AppArmor systems: Ubuntu, Debian) | a symlink per profile in `/etc/apparmor.d/force-complain`, which `apparmor_parser` honours whenever it loads the profile (also at boot); then `apparmor_parser -r -C <profile>` |
 
-The revert is exact, unlike Windows, which leaves (tattoos) such settings. When the
-policy is disabled, unlinked or no longer applies, and on `lgp leave`, lgp puts the
-original `SELINUX=` line back byte for byte and runs `setenforce` to the mode it names.
-It removes the force-complain symlinks it created and reloads those profiles as their
+The revert is exact, unlike Windows, which leaves (tattoos) such settings. lgp saves
+its record of each change before making it, so a crash in between still leaves it
+what to put back. When the policy is disabled, unlinked or no longer applies, and on
+`lgp leave`, lgp puts the original `SELINUX=` line back byte for byte. It also runs
+`setenforce` to the mode SELinux ran in before lgp first changed it, even when that
+differs from what the line names (an earlier `setenforce` by hand). Only without that
+record does it use the mode the line names. It removes the force-complain symlinks it
+created (the same files, not just the same names) and reloads those profiles as their
 files say (`apparmor_parser -r`). A force-complain symlink lgp did not create is never
 removed, and neither is a `SELINUX=` line someone changed after lgp set it. If
-`setenforce` or `apparmor_parser` fails, that change is undone and retried at the next
-refresh.
+`setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only
+towards enforcing, keeps its record and tries again at the next refresh. Where
+`apparmor_parser` is missing, profiles stay in complain mode, with a warning, until a
+refresh can reload them.
 
 lgp never enables or disables SELinux or AppArmor and never writes `SELINUX=disabled`.
 Where SELinux is disabled (enabling it needs a relabel and a reboot) or AppArmor is not

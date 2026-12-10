@@ -148,9 +148,9 @@ Unlike Windows, which applies the domain password policy to every local account 
 
 Security impact: in Permissive mode SELinux logs what it would deny but does not enforce it, so SELinux no longer confines any service. This weakens the computer&apos;s security. Use Permissive only for a limited time, for example while you fix an application, and then remove this policy.
 
-If you enable this policy, lgp runs setenforce and sets the SELINUX= line of /etc/selinux/config so that the mode survives a restart. lgp records the original line first.
+If you enable this policy, lgp runs setenforce and sets the SELINUX= line of /etc/selinux/config so that the mode survives a restart. lgp records the original line and the mode SELinux ran in first.
 
-If you disable or do not configure this policy, lgp puts the original line back exactly as it was and returns SELinux to the mode that line names. `lgp leave` does the same.
+If you disable or do not configure this policy, lgp puts the original line back exactly as it was and returns SELinux to the mode it ran in before. `lgp leave` does the same.
 
 lgp never enables or disables SELinux: on a computer where SELinux is disabled the policy is not applied and `lgp result` shows a warning, because enabling SELinux needs a relabel and a restart.</string>
       <string id="SelinuxMode_Mode_0">Enforcing</string>
