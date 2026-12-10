@@ -32,7 +32,8 @@
    Users and Groups for the computer and item-level targeting are done.)
 4. **Security Settings** (`GptTmpl.inf`): Restricted Groups → local groups; account
    lockout and password policy → `faillock` / `pwquality` for local accounts;
-   "Interactive logon: Message text" → `/etc/issue`.
+   "Interactive logon: Message text" → `/etc/issue`. (The parser, the account
+   lockout and password policy for local accounts, and Restricted Groups are done.)
 5. **User Administrative Templates**: user-scope Linux policies (GNOME per-user
    settings, user environment, default browser policies) and periodic user refresh
    for logged-on users.

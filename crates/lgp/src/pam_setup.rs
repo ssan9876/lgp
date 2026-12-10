@@ -122,6 +122,240 @@ pub fn with_lgp_session_lines(text: &str) -> Option<String> {
     (!missing.is_empty() && !text.trim().is_empty()).then(|| format!("{}\n{}\n", text.trim_end(), missing.join("\n")))
 }
 
+/// The files of an authselect profile that may hold pam_faillock lines.
+const AUTHSELECT_PAM_FILES: [&str; 5] = ["system-auth", "password-auth", "smartcard-auth", "fingerprint-auth", "postlogin"];
+
+/// The template authselect's pam_faillock lines carry.
+const WITH_FAILLOCK: &str = "{include if \"with-faillock\"}";
+
+/// The pam_faillock lines of authselect's sssd profile (`with-faillock`), word for
+/// word, and the guarded line lgp puts in place of each while it has the feature on:
+/// `preauth` with [`units::FAILLOCK_PREAUTH_CONTROL`], `authfail` and the account
+/// line `optional` (authselect has them `required`, so a missing module would refuse
+/// every logon; `authfail` is followed by `required pam_deny` anyway), and
+/// [`units::FAILLOCK_ARGS`]. The account line stays, as authselect has it: it clears
+/// a local user's failures at every account check, cron's included.
+fn authselect_faillock_lines() -> [(&'static str, String); 3] {
+    let args = units::FAILLOCK_ARGS;
+    [
+        ("auth required pam_faillock.so preauth silent", format!("auth {} pam_faillock.so preauth silent {args}", units::FAILLOCK_PREAUTH_CONTROL)),
+        ("auth required pam_faillock.so authfail", format!("auth optional pam_faillock.so authfail {args}")),
+        ("account required pam_faillock.so", format!("account optional pam_faillock.so {args}")),
+    ]
+}
+
+/// An active profile line as its words and its template part (`{...}`).
+fn line_parts(line: &str) -> Option<(Vec<&str>, String)> {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    // The template starts at the first `{` outside a control's brackets.
+    let control_end = if let Some(rest) = t.split_once(char::is_whitespace).map(|(_, r)| r.trim_start()) {
+        if rest.starts_with('[') {
+            t.len() - rest.len() + rest.find(']').unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let (body, template) = match t[control_end..].find('{') {
+        Some(i) => (&t[..control_end + i], t[control_end + i..].split_whitespace().collect::<Vec<_>>().join(" ")),
+        None => (t, String::new()),
+    };
+    Some((body.split_whitespace().collect(), template))
+}
+
+/// A profile line laid out as authselect lays them out (type, control, module and
+/// arguments, template in columns 1, 13, 58 and 113).
+fn profile_line(words: &str, template: &str) -> String {
+    let (ty, rest) = words.split_once(' ').unwrap_or((words, ""));
+    let (control, rest) = if rest.starts_with('[') { rest.split_at(rest.find(']').map_or(0, |i| i + 1)) } else { rest.split_once(' ').unwrap_or((rest, "")) };
+    let line = format!("{ty:<12}{control:<45}{}", rest.trim());
+    if template.is_empty() {
+        line
+    } else {
+        format!("{line:<111} {template}")
+    }
+}
+
+/// `line` swapped (authselect's line to lgp's guarded one, or back), when it is one of
+/// [`authselect_faillock_lines`] with authselect's template; None for every other line.
+fn swap_faillock_line(line: &str, to_guarded: bool) -> Option<String> {
+    let (words, template) = line_parts(line)?;
+    if template != WITH_FAILLOCK {
+        return None;
+    }
+    authselect_faillock_lines().into_iter().find_map(|(stock, guarded)| {
+        let (from, to) = if to_guarded { (stock.to_owned(), guarded) } else { (guarded, stock.to_owned()) };
+        from.split_whitespace().eq(words.iter().copied()).then(|| profile_line(&to, &template))
+    })
+}
+
+/// authselect's own pam_faillock line, guarded (see [`authselect_faillock_lines`]);
+/// None for every other line, which lgp leaves as it is.
+#[cfg(test)]
+fn guarded_faillock_line(line: &str) -> Option<String> {
+    swap_faillock_line(line, true)
+}
+
+fn swap_faillock_lines(text: &str, to_guarded: bool) -> Option<String> {
+    let mut changed = false;
+    let out: Vec<String> = text
+        .lines()
+        .map(|l| match swap_faillock_line(l, to_guarded) {
+            Some(g) => {
+                changed = true;
+                g
+            }
+            None => l.to_owned(),
+        })
+        .collect();
+    changed.then(|| out.join("\n") + "\n")
+}
+
+/// `text` with authselect's pam_faillock lines guarded; None if it has none.
+#[cfg(test)]
+fn guarded_faillock_lines(text: &str) -> Option<String> {
+    swap_faillock_lines(text, true)
+}
+
+/// `text` with lgp's guarded pam_faillock lines back as authselect wrote them; None if it has none.
+#[cfg(test)]
+fn stock_faillock_lines(text: &str) -> Option<String> {
+    swap_faillock_lines(text, false)
+}
+
+fn swap_authselect_profile(sys: &Sys, to_guarded: bool) -> Result<Vec<String>> {
+    let mut changed = Vec::new();
+    if sys.dry_run {
+        return Ok(changed);
+    }
+    for f in AUTHSELECT_PAM_FILES {
+        let p = format!("{AUTHSELECT_PROFILE_DIR}/{f}");
+        let Some(text) = sys.read_string_opt(&p)? else { continue };
+        if let Some(new) = swap_faillock_lines(&text, to_guarded) {
+            sys.write_file(&p, new.as_bytes(), 0o644)?;
+            changed.push(p);
+        }
+    }
+    Ok(changed)
+}
+
+/// Guards authselect's pam_faillock lines in lgp's own authselect profile, for the
+/// Security Settings extension, before it enables `with-faillock`. Only those exact
+/// lines: any other pam_faillock line is the administrator's and stays as it is
+/// (see [`unmanaged_faillock_lines`]). Returns the files changed; `authselect
+/// apply-changes` brings them to /etc/pam.d.
+pub fn guard_authselect_profile(sys: &Sys) -> Result<Vec<String>> {
+    swap_authselect_profile(sys, true)
+}
+
+/// Undoes [`guard_authselect_profile`], once lgp no longer wants `with-faillock`.
+pub fn unguard_authselect_profile(sys: &Sys) -> Result<Vec<String>> {
+    swap_authselect_profile(sys, false)
+}
+
+/// The auth and account pam_faillock lines of lgp's authselect profile that are
+/// neither authselect's nor lgp's guarded ones (`<file>: <line>`): not managed by
+/// lgp, so left as they are, and lgp does not enable `with-faillock` while there is one.
+pub fn unmanaged_faillock_lines(sys: &Sys) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for f in AUTHSELECT_PAM_FILES {
+        let Some(text) = sys.read_string_opt(format!("{AUTHSELECT_PROFILE_DIR}/{f}"))? else { continue };
+        for l in active_lines(&text).filter(|l| l.contains("pam_faillock.so")) {
+            let ty = l.split_whitespace().next().unwrap_or_default().trim_start_matches('-');
+            if matches!(ty, "auth" | "account") && swap_faillock_line(l, true).is_none() && swap_faillock_line(l, false).is_none() {
+                out.push(format!("{f}: {}", l.trim()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The selected authselect profile and its features (`authselect current --raw`),
+/// None when authselect has none selected or cannot tell.
+pub fn authselect_current(sys: &Sys) -> Result<Option<Vec<String>>> {
+    let out = sys.query(Cmd::new("authselect").args(["current", "--raw"]))?;
+    let words: Vec<String> = out.stdout.split_whitespace().map(str::to_owned).collect();
+    Ok((out.ok() && !words.is_empty()).then_some(words))
+}
+
+/// lgp's own authselect profile, as `authselect current` names it.
+pub const LGP_AUTHSELECT_PROFILE: &str = "custom/lgp";
+
+/// How much of a pam-auth-update profile is in /etc/pam.d.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// Every section's lines are there.
+    Active,
+    /// Some lines are there, not all.
+    Partial,
+    Absent,
+}
+
+/// The lines of a pam-auth-update profile by section (`Auth`, `Auth-Initial`,
+/// `Account`, ...), each line as its words.
+fn profile_sections(profile: &str) -> Vec<(String, Vec<Vec<String>>)> {
+    let mut out: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    for l in profile.lines() {
+        if l.starts_with([' ', '\t']) {
+            if let Some((_, lines)) = out.last_mut() {
+                if !l.trim().is_empty() {
+                    lines.push(l.split_whitespace().map(str::to_owned).collect());
+                }
+            }
+        } else if let Some((key, _)) = l.split_once(':') {
+            out.push((key.trim().to_owned(), Vec::new()));
+        }
+    }
+    out
+}
+
+/// Whether the lines of `profile` are in the common-* files pam-auth-update
+/// writes (`files` gives each file's text by name, `common-auth`, ...). A section
+/// counts when all its lines are there, or all its `-Initial` lines.
+pub fn profile_presence(profile: &str, files: &dyn Fn(&str) -> String) -> Presence {
+    let sections = profile_sections(profile);
+    let (mut complete, mut any, mut total) = (0, false, 0);
+    for (kind, file) in [("Auth", "common-auth"), ("Account", "common-account"), ("Password", "common-password"), ("Session", "common-session")] {
+        let lines_of = |name: &str| sections.iter().filter(|(k, _)| k == name).flat_map(|(_, l)| l.clone()).collect::<Vec<_>>();
+        let (plain, initial) = (lines_of(kind), lines_of(&format!("{kind}-Initial")));
+        if plain.is_empty() && initial.is_empty() {
+            continue;
+        }
+        total += 1;
+        let text = files(file);
+        let ty = kind.to_ascii_lowercase();
+        let have: Vec<Vec<&str>> = active_lines(&text)
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .filter(|w| w.first() == Some(&ty.as_str()))
+            .map(|w| w[1..].to_vec())
+            .collect();
+        let present = |line: &Vec<String>| have.iter().any(|h| h.iter().eq(line.iter()));
+        let all = |lines: &[Vec<String>]| !lines.is_empty() && lines.iter().all(present);
+        if all(&plain) || all(&initial) {
+            complete += 1;
+        }
+        any |= plain.iter().chain(&initial).any(present);
+    }
+    match (complete, any) {
+        (c, _) if c == total && total > 0 => Presence::Active,
+        (_, true) => Presence::Partial,
+        _ => Presence::Absent,
+    }
+}
+
+/// [`profile_presence`] on this system's /etc/pam.d.
+pub fn debian_profile_presence(sys: &Sys, profile: &str) -> Result<Presence> {
+    let mut texts = std::collections::BTreeMap::new();
+    for f in ["common-auth", "common-account", "common-password", "common-session"] {
+        texts.insert(f, sys.read_string_opt(format!("/etc/pam.d/{f}"))?.unwrap_or_default());
+    }
+    Ok(profile_presence(profile, &|f| texts.get(f).cloned().unwrap_or_default()))
+}
+
 /// Enables SSSD, home directory creation and the lgp session hook in PAM, the
 /// way each distribution expects. Returns how it was done, for [`restore`].
 pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
@@ -158,7 +392,9 @@ pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
 /// Brings lgp's PAM lines installed by an earlier version's [`configure`] up to
 /// this version (computers joined before the Environment policy have no
 /// pam_env line). `how` is what [`configure`] returned. Returns what changed;
-/// changes nothing when everything is current or PAM was set up by hand.
+/// changes nothing when everything is current or PAM was set up by hand. The PAM
+/// lines of the account policies are not join's: the Security Settings extension
+/// writes them (Debian profiles, guarded authselect lines) at every refresh.
 pub fn refresh(sys: &Sys, how: &str) -> Result<Vec<String>> {
     let mut changed = Vec::new();
     if how == "debian" {
@@ -181,6 +417,8 @@ pub fn refresh(sys: &Sys, how: &str) -> Result<Vec<String>> {
                 edited = true;
             }
         }
+        // The pam_faillock lines are not join's: the Security Settings extension
+        // guards them only while it has `with-faillock` on.
         // The edited profile reaches /etc/pam.d only when it is the selected one.
         let current = sys.query(Cmd::new("authselect").args(["current", "--raw"]))?;
         if edited && current.ok() && current.stdout.split_whitespace().next() == Some("custom/lgp") {
@@ -361,6 +599,104 @@ mod tests {
         fake.respond("authselect current", 0, "sssd\n");
         refresh(&sys, "authselect:").unwrap();
         assert!(!fake.ran("authselect apply-changes"));
+    }
+
+    /// authselect's pam_faillock lines (RHEL 9 sssd profile), with an administrator's
+    /// own line after them.
+    const AUTHSELECT_FAILLOCK: &str = "\
+auth        required                                     pam_faillock.so preauth silent                         {include if \"with-faillock\"}
+auth        sufficient                                   pam_unix.so {if not \"without-nullok\":nullok}
+auth        required                                     pam_faillock.so authfail                               {include if \"with-faillock\"}
+account     required                                     pam_faillock.so                                        {include if \"with-faillock\"}
+auth        required                                     pam_faillock.so authfail even_deny_root                {include if \"with-faillock\"}
+# auth required pam_faillock.so preauth
+";
+
+    /// The example stack of pam_faillock(8).
+    const MAN_PAGE_STACK: &str = "\
+auth     required       pam_securetty.so
+auth     required       pam_env.so
+auth     required       pam_nologin.so
+auth     [success=1 default=bad] pam_unix.so
+auth     [default=die]  pam_faillock.so authfail
+auth     sufficient     pam_faillock.so authsucc
+auth     required       pam_deny.so
+account  required       pam_unix.so
+password required       pam_unix.so shadow
+session  required       pam_selinux.so close
+session  required       pam_loginuid.so
+session  required       pam_unix.so
+session  required       pam_selinux.so open
+";
+
+    #[test]
+    fn only_authselects_own_faillock_lines_are_guarded_and_put_back() {
+        let g = guarded_faillock_lines(AUTHSELECT_FAILLOCK).unwrap();
+        let lines: Vec<&str> = g.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!(
+                "{:<111} {{include if \"with-faillock\"}}",
+                "auth        [success=ok auth_err=die default=ignore]     pam_faillock.so preauth silent local_users_only"
+            )
+        );
+        assert_eq!(lines[1], AUTHSELECT_FAILLOCK.lines().nth(1).unwrap(), "other modules are left alone");
+        assert!(lines[2].starts_with("auth        optional                                     pam_faillock.so authfail local_users_only "), "{}", lines[2]);
+        assert!(lines[3].starts_with("account     optional                                     pam_faillock.so local_users_only "), "{}", lines[3]);
+        // A line authselect does not ship is the administrator's: even_deny_root and `required` stay.
+        assert_eq!(lines[4], AUTHSELECT_FAILLOCK.lines().nth(4).unwrap());
+        assert_eq!(lines[5], "# auth required pam_faillock.so preauth", "comments are left alone");
+        assert_eq!(guarded_faillock_lines(&g), None, "once");
+        // And back, byte for byte (authselect's own layout).
+        let back = stock_faillock_lines(&g).unwrap();
+        assert_eq!(back, AUTHSELECT_FAILLOCK);
+        assert_eq!(stock_faillock_lines(&back), None);
+        // Without authselect's template (a plain /etc/pam.d line), nothing is touched.
+        assert_eq!(guarded_faillock_line("account required pam_faillock.so"), None);
+        assert_eq!(guarded_faillock_lines("auth required pam_unix.so\n"), None);
+    }
+
+    #[test]
+    fn the_man_page_faillock_stack_comes_through_unchanged_and_is_reported() {
+        let (_d, sys, _fake) = testing::sys();
+        assert_eq!(guarded_faillock_lines(MAN_PAGE_STACK), None);
+        let templated: String = MAN_PAGE_STACK.lines().map(|l| format!("{l:<100} {{include if \"with-faillock\"}}\n")).collect();
+        assert_eq!(guarded_faillock_lines(&templated), None);
+        put(&sys, "/etc/authselect/custom/lgp/system-auth", MAN_PAGE_STACK);
+        assert!(guard_authselect_profile(&sys).unwrap().is_empty());
+        assert!(unguard_authselect_profile(&sys).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/authselect/custom/lgp/system-auth")).unwrap(), MAN_PAGE_STACK);
+        assert_eq!(
+            unmanaged_faillock_lines(&sys).unwrap(),
+            ["system-auth: auth     [default=die]  pam_faillock.so authfail", "system-auth: auth     sufficient     pam_faillock.so authsucc"]
+        );
+    }
+
+    #[test]
+    fn refresh_leaves_the_faillock_lines_alone() {
+        let (_d, sys, fake) = testing::sys();
+        let text = format!("{AUTHSELECT_FAILLOCK}{}\n{}\n", units::PAM_ENV_LINE, units::PAM_LINE);
+        put(&sys, "/etc/authselect/custom/lgp/system-auth", &text);
+        put(&sys, "/etc/authselect/custom/lgp/smartcard-auth", AUTHSELECT_FAILLOCK);
+        fake.respond("authselect current", 0, "custom/lgp with-mkhomedir with-faillock\n");
+        assert!(refresh(&sys, "authselect:").unwrap().is_empty());
+        assert!(!fake.ran("authselect apply-changes"));
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/authselect/custom/lgp/smartcard-auth")).unwrap(), AUTHSELECT_FAILLOCK);
+    }
+
+    #[test]
+    fn profile_presence_reads_the_common_files() {
+        let (_, profile) = units::debian_pwhistory_profile(5);
+        let files = |password: &'static str| move |f: &str| if f == "common-password" { password.to_owned() } else { String::new() };
+        let plain = "password\t[success=ok ignore=ignore user_unknown=ignore module_unknown=ignore default=die]\tpam_pwhistory.so remember=5 use_authtok\n";
+        let initial = "password  [success=ok ignore=ignore user_unknown=ignore module_unknown=ignore default=die]  pam_pwhistory.so remember=5\n";
+        assert_eq!(profile_presence(&profile, &files(plain)), Presence::Active);
+        assert_eq!(profile_presence(&profile, &files(initial)), Presence::Active, "the -Initial lines count too");
+        assert_eq!(profile_presence(&profile, &files("#password\trequisite\tpam_pwhistory.so remember=5\n")), Presence::Absent);
+        assert_eq!(profile_presence(&profile, &files("")), Presence::Absent);
+        let two = "Name: x\nAuth-Type: Primary\nAuth:\n\trequired\tpam_a.so\nAccount-Type: Additional\nAccount:\n\toptional\tpam_b.so\n";
+        let auth_only = |f: &str| if f == "common-auth" { "auth\trequired\tpam_a.so\n".into() } else { String::new() };
+        assert_eq!(profile_presence(two, &auth_only), Presence::Partial);
     }
 
     #[test]

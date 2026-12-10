@@ -12,7 +12,9 @@
 //!   OUs, link order, Enforced, Block Inheritance, security filtering, WMI.
 //! * [`gpp`]      parses Group Policy Preferences XML and evaluates item-level
 //!   targeting.
-//! * [`defs`]     the Linux policy definitions (one YAML file) and typed access
+//! * [`inf`]      parses the security templates of Security Settings
+//!   (`GptTmpl.inf`) and merges them across GPOs.
+//! * [`defs`]    the Linux policy definitions (one YAML file) and typed access
 //!   to settings; [`admx`] renders the same definitions as ADMX/ADML.
 
 pub mod admx;
@@ -21,6 +23,7 @@ pub mod dn;
 pub mod gplink;
 pub mod gpo;
 pub mod gpp;
+pub mod inf;
 pub mod inifile;
 pub mod registry;
 pub mod regpol;

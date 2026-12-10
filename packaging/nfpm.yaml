@@ -113,6 +113,11 @@ overrides:
       - ldap-utils
       - smbclient
       - cifs-utils
+    # Password quality (the Linux policy and the GPO password policy) is enforced
+    # only when pam_pwquality is in the PAM stack; Ubuntu servers lack it.
+    recommends:
+      - nftables
+      - libpam-pwquality
   rpm:
     depends:
       - adcli

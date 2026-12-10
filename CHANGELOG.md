@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Security Settings**, first part: Account Policies for local accounts. lgp reads each
+  applied GPO's security template (`Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`,
+  UTF-16LE or 8-bit) and merges it per setting, the GPO with precedence winning.
+  Minimum password length and complexity go to pwquality (`minlen`, `minclass = 3`;
+  the Linux policy "Password quality for local accounts" wins when enabled; `lgp result`
+  says "written, but not enforced" where pam_pwquality is not in the PAM stack); maximum
+  and minimum password age to `PASS_MAX_DAYS`/`PASS_MIN_DAYS` in `/etc/login.defs`
+  (edited in place, the line in effect); password history to pam_pwhistory `remember`;
+  the lockout threshold, reset time and duration to pam_faillock
+  (`/etc/security/faillock.conf`), with the local administrators (`sudo` or `wheel`,
+  `admin_group`) never locked unless the GPO allows Administrator lockout.
+  PAM: on Debian and Ubuntu lgp's own pam-auth-update profiles `lgp-faillock`,
+  `lgp-faillock-authfail`, `lgp-faillock-authsucc` (failures cleared only by a logon
+  with the right password, not by cron's account checks) and `lgp-pwhistory`, enabled
+  only while a GPO sets the policy; on RHEL, Rocky and Alma the `with-faillock` and
+  `with-pwhistory` features of lgp's authselect profile, whose three authselect
+  pam_faillock lines lgp guards while it has `with-faillock` on (other pam_faillock lines
+  there are left alone and reported). Safety rails: pam_faillock never locks root and
+  never counts domain users (`local_users_only`, also on every pam_faillock line); the
+  PAM lines lgp writes are optional or guarded against a missing module. `lgp result`
+  lists each setting with its value, what it became and its GPO; Windows-only settings
+  are listed as not applicable on Linux.
+- Linux policy **Apply password age policy to existing local accounts** (Local Account
+  Security): only with it does the password age policy reach existing local accounts
+  (`chage -M`/`-m`, local accounts with a password and a uid from `UID_MIN` to
+  `UID_MAX`), and never an account whose password never expires or would expire within
+  `PASS_WARN_AGE` days (`lgp result` counts and names them). Without it a Default Domain
+  Policy changes only what new accounts get.
+- `lgp-core::inf`: the security template parser and per-setting merge, which keeps
+  every section (Restricted Groups and User Rights Assignment come next).
+- The Debian package recommends `libpam-pwquality`.
+- **Security Settings > Restricted Groups** (`[Group Membership]`). "Members of this
+  group" sets a local group's members exactly (the GPO with precedence wins with its
+  whole list); "This group is a member of" adds and removes nothing (additive across
+  GPOs). Administrators is `sudo` or `wheel`, Users is `users`; SIDs are named by the
+  domain (LDAP), accounts found through NSS; a group in Administrators gets the
+  administrators' sudo rights in its own part of `/etc/sudoers.d/lgp-admins`. Safety
+  rails: Administrators never loses its last local administrator who can log in with
+  a password (not locked, expired or inactive, a shell from `/etc/shells`; "kept
+  <user>: last local administrator"), or, with none such (a key-only cloud image),
+  any local member who may log in; the same for Debian's `admin` group when sudoers
+  names it; it is never left with no member and no sudo group; root is never removed;
+  system accounts are never added or removed; nobody is removed from their primary
+  group; a member lgp cannot resolve now (offline, a name NSS does not find) holds
+  back the group's removals, and a SID the domain does not know is skipped with a
+  warning; additions, then sudo rights, then removals, with the state saved around
+  each. `lgp result` lists each group with its GPO, members, what was added and
+  removed and who a rail kept.
+
+### Changed
+
+- Restricted Groups are reverted when they stop applying and on `lgp leave` (the
+  members lgp removed come back, the ones it added go, each only if it is still the
+  same account by uid and local or domain), where Windows leaves them in place. Where
+  they set a group's members they win over the Local Users and Groups preference,
+  whose items for that group are reported as overridden; a member "This group is a
+  member of" adds is never removed by a preference item, and one a preference item
+  adds too stays when Restricted Groups goes.
+- `/etc/sudoers.d/lgp-admins` has one part for the preference and one for Restricted
+  Groups, each changed and reverted on its own; the file is the preference's part,
+  minus the groups an Administrators "Members of this group" list leaves out
+  (commented out), plus Restricted Groups' part. A file written by an earlier version
+  is the preference's part.
+- Local Users and Groups: a member named `name@domain` is a domain member.
+- Security settings are reverted when their GPO stops applying and on `lgp leave`
+  (login.defs lines, each account's password ages, PAM profiles and features,
+  authselect's pam_faillock lines, `faillock.conf`, `pwhistory.conf`), where Windows
+  leaves most of them in place.
 ## [0.1.0-alpha.4] - 2026-12-10
 
 ### Added

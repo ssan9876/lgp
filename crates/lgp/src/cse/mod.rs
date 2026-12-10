@@ -16,6 +16,7 @@ pub mod messages;
 pub mod packages;
 pub mod pwquality;
 pub mod scripts;
+pub mod security;
 pub mod services;
 pub mod ssh;
 pub mod sudo;
@@ -186,6 +187,7 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(gpp::shortcuts::Shortcuts),
         Box::new(gpp::shortcuts::ShortcutsUser),
         Box::new(pwquality::PasswordQuality),
+        Box::new(security::SecuritySettings),
         Box::new(gnome::Gnome),
         Box::new(firewall::Firewall),
         Box::new(gpp::scheduled_tasks::ScheduledTasks),

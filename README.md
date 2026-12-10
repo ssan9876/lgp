@@ -36,10 +36,10 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it.
-* **29 Linux policies** in 11 areas (see `lgp policies`): SSH server, sudo, logon
+* **30 Linux policies** in 11 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
-  quality, GNOME settings and screen lock.
+  quality and password ages of existing local accounts, GNOME settings and screen lock.
 * **Native Windows features that just work** — GPMC's Scripts extension
   (Startup/Shutdown/Logon/Logoff: `.sh` scripts run on Linux, `.bat`/`.ps1` are
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
@@ -52,10 +52,16 @@ Security filtering, WMI filters                                         sshd, su
   Administrators and its members get `sudo` on Linux; copy a file from a share, put a
   launcher in the application menu. See
   [Preferences](#group-policy-preferences).
+* **Security Settings** — the password and account lockout policy of Computer
+  Configuration > Windows Settings > Security Settings > Account Policies, applied to
+  local accounts (pwquality, `login.defs`, pam_pwhistory, pam_faillock; `chage` on request),
+  and Restricted Groups (the exact members of Administrators, which is `sudo` or
+  `wheel`, and other local groups). See [Security Settings](#security-settings).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
-  state too. (Preference items follow Windows instead: see below.)
+  state too, and so are Security Settings, which Windows leaves in place. (Preference
+  items follow Windows instead: see below.)
 
 ## Quick start
 
@@ -310,7 +316,8 @@ written before removals, so there is no moment without administrators. A domain 
 cannot find it; an item with a member that cannot be resolved changes nothing. The
 sudoers file is checked with `visudo` before it is moved into place, and not written
 at all without `visudo`. Each refused action is a warning in `lgp result`, which lists
-every preference item as applied, skipped (and why), failed or removed.
+every preference item as applied, skipped (and why), failed or removed. Where
+[Restricted Groups](#restricted-groups) set a group's members, they win over these items.
 
 ### Drive Maps
 
@@ -415,6 +422,168 @@ after the session ends** rather than inside it, and the user's drives are discon
 when no session is left. No policy module or permissive mode is needed. Elsewhere (Debian,
 Ubuntu, SELinux off) the hook does it inside the session, as on Windows. Either way each
 session's logoff work runs once.
+
+## Security Settings
+
+lgp reads the security template GPMC writes for Computer Configuration > Policies >
+Windows Settings > Security Settings (`<GPO>\Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf`)
+from every applied GPO and merges it per setting like Windows: the GPO with precedence
+wins each setting. So far it applies **Account Policies to local accounts**, as a
+Windows member computer does (domain accounts follow the domain's policy on the domain
+controllers), and **Restricted Groups** ([below](#restricted-groups)).
+
+| Setting (GPMC) | Linux |
+|---|---|
+| Minimum password length | pwquality `minlen` |
+| Password must meet complexity requirements | pwquality `minclass = 3` (pwquality also refuses the user name) |
+| Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts); 0 = never (`99999`). Existing accounts: see below |
+| Minimum password age | `PASS_MIN_DAYS` (new accounts) |
+| Enforce password history | pam_pwhistory `remember` |
+| Account lockout threshold | pam_faillock `deny`, local accounts only |
+| Reset account lockout counter after | pam_faillock `fail_interval` |
+| Account lockout duration | pam_faillock `unlock_time`; "until an administrator unlocks it" (`-1` or `0`) = `0` (`faillock --user <name> --reset`) |
+| Allow Administrator account lockout | not set (the default): members of `sudo` (Debian, Ubuntu) or `wheel` (RHEL family) are never locked out (`admin_group`) |
+
+`lgp result` lists each setting under "Security Settings" with its value, what it
+became and the GPO that won it. Settings that mean nothing on Linux (renaming the
+Administrator or Guest account, reversible encryption, ...) are listed as "not
+applicable on Linux"; the other sections (User Rights Assignment, Security Options in
+the registry, audit policy) are listed as not applied yet, except
+the logon rights ("Allow log on locally", "Deny log on through Remote Desktop
+Services", ...), which SSSD enforces. The minimum length and complexity share
+`/etc/security/pwquality.conf.d/90-lgp.conf` with the Linux policy *Password quality for
+local accounts*: when that policy is enabled it wins, and `lgp result` says so. They are
+enforced only where pam_pwquality is in the PAM password stack: Ubuntu servers lack it
+until `libpam-pwquality` is installed (the lgp package recommends it), and `lgp result`
+says "written, but not enforced" until then.
+
+**Existing local accounts keep their password ages** unless the Linux policy *Apply
+password age policy to existing local accounts* (Local Account Security) is enabled.
+Windows applies the domain's maximum password age to every local account at once,
+except those with "Password never expires"; on Linux that would let the Default Domain
+Policy (42 days) start expiring the passwords of accounts that never expired before. With
+the policy enabled, `chage -M` / `-m` changes local accounts with a password and a uid
+from `UID_MIN` to `UID_MAX`, except:
+
+* root, system accounts, and accounts with a locked password (`!`, `*`: key-only
+  accounts, which an expired password would lock out of SSH);
+* accounts whose password never expires (maximum empty, `-1` or `99999`, the Linux
+  "Password never expires"; Debian and Ubuntu create every account that way), which keep
+  their maximum; `lgp result` gives their number;
+* accounts whose password the new maximum would expire within `PASS_WARN_AGE` days (7
+  by default) or has already: `lgp result` names them, and they get the maximum once
+  their password changes (Windows would make the user change it at the next logon).
+
+Safety rails, since this is the login path:
+
+* **pam_faillock never locks root** (no `even_deny_root`) **and never counts domain
+  users** (`local_users_only`, both in `/etc/security/faillock.conf` and on every
+  pam_faillock line, so it holds even without the file). The local administrators
+  (`sudo` or `wheel`) are never locked either, unless a GPO enables *Allow Administrator
+  account lockout*.
+* **The PAM lines lgp writes are optional or guarded**: a missing module or file is
+  ignored, never a refused logon. On Debian and Ubuntu the lines are lgp's own
+  pam-auth-update profiles, enabled only while a GPO sets the policy: `lgp-faillock`
+  (`preauth` before pam_unix and pam_sss), `lgp-faillock-authfail` (`authfail`, last before
+  pam_deny), `lgp-faillock-authsucc` (`authsucc` in the Additional block, which only a
+  logon with the right password reaches: it clears the user's failures) and
+  `lgp-pwhistory` (before pam_unix). There is no pam_faillock account line, so cron and
+  other account checks do not clear the failures.
+* On RHEL, Rocky and Alma they are the `with-faillock` and `with-pwhistory` features of
+  lgp's authselect profile `custom/lgp`. While lgp has `with-faillock` on, it rewrites
+  authselect's three pam_faillock lines (and only those) to the same guarded form, and
+  puts them back when it turns the feature off. Any other pam_faillock line in that
+  profile is left exactly as it is and reported as not managed by lgp; lgp then leaves
+  the feature off. authselect's structure stays: its account line clears a local user's
+  failures at every account check, cron's included, as on any RHEL computer with
+  `with-faillock`. Its pam_pwhistory line (`requisite`, local users only, password
+  changes only) is left as authselect has it; it takes `remember` from
+  `/etc/security/pwhistory.conf`, which pam reads from RHEL 9.2 on (lgp leaves
+  `with-pwhistory` off before that, and says so). Features that were on before are left
+  on. Other distributions, and RHEL computers with another authselect profile selected,
+  get the password ages and quality but not lockout and history (`lgp result` says why).
+* **A policy never expires a password** (see above). A revert that would put back a
+  maximum the password is already older than leaves the current one.
+* pam_pwhistory on Debian and Ubuntu sees domain users' password changes made on this
+  computer too; their passwords are not in `/etc/shadow`, so it never refuses theirs,
+  but it adds a row with a `*` for them to `/etc/security/opasswd`.
+
+**Unlike Windows, lgp reverts these settings** when the GPO no longer applies and on
+`lgp leave`: Windows leaves most security settings in place ("tattooing"). lgp puts
+back each `login.defs` line and each account's password ages as they were, removes its
+PAM profiles or turns off the authselect features it turned on, and restores
+`faillock.conf` and `pwhistory.conf`. When it cannot tell what applies (a template that
+cannot be read, or offline a GPO that set security settings and is not in the cache),
+it changes nothing.
+
+### Restricted Groups
+
+Computer Configuration > Policies > Windows Settings > Security Settings > Restricted
+Groups sets the members of local groups, with the mapping of the
+[Local Users and Groups preference](#group-policy-preferences): Administrators is `sudo`
+(Debian, Ubuntu) or `wheel` (RHEL family), Users is `users`, other local groups by
+name; other built-in groups have no Linux counterpart and are skipped with a warning.
+
+* **Members of this group** makes the members **exactly** the list: listed accounts are
+  added, every other member is removed; an empty list empties the group (within the
+  rails below). For one group the GPO with precedence wins with its whole list; lists
+  are not merged across GPOs, as on Windows.
+* **This group is a member of** adds the group (or account) to the groups listed and
+  removes nothing; these add up across GPOs and with "Members of this group".
+* Accounts are found as the preference finds them: a SID is named by the domain, then
+  every account through NSS (SSSD), written the way NSS spells it. Linux groups cannot
+  contain groups: a group (domain or local) in Administrators gets the administrators'
+  sudo rights in `/etc/sudoers.d/lgp-admins` (checked with `visudo`); in any other
+  group it is skipped with a warning. lgp cannot change the members of a domain group,
+  so "Members of this group" of a domain group, and "This group is a member of" into
+  one, are skipped (the empty "Members" line GPMC writes next to every "Member of" is
+  not even a warning).
+
+Safety rails:
+
+* **Administrators never loses its last local administrator.** That is a local account
+  from `UID_MIN` to `UID_MAX` that can log in with a password: a password hash that is
+  not locked (`!`, `*`, empty), not expired or inactive, and a shell `/etc/shells`
+  lists that is not nologin, false, true or git-shell. If Administrators has one, at
+  least one stays: when a list would remove them all, lgp keeps the one with the lowest
+  uid ("kept <user>: last local administrator"). If it has none (a cloud image whose
+  account logs in with an SSH key only), every local member that may log in (the same
+  test without the password and `/etc/shells`) stays, with a warning. Domain users and
+  groups, and a locked account in the list, do not count, so a domain outage cannot
+  shut every administrator out. Administrators is also never left with no member and
+  no sudo group at all. On Debian and Ubuntu the same holds for the `admin` group when
+  `/etc/sudoers` names it (`%admin`).
+* Root is never removed from a group; system accounts (uid outside `UID_MIN`..`UID_MAX`)
+  are never added or removed; no user is removed from their primary group.
+* A member lgp cannot resolve now (offline, where the domain cannot name a SID; a name
+  NSS does not find) holds back the group's removals, with a warning: what is resolved
+  is added, and what lgp added for an entry no line names any more is still taken
+  out. A SID the domain does not know, and a built-in principal (Everyone,
+  Authenticated Users, ...), are skipped with a warning and the rest applies.
+* Additions are written first, then the sudo rights, then removals; a sudoers file
+  `visudo` rejects is not written, and then nobody is removed. The state is saved
+  around each change, so an interrupted refresh loses no record.
+
+**With the Local Users and Groups preference**: Security Settings apply after
+preferences and win, as on Windows. A preference item that changes the members of a
+group "Members of this group" sets is skipped and reported as overridden by Restricted
+Groups (the removal of its members waits while it is). A member that "This group is a
+member of" adds is never removed by a preference item, and a member both add stays when
+Restricted Groups stops applying (the item takes it over). `/etc/sudoers.d/lgp-admins`
+has one part for each, and each changes and reverts only its own: the file is the
+preference's part, minus the groups a "Members of this group" list for Administrators
+leaves out (kept in the file, commented out), plus Restricted Groups' part. So the two
+never undo each other's change at every refresh, and a group keeps no sudo rights once
+neither applies.
+
+**Unlike Windows, which leaves Restricted Groups in place**, lgp records every member it
+added and removed, with its uid and whether it is a local or a domain account, and when
+the setting no longer applies (and on `lgp leave`) it puts back the members it removed
+and removes the ones it added, not the ones that were there before, and only if the
+account of that name is still the one recorded (else a warning). A member a preference
+item had removed is not lgp's addition. `lgp result` lists each group with the GPO that
+set it, the members it was given, what was added and removed, and who was kept by a
+rail.
 
 ## Supported distributions
 

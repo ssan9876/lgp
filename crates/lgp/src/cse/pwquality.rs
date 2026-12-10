@@ -1,5 +1,12 @@
 //! Local account password quality -> `/etc/security/pwquality.conf.d/90-lgp.conf`.
+//!
+//! The one writer of that file, for two sources: the Linux policy "Password
+//! quality for local accounts", and the password policy of Security Settings
+//! (minimum password length, complexity; [`super::security::account`]). When the
+//! Linux policy is enabled it wins, since it is Linux-specific; the Security
+//! Settings extension says so in `lgp result`.
 
+use super::security::{self, account};
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use anyhow::Result;
@@ -35,7 +42,19 @@ impl Cse for PasswordQuality {
             }
             vec![DesiredFile::new(FILE, format!("{}{body}", header("#", "password quality for local accounts")), 0o644)]
         } else {
-            Vec::new()
+            let t = security::load(ctx);
+            if t.hold.is_some() {
+                // What applies is not known (the Security Settings extension says why): no change.
+                return Ok(Outcome::Applied);
+            }
+            match account::pwquality_lines(&account::Policy::from_settings(&t.system_access())) {
+                Some(body) => vec![DesiredFile::new(
+                    FILE,
+                    format!("{}{body}", header("#", "password quality for local accounts (Security Settings > Account Policies > Password Policy)")),
+                    0o644,
+                )],
+                None => Vec::new(),
+            }
         };
         ctx.sync_files(&desired)?;
         Ok(Outcome::Applied)
