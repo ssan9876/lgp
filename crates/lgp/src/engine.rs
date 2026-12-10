@@ -598,6 +598,24 @@ mod tests {
         assert!(!rsop::render(&user, false).contains("Change watch"));
     }
 
+    /// Invoke-LgpUpdate.ps1 -Gpo writes `RefreshRequest` beside the Linux >
+    /// Group Policy settings to raise the GPO's version: no setting reads it.
+    #[test]
+    fn the_refresh_request_value_is_no_setting() {
+        let (_d, sys, _fake) = testing::sys();
+        let d = Definitions::builtin();
+        let key = d.policy_key(d.policy("ChangeWatch").unwrap());
+        assert_eq!(key, r"Software\Policies\LinuxGP\GroupPolicy", "the key the script writes to");
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, &[PolEntry::new(&key, "RefreshRequest", &RegValue::String("2026-12-10T09:30:00Z".into()))]);
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+        let r = Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap, HashMap::new(), false)), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(r.settings.is_empty(), "{:?}", r.settings);
+        assert!(r.extensions.iter().all(|x| x.status != crate::cse::CseStatus::Error && x.warnings.is_empty()), "{:?}", r.extensions);
+        assert_eq!(r.native, NativeSettings::default());
+    }
+
     /// The fingerprint a refresh saves is the one of what it read online; an
     /// offline refresh keeps the last one read online.
     #[test]
