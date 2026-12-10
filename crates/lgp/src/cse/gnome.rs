@@ -589,6 +589,8 @@ fn sync_user(
         if !sys.dry_run {
             let _ = std::fs::remove_dir(sys.path(format!("{}/locks", user_dir(old))));
             let _ = std::fs::remove_dir(sys.path(user_dir(old)));
+            // Only when it is empty (no other user's database left).
+            let _ = std::fs::remove_dir(sys.path(USER_SOURCE_DIR));
         }
     }
     Ok(())
