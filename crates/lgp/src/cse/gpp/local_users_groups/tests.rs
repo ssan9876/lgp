@@ -284,7 +284,8 @@ fn rail_admin_group_delete_all_users_has_no_window_and_is_never_emptied() {
     // Removing a removePolicy item takes sudo from its domain group; the local members
     // that remain count, so this is not "emptying" the group.
     let mut h = lab();
-    let item = group_item("2", r#"removePolicy="1""#, r#"groupSid="S-1-5-32-544" groupName="Administrators (built-in)""#, &member("CORP\\Linux Admins", "ADD", 1104));
+    let item =
+        group_item("2", r#"removePolicy="1""#, r#"groupSid="S-1-5-32-544" groupName="Administrators (built-in)""#, &member("CORP\\Linux Admins", "ADD", 1104));
     gpo(&mut h, "G", &groups_xml(&item));
     run(&mut h);
     assert!(h.file(ADMIN_SUDOERS).is_some());
