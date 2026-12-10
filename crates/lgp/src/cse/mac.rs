@@ -88,6 +88,11 @@ pub struct ComplainLink {
     /// leave complain mode.
     #[serde(default)]
     pub reload: bool,
+    /// The symlink changed since lgp made it, so lgp can no longer tell it from someone
+    /// else's: it is never removed or reloaded, and the record is kept only so that the
+    /// revert can still name it.
+    #[serde(default)]
+    pub unrecognised: bool,
 }
 
 pub struct MacMode;
@@ -605,7 +610,7 @@ fn complain(ctx: &mut CseCtx, st: &mut MacState, name: &str) -> Result<()> {
         ctx.warnings.push(format!("{FORCE_COMPLAIN_DIR} does not exist, so {name} stays as it is"));
         return Ok(());
     }
-    st.complain.push(ComplainLink { name: name.to_owned(), id: None, reload: false });
+    st.complain.push(ComplainLink { name: name.to_owned(), id: None, reload: false, unrecognised: false });
     if let Err(e) = checkpoint(ctx, st).and_then(|()| make_link(ctx.sys, name)) {
         forget(st, name);
         return Err(e);
@@ -628,7 +633,8 @@ fn complain(ctx: &mut CseCtx, st: &mut MacState, name: &str) -> Result<()> {
 
 /// Takes the profiles lgp put in complain mode, other than `keep`, out of it, as `how`
 /// says. Only symlinks recorded as lgp's and still the same file are removed; one
-/// removed or replaced by someone else is forgotten. The record says a reload is due
+/// removed or replaced by someone else is forgotten, and one still pointing to lgp's
+/// target but changed is left alone and named when it is forgotten. The record says a reload is due
 /// before the symlink goes, and stays until the reload is done. Returns the errors.
 fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: Revert) -> Vec<String> {
     let mut failed = Vec::new();
@@ -636,18 +642,37 @@ fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: R
     for rec in st.complain.clone() {
         let name = rec.name.as_str();
         let present = std::fs::symlink_metadata(ctx.sys.path(complain_link(name))).is_ok();
-        if (present && !is_our_link(ctx.sys, &rec)) || (!present && !rec.reload) {
+        let kept = keep.iter().any(|k| k == name);
+        if rec.unrecognised || (present && !is_our_link(ctx.sys, &rec) && links_to_profile(ctx.sys, name)) {
             // Still lgp's target, but no longer lgp's file: it may be an admin's now, so
-            // it stays, and whoever reads the log learns what it keeps in complain mode.
-            if present && links_to_profile(ctx.sys, name) {
-                ctx.warnings.push(format!(
-                    "{FORCE_COMPLAIN_DIR}/{name} is no longer recognisably lgp's (it changed since lgp made it): it stays, and keeps {name} in complain mode until you remove it"
-                ));
+            // it stays. The record stays while the profile is wanted, so that the revert,
+            // however much later, still tells the admin what keeps it in complain mode.
+            match (present, kept) {
+                (false, _) => forget(st, name),
+                (true, true) if !rec.unrecognised => {
+                    ctx.warnings.push(format!(
+                        "{FORCE_COMPLAIN_DIR}/{name} is no longer recognisably lgp's (it changed since lgp made it): lgp leaves it alone from now on, also when the policy no longer lists {name}"
+                    ));
+                    if let Some(r) = record_mut(st, name) {
+                        r.unrecognised = true;
+                        r.reload = false;
+                    }
+                }
+                (true, true) => {}
+                (true, false) => {
+                    ctx.warnings.push(format!(
+                        "{FORCE_COMPLAIN_DIR}/{name} is no longer recognisably lgp's (it changed since lgp made it): it stays, and keeps {name} in complain mode until you remove it"
+                    ));
+                    forget(st, name);
+                }
             }
+            continue;
+        }
+        if (present && !is_our_link(ctx.sys, &rec)) || (!present && !rec.reload) {
             forget(st, name);
             continue;
         }
-        if keep.iter().any(|k| k == name) {
+        if kept {
             match (present, record_mut(st, name)) {
                 // Left in complain mode by a failed reload: made again by the apply.
                 (false, _) => forget(st, name),

@@ -595,6 +595,27 @@ mod tests {
     use super::*;
     use crate::sys::testing::{self, install};
 
+    /// Leave's output, per extension: the error first, then the changes, then the
+    /// warnings, so what the revert left in place is named after what it did.
+    #[test]
+    fn revert_report_lists_errors_changes_then_warnings() {
+        let result = |name: &str, status, changes: &[&str], warnings: &[&str], detail: Option<&str>| CseResult {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            status,
+            changes: changes.iter().map(|s| s.to_string()).collect(),
+            warnings: warnings.iter().map(|s| s.to_string()).collect(),
+            detail: detail.map(str::to_owned),
+            items: Vec::new(),
+        };
+        let report = revert_report(vec![
+            result("First", CseStatus::Error, &["undid a"], &["left b"], Some("failed c")),
+            result("Second", CseStatus::Ok, &[], &["left d"], Some("ignored, not an error")),
+            result("Third", CseStatus::NotApplicable, &[], &[], None),
+        ]);
+        assert_eq!(report, ["First: failed c", "First: undid a", "First: warning: left b", "Second: warning: left d"]);
+    }
+
     #[test]
     fn names_and_configs() {
         assert_eq!(default_computer_name("web-server-production-01.corp.example.com"), "WEB-SERVER-PROD");

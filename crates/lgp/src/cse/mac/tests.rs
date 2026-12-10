@@ -782,6 +782,41 @@ fn ac4_a_changed_link_is_named_at_unlink_and_leave() {
     }
 }
 
+/// AC4/AC6: config management may change lgp's link while the GPO still lists the
+/// profile; the unlink or leave that comes later must still name it, or the admin never
+/// learns which link holds the profile in complain mode. The refreshes in between say so
+/// once, not every time, and leave is not held up by it.
+#[test]
+fn ac4_a_link_changed_while_listed_is_named_at_unlink_and_leave() {
+    let want = "force-complain/usr.sbin.cupsd is no longer recognisably lgp's";
+    for leave in [false, true] {
+        let mut h = ubuntu();
+        h.enable("AppArmorComplainProfiles", &[("Profiles", Val::List(&[CUPSD]))]);
+        h.run(&MacMode);
+        pretend_link_changed(&mut h);
+        let r = h.run(&MacMode);
+        assert_eq!(r.warnings.iter().filter(|w| w.contains(want)).count(), 1, "{r:?}");
+        let r = h.run(&MacMode);
+        assert!(r.warnings.is_empty(), "{r:?}");
+        assert_eq!(complained(&h), [CUPSD]);
+        let said = if leave {
+            h.state.save(&h.sys).unwrap();
+            let said = crate::join::revert_report(crate::engine::Engine::new(&h.sys, Some(&h.cfg)).revert_all(Scope::Machine, None).unwrap());
+            let st = crate::state::State::load(&h.sys).unwrap();
+            assert!(!st.cse.get(ID).is_some_and(crate::state::holds_records), "{:?}", st.cse.get(ID));
+            said
+        } else {
+            h.clear();
+            let r = h.run(&MacMode);
+            assert!(complained(&h).is_empty());
+            r.warnings
+        };
+        assert!(said.iter().any(|w| w.contains(want) && w.contains("keeps usr.sbin.cupsd in complain mode")), "leave {leave}: {said:?}");
+        assert!(link(&h, CUPSD).is_some());
+        assert!(!h.fake.ran("apparmor_parser -r /etc"), "{:?}", h.fake.commands());
+    }
+}
+
 /// AC1: a mark a tool moved away from lgp's line is still lgp's; left behind, it would
 /// stay in the file for good and a second one would join it at the next apply.
 #[test]
