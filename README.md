@@ -31,15 +31,19 @@ Security filtering, WMI filters                                         sshd, su
   Enforced; Block Inheritance; disabled links; computer/user halves disabled;
   security filtering on the *Apply Group Policy* right; WMI filters (with a Linux
   WMI namespace); loopback Merge/Replace; background refresh every 90 min ± 30
-  (honoring the Windows refresh-interval policy); cached processing when the domain
-  is unreachable; version-based SYSVOL caching.
+  (honoring the Windows refresh-interval policy), for the computer and for each
+  logged-on domain user ([User policy](#user-policy)); cached processing when the
+  domain is unreachable; version-based SYSVOL caching.
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it.
-* **30 Linux policies** in 11 areas (see `lgp policies`): SSH server, sudo, logon
+* **38 Linux policies** in 12 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
-  quality and password ages of existing local accounts, GNOME settings and screen lock.
+  quality and password ages of existing local accounts, GNOME settings and screen
+  lock; and in User Configuration, per user: GNOME wallpaper, screen saver, screen
+  lock, favorite applications, network proxy and dconf keys, and user environment
+  variables.
 * **Native Windows features that just work** — GPMC's Scripts extension
   (Startup/Shutdown/Logon/Logoff: `.sh` scripts run on Linux, `.bat`/`.ps1` are
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
@@ -83,11 +87,102 @@ Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
 Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
 
+## User policy
+
+User Configuration applies to domain users (SSSD; local accounts get none) from the
+GPOs linked to the user's OU, or to the computer's with loopback processing. It is
+applied **at logon**, by the PAM session hook, and then **in the background** while the
+user has a session: the lgp daemon refreshes each domain user with an open logind
+session every 90 minutes plus a random 0-30 minutes per user, counted from the logon,
+like Windows. Change that with *Linux > Group Policy > User Group Policy refresh
+interval* (Computer Configuration; Disabled = at logon only); when it is not configured,
+the Windows *Set Group Policy refresh interval for users* in the user's GPOs applies,
+and *Turn off background refresh of Group Policy* stops it too. The background refresh
+is `sudo lgp update --user <name>`: it reads the user's OU, groups (nested, from
+`tokenGroups` or a transitive member search) and GPOs with the **computer's** Kerberos
+ticket, so it needs nothing from the user. Only uids SSSD resolves, that are not in
+`/etc/passwd`, and that the system resolves to the same name are refreshed; a lookup
+that fails is tried again later. One user's failed refresh does not hold up the others,
+and a logon waiting for the refresh lock goes first: the background refresh gives way
+before it starts and between extensions, and is due again two minutes later.
+Nothing user policy does depends on the logoff hook (which SELinux may
+keep from lgp's files on RHEL). `lgp result --user <name>` shows the last user
+refresh, with every user setting and the GPO that won it.
+
+User Configuration > Policies > Administrative Templates > Linux:
+
+| Policy | Linux |
+|---|---|
+| Desktop (GNOME) > Desktop wallpaper | `org/gnome/desktop/background` `picture-uri`, `picture-uri-dark` (a path becomes a `file://` URI), `picture-options` |
+| Desktop (GNOME) > Screen saver (blank the screen when idle) | `org/gnome/desktop/session/idle-delay`, `org/gnome/desktop/screensaver/idle-activation-enabled`; Disabled: never blanks |
+| Desktop (GNOME) > Password protect the screen (lock screen) | `org/gnome/desktop/screensaver` `lock-enabled`, `lock-delay`; Disabled: does not lock |
+| Desktop (GNOME) > Favorite applications | `org/gnome/shell/favorite-apps` (the dash, Ubuntu Dock) |
+| Desktop (GNOME) > Network proxy (GNOME) | `org/gnome/system/proxy` `mode`, `autoconfig-url`, `ignore-hosts` (an empty box: GNOME's default `localhost, 127.0.0.0/8, ::1`), and `http`/`https` `host` and `port` |
+| Desktop (GNOME) > GNOME settings for the user (dconf) | any dconf key, as a GVariant literal |
+| Environment > User environment variables | the user's variable file, shared with Environment preferences ([below](#environment)) |
+
+**GNOME, per user.** Each user with GNOME settings gets a dconf database: lgp writes
+its key files to `/etc/lgp/dconf/lgp-user-<uid>.d/90-lgp` (and `locks/90-lgp`) and
+compiles them with `dconf compile` into `/etc/dconf/db/lgp-user-<uid>`. They are kept
+out of `/etc/dconf/db` so that `dconf update` never compiles them: `dconf update`
+compiles every changed `*.d` folder, skips one it cannot parse (its old database stays)
+and exits 1, so one bad user value would fail every update. A user database that does
+not compile fails that user's refresh only (lgp puts the key files back; the compiled
+database in place stays). Values are checked first (no control character, quotes
+closed, brackets matched), and choices such as the wallpaper style must be one of the
+policy's. The user reads the database through a **runtime profile**
+`/run/dconf/user/<uid>`, which dconf reads instead of `/etc/dconf/profile/user` when
+`DCONF_PROFILE` is not set (dconf 0.19 and later). lgp writes it at every user refresh
+(`/run` is emptied at boot) as a copy of the profile the user would get otherwise
+(`/etc/dconf/profile/user`, else the distribution's in `/usr/share/dconf/profile`, else
+`user-db:user`), with the user's database right above `system-db:local`, which it always
+lists (lgp compiles an empty `local` database when there is none, and removes it, with
+the dconf folders it made, along with the last GNOME policy, unless the admin has put
+key files into `local.d` since):
+
+```text
+user-db:user                 the user's own changes
+system-db:lgp-user-<uid>     User Configuration
+system-db:local              Computer Configuration (lgp's 90-lgp, and the admin's local.d)
+system-db:site ...           what the profile lists after local (Fedora, RHEL)
+```
+
+dconf takes each key from the first database that has it, unless a database locks it:
+then from the lowest database that locks it. So a user's own change wins over a policy
+value that is not locked, and a key is locked only when the policy says so ("Prevent
+users from changing it"). With `local` below the user's database, a key the computer
+locks is the computer's whatever the user's database holds. A key the computer sets
+without a lock would be the user database's, so every key the computer sets or locks
+(`local.d` and `local.d/locks`, lgp's and the admin's) is left out of the user's
+database with a warning naming it: the computer wins, as on Windows. When Computer
+Configuration changes the computer's database or the default profile, lgp filters every
+user database again and rewrites every runtime profile; an admin's own edit of `local.d`
+or of the profile reaches the users at their next refresh (the computer's locks win
+meanwhile). Users with no user GNOME settings get no profile and no database: nothing
+changes for them. A running session sees changed values at once (lgp marks the
+replaced database stale, as `dconf update` does), but dconf reads the profile once,
+when a program starts: a new or changed profile (the user's first GNOME settings, a
+new profile from the computer) reaches a running session at its next logon. GNOME's
+own programs ignore keys of schemas they do not have; computers without `dconf` skip
+these policies. To look at what a user gets without a desktop:
+`sudo DCONF_PROFILE=/run/dconf/user/<uid> dconf dump /` and `... dconf list-locks /`.
+A uid's files belong to whoever has the uid now: after a rename or a reused uid, the
+new name takes them over.
+
+**Removal.** When a user policy stops applying (the GPO is unlinked or filtered out, the
+user moves to another OU), the next refresh for that user, at logon or in the
+background, removes what it set: the keys, and with the last one the user's database,
+its compiled file and the runtime profile; the user's variable file loses the variables.
+`lgp leave` does this for every user lgp holds something for, also users SSSD no longer
+knows. It takes the refresh lock, stops the daemon, reverts, and keeps the lock until
+lgp's PAM hook is gone, so no refresh can put policy back.
+
 ## Group Policy Preferences
 
 lgp reads the preferences GPMC writes (Computer and User Configuration > Preferences,
 stored in `<GPO>\{Machine,User}\Preferences\<Type>\<Type>.xml`; user preferences are
-applied at logon) and applies them like Windows: GPO by
+applied at logon and at the background refresh of user policy, where drives already
+mapped stay and new ones wait for the next logon) and applies them like Windows: GPO by
 GPO in link order, items in the order GPMC lists them, so for the same account or group
 the item processed last wins. Supported so far:
 
@@ -131,7 +226,10 @@ otherwise win), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironmen
 variable set both by a preference and by the Environment policy takes the **policy's
 value** (on Windows, policy is applied after preferences), with a warning. User
 Configuration items with "User variable" (`user="1"`) are written at logon (the `lgp
-pam` session hook) to `/etc/lgp/user-environment/<uid>.sh`, which login shells read
+pam` session hook) and at the background refresh of user policy, together with the
+*User environment variables* policy (User Configuration > Linux > Environment), to one
+file per user; there too the **policy's value** wins for a variable both set, with a
+warning naming it. The file, `/etc/lgp/user-environment/<uid>.sh`, is what login shells read
 through `/etc/profile.d/lgp-user-environment.sh` and the user's systemd manager
 (graphical sessions, user services) through a user environment generator, when it
 starts; at the first logon the manager is already running, so lgp has it re-run its

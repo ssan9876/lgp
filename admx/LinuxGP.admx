@@ -45,6 +45,9 @@
     <category name="Linux_Desktop" displayName="$(string.Cat_Linux_Desktop)">
       <parentCategory ref="Linux" />
     </category>
+    <category name="Linux_GroupPolicy" displayName="$(string.Cat_Linux_GroupPolicy)">
+      <parentCategory ref="Linux" />
+    </category>
   </categories>
   <policies>
     <policy name="SshPermitRootLogin" class="Machine" displayName="$(string.SshPermitRootLogin)" explainText="$(string.SshPermitRootLogin_Help)" presentation="$(presentation.SshPermitRootLogin)" key="Software\Policies\LinuxGP\SSH" valueName="SshPermitRootLogin">
@@ -289,6 +292,15 @@
         <text id="NoProxy" valueName="Proxy_NoProxy" maxLength="4096" />
       </elements>
     </policy>
+    <policy name="UserEnvironmentVariables" class="User" displayName="$(string.UserEnvironmentVariables)" explainText="$(string.UserEnvironmentVariables_Help)" presentation="$(presentation.UserEnvironmentVariables)" key="Software\Policies\LinuxGP\Environment" valueName="UserEnvironmentVariables">
+      <parentCategory ref="Linux_Environment" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <list id="Variables" key="Software\Policies\LinuxGP\Environment\UserEnvironmentVariables_Variables" explicitValue="true" />
+      </elements>
+    </policy>
     <policy name="PasswordQuality" class="Machine" displayName="$(string.PasswordQuality)" explainText="$(string.PasswordQuality_Help)" presentation="$(presentation.PasswordQuality)" key="Software\Policies\LinuxGP\Security" valueName="PasswordQuality">
       <parentCategory ref="Linux_Security" />
       <supportedOn ref="SUPPORTED_LinuxGP" />
@@ -326,6 +338,92 @@
       <elements>
         <list id="Settings" key="Software\Policies\LinuxGP\Desktop\GNOME\GnomeSettings_Settings" explicitValue="true" />
         <boolean id="Lock" valueName="GnomeSettings_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserGnomeWallpaper" class="User" displayName="$(string.UserGnomeWallpaper)" explainText="$(string.UserGnomeWallpaper_Help)" presentation="$(presentation.UserGnomeWallpaper)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="UserGnomeWallpaper">
+      <parentCategory ref="Linux_Desktop" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <text id="Picture" valueName="UserGnomeWallpaper_Picture" maxLength="4096" />
+        <enum id="Style" valueName="UserGnomeWallpaper_Style" required="true">
+          <item displayName="$(string.UserGnomeWallpaper_Style_0)"><value><string>zoom</string></value></item>
+          <item displayName="$(string.UserGnomeWallpaper_Style_1)"><value><string>scaled</string></value></item>
+          <item displayName="$(string.UserGnomeWallpaper_Style_2)"><value><string>stretched</string></value></item>
+          <item displayName="$(string.UserGnomeWallpaper_Style_3)"><value><string>centered</string></value></item>
+          <item displayName="$(string.UserGnomeWallpaper_Style_4)"><value><string>wallpaper</string></value></item>
+          <item displayName="$(string.UserGnomeWallpaper_Style_5)"><value><string>spanned</string></value></item>
+        </enum>
+        <boolean id="Lock" valueName="UserGnomeWallpaper_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserGnomeScreenSaver" class="User" displayName="$(string.UserGnomeScreenSaver)" explainText="$(string.UserGnomeScreenSaver_Help)" presentation="$(presentation.UserGnomeScreenSaver)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="UserGnomeScreenSaver">
+      <parentCategory ref="Linux_Desktop" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <decimal id="IdleDelaySeconds" valueName="UserGnomeScreenSaver_IdleDelaySeconds" minValue="1" maxValue="86400" />
+        <boolean id="Lock" valueName="UserGnomeScreenSaver_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserGnomeScreenLock" class="User" displayName="$(string.UserGnomeScreenLock)" explainText="$(string.UserGnomeScreenLock_Help)" presentation="$(presentation.UserGnomeScreenLock)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="UserGnomeScreenLock">
+      <parentCategory ref="Linux_Desktop" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <decimal id="LockDelaySeconds" valueName="UserGnomeScreenLock_LockDelaySeconds" minValue="0" maxValue="3600" />
+        <boolean id="Lock" valueName="UserGnomeScreenLock_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserGnomeFavoriteApps" class="User" displayName="$(string.UserGnomeFavoriteApps)" explainText="$(string.UserGnomeFavoriteApps_Help)" presentation="$(presentation.UserGnomeFavoriteApps)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="UserGnomeFavoriteApps">
+      <parentCategory ref="Linux_Desktop" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <list id="Apps" key="Software\Policies\LinuxGP\Desktop\GNOME\UserGnomeFavoriteApps_Apps" valuePrefix="Item" />
+        <boolean id="Lock" valueName="UserGnomeFavoriteApps_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserGnomeProxy" class="User" displayName="$(string.UserGnomeProxy)" explainText="$(string.UserGnomeProxy_Help)" presentation="$(presentation.UserGnomeProxy)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="UserGnomeProxy">
+      <parentCategory ref="Linux_Desktop" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <enum id="Mode" valueName="UserGnomeProxy_Mode" required="true">
+          <item displayName="$(string.UserGnomeProxy_Mode_0)"><value><string>manual</string></value></item>
+          <item displayName="$(string.UserGnomeProxy_Mode_1)"><value><string>auto</string></value></item>
+          <item displayName="$(string.UserGnomeProxy_Mode_2)"><value><string>none</string></value></item>
+        </enum>
+        <text id="HttpProxy" valueName="UserGnomeProxy_HttpProxy" maxLength="4096" />
+        <text id="HttpsProxy" valueName="UserGnomeProxy_HttpsProxy" maxLength="4096" />
+        <text id="AutoConfigUrl" valueName="UserGnomeProxy_AutoConfigUrl" maxLength="4096" />
+        <text id="IgnoreHosts" valueName="UserGnomeProxy_IgnoreHosts" maxLength="4096" />
+        <boolean id="Lock" valueName="UserGnomeProxy_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserGnomeSettings" class="User" displayName="$(string.UserGnomeSettings)" explainText="$(string.UserGnomeSettings_Help)" presentation="$(presentation.UserGnomeSettings)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="UserGnomeSettings">
+      <parentCategory ref="Linux_Desktop" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <list id="Settings" key="Software\Policies\LinuxGP\Desktop\GNOME\UserGnomeSettings_Settings" explicitValue="true" />
+        <boolean id="Lock" valueName="UserGnomeSettings_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="UserPolicyRefresh" class="Machine" displayName="$(string.UserPolicyRefresh)" explainText="$(string.UserPolicyRefresh_Help)" presentation="$(presentation.UserPolicyRefresh)" key="Software\Policies\LinuxGP\GroupPolicy" valueName="UserPolicyRefresh">
+      <parentCategory ref="Linux_GroupPolicy" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <decimal id="IntervalMinutes" valueName="UserPolicyRefresh_IntervalMinutes" minValue="0" maxValue="44640" />
+        <decimal id="OffsetMinutes" valueName="UserPolicyRefresh_OffsetMinutes" minValue="0" maxValue="1440" />
       </elements>
     </policy>
   </policies>

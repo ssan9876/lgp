@@ -254,4 +254,61 @@ mod tests {
         let e = format!("{:#}", machine_ccache(&sys, &cfg).unwrap_err());
         assert!(e.contains("Cannot contact any KDC") && e.contains("unreachable") && e.contains("clock"), "{e}");
     }
+
+    /// `lgp update --user` and the daemon's background refresh have no ticket of
+    /// the user's: the user's OU and groups come from LDAP with the computer's,
+    /// also when the computer may not read the user's `tokenGroups`.
+    #[test]
+    fn a_user_snapshot_needs_only_the_computers_ticket() {
+        use base64::Engine;
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let cfg = Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "UBU01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        };
+        let src = AdSource {
+            sys: &sys,
+            cfg: &cfg,
+            dc: "dc1.corp.example.com".into(),
+            site: None,
+            default_nc: "DC=corp,DC=example,DC=com".into(),
+            config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
+            machine_ccache: "FILE:/var/lib/lgp/machine.ccache".into(),
+            force_download: false,
+        };
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(Sid::well_known(s).to_bytes());
+        const P: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
+        let user = "CN=John Doe,OU=Staff,OU=Corp,DC=corp,DC=example,DC=com";
+        fake.respond(
+            &format!("{P}DC=corp,DC=example,DC=com -s sub (&(objectCategory=user)(sAMAccountName=jdoe))"),
+            0,
+            &format!("dn: {user}\nobjectSid:: {}\nprimaryGroupID: 513\n", b64("S-1-5-21-1-2-3-1500")),
+        );
+        // tokenGroups not readable: the entry comes back without it.
+        fake.respond(&format!("{P}{user} -s base"), 0, &format!("dn: {user}\n"));
+        fake.respond(
+            &format!("{P}DC=corp,DC=example,DC=com -s sub (member:1.2.840.113556.1.4.1941:="),
+            0,
+            &format!("dn: CN=Linux Admins,OU=Groups,DC=corp,DC=example,DC=com\nobjectSid:: {}\n", b64("S-1-5-21-1-2-3-1700")),
+        );
+        for som in ["DC=corp,DC=example,DC=com", "OU=Corp,DC=corp,DC=example,DC=com", "OU=Staff,OU=Corp,DC=corp,DC=example,DC=com"] {
+            fake.respond(&format!("{P}{som} -s base"), 0, &format!("dn: {som}\n"));
+        }
+        let snap = src.snapshot(&Principal::User { name: "jdoe@corp.example.com".into(), ccache: None }).unwrap();
+        assert_eq!(snap.principal_dn, user);
+        let soms: Vec<&str> = snap.soms.iter().map(|s| s.dn.as_str()).collect();
+        assert_eq!(soms, ["DC=corp,DC=example,DC=com", "OU=Corp,DC=corp,DC=example,DC=com", "OU=Staff,OU=Corp,DC=corp,DC=example,DC=com"]);
+        for sid in ["S-1-5-21-1-2-3-1500", "S-1-5-21-1-2-3-1700", "S-1-5-21-1-2-3-513", AUTHENTICATED_USERS] {
+            assert!(snap.sids.contains(&Sid::well_known(sid)), "{sid} missing from {:?}", snap.sids);
+        }
+        let searches = fake.cmds_of("ldapsearch");
+        assert!(searches.len() >= 6, "{:?}", fake.commands());
+        assert!(searches.iter().all(|c| c.env.iter().any(|(k, v)| k == "KRB5CCNAME" && v == "FILE:/var/lib/lgp/machine.ccache")));
+    }
 }

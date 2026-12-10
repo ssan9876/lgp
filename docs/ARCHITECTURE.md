@@ -29,7 +29,8 @@ crates/lgp        the agent and CLI
                   rules and symlink-safe, per-user file operations
   state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
   join.rs         lgp join / lgp leave
-  daemon.rs       background refresh, and the session watch;  pam.rs  user policy
+  daemon.rs       background refresh (the computer, and each logged-on domain
+                  user), and the session watch;  pam.rs  user policy
                   (and drive maps) at logon, logoff work at logoff
   sessions.rs     logon sessions: recorded at logon, logoff work (logoff scripts,
                   drive disconnection) claimed once by the close hook or the daemon
@@ -42,8 +43,10 @@ admx/                 generated LinuxGP.admx + en-US/LinuxGP.adml
 ## A refresh, step by step
 
 1. **Credentials.** `kinit -k` gets a ticket for the computer account (`LINUX01$`)
-   from `/etc/krb5.keytab` into lgp's own cache. User refreshes prefer the user's
-   own ticket from SSSD (as Windows processes user policy in the user's context).
+   from `/etc/krb5.keytab` into lgp's own cache. User refreshes at logon prefer the
+   user's own ticket from SSSD (as Windows processes user policy in the user's
+   context); `lgp update --user` and the daemon's background user refresh use the
+   computer's, which may read the user's OU, groups and GPOs.
 2. **Discovery.** `adcli info` finds a domain controller and the computer's site with
    the same DNS SRV + CLDAP ping Windows uses.
 3. **Directory.** Over LDAP: the principal's DN, SID and `tokenGroups` (nested

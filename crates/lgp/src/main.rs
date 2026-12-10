@@ -140,11 +140,32 @@ pub fn update_machine(sys: &Sys, force: bool) -> Result<Rsop> {
 /// User policy refresh for one domain user.
 /// A user refresh; `logon` when it runs at the user's logon (the PAM session hook).
 pub fn update_user(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, lock_timeout_secs: u64) -> Result<Rsop> {
+    let _lock = {
+        // A logon says it waits, so that a background refresh lets it go first.
+        let _waiting = logon.as_ref().and_then(|_| engine::LogonPending::new(sys));
+        engine::lock_within(sys, Some(std::time::Duration::from_secs(lock_timeout_secs)))?
+    };
+    user_refresh(sys, user, logon, None)
+}
+
+/// The daemon's background refresh of a logged-on user's policy: it lets a
+/// logon waiting for the lock go first (failing with [`engine::Yielded`]),
+/// before it starts and between extensions.
+pub fn update_user_background(sys: &Sys, user: &UserInfo, lock_timeout_secs: u64) -> Result<Rsop> {
     let _lock = engine::lock_within(sys, Some(std::time::Duration::from_secs(lock_timeout_secs)))?;
+    let pending = || engine::logon_pending(sys);
+    if pending() {
+        return Err(engine::Yielded.into());
+    }
+    user_refresh(sys, user, None, Some(&pending))
+}
+
+fn user_refresh(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, yield_to: Option<&dyn Fn() -> bool>) -> Result<Rsop> {
     let cfg = Config::require(sys)?;
     let mut engine = Engine::new(sys, Some(&cfg));
     let principal = Principal::User { name: user.name.clone(), ccache: logon.as_ref().and_then(|l| l.ccache.clone()) };
     engine.logon = logon;
+    engine.yield_to = yield_to;
     match AdSource::connect(sys, &cfg, false) {
         Ok(src) => engine.refresh(Some(&src), &principal, Some(user), vec![]),
         Err(e) => engine.refresh(None, &principal, Some(user), vec![format!("{e:#}")]),
@@ -231,13 +252,17 @@ fn run(cli: Cli) -> Result<i32> {
             std::fs::write(&adml_path, admx::render_adml(d))?;
             println!("Wrote {} and {}", admx_path.display(), adml_path.display());
             println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
-            println!("The settings then appear in GPMC under Computer Configuration > Policies > Administrative Templates > Linux.");
+            println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
         }
         Command::Policies => {
             let d = Definitions::builtin();
             for p in &d.policies {
-                println!("{} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
-                println!("    HKLM\\{}  {}", d.policy_key(p), p.id);
+                let (tree, hive) = match p.class {
+                    lgp_core::defs::PolicyClass::User => ("User", "HKCU"),
+                    _ => ("Computer", "HKLM"),
+                };
+                println!("{tree} Configuration > {} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
+                println!("    {hive}\\{}  {}", d.policy_key(p), p.id);
                 for e in &p.elements {
                     let kind = match e {
                         Element::Boolean { .. } => "checkbox",
