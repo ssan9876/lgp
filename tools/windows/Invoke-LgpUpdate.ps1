@@ -20,9 +20,13 @@
     one row per computer, like GPMC does. It finds the Linux computers by their
     operatingSystem attribute (lgp join writes the distribution's name there;
     every computer whose operatingSystem does not start with "Windows" is
-    taken). It signs in with your Kerberos ticket (Windows OpenSSH, ssh -K),
-    so each computer needs GSSAPIAuthentication in sshd and a sudo rule that
-    lets you run lgp (for example the Linux policy for sudo rights).
+    taken). It signs in with your Kerberos ticket (Windows OpenSSH, GSSAPI)
+    without handing the ticket to the computer (no delegation: lgp update
+    needs none), so each computer needs GSSAPIAuthentication in sshd and a
+    sudo rule that lets you run lgp (for example the Linux policy for sudo
+    rights). A computer whose DNS host name is not a plain host name is
+    skipped. A computer that does not answer within -TimeoutSeconds is
+    reported, and its ssh stopped.
     Needs the ActiveDirectory module (RSAT) and ssh.exe (OpenSSH client).
 
     -WhatIf lists what would be done (the GPO, or each computer and the
@@ -92,7 +96,11 @@ param(
 
     [Parameter(ParameterSetName = 'OU')]
     [ValidateRange(10, 3600)]
-    [int]$TimeoutSeconds = 300
+    [int]$TimeoutSeconds = 300,
+
+    # Another ssh.exe (Test-InvokeLgpUpdate.ps1 uses a stand-in).
+    [Parameter(ParameterSetName = 'OU', DontShow = $true)]
+    [string]$SshPath
 )
 
 Set-StrictMode -Version Latest
@@ -131,68 +139,117 @@ function Get-LgpComputer {
     $found | Sort-Object Name
 }
 
-# The ssh.exe arguments for one computer: Kerberos with delegation (-K), never a
-# password prompt (BatchMode), and sudo -n so a missing sudo rule fails at once.
+# A DNS host name, nothing else: a value from the directory that started with
+# "-" (an ssh option) or held "@" or spaces would change what ssh does.
+$HostPattern = '^[A-Za-z0-9][A-Za-z0-9.-]*$'
+
+# The ssh.exe arguments for one computer: Kerberos (GSSAPI) without handing
+# the ticket to the computer, never a password prompt (BatchMode), "--" so
+# the host is never read as an option, and sudo -n so a missing sudo rule
+# fails at once.
 function Get-LgpSshArgument {
     param([string]$HostName, [string]$Login, [bool]$Full, [bool]$NewKey)
     $remote = 'sudo -n lgp update'
     if ($Full) { $remote += ' --force' }
-    $sshArgs = @('-K', '-o', 'GSSAPIAuthentication=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15')
+    $sshArgs = @('-o', 'GSSAPIAuthentication=yes', '-o', 'GSSAPIDelegateCredentials=no', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15')
     if ($NewKey) { $sshArgs += @('-o', 'StrictHostKeyChecking=accept-new') }
     if ($Login) { $sshArgs += @('-l', $Login) }
-    $sshArgs + @($HostName, $remote)
+    $sshArgs + @('--', $HostName, $remote)
+}
+
+# The command line for Process.Start (Windows PowerShell 5.1 has no
+# ArgumentList): arguments with spaces in double quotes.
+function Join-LgpArgument {
+    param([string[]]$Arguments)
+    ($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
 }
 
 function Invoke-LgpOverSsh {
     [CmdletBinding(SupportsShouldProcess = $true)]
-    param($Targets, [string]$Login, [bool]$Full, [bool]$NewKey, [int]$Throttle, [int]$Timeout)
-    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    param($Targets, [string]$Login, [bool]$Full, [bool]$NewKey, [int]$Throttle, [int]$Timeout, [string]$Ssh)
+    $results = @()
     $planned = foreach ($c in $Targets) {
         $hostName = if ($c.dNSHostName) { $c.dNSHostName } else { $c.Name }
+        if ($hostName -notmatch $HostPattern) {
+            $results += [pscustomobject]@{ Computer = $c.Name; Status = 'Skipped (invalid host name)'; ExitCode = $null; Detail = "not a host name: '$hostName'" }
+            continue
+        }
         $sshArgs = Get-LgpSshArgument -HostName $hostName -Login $Login -Full $Full -NewKey $NewKey
         if ($PSCmdlet.ShouldProcess($hostName, "ssh $($sshArgs -join ' ')")) {
             [pscustomobject]@{ Computer = $c.Name; Host = $hostName; Args = $sshArgs }
         }
     }
-    if (-not $planned) { return }
-    if (-not $ssh) { throw 'ssh.exe was not found: install the OpenSSH client (Settings > Optional features).' }
+    if ($planned) {
+        if (-not $Ssh) {
+            $found = Get-Command ssh.exe -ErrorAction SilentlyContinue
+            if (-not $found) { throw 'ssh.exe was not found: install the OpenSSH client (Settings > Optional features).' }
+            $Ssh = $found.Source
+        }
+        $results += Invoke-LgpSshJob -Planned $planned -Ssh $Ssh -Throttle $Throttle -Timeout $Timeout
+    }
+    $results
+}
 
+# Runs ssh for each planned computer, $Throttle at a time. Each job stops its
+# ssh.exe when it has not finished within $Timeout seconds.
+function Invoke-LgpSshJob {
+    param($Planned, [string]$Ssh, [int]$Throttle, [int]$Timeout)
     $work = {
-        param($SshPath, $SshArgs)
-        $output = & $SshPath @SshArgs 2>&1 | ForEach-Object { "$_" }
-        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = @($output) }
+        param($SshPath, $CommandLine, $TimeoutMs)
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $SshPath
+        $info.Arguments = $CommandLine
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.RedirectStandardInput = $true
+        $info.CreateNoWindow = $true
+        $process = [System.Diagnostics.Process]::Start($info)
+        $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutMs)) {
+            try { $process.Kill() } catch { $null = $_ }
+            $null = $process.WaitForExit(5000)
+            return [pscustomobject]@{ TimedOut = $true; ExitCode = $null; Output = @() }
+        }
+        $process.WaitForExit()
+        $text = $stdout.Result + "`n" + $stderr.Result
+        [pscustomobject]@{ TimedOut = $false; ExitCode = $process.ExitCode; Output = @($text -split "\r?\n") }
     }
     $jobs = @()
-    $results = @()
-    foreach ($p in $planned) {
+    foreach ($p in $Planned) {
         while (@($jobs | Where-Object { $_.Job.State -eq 'Running' }).Count -ge $Throttle) {
             Start-Sleep -Milliseconds 200
         }
-        $jobs += [pscustomobject]@{ Plan = $p; Job = Start-Job -ScriptBlock $work -ArgumentList $ssh.Source, $p.Args; Started = Get-Date }
+        $jobArgs = @($Ssh, (Join-LgpArgument -Arguments $p.Args), ($Timeout * 1000))
+        $jobs += [pscustomobject]@{ Plan = $p; Job = Start-Job -ScriptBlock $work -ArgumentList $jobArgs }
     }
     foreach ($j in $jobs) {
-        $left = [math]::Max(1, $Timeout - [int]((Get-Date) - $j.Started).TotalSeconds)
-        $done = Wait-Job -Job $j.Job -Timeout $left
-        if (-not $done) {
-            Stop-Job -Job $j.Job
-            $results += ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @("no answer within $Timeout seconds")
+        $r = Receive-Job -Job $j.Job -Wait
+        Remove-Job -Job $j.Job -Force
+        if (-not $r) {
+            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @('the job running ssh failed')
+        }
+        elseif ($r.TimedOut) {
+            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @("no answer within $Timeout seconds") -TimedOut
         }
         else {
-            $r = Receive-Job -Job $j.Job
-            $results += ConvertTo-LgpResult -Plan $j.Plan -ExitCode $r.ExitCode -Output $r.Output
+            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $r.ExitCode -Output $r.Output
         }
-        Remove-Job -Job $j.Job -Force
     }
-    $results
 }
 
 # One row of the result table. lgp update exits 0 when the refresh had no
 # error, 1 when it did; ssh exits 255 when it could not connect or sign in.
 function ConvertTo-LgpResult {
-    param($Plan, $ExitCode, [string[]]$Output)
+    param($Plan, $ExitCode, [string[]]$Output, [switch]$TimedOut)
     $lines = @($Output | Where-Object { $_ -and $_.Trim() })
-    $status = if ($null -eq $ExitCode) {
-        'Failed (timeout)'
+    $status = if ($TimedOut) {
+        'Failed (timeout; ssh stopped)'
+    }
+    elseif ($null -eq $ExitCode) {
+        'Failed'
     }
     elseif ($ExitCode -eq 0) {
         'Succeeded'
@@ -235,5 +292,5 @@ else {
     }
     # One object per computer: PowerShell shows them as a table (Computer,
     # Status, ExitCode, Detail), and they can be piped on.
-    Invoke-LgpOverSsh -Targets $targets -Login $User -Full $Force.IsPresent -NewKey $AcceptNewHostKey.IsPresent -Throttle $ThrottleLimit -Timeout $TimeoutSeconds
+    Invoke-LgpOverSsh -Targets $targets -Login $User -Full $Force.IsPresent -NewKey $AcceptNewHostKey.IsPresent -Throttle $ThrottleLimit -Timeout $TimeoutSeconds -Ssh $SshPath
 }

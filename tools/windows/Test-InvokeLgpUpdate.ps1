@@ -3,8 +3,10 @@
     Checks Invoke-LgpUpdate.ps1 without a domain: it parses, and -WhatIf lists
     the GPO, or each Linux computer with its ssh command, without running
     anything. Stub ActiveDirectory and GroupPolicy modules stand in for the
-    real ones (the stub Set-GPRegistryValue fails if it runs). Exits 1 on a
-    failure.
+    real ones (the stub Set-GPRegistryValue fails if it runs). Then it runs
+    the script with a stand-in for ssh.exe: the arguments ssh gets, invalid
+    host names skipped, a sudo refusal, and a computer that does not answer
+    (its ssh stopped). Takes about half a minute. Exits 1 on a failure.
 
 .EXAMPLE
     powershell -NoProfile -File tools\windows\Test-InvokeLgpUpdate.ps1
@@ -44,6 +46,8 @@ function Get-ADComputer {
     [pscustomobject]@{ Name = 'ROCKY01'; dNSHostName = 'rocky01.corp.example.com'; operatingSystem = 'Rocky Linux' }
     [pscustomobject]@{ Name = 'WIN11'; dNSHostName = 'win11.corp.example.com'; operatingSystem = 'Windows 11 Pro' }
     [pscustomobject]@{ Name = 'NOOS'; dNSHostName = 'noos.corp.example.com'; operatingSystem = $null }
+    [pscustomobject]@{ Name = 'BADOPT'; dNSHostName = '-oProxyCommand=calc.exe'; operatingSystem = 'Ubuntu' }
+    [pscustomobject]@{ Name = 'BADAT'; dNSHostName = 'jdoe@linux02.corp.example.com'; operatingSystem = 'Ubuntu' }
 }
 '@
     Set-Content -Path (Join-Path $stubs 'GroupPolicy\GroupPolicy.psm1') -Value @'
@@ -64,12 +68,17 @@ function Set-GPRegistryValue {
 
     $ou = 'OU=Linux,DC=corp,DC=example,DC=com'
     $out = Invoke-Child -OU $ou -Force -User jdoe -WhatIf
-    Test-That '-OU -WhatIf lists each Linux computer with its ssh command' (
+    Test-That '-OU -WhatIf lists each Linux computer with its ssh command (no ticket delegation, -- before the host)' (
         $out -match 'linux01\.corp\.example\.com' -and $out -match 'rocky01\.corp\.example\.com' -and
-        $out -match [regex]::Escape('ssh -K -o GSSAPIAuthentication=yes -o BatchMode=yes -o ConnectTimeout=15 -l jdoe linux01.corp.example.com sudo -n lgp update --force')
+        $out -match [regex]::Escape('ssh -o GSSAPIAuthentication=yes -o GSSAPIDelegateCredentials=no -o BatchMode=yes -o ConnectTimeout=15 -l jdoe -- linux01.corp.example.com sudo -n lgp update --force') -and
+        $out -notmatch ' -K '
     ) $out
     Test-That '-OU -WhatIf leaves out Windows computers and ones without an operating system' ($out -notmatch 'win11|noos') $out
     Test-That '-OU -WhatIf runs nothing (no result rows)' ($out -notmatch 'Succeeded|Failed') $out
+    Test-That 'a host name that is an ssh option or has a user@ is skipped, never given to ssh' (
+        $out -match 'BADOPT\s+Skipped \(invalid host name\)' -and $out -match 'BADAT\s+Skipped \(invalid host name\)' -and
+        $out -notmatch 'ssh .*ProxyCommand' -and $out -notmatch 'ssh .*jdoe@'
+    ) $out
 
     Test-That 'host keys are checked unless asked' ($out -notmatch 'StrictHostKeyChecking') $out
 
@@ -84,6 +93,75 @@ function Set-GPRegistryValue {
     Test-That '-Gpo -WhatIf names the GPO and the value, and writes nothing' (
         $out -match 'Linux Baseline' -and $out -match [regex]::Escape('HKLM\Software\Policies\LinuxGP\GroupPolicy\RefreshRequest') -and $out -notmatch 'ran:'
     ) $out
+
+    # Runs with a stand-in for ssh.exe (built with the .NET Framework's C#
+    # compiler, so that stopping it stops all of it): LGP_FAKE_SSH says what it does.
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    $fake = Join-Path $stubs 'fake-ssh.exe'
+    $marker = Join-Path $stubs 'ssh-finished.txt'
+    Set-Content -Path (Join-Path $stubs 'fake-ssh.cs') -Encoding Ascii -Value @"
+class FakeSsh {
+    static int Main(string[] args) {
+        switch (System.Environment.GetEnvironmentVariable("LGP_FAKE_SSH")) {
+            case "args": System.Console.WriteLine("args: " + string.Join("|", args)); return 3;
+            case "sudo": System.Console.Error.WriteLine("sudo: a password is required"); return 1;
+            case "sleep":
+                System.Threading.Thread.Sleep(20000);
+                System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("LGP_FAKE_MARKER"), "finished");
+                return 0;
+            default: return 0;
+        }
+    }
+}
+"@
+    if (Test-Path $csc) {
+        $built = & $csc /nologo /target:exe "/out:$fake" (Join-Path $stubs 'fake-ssh.cs') 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "cannot build the ssh stand-in: $built" }
+    }
+    $env:LGP_FAKE_MARKER = $marker
+    # The rows, as objects, from a child PowerShell.
+    function Invoke-ChildRow([hashtable]$Params) {
+        & $exe -NoProfile -ExecutionPolicy Bypass -Command { param($s, $p) & $s @p } -args $script, $Params
+    }
+    if (Test-Path $fake) {
+        $env:LGP_FAKE_SSH = 'ok'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; User = 'jdoe'; SshPath = $fake })
+        $shown = $rows | Format-List | Out-String -Width 400
+        $linux = $rows | Where-Object Computer -eq 'LINUX01'
+        Test-That 'a run gives one row per computer, invalid host names skipped' (
+            ($rows.Computer -join ',') -eq 'BADAT,BADOPT,LINUX01,ROCKY01' -and
+            @($rows | Where-Object Status -eq 'Skipped (invalid host name)').Count -eq 2 -and
+            @($rows | Where-Object Status -eq 'Succeeded').Count -eq 2
+        ) $shown
+        Test-That 'success: Succeeded' ($linux -and $linux.ExitCode -eq 0 -and $linux.Detail -eq 'Group Policy refreshed') $shown
+        # The stand-in prints what it got and exits 3: the row shows its last line.
+        $env:LGP_FAKE_SSH = 'args'
+        $linux = Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; User = 'jdoe'; SshPath = $fake }
+        $shown = $linux | Format-List | Out-String -Width 400
+        Test-That 'ssh gets the host after -- and the remote command as one argument' (
+            $linux -and $linux.Status -eq 'Failed' -and $linux.Detail -eq 'args: -o|GSSAPIAuthentication=yes|-o|GSSAPIDelegateCredentials=no|-o|BatchMode=yes|-o|ConnectTimeout=15|-l|jdoe|--|linux01.corp.example.com|sudo -n lgp update'
+        ) $shown
+
+        $env:LGP_FAKE_SSH = 'sudo'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
+        Test-That 'a sudo refusal is explained' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed' -and $rows[0].ExitCode -eq 1 -and $rows[0].Detail -match '^sudo refused'
+        ) ($rows | Format-List | Out-String -Width 400)
+
+        $env:LGP_FAKE_SSH = 'sleep'
+        $started = Get-Date
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake; TimeoutSeconds = 10 })
+        $took = ((Get-Date) - $started).TotalSeconds
+        Test-That 'a computer that does not answer in time: reported, and its ssh stopped' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (timeout; ssh stopped)' -and $rows[0].Detail -eq 'no answer within 10 seconds' -and $took -lt 18
+        ) ("took $took s`n" + ($rows | Format-List | Out-String -Width 400))
+        # The stand-in would write its marker 20 seconds after it started had it not been stopped.
+        Start-Sleep -Seconds ([math]::Max(0, [int](23 - ((Get-Date) - $started).TotalSeconds)))
+        Test-That 'the stopped ssh did not go on' (-not (Test-Path $marker)) 'the stand-in finished after the timeout'
+    }
+    else {
+        'skip  runs with an ssh stand-in: no .NET Framework C# compiler'
+    }
 }
 finally {
     Remove-Item -Recurse -Force $stubs -ErrorAction SilentlyContinue
