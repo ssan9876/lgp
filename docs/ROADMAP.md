@@ -11,10 +11,10 @@
 | WMI filtering | `root\LinuxGP` namespace; Windows-namespace filters deny |
 | Loopback processing (Merge/Replace) | yes, from the native Windows setting |
 | Local Group Policy | `/etc/lgp/local/{Machine,User}/Registry.pol` |
-| Background refresh 90 ± 30 min, refresh-interval and turn-off policies | `lgp daemon` |
+| Background refresh 90 ± 30 min, refresh-interval and turn-off policies | `lgp daemon`, for the computer and each logged-on domain user |
 | Cached processing when offline | re-applies the last GPO list from the SYSVOL cache |
 | `gpupdate` / `gpupdate /force` / `gpresult /v` | `lgp update [--force]` / `lgp result` |
-| Administrative Templates | `policies/linux.yaml` → ADMX/ADML, 29 policies |
+| Administrative Templates | `policies/linux.yaml` → ADMX/ADML, 37 policies (computer and user) |
 | Scripts: Startup, Shutdown, Logon, Logoff | native GPMC Scripts extension, `.sh`/shebang entries |
 | Logon rights (Allow/Deny log on locally / via RDS) | SSSD `ad_gpo_access_control` + *Restrict logons* policy |
 | Settings removed when a GPO no longer applies | managed files with backups; services/sysctl/packages restored |
@@ -33,9 +33,8 @@
 4. **Security Settings** (`GptTmpl.inf`): Restricted Groups → local groups; account
    lockout and password policy → `faillock` / `pwquality` for local accounts;
    "Interactive logon: Message text" → `/etc/issue`.
-5. **User Administrative Templates**: user-scope Linux policies (GNOME per-user
-   settings, user environment, default browser policies) and periodic user refresh
-   for logged-on users.
+5. **User Administrative Templates**: GNOME per-user settings, user environment and
+   the periodic user refresh are done; default browser policies are left.
 6. **More computer policies**: automatic updates (unattended-upgrades /
    dnf-automatic), time sync servers, trusted CA certificates, certificate
    auto-enrollment (certmonger + AD CS), SELinux/AppArmor mode, auditd rules,

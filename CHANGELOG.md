@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **User Administrative Templates** (User Configuration > Policies > Administrative
+  Templates > Linux; regenerate or copy the new `admx/` files): Desktop (GNOME) >
+  *Desktop wallpaper*, *Screen saver (blank the screen when idle)*, *Password protect
+  the screen (lock screen)*, *Favorite applications*, *Network proxy (GNOME)*, *GNOME
+  settings for the user (dconf)*; Environment > *User environment variables*. 37
+  policies now.
+- GNOME settings per user: a dconf database per user
+  (`/etc/dconf/db/lgp-user-<uid>.d`, compiled by `dconf update`) and a dconf runtime
+  profile `/run/dconf/user/<uid>`, the user's default profile with that database right
+  after `system-db:local`. The computer's settings win: a key Computer Configuration
+  also sets is left out of the user's database, with a warning naming it. Keys are
+  locked only when the policy says so. Users without user GNOME settings get no profile
+  and no database.
+- *User environment variables* go to the user's variable file of Environment
+  preferences (`/etc/lgp/user-environment/<uid>.sh`, same hooks, same user manager
+  refresh); for a variable both set, the policy's value wins, with a warning, as on the
+  computer side.
+- **Background refresh of user policy**: the daemon refreshes user policy for each
+  domain user (SSSD) with an open logind session every 90 minutes plus a random 0-30 per
+  user, with the computer's credentials; one user's failure does not stop the others.
+  New computer policy Linux > Group Policy > *User Group Policy refresh interval*
+  (Disabled: at logon only); when it is not configured, the Windows *Set Group Policy
+  refresh interval for users* applies; *Turn off background refresh of Group Policy*
+  stops it too. Preferences apply at that refresh too; drive maps already connected
+  stay, new ones wait for the next logon.
+- `lgp result --user <name>` lists the user templates and their winning GPOs; `lgp
+  result` shows the user refresh interval; `lgp policies` names the configuration
+  (Computer or User) and hive of each policy.
+- When a user template stops applying, the next refresh for that user removes what it
+  set (database, compiled file, runtime profile, variables); `lgp leave` does it for
+  every user lgp holds something for.
+
+### Changed
+
+- The user's variable file is written by the new Environment (user) CSE, after
+  Environment preferences; a file lgp 0.1.0-alpha.4 recorded under the preferences'
+  CSE is taken over.
+- dconf keys in *GNOME settings (dconf)* with `[`, `]`, `=`, `#`, a control character or
+  an empty path segment are ignored with a warning (they would break the key file).
+
 ## [0.1.0-alpha.4] - 2026-12-10
 
 ### Added
