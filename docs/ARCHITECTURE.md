@@ -10,8 +10,9 @@ crates/lgp-core   I/O-free Group Policy logic (unit-tested without a domain)
   resolve.rs      which GPOs apply and in what order — MS-GPOL 3.2.5.1
   secdesc.rs      security filtering: "Apply Group Policy" right from nTSecurityDescriptor
   wmi.rs          msWMI-Parm2 parsing and a WQL evaluator for root\LinuxGP
-  gpp.rs, gpp/    Group Policy Preferences XML (items, common options) and
-                  item-level targeting
+  gpp.rs, gpp/    Group Policy Preferences XML (items, common options),
+                  item-level targeting, and vars.rs: the one map of GPP variables
+                  (%LogonUser%, %ProgramData%, %DesktopDir%...) to Linux, per scope
   defs.rs         policy definitions (policies/linux.yaml) and typed setting access
   admx.rs         ADMX/ADML rendering of the same definitions
   sid.rs, dn.rs, gpo.rs, inifile.rs
@@ -22,9 +23,10 @@ crates/lgp        the agent and CLI
   engine.rs       gather (online or cached) → resolve → merge → run CSEs → RSoP
   cse/            client-side extensions, one per policy area
   cse/gpp/        Group Policy Preferences: order, targeting, removePolicy records
-                  (shared), and one module per preference type; vars.rs maps GPP
-                  variables (%ProgramData%, %DesktopDir%...) to Linux, fsops.rs holds
-                  the path rules and symlink-safe, per-user file operations
+                  (shared), and one module per preference type; vars.rs fills in
+                  the facts for lgp-core's variable map (computer, domain, the user's
+                  home and XDG folders, read as the user), fsops.rs holds the path
+                  rules and symlink-safe, per-user file operations
   state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
   join.rs         lgp join / lgp leave
   daemon.rs       background refresh, and the session watch;  pam.rs  user policy

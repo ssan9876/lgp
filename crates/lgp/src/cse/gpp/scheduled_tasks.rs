@@ -31,7 +31,7 @@
 //!
 //! A command must be an absolute Linux path, or a Windows path to a `.sh` file
 //! or one without an extension that maps to Linux through the preference
-//! variables (`%SystemDrive%\opt\backup.sh` is `/opt/backup.sh`); anything else,
+//! variables (`\opt\backup.sh` is `/opt/backup.sh`; `%SystemDrive%` is not mapped); anything else,
 //! and every action that is not "Start a program", is skipped with a warning.
 //! Unsupported triggers (at log on, on an event, on idle, session changes,
 //! every N days or weeks) are skipped with a warning naming them; a task with
@@ -53,7 +53,8 @@
 mod model;
 mod unit;
 
-use super::{process, variables, Handler, ItemOutcome, ItemResult, PrefItem};
+use super::vars::variables;
+use super::{process, Handler, ItemOutcome, ItemResult, PrefItem};
 use crate::cse::groups::nss_name;
 use crate::cse::{Cse, CseCtx, Outcome};
 use crate::sys::{Cmd, Sys};
@@ -358,12 +359,12 @@ fn refuse(ctx: &mut CseCtx, record: &Record, why: String) -> Result<Option<Strin
 impl Tasks {
     /// The units for a task. `Ok(Err(why))`: the task is not applied.
     fn plan(&self, ctx: &mut CseCtx, def: &TaskDef, base: &str, gpo: &str, label: &str) -> Result<std::result::Result<Plan, String>> {
-        let vars = variables(ctx);
+        let vars = variables(ctx, Scope::Machine);
         let account = match &def.run_as {
             RunAs::System => Account::Root,
             RunAs::Service => Account::Dynamic,
             RunAs::User(u) => {
-                let name = match vars.expand(u) {
+                let name = match vars.expand_strict(u) {
                     Ok(n) => n,
                     Err(v) => return Ok(Err(format!("the task runs as \"{u}\", and lgp does not know %{v}% in a computer task"))),
                 };
@@ -510,7 +511,7 @@ fn command(vars: &Vars, exec: &model::Exec) -> std::result::Result<Vec<String>, 
     if raw.is_empty() {
         return Err("the action has no program".into());
     }
-    let cmd = vars.expand(raw).map_err(|v| format!("the program \"{raw}\" uses %{v}%, which lgp does not know in a computer task"))?;
+    let cmd = vars.expand_strict(raw).map_err(|v| format!("the program \"{raw}\" uses %{v}%, which lgp does not know in a computer task"))?;
     let linux = if cmd.starts_with('/') {
         linux_path(&cmd)
     } else {
@@ -603,7 +604,7 @@ fn root_only(sys: &Sys, path: &str) -> std::result::Result<(), String> {
 /// (`CORP\name`) is never matched to a local account of the same name.
 /// `Ok(Err(why))`: not found or refused.
 fn resolve_user(ctx: &CseCtx, name: &str) -> Result<std::result::Result<String, String>> {
-    let computer = variables(ctx).get("ComputerName").unwrap_or("").to_owned();
+    let computer = variables(ctx, Scope::Machine).get("ComputerName").unwrap_or_default();
     let (domain, sam) = match name.rsplit_once('\\') {
         Some((d, s)) => (Some(d), s),
         None => (None, name),

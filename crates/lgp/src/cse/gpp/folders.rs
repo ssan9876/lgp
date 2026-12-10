@@ -23,7 +23,7 @@
 //! In User Configuration every operation runs as the user.
 
 use super::fsops::{refused, skip_refusals, DeleteOptions, Fs, Kind};
-use super::vars::Vars;
+use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::cse::{Cse, CseCtx, Outcome};
 use anyhow::{bail, Result};
@@ -48,7 +48,7 @@ pub struct FolderRecord {
 }
 
 struct FoldersHandler {
-    vars: Vars,
+    vars: ScopeVars,
 }
 
 impl FoldersHandler {
@@ -214,7 +214,7 @@ impl Cse for Folders {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut h = FoldersHandler { vars: Vars::new(ctx, Scope::Machine) };
+        let mut h = FoldersHandler { vars: ScopeVars::new(ctx, Scope::Machine) };
         process(ctx, Scope::Machine, FILE, &mut h)
     }
 }
@@ -236,7 +236,7 @@ impl Cse for FoldersUser {
         if ctx.user.is_none() {
             return Ok(Outcome::NotApplicable("no user".into()));
         }
-        let mut h = FoldersHandler { vars: Vars::new(ctx, Scope::User) };
+        let mut h = FoldersHandler { vars: ScopeVars::new(ctx, Scope::User) };
         process(ctx, Scope::User, FILE, &mut h)
     }
 }

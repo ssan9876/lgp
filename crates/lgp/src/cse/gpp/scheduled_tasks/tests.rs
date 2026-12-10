@@ -712,6 +712,7 @@ fn root_tasks_run_only_what_root_alone_can_change() {
         job("through a link", SYSTEM, "/usr/local/sbin/linked.sh", ""),
         job("start folder", SYSTEM, "/usr/local/sbin/safe.sh", "/opt/tools"),
         job("temp", SYSTEM, "%TEMP%\\job.sh", ""),
+        job("system drive", SYSTEM, "%SystemDrive%\\usr\\local\\sbin\\safe.sh", ""),
         job("safe", SYSTEM, "/usr/local/sbin/safe.sh", "/usr/local/sbin"),
         job("as a service account", "<UserId>NT AUTHORITY\\LocalService</UserId>", "/opt/tools/run.sh", ""),
     ];
@@ -730,6 +731,7 @@ fn root_tasks_run_only_what_root_alone_can_change() {
             ("through a link", ItemOutcome::Skipped),
             ("start folder", ItemOutcome::Skipped),
             ("temp", ItemOutcome::Skipped),
+            ("system drive", ItemOutcome::Skipped),
             ("safe", ItemOutcome::Applied),
             ("as a service account", ItemOutcome::Applied),
         ],
@@ -740,6 +742,7 @@ fn root_tasks_run_only_what_root_alone_can_change() {
         assert!(item.detail.as_deref().unwrap().contains("/opt/tools is writable by users other than root"), "{item:?}");
     }
     assert!(r.items[4].detail.as_deref().unwrap().contains("uses %TEMP%"), "{:?}", r.items[4]);
+    assert!(r.items[5].detail.as_deref().unwrap().contains("uses %SystemDrive%"), "not guessed: {:?}", r.items[5]);
 }
 
 #[test]

@@ -70,9 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   programs, other action types and triggers lgp cannot map (at log on, events, idle,
   session changes, every N days or weeks) are skipped with a warning. User-scope tasks
   are listed as not supported yet.
-- Preference variables (`%LogonUser%`, `%ComputerName%`, `%SystemDrive%`, ...) and the
-  mapping of Windows paths without a drive letter to Linux paths, shared by the
-  preference types. `%Temp%` is known in user scope only.
+- Preference variables (`%LogonUser%`, `%ComputerName%`, `%UserProfile%`,
+  `%ProgramData%`, `%DesktopDir%`, ...): one map, shared by every preference type, and
+  the mapping of Windows paths without a drive letter to Linux paths. `%Temp%` is known
+  in user scope only (`/tmp` is anyone's, so root tasks and computer file items never
+  use it); `%SystemDrive%` and other Windows folders are not mapped; `%%` is a literal `%`.
 - Logoff work (logoff scripts, disconnecting drives) is done by the lgp daemon when the
   PAM hook cannot read lgp's files at logoff: on RHEL-family systems with SELinux
   enforcing, sshd runs the hook in `sshd_t`. There logoff scripts run right after the
@@ -88,9 +90,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delete with GPMC's options) and **Shortcuts** (freedesktop `.desktop` launchers for
   file and URL targets; shell objects are skipped), in Computer and User Configuration,
   user items running as the user. Targets must be absolute Linux paths after variable
-  expansion; GPP variables map to Linux in one place (`%ProgramData%` is `/var/lib`,
-  `%DesktopDir%` the user's XDG desktop, `%StartMenuDir%` the application menu;
-  Windows folders are not mapped). Safety rails: never under `/proc`, `/sys`, `/dev`,
+  expansion (`%ProgramData%` is `/var/lib`, `%DesktopDir%` the user's XDG desktop,
+  `%StartMenuDir%` the application menu; Windows folders are not mapped). Safety rails:
+  never under `/proc`, `/sys`, `/dev`,
   `/run`, `/boot`, `/etc/sudoers.d`, `/etc/pam.d` or lgp's own folders, never the
   account and sudoers files or the SSH server configuration, never deleting `/` or a
   folder directly in it; symbolic links are resolved before the checks and never

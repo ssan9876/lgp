@@ -507,37 +507,6 @@ pub fn pending_removals(state: &serde_json::Value) -> Option<Vec<String>> {
     )
 }
 
-/// The preference variables lgp knows ([`gpp::vars`]): the computer's, and in a
-/// user refresh the user's (`%Temp%` too: it is not known in computer scope). `%SystemDrive%` and `%HomeDrive%` are empty, so the
-/// Windows paths built on them map to Linux paths ([`gpp::vars::linux_path`]).
-pub fn variables(ctx: &CseCtx) -> gpp::vars::Vars {
-    let mut v = gpp::vars::Vars::new();
-    let none = BTreeSet::new();
-    if let Some(name) = SysFacts::new(ctx, &none).computer_name(true) {
-        v.set("ComputerName", name);
-    }
-    if let Some(cfg) = ctx.cfg {
-        v.set("DomainName", cfg.domain.clone());
-    }
-    v.set("SystemDrive", "");
-    if let Some(u) = ctx.user {
-        // Not for the computer: /tmp is anyone's, so a path in it would let a user
-        // plant what a root task or a computer setting uses.
-        for name in ["TempDir", "Temp", "Tmp"] {
-            v.set(name, "/tmp");
-        }
-        let sam = crate::source::Principal::sam_account_name(&u.name);
-        for name in ["LogonUser", "UserName"] {
-            v.set(name, sam);
-        }
-        for name in ["UserProfile", "HomePath"] {
-            v.set(name, u.home.clone());
-        }
-        v.set("HomeDrive", "");
-    }
-    v
-}
-
 fn failure(err: &str, bypass: bool) -> String {
     if bypass {
         format!("{err} (ignored: the item does not stop processing on errors)")

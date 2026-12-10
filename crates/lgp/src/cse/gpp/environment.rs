@@ -35,7 +35,7 @@
 //! (tattooed) until a Delete item removes them; `lgp leave` removes every
 //! variable lgp set, since they live only in lgp's own files.
 
-use super::vars::Vars;
+use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::cse::environment::valid_var;
 use crate::cse::{header, Cse, CseCtx, Outcome};
@@ -277,13 +277,13 @@ fn remove_element(map: &mut VarMap, name: &str, e: &str, base: &[String], from_b
 
 struct Env {
     scope: Scope,
-    vars: Vars,
+    vars: ScopeVars,
     key: String,
 }
 
 impl Env {
     fn new(ctx: &CseCtx, scope: Scope) -> Self {
-        Env { scope, vars: Vars::new(ctx, scope), key: vars_key(ctx.user.filter(|_| scope == Scope::User).map(|u| u.name.as_str())) }
+        Env { scope, vars: ScopeVars::new(ctx, scope), key: vars_key(ctx.user.filter(|_| scope == Scope::User).map(|u| u.name.as_str())) }
     }
 
     /// `%NAME%` of an environment variable: what preferences set (the user's,

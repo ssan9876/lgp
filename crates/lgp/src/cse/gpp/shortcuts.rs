@@ -33,7 +33,7 @@
 
 use super::files::{forget, put_file, revert_files, FileRecord};
 use super::fsops::{refused, skip_refusals, Fs, Kind};
-use super::vars::Vars;
+use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::cse::{header, Cse, CseCtx, Outcome};
 use anyhow::Result;
@@ -115,7 +115,7 @@ fn valid_url(u: &str) -> bool {
 }
 
 struct ShortcutsHandler {
-    vars: Vars,
+    vars: ScopeVars,
 }
 
 impl ShortcutsHandler {
@@ -265,7 +265,7 @@ impl Cse for Shortcuts {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut h = ShortcutsHandler { vars: Vars::new(ctx, Scope::Machine) };
+        let mut h = ShortcutsHandler { vars: ScopeVars::new(ctx, Scope::Machine) };
         process(ctx, Scope::Machine, FILE, &mut h)
     }
 }
@@ -287,7 +287,7 @@ impl Cse for ShortcutsUser {
         if ctx.user.is_none() {
             return Ok(Outcome::NotApplicable("no user".into()));
         }
-        let mut h = ShortcutsHandler { vars: Vars::new(ctx, Scope::User) };
+        let mut h = ShortcutsHandler { vars: ScopeVars::new(ctx, Scope::User) };
         process(ctx, Scope::User, FILE, &mut h)
     }
 }

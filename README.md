@@ -186,10 +186,14 @@ GPP variables (also used by Environment values) are:
 | `%StartMenuDir%`, `%ProgramsDir%` | `/usr/local/share/applications` | `~/.local/share/applications` |
 | `%CommonStartMenuDir%`, `%CommonProgramsDir%` | `/usr/local/share/applications` | same |
 | `%StartUpDir%` / `%CommonStartUpDir%` | `/etc/xdg/autostart` | `~/.config/autostart` / `/etc/xdg/autostart` |
-| `%TempDir%`, `%Temp%`, `%Tmp%` | `/tmp` | `/tmp` |
+| `%TempDir%`, `%Temp%`, `%Tmp%` | not mapped (`/tmp` is anyone's) | `/tmp` |
 | `%SystemDrive%`, `%WinDir%`, `%SystemRoot%`, `%ProgramFiles%`, `%CommonDesktopDir%`, ... | not mapped | not mapped |
 
-A path with a variable that is not mapped, or unknown, is skipped with a warning.
+A path with a variable that is not mapped, or unknown, is skipped with a warning. Every
+preference type (Drive Maps and Scheduled Tasks too) uses this one table. `%Temp%` is
+not known in Computer Configuration, so a root task or a computer file item cannot use
+what a user planted in `/tmp`; `%SystemDrive%` is not mapped, so lgp does not guess a
+Linux path for `%SystemDrive%\...` (write `\opt\...` or `/opt/...`). `%%` is a literal `%`.
 Computer shortcuts go to `/usr/local/share/applications`: every desktop reads it and the
 package manager never touches it.
 
@@ -376,8 +380,9 @@ An Immediate Task runs once when it applies (`systemctl start --no-block` of its
 service), and again only when the item is edited in GPMC. The program must be an
 absolute Linux path (`/usr/local/bin/backup.sh`), or a Windows path without a drive
 letter to a `.sh` file or a file without an extension, which maps through the
-preference variables (`%SystemDrive%` is empty: `%SystemDrive%\opt\backup.sh` is
-`/opt/backup.sh`). Anything else (`C:\Windows\...\x.exe`), and the Send an e-mail,
+preference variables (`\opt\backup.sh` is `/opt/backup.sh`; `%SystemDrive%` is not
+mapped, see [the variables](#files-folders-and-shortcuts)). Anything else
+(`C:\Windows\...\x.exe`), and the Send an e-mail,
 Display a message and COM actions, is skipped with a warning. Triggers lgp cannot map
 (At log on, On an event, On idle, On workstation lock/unlock, every N days or weeks,
 repetition) are skipped or ignored with a warning naming them; a task with no trigger

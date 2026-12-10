@@ -30,7 +30,7 @@
 //! operation runs as the user.
 
 use super::fsops::{has_wildcard, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
-use super::vars::Vars;
+use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::config::Config;
 use crate::cse::{Cse, CseCtx, Outcome};
@@ -360,13 +360,13 @@ fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(St
 }
 
 struct FilesHandler {
-    vars: Vars,
+    vars: ScopeVars,
     ccache: Option<String>,
 }
 
 impl FilesHandler {
     fn new(ctx: &CseCtx, scope: Scope) -> Self {
-        FilesHandler { vars: Vars::new(ctx, scope), ccache: None }
+        FilesHandler { vars: ScopeVars::new(ctx, scope), ccache: None }
     }
 
     fn target(&self, item: &Item) -> Result<String, String> {
@@ -762,6 +762,29 @@ mod tests {
         assert_eq!(h.file("/etc/passwd").as_deref(), Some("root:x:0:0::/root:/bin/sh\n"));
         assert!(!h.sys.path("/etc/shadow").exists() && !h.sys.path("/etc/sudoers.d").exists());
         assert!(!h.fake.ran("smbclient"), "nothing is downloaded for a refused item");
+    }
+
+    /// `%Temp%` is not known in Computer Configuration (as for scheduled
+    /// tasks): `/tmp` is anyone's. In User Configuration it is `/tmp`.
+    #[test]
+    fn temp_is_known_in_user_scope_only() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "x")]);
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "%Temp%\\app.conf", "R", "", ""), file("2", "", "%TEMPDIR%\\*.log", "D", "", "")]));
+        let r = h.run(&Files);
+        assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Skipped), "{:?}", r.items);
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("%Temp%") && r.warnings[0].contains("Computer Configuration"), "{}", r.warnings[0]);
+        assert!(r.warnings[1].contains("%TEMPDIR%"), "{}", r.warnings[1]);
+        assert!(!h.sys.path("/tmp/app.conf").exists());
+        assert!(!h.fake.ran("smbclient"), "nothing is downloaded for a skipped item");
+
+        h.gpo_dirs.clear();
+        let u = jdoe();
+        gpo(&mut h, "U", "User", FILE, &files_xml(&[file("1", SRC, "%Temp%\\app.conf", "R", "", "")]));
+        let r = h.run_with(&FilesUser, None, Some(&u));
+        assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{:?}", r.items);
+        assert_eq!(h.file("/tmp/app.conf").as_deref(), Some("x"));
     }
 
     #[test]

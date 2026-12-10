@@ -47,7 +47,8 @@
 //! commas, line breaks and `..` are refused anywhere in the path: mount.cifs
 //! passes the path to the kernel inside its comma-separated option string.
 
-use super::{process, variables, Handler, PrefItem};
+use super::vars::{variables, Vars};
+use super::{process, Handler, PrefItem};
 use crate::cse::{Cse, CseCtx, Outcome, UserInfo};
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
@@ -93,15 +94,21 @@ impl Cse for DriveMaps {
         let Some(user) = ctx.user.cloned() else {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
-        process(ctx, Scope::User, FILE, &mut Drives { user })
+        process(ctx, Scope::User, FILE, &mut Drives { user, vars: std::cell::OnceCell::new() })
     }
 }
 
 struct Drives {
     user: UserInfo,
+    /// The preference variables, read at the first item that needs them.
+    vars: std::cell::OnceCell<Vars>,
 }
 
 impl Drives {
+    fn vars(&self, ctx: &CseCtx) -> &Vars {
+        self.vars.get_or_init(|| variables(ctx, Scope::User))
+    }
+
     fn mountpoint(&self, name: &str) -> String {
         format!("{MEDIA_DIR}/{}/{name}", self.user.name)
     }
@@ -119,7 +126,7 @@ impl Handler for Drives {
     }
 
     fn same_target(&self, ctx: &CseCtx, pi: &PrefItem, record: &Record) -> bool {
-        let path = variables(ctx).expand(pi.item.prop("path")).ok();
+        let path = self.vars(ctx).expand_strict(pi.item.prop("path")).ok();
         record.mountpoint.is_empty() || drive_name(&pi.item, path.as_deref()).is_none_or(|n| self.mountpoint(&n) == record.mountpoint)
     }
 
@@ -128,7 +135,7 @@ impl Handler for Drives {
         if let Err(why) = check_user_name(&self.user.name) {
             return Ok(Some(why));
         }
-        let path = variables(ctx).expand(item.prop("path"));
+        let path = self.vars(ctx).expand_strict(item.prop("path"));
         let Some(name) = drive_name(item, path.as_deref().ok()) else {
             return Ok(Some("the drive has no label, letter or share name to name its folder".into()));
         };
