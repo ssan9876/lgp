@@ -391,9 +391,15 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
     // what another `lgp leave` needs to finish the job: the state with join's own
-    // record, and lgp.toml (leave refuses to run without it).
-    let unfinished: Vec<String> =
-        st.files.keys().cloned().chain(st.cse.iter().filter(|(k, v)| k.as_str() != OWNER && state::holds_records(v)).map(|(k, _)| k.clone())).collect();
+    // record, and lgp.toml (leave refuses to run without it). Preference items applied
+    // "once" are memory, not changes, and preference items without "Remove this item
+    // when it is no longer applied" are never recorded: both stay as they are.
+    let unfinished: Vec<String> = st
+        .files
+        .keys()
+        .cloned()
+        .chain(st.cse.iter().filter(|(k, v)| k.as_str() != OWNER && !crate::cse::gpp::is_runonce_key(k) && state::holds_records(v)).map(|(k, _)| k.clone()))
+        .collect();
     let retry = !args.keep_policy && !unfinished.is_empty();
     if !retry {
         st.cse.remove(OWNER);

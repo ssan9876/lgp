@@ -34,6 +34,8 @@ pub struct Snapshot {
     pub dc: String,
     pub site: Option<String>,
     pub principal_dn: String,
+    /// The principal's objectSid.
+    pub principal_sid: Option<Sid>,
     /// The principal's own SID, its groups, and the well-known SIDs in its token.
     pub sids: Vec<Sid>,
     /// Root-most first: site, domain, OUs top-down.

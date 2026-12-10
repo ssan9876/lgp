@@ -30,6 +30,12 @@ pub struct Rsop {
     pub scope: Scope,
     pub principal: String,
     pub principal_dn: Option<String>,
+    /// The principal's SID and token SIDs, so that an offline refresh can still
+    /// evaluate item-level targeting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sids: Vec<String>,
     pub time: String,
     pub online: bool,
     pub dc: Option<String>,
@@ -152,6 +158,10 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
             for c in x.changes.iter().skip(if x.changes.len() == 1 && x.detail.is_none() { 1 } else { 0 }) {
                 let _ = writeln!(o, "         - {c}");
             }
+        }
+        for i in &x.items {
+            let detail = i.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default();
+            let _ = writeln!(o, "         * {:8} {} \"{}\" [GPO {}]{detail}", i.outcome.label(), i.kind, i.name, i.gpo);
         }
         for w in &x.warnings {
             let _ = writeln!(o, "         ! {w}");

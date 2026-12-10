@@ -186,7 +186,7 @@ impl<'a> PolicySource for AdSource<'a> {
                 gpos.insert(link.guid.clone(), g);
             }
         }
-        Ok(Snapshot { dc: self.dc.clone(), site: self.site.clone(), principal_dn: entry.dn, sids, soms, gpos })
+        Ok(Snapshot { dc: self.dc.clone(), site: self.site.clone(), principal_dn: entry.dn, principal_sid: Some(own), sids, soms, gpos })
     }
 
     fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>> {

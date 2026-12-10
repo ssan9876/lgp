@@ -3,7 +3,7 @@
 
 use crate::ad::sysvol::{find_case_insensitive, gpo_cache_dir};
 use crate::config::{Config, CACHE_DIR, LOCAL_POLICY_DIR};
-use crate::cse::{self, CseCtx, CseResult, GpoDir, UserInfo};
+use crate::cse::{self, CseCtx, CseResult, GpoDir, Identity, Target, UserInfo};
 use crate::distro::Distro;
 use crate::rsop::{self, NativeSettings, Rsop};
 use crate::source::{PolicySource, Principal};
@@ -15,6 +15,7 @@ use lgp_core::gpo::{Gpo, Scope};
 use lgp_core::registry::{PolicyRegistry, Source};
 use lgp_core::regpol;
 use lgp_core::resolve::{resolve, AppliedGpo, Resolution};
+use lgp_core::sid::Sid;
 use lgp_core::wmi;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,9 @@ struct Gathered {
     dc: Option<String>,
     site: Option<String>,
     dn: Option<String>,
+    /// The principal's own SID and token SIDs (item-level targeting).
+    sid: Option<Sid>,
+    sids: Option<Vec<Sid>>,
     resolution: Resolution,
     dirs: Vec<GpoDir>,
 }
@@ -155,8 +159,9 @@ impl<'a> Engine<'a> {
 
         let (reg, has_local) = self.merge(scope, &gathered.dirs, &mut errors);
         let directory = if gathered.online { source.and_then(|s| s.directory()) } else { None };
+        let target = self.target(principal, &gathered);
         let mut state = State::load(self.sys)?;
-        let results = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, user);
+        let results = self.run_cses(scope, &reg, &mut state, directory, &gathered.dirs, (user, &target));
         state.save(self.sys)?;
 
         let mut applied = gathered.resolution.applied.clone();
@@ -171,6 +176,8 @@ impl<'a> Engine<'a> {
             scope,
             principal: principal_name,
             principal_dn: gathered.dn,
+            principal_sid: gathered.sid.as_ref().map(Sid::to_string),
+            sids: gathered.sids.iter().flatten().map(Sid::to_string).collect(),
             time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
             online: gathered.online,
             dc: gathered.dc,
@@ -198,9 +205,29 @@ impl<'a> Engine<'a> {
     pub fn revert_all(&self, scope: Scope, user: Option<&UserInfo>) -> Result<Vec<CseResult>> {
         let reg = PolicyRegistry::new();
         let mut state = State::load(self.sys)?;
-        let results = self.run_cses(scope, &reg, &mut state, None, &[], user);
+        let results = self.run_cses(scope, &reg, &mut state, None, &[], (user, &Target::default()));
         state.save(self.sys)?;
         Ok(results)
+    }
+
+    /// What item-level targeting sees: the principal from this refresh, and for a
+    /// user refresh the computer from the last computer refresh.
+    fn target(&self, principal: &Principal, g: &Gathered) -> Target {
+        let me = |name: String| Identity { name, dn: g.dn.clone(), sid: g.sid.clone(), sids: g.sids.clone() };
+        let computer_account = self.cfg.map(|c| c.computer_account.clone()).unwrap_or_default();
+        match principal {
+            Principal::Machine => Target { computer: me(computer_account), user: None, site: g.site.clone() },
+            Principal::User { name, .. } => {
+                let machine = rsop::load(self.sys, "machine").ok().flatten();
+                let computer = Identity {
+                    name: computer_account,
+                    dn: machine.as_ref().and_then(|m| m.principal_dn.clone()),
+                    sid: machine.as_ref().and_then(|m| m.principal_sid.as_deref()?.parse().ok()),
+                    sids: machine.as_ref().filter(|m| !m.sids.is_empty()).map(|m| m.sids.iter().filter_map(|s| s.parse().ok()).collect()),
+                };
+                Target { computer, user: Some(me(Principal::sam_account_name(name).to_owned())), site: g.site.clone() }
+            }
+        }
     }
 
     fn run_cses(
@@ -210,7 +237,7 @@ impl<'a> Engine<'a> {
         state: &mut State,
         directory: Option<&dyn crate::source::Directory>,
         dirs: &[GpoDir],
-        user: Option<&UserInfo>,
+        (user, target): (Option<&UserInfo>, &Target),
     ) -> Vec<CseResult> {
         let settings = Settings::new(self.defs, reg);
         let mut results = Vec::new();
@@ -228,8 +255,10 @@ impl<'a> Engine<'a> {
                 directory,
                 gpo_dirs: dirs,
                 user,
+                target,
                 changes: Vec::new(),
                 warnings: Vec::new(),
+                items: Vec::new(),
                 owner,
             };
             results.push(cse::run(c.as_ref(), ctx));
@@ -287,16 +316,27 @@ impl<'a> Engine<'a> {
             let g = gpos.get(&a.guid).context("resolved GPO is missing")?;
             dirs.push(GpoDir { applied: a.clone(), dir: src.fetch_gpo(g)? });
         }
-        Ok(Gathered { online: true, dc: Some(snap.dc), site: snap.site, dn: Some(snap.principal_dn), resolution, dirs })
+        Ok(Gathered {
+            online: true,
+            dc: Some(snap.dc),
+            site: snap.site,
+            dn: Some(snap.principal_dn),
+            sid: snap.principal_sid,
+            sids: Some(snap.sids),
+            resolution,
+            dirs,
+        })
     }
 
     /// Offline: re-apply the GPOs of the last successful refresh from the cache.
     fn gather_cached(&self, previous: Option<&Rsop>, errors: &mut Vec<String>) -> Gathered {
-        let mut g = Gathered { online: false, dc: None, site: None, dn: None, resolution: Resolution::default(), dirs: Vec::new() };
+        let mut g = Gathered { online: false, dc: None, site: None, dn: None, sid: None, sids: None, resolution: Resolution::default(), dirs: Vec::new() };
         let Some(prev) = previous else { return g };
         g.dc = prev.dc.clone();
         g.site = prev.site.clone();
         g.dn = prev.principal_dn.clone();
+        g.sid = prev.principal_sid.as_deref().and_then(|s| s.parse().ok());
+        g.sids = (!prev.sids.is_empty()).then(|| prev.sids.iter().filter_map(|s| s.parse().ok()).collect());
         g.resolution.denied = prev.denied.clone();
         for a in prev.applied.iter().filter(|a| a.guid != "Local") {
             let dir = self.sys.path(gpo_cache_dir(&a.guid));
@@ -489,6 +529,8 @@ mod tests {
             scope: Scope::User,
             principal: "jdoe".into(),
             principal_dn: None,
+            principal_sid: None,
+            sids: vec![],
             time: String::new(),
             online: true,
             dc: None,
