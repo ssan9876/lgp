@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upgrade) it adds the pam_env line for the Environment policy to the Debian PAM profile
   (then runs `pam-auth-update --package`) or to the authselect `custom/lgp` profile (then
   runs `authselect apply-changes`), and creates `/etc/lgp/environment` when it is missing.
+- `lgp leave` after a join that only succeeded on a second attempt left SSSD in PAM and
+  NSS on Debian and Ubuntu: the first attempt had installed the SSSD packages (which turn
+  `sss` on themselves) before failing, and the retry recorded that as the computer's own
+  setup. Join now keeps the record from before the first attempt until a join succeeds.
+- `lgp join -U DOMAIN\user` (and `lgp leave -U`) failed with "not found in Kerberos
+  database": the `DOMAIN\` prefix is now dropped, like Windows does.
 
 ## [0.1.0-alpha.3] - 2026-12-08
 

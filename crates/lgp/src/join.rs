@@ -20,11 +20,15 @@ use std::io::BufRead;
 
 const OWNER: &str = "join";
 
+/// PAM and NSS as they were before the first join attempt, kept until a join
+/// succeeds (see [`before_first_attempt`]).
+const PENDING_BEFORE: &str = "/var/lib/lgp/join-before.json";
+
 #[derive(clap::Args, Debug)]
 pub struct JoinArgs {
     /// DNS name of the Active Directory domain, e.g. corp.example.com
     pub domain: String,
-    /// Domain account allowed to join computers
+    /// Domain account allowed to join computers: user, DOMAIN\user or user@domain
     #[arg(short = 'U', long = "user", default_value = "Administrator")]
     pub user: String,
     /// OU for the computer account, e.g. "OU=Linux,DC=corp,DC=example,DC=com"
@@ -122,6 +126,29 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
     )
 }
 
+/// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
+/// would look up as a user named `DOMAIN\user`; `user@domain` and `user` pass
+/// through unchanged.
+pub fn login_name(user: &str) -> &str {
+    user.rsplit_once('\\').map_or(user, |(_, u)| u)
+}
+
+/// PAM and NSS before join installed anything. The SSSD packages turn on `sss`
+/// in PAM and NSS when they are installed, so a join that failed after
+/// installing them (wrong password, unreachable DC) leaves those changes; the
+/// next attempt must not record them as the computer's own, or leave would keep
+/// them. The first attempt's record is kept until a join succeeds.
+fn before_first_attempt(sys: &Sys, family: Family) -> Result<Before> {
+    if let Some(saved) = sys.read_opt(PENDING_BEFORE)?.and_then(|b| serde_json::from_slice(&b).ok()) {
+        return Ok(saved);
+    }
+    let before = pam_setup::record_before(sys, family)?;
+    if !sys.dry_run {
+        sys.write_file(PENDING_BEFORE, &serde_json::to_vec(&before)?, 0o600)?;
+    }
+    Ok(before)
+}
+
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
     if from_stdin {
         let mut line = String::new();
@@ -140,7 +167,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
     println!("Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
-    let before = pam_setup::record_before(sys, distro.family)?;
+    let before = before_first_attempt(sys, distro.family)?;
 
     if !args.no_install {
         let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
@@ -172,7 +199,8 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let short = hostname.split('.').next().unwrap_or(&hostname).to_ascii_lowercase();
     let fqdn = if hostname.contains('.') { hostname.to_ascii_lowercase() } else { format!("{short}.{domain}") };
 
-    let password = read_password(&format!("Password for {}@{realm}: ", args.user), args.password_stdin)?;
+    let user = login_name(&args.user);
+    let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
     let mut st = State::load(sys)?;
     let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), before: Some(before), ..Default::default() };
     js.sssd_was_enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok();
@@ -180,7 +208,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     step(&format!("Creating computer account {computer}$"));
     let mut cmd = Cmd::new("adcli")
         .args(["join", &format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
-        .args([format!("--login-user={}", args.user), "--stdin-password".into(), format!("--computer-name={computer}"), format!("--host-fqdn={fqdn}")])
+        .args([format!("--login-user={user}"), "--stdin-password".into(), format!("--computer-name={computer}"), format!("--host-fqdn={fqdn}")])
         .args([
             format!("--os-name={}", if distro.name.is_empty() { "Linux".into() } else { distro.name.clone() }),
             format!("--os-version={}", distro.version_id),
@@ -225,6 +253,9 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     .save(sys)?;
     st.cse_set(OWNER, &js);
     st.save(sys)?;
+    if !sys.dry_run {
+        let _ = sys.remove_file(PENDING_BEFORE);
+    }
 
     step("Applying Group Policy");
     sys.exec_ok(Cmd::new("systemctl").arg("daemon-reload"))?;
@@ -349,7 +380,7 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
-        Some(u) => Some(read_password(&format!("Password for {u}@{}: ", cfg.realm), args.password_stdin)?),
+        Some(u) => Some(read_password(&format!("Password for {}@{}: ", login_name(u), cfg.realm), args.password_stdin)?),
         None => None,
     };
 
@@ -389,7 +420,13 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         step(&format!("Deleting computer account {}", cfg.computer_account));
         let out = sys.exec(
             Cmd::new("adcli")
-                .args(["delete-computer", &format!("--domain={}", cfg.domain), &format!("--login-user={user}"), "--stdin-password", cfg.computer_name()])
+                .args([
+                    "delete-computer",
+                    &format!("--domain={}", cfg.domain),
+                    &format!("--login-user={}", login_name(user)),
+                    "--stdin-password",
+                    cfg.computer_name(),
+                ])
                 .stdin(format!("{pw}\n"))
                 .timeout_secs(120),
         )?;
@@ -555,6 +592,27 @@ mod tests {
         let st = State::load(&sys).unwrap();
         assert!(st.files.is_empty() && st.cse.is_empty());
         assert!(!sys.exists("/etc/lgp"), "an empty /etc/lgp survived leave");
+    }
+
+    #[test]
+    fn login_names_as_windows_admins_type_them() {
+        assert_eq!(login_name("SSANDER\\svc-lgp"), "svc-lgp");
+        assert_eq!(login_name("svc-lgp"), "svc-lgp");
+        assert_eq!(login_name("svc-lgp@ssander.local"), "svc-lgp@ssander.local");
+    }
+
+    #[test]
+    fn a_failed_join_attempt_keeps_the_state_from_before_it() {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file("/etc/nsswitch.conf", b"passwd: files\ngroup: files\n", 0o644).unwrap();
+        let first = before_first_attempt(&sys, Family::Debian).unwrap();
+        assert!(first.nsswitch_sss.is_empty());
+        // The attempt failed after libnss-sss added sss; the retry keeps the first record.
+        sys.write_file("/etc/nsswitch.conf", b"passwd: files sss\ngroup: files sss\n", 0o644).unwrap();
+        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), first);
+        // After a successful join the record is gone and the next join starts fresh.
+        sys.remove_file(PENDING_BEFORE).unwrap();
+        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap().nsswitch_sss, ["passwd", "group"]);
     }
 
     #[test]
