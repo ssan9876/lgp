@@ -474,13 +474,20 @@ pub fn faillock_conf(l: &Lockout, admin_group: Option<&str>) -> String {
     s
 }
 
+/// The local administrators' group, as Local Users and Groups and Restricted Groups
+/// see it (`sudo` or `wheel`, whichever exists), or the family's default.
+fn admins(ctx: &CseCtx) -> String {
+    crate::cse::gpp::local_users_groups::admin_group(ctx.sys, ctx.distro)
+        .unwrap_or_else(|| if ctx.distro.family == Family::RedHat { "wheel" } else { "sudo" }.to_owned())
+}
+
 /// The local administrators' group pam_faillock leaves alone, unless the GPO allows
 /// Administrator lockout.
-fn admin_group(ctx: &CseCtx, p: &Policy) -> Option<&'static str> {
+fn admin_group(ctx: &CseCtx, p: &Policy) -> Option<String> {
     if p.admin_lockout {
         return None;
     }
-    Some(if ctx.distro.family == Family::RedHat { "wheel" } else { "sudo" })
+    Some(admins(ctx))
 }
 
 /// `/etc/security/pwhistory.conf` for the password history policy (RedHat family,
@@ -539,8 +546,8 @@ fn pam_not_applied(notes: &mut Notes, p: &Policy, lockout: bool, history: bool, 
 /// the RedHat family. PAM lines go before their files on the way out, after them
 /// on the way in.
 fn pam(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Result<()> {
-    let admins = if ctx.distro.family == Family::RedHat { "wheel" } else { "sudo" };
-    lockout_note(notes, p, admins, admin_group(ctx, p));
+    let admins = admins(ctx);
+    lockout_note(notes, p, &admins, admin_group(ctx, p).as_deref());
     if let Some(n) = p.history {
         note(notes, "PasswordHistorySize", ItemOutcome::Applied, format!("{n}: pam_pwhistory remember = {n}"));
     }
@@ -593,7 +600,7 @@ fn pam_debian(ctx: &mut CseCtx, p: &Policy, notes: &mut Notes) -> Result<()> {
         for (name, text) in [units::DEBIAN_FAILLOCK_PROFILE, units::DEBIAN_FAILLOCK_AUTHFAIL_PROFILE, units::DEBIAN_FAILLOCK_AUTHSUCC_PROFILE] {
             profiles.push((name.to_owned(), text.to_owned()));
         }
-        desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l, admin_group(ctx, p)), 0o644));
+        desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l, admin_group(ctx, p).as_deref()), 0o644));
     }
     if let Some(n) = p.history {
         let (name, text) = units::debian_pwhistory_profile(n as u32);
@@ -774,7 +781,7 @@ fn pam_authselect(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut N
     }
     if let Some(l) = &p.lockout {
         if wanted.contains(&"with-faillock") {
-            desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l, admin_group(ctx, p)), 0o644));
+            desired.push(DesiredFile::new(FAILLOCK_CONF, faillock_conf(l, admin_group(ctx, p).as_deref()), 0o644));
         }
     }
     if let Some(n) = p.history {

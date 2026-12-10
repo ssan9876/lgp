@@ -39,14 +39,7 @@ fn templates_merge_per_setting_and_every_setting_is_reported() {
         "Default Domain Policy",
         &template("MinimumPasswordLength = 7\nPasswordComplexity = 1\nLockoutBadCount = 0\nNewAdministratorName = \"LocalAdmin\"\nSomethingNew = 1\n"),
     );
-    gpo(
-        &mut h,
-        "Linux Servers",
-        &format!(
-            "{}[Group Membership]\n*S-1-5-32-544__Members = jdoe\n[Privilege Rights]\nSeInteractiveLogonRight = *S-1-5-32-544\n",
-            template("MinimumPasswordLength = 14\n")
-        ),
-    );
+    gpo(&mut h, "Linux Servers", &format!("{}[Privilege Rights]\nSeInteractiveLogonRight = *S-1-5-32-544\n", template("MinimumPasswordLength = 14\n")));
     let r = h.run(&SecuritySettings);
     assert_eq!(r.status, CseStatus::Ok, "{r:?}");
     let len = item(&r, "Minimum password length");
@@ -57,7 +50,7 @@ fn templates_merge_per_setting_and_every_setting_is_reported() {
     let rename = item(&r, "Accounts: Rename administrator account");
     assert_eq!((rename.outcome, rename.detail.as_deref()), (ItemOutcome::Skipped, Some("LocalAdmin: not applicable on Linux")));
     assert_eq!(item(&r, "SomethingNew").detail.as_deref(), Some("1: not supported by lgp"));
-    assert_eq!(item(&r, "[Group Membership]").outcome, ItemOutcome::Skipped);
+    assert!(!r.items.iter().any(|i| i.kind == restricted_groups::KIND), "no Restricted Groups lines: {:?}", r.items);
     assert!(item(&r, "[Privilege Rights]").detail.as_deref().unwrap().contains("SSSD"));
     assert!(r.warnings.is_empty(), "not-applicable settings are no warnings: {:?}", r.warnings);
     assert!(!r.items.iter().any(|i| i.name.contains("Unicode") || i.name.contains("Version")));

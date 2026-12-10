@@ -109,6 +109,9 @@ mod tests {
                 _ => None,
             })
         }
+        fn sid_name(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
     }
 
     #[test]

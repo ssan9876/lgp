@@ -282,7 +282,7 @@ fn rail_admin_group_delete_all_users_has_no_window_and_is_never_emptied() {
 
     // Removing every member, with nothing added: refused, members kept.
     let mut h = lab();
-    h.put(ADMIN_SUDOERS, &sudo_file(&["linux admins".into()]));
+    h.put(ADMIN_SUDOERS, &sudo_file(&["linux admins".into()], &[]));
     gpo(&mut h, "G", &groups_xml(&admins("")));
     let r = run(&mut h);
     assert!(changes(&h).is_empty(), "{:?}", changes(&h));
@@ -471,7 +471,7 @@ fn rocky_maps_administrators_to_wheel_and_user_scope_is_reported() {
 fn sudo_file_round_trips_escaped_names() {
     let h = lab();
     let groups = vec!["linux admins".to_string(), "ops@corp.example.com".to_string()];
-    h.put(ADMIN_SUDOERS, &sudo_file(&groups));
+    h.put(ADMIN_SUDOERS, &sudo_file(&groups, &[]));
     assert_eq!(read_sudo_groups(&h.sys), groups);
     assert_eq!(expire_days(&lgp_core::gpp::parse_str(r#"<G><U><Properties expires="1970-01-01"/></U></G>"#).unwrap().items[0]).unwrap(), "1");
 }
@@ -526,7 +526,7 @@ fn deleting_the_last_administrator_is_refused() {
     assert!(r.items[0].detail.as_deref().unwrap().contains("last member of the administrators group sudo"), "{:?}", r.items);
 
     // A domain group with sudo rights is left: allowed.
-    h.put(ADMIN_SUDOERS, &sudo_file(&["linux admins".into()]));
+    h.put(ADMIN_SUDOERS, &sudo_file(&["linux admins".into()], &[]));
     run(&mut h);
     assert_eq!(changes(&h), vec!["userdel -- admin"]);
 

@@ -40,9 +40,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lgp-core::inf`: the security template parser and per-setting merge, which keeps
   every section (Restricted Groups and User Rights Assignment come next).
 - The Debian package recommends `libpam-pwquality`.
+- **Security Settings > Restricted Groups** (`[Group Membership]`). "Members of this
+  group" sets a local group's members exactly (the GPO with precedence wins with its
+  whole list); "This group is a member of" adds and removes nothing (additive across
+  GPOs). Administrators is `sudo` or `wheel`, Users is `users`; SIDs are named by the
+  domain (LDAP), accounts found through NSS; a group in Administrators gets the
+  administrators' sudo rights in its own part of `/etc/sudoers.d/lgp-admins`. Safety
+  rails: Administrators never loses its last local member who can log in ("kept
+  <user>: last local administrator") and is never left with no member and no sudo
+  group; root is never removed; system accounts are never added or removed; nobody is
+  removed from their primary group; a group with a member lgp cannot resolve (offline,
+  unknown SID or name) is left as it is; additions, then sudo rights, then removals.
+  `lgp result` lists each group with its GPO, members, what was added and removed and
+  who a rail kept.
 
 ### Changed
 
+- Restricted Groups are reverted when they stop applying and on `lgp leave` (the
+  members lgp removed come back, the ones it added go), where Windows leaves them in
+  place. Where they set a group's members they win over the Local Users and Groups
+  preference, whose items for that group are reported as overridden; a member "This
+  group is a member of" adds is never removed by a preference item.
+- `/etc/sudoers.d/lgp-admins` has one part for the preference and one for Restricted
+  Groups, each changed and reverted on its own; a file written by an earlier version
+  is the preference's part.
 - Security settings are reverted when their GPO stops applying and on `lgp leave`
   (login.defs lines, each account's password ages, PAM profiles and features,
   authselect's pam_faillock lines, `faillock.conf`, `pwhistory.conf`), where Windows

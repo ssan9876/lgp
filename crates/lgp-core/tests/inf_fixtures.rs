@@ -63,3 +63,33 @@ fn a_gpo_with_precedence_overrides_the_fixture_per_setting() {
     let members = gm.iter().find(|m| m.line.key_is("*S-1-5-32-544__Members")).unwrap();
     assert_eq!((members.source.as_str(), members.line.fields()), ("Linux Servers", vec!["asmith".to_string()]));
 }
+
+/// `fixtures/inf/GptTmpl-restricted-groups.inf`: Restricted Groups as GPMC saves them,
+/// both lines for every group (the one not set is empty), SIDs with `*`, names, and
+/// spaces after the commas.
+#[test]
+fn restricted_groups_fixture_keeps_both_forms() {
+    let bytes = fixture("GptTmpl-restricted-groups.inf");
+    assert_eq!(&bytes[..4], &[0xFF, 0xFE, b'[', 0], "UTF-16LE with a byte order mark");
+    assert!(bytes.windows(4).any(|w| w == [b'\r', 0, b'\n', 0]), "CRLF");
+    let inf = Inf::from_bytes(&bytes);
+    let gm = inf.section("Group Membership").unwrap();
+    let keys: Vec<&str> = gm.settings().map(|l| l.key.as_deref().unwrap()).collect();
+    assert_eq!(
+        keys,
+        [
+            "*S-1-5-32-544__Memberof",
+            "*S-1-5-32-544__Members",
+            "*S-1-5-32-545__Memberof",
+            "*S-1-5-32-545__Members",
+            "*S-1-5-21-2715873290-3398765432-1234567890-1110__Memberof",
+            "*S-1-5-21-2715873290-3398765432-1234567890-1110__Members",
+            "devs__Memberof",
+            "devs__Members",
+        ]
+    );
+    assert_eq!(gm.get("*S-1-5-32-544__Members").unwrap().fields(), ["*S-1-5-21-2715873290-3398765432-1234567890-1104", "CORP\\jdoe", "admin"]);
+    assert!(gm.get("*S-1-5-32-545__Members").unwrap().fields().is_empty(), "an empty list");
+    assert_eq!(gm.get("*S-1-5-21-2715873290-3398765432-1234567890-1110__Memberof").unwrap().fields(), ["*S-1-5-32-544"]);
+    assert_eq!(gm.get("DEVS__MEMBERS").unwrap().fields(), ["CORP\\asmith", "*S-1-5-21-2715873290-3398765432-1234567890-1107"]);
+}

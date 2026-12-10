@@ -223,6 +223,14 @@ impl<'a> Directory for AdSource<'a> {
         let filter = format!("(&(objectCategory=group)(|(sAMAccountName={0})(cn={0})))", escape_filter(sam));
         Ok(self.ldap(None).search(&self.default_nc, LScope::Sub, &filter, &["cn"])?.into_iter().map(|e| e.dn).find(|dn| !dn.is_empty()))
     }
+
+    fn sid_name(&self, sid: &str) -> Result<Option<String>> {
+        // Active Directory takes a SID in its string form in a filter; parsing it
+        // first keeps anything else out of the filter.
+        let sid: Sid = sid.trim().parse().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let filter = format!("(objectSid={sid})");
+        Ok(self.ldap(None).search(&self.default_nc, LScope::Sub, &filter, &["sAMAccountName"])?.into_iter().find_map(|e| e.str("sAMAccountName")))
+    }
 }
 
 #[cfg(test)]

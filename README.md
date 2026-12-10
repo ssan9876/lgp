@@ -54,8 +54,9 @@ Security filtering, WMI filters                                         sshd, su
   [Preferences](#group-policy-preferences).
 * **Security Settings** — the password and account lockout policy of Computer
   Configuration > Windows Settings > Security Settings > Account Policies, applied to
-  local accounts (pwquality, `login.defs`, pam_pwhistory, pam_faillock; `chage` on request).
-  See [Security Settings](#security-settings).
+  local accounts (pwquality, `login.defs`, pam_pwhistory, pam_faillock; `chage` on request),
+  and Restricted Groups (the exact members of Administrators, which is `sudo` or
+  `wheel`, and other local groups). See [Security Settings](#security-settings).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
@@ -315,7 +316,8 @@ written before removals, so there is no moment without administrators. A domain 
 cannot find it; an item with a member that cannot be resolved changes nothing. The
 sudoers file is checked with `visudo` before it is moved into place, and not written
 at all without `visudo`. Each refused action is a warning in `lgp result`, which lists
-every preference item as applied, skipped (and why), failed or removed.
+every preference item as applied, skipped (and why), failed or removed. Where
+[Restricted Groups](#restricted-groups) set a group's members, they win over these items.
 
 ### Drive Maps
 
@@ -427,8 +429,8 @@ lgp reads the security template GPMC writes for Computer Configuration > Policie
 Windows Settings > Security Settings (`<GPO>\Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf`)
 from every applied GPO and merges it per setting like Windows: the GPO with precedence
 wins each setting. So far it applies **Account Policies to local accounts**, as a
-Windows member computer does; domain accounts follow the domain's policy on the domain
-controllers.
+Windows member computer does (domain accounts follow the domain's policy on the domain
+controllers), and **Restricted Groups** ([below](#restricted-groups)).
 
 | Setting (GPMC) | Linux |
 |---|---|
@@ -445,8 +447,8 @@ controllers.
 `lgp result` lists each setting under "Security Settings" with its value, what it
 became and the GPO that won it. Settings that mean nothing on Linux (renaming the
 Administrator or Guest account, reversible encryption, ...) are listed as "not
-applicable on Linux"; the other sections (Restricted Groups, User Rights Assignment,
-Security Options in the registry, audit policy) are listed as not applied yet, except
+applicable on Linux"; the other sections (User Rights Assignment, Security Options in
+the registry, audit policy) are listed as not applied yet, except
 the logon rights ("Allow log on locally", "Deny log on through Remote Desktop
 Services", ...), which SSSD enforces. The minimum length and complexity share
 `/etc/security/pwquality.conf.d/90-lgp.conf` with the Linux policy *Password quality for
@@ -513,6 +515,61 @@ PAM profiles or turns off the authselect features it turned on, and restores
 `faillock.conf` and `pwhistory.conf`. When it cannot tell what applies (a template that
 cannot be read, or offline a GPO that set security settings and is not in the cache),
 it changes nothing.
+
+### Restricted Groups
+
+Computer Configuration > Policies > Windows Settings > Security Settings > Restricted
+Groups sets the members of local groups, with the mapping of the
+[Local Users and Groups preference](#group-policy-preferences): Administrators is `sudo`
+(Debian, Ubuntu) or `wheel` (RHEL family), Users is `users`, other local groups by
+name; other built-in groups have no Linux counterpart and are skipped with a warning.
+
+* **Members of this group** makes the members **exactly** the list: listed accounts are
+  added, every other member is removed; an empty list empties the group (within the
+  rails below). For one group the GPO with precedence wins with its whole list; lists
+  are not merged across GPOs, as on Windows.
+* **This group is a member of** adds the group (or account) to the groups listed and
+  removes nothing; these add up across GPOs and with "Members of this group".
+* Accounts are found as the preference finds them: a SID is named by the domain, then
+  every account through NSS (SSSD), written the way NSS spells it. Linux groups cannot
+  contain groups: a group (domain or local) in Administrators gets the administrators'
+  sudo rights in `/etc/sudoers.d/lgp-admins` (checked with `visudo`); in any other
+  group it is skipped with a warning. lgp cannot change the members of a domain group,
+  so "Members of this group" of a domain group, and "This group is a member of" into
+  one, are skipped (the empty "Members" line GPMC writes next to every "Member of" is
+  not even a warning).
+
+Safety rails:
+
+* **Administrators never loses its last local member who can log in** (a local account
+  from `UID_MIN` to `UID_MAX` with a login shell and not expired): when a list would
+  remove them all, lgp keeps the one with the lowest uid, with the warning "kept
+  <user>: last local administrator", so that a domain outage cannot shut every
+  administrator out. Domain users and groups do not count for this. Administrators is
+  also never left with no member and no sudo group at all.
+* Root is never removed from a group; system accounts (uid outside `UID_MIN`..`UID_MAX`)
+  are never added or removed; no user is removed from their primary group.
+* A group with a member lgp cannot resolve now (offline, where the domain cannot name
+  a SID; a SID the domain does not know; a name NSS does not find) is left exactly as
+  it is, with a warning; a built-in principal (Everyone, Authenticated Users, ...) is
+  skipped with a warning and the rest applies.
+* Additions are written first, then the sudo rights, then removals; a sudoers file
+  `visudo` rejects is not written, and then nobody is removed.
+
+**With the Local Users and Groups preference**: Security Settings apply after
+preferences and win, as on Windows. A preference item that changes a group "Members of
+this group" sets is skipped and reported as overridden by Restricted Groups (its
+removal waits while it is); in Administrators, the preference's sudo groups that the
+list leaves out are taken out too. A member that "This group is a member of" adds is
+never removed by a preference item. So the two never undo each other's change at every
+refresh. `/etc/sudoers.d/lgp-admins` has one part for each, and each changes and
+reverts only its own.
+
+**Unlike Windows, which leaves Restricted Groups in place**, lgp records every member it
+added and removed, and when the setting no longer applies (and on `lgp leave`) it puts
+back the members it removed and removes the ones it added, not the ones that were
+there before. `lgp result` lists each group with the GPO that set it, the members it
+was given, what was added and removed, and who was kept by a rail.
 
 ## Supported distributions
 

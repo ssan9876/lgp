@@ -8,15 +8,17 @@
 //! ([`account`]); domain accounts follow the domain's policy on the domain
 //! controllers. The minimum length and complexity go to pwquality through the
 //! "Local Account Security" extension ([`crate::cse::pwquality`]), which writes that file.
+//! Restricted Groups ([`restricted_groups`]) set the members of local groups.
 //!
 //! Unlike Windows, which leaves most security settings in place when a GPO stops
 //! applying ("tattooing"), lgp reverts them: login.defs keys, each account's
-//! password ages, PAM features and files go back to what they were.
+//! password ages, PAM features and files, group members go back to what they were.
 //!
 //! When lgp cannot tell what applies (a template that cannot be read, or offline a
 //! GPO that set security settings and is not in the cache) nothing is changed.
 
 pub mod account;
+pub mod restricted_groups;
 
 use super::gpp::{ItemOutcome, ItemResult};
 use super::{Cse, CseCtx, Outcome};
@@ -43,6 +45,9 @@ pub struct SecState {
     pub aging: BTreeMap<String, account::Aging>,
     /// authselect features lgp enabled on its profile (RedHat family).
     pub authselect_features: Vec<String>,
+    /// Restricted Groups: the members lgp added and removed, per group.
+    #[serde(skip_serializing_if = "restricted_groups::RgState::is_empty")]
+    pub restricted: restricted_groups::RgState,
 }
 
 /// A GPO's identity.
@@ -153,7 +158,9 @@ impl Cse for SecuritySettings {
         let settings = t.system_access();
         let policy = account::Policy::from_settings(&settings);
         let mut notes = Notes::new();
-        let errors = account::apply(ctx, &policy, &mut st, &mut notes);
+        let mut errors = account::apply(ctx, &policy, &mut st, &mut notes);
+        let mut groups = Vec::new();
+        errors.extend(restricted_groups::apply(ctx, &t, &mut st, &mut groups));
         st.gpos = t.docs.iter().map(|(g, _)| g.guid.clone()).collect();
         if st == SecState::default() {
             ctx.state.cse.remove(ID);
@@ -161,6 +168,7 @@ impl Cse for SecuritySettings {
             ctx.state.cse_set(ID, &st);
         }
         report(ctx, &t, &settings, &notes);
+        ctx.items.extend(groups);
         if !errors.is_empty() {
             bail!("{}", errors.join("; "));
         }
@@ -187,11 +195,10 @@ fn report(ctx: &mut CseCtx, t: &Templates, settings: &[Setting], notes: &Notes) 
     for (gpo, inf) in &t.docs {
         for sec in &inf.sections {
             let why = match sec.name.to_ascii_lowercase().as_str() {
-                "unicode" | "version" | "system access" => continue,
+                "unicode" | "version" | "system access" | "group membership" => continue,
                 "privilege rights" => {
                     "logon rights (Allow/Deny log on locally, through Remote Desktop Services) are enforced by SSSD; the others are not applied"
                 }
-                "group membership" => "Restricted Groups: not applied by lgp yet",
                 _ => "not applied by lgp yet",
             };
             ctx.items.push(ItemResult {

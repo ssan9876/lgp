@@ -57,6 +57,9 @@ pub trait PolicySource {
 pub trait Directory {
     /// DN of the group with this name (sAMAccountName or "name@domain"), if it exists.
     fn group_dn(&self, name: &str) -> Result<Option<String>>;
+    /// sAMAccountName of the account or group with this SID (`S-1-5-21-...`), if
+    /// the domain has it.
+    fn sid_name(&self, sid: &str) -> Result<Option<String>>;
 }
 
 #[cfg(test)]
