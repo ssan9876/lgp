@@ -747,7 +747,15 @@ mod tests {
         leave(&sys, &REVERT).unwrap();
         // (command, policy still in place, lock held)
         assert_eq!(*seen.lock().unwrap(), [("stop", true, true), ("disable", false, true)]);
-        assert!(!locked(), "the lock is released at the end");
+        // Retried: a child another test forks may hold a copy of the descriptor until it execs.
+        let free = (0..100).any(|_| {
+            let free = !locked();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        });
+        assert!(free, "the lock is released at the end");
         let cmds = fake.commands();
         let stop = cmds.iter().position(|c| c == "systemctl stop lgp.service").unwrap();
         assert!(cmds.iter().position(|c| c.starts_with("systemctl disable --now lgp.service")).unwrap() > stop);
