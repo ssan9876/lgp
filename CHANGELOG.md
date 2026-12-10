@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into place). Safety rails: root and system accounts are never changed, renamed or
   deleted; root is never removed from a group; primary groups, system groups, groups
   sudoers names and the admin group are never deleted or renamed; the admin group is
-  never emptied, by removals or by deleting its last member; members are added before
+  never emptied, by removals or by deleting or disabling its last member; members are added before
   any are removed; a domain member is never matched to a local account; an item with a
   member that cannot be resolved changes nothing. Deleted users keep their home
   directory.
@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lgp leave` reverts only the former. Nothing is removed for a GPO that could not be
   read or, offline, is not in the cache; an item retargeted to another group or
   account reverts its old target first; a removal that fails or is refused is kept and
-  retried at every refresh.
+  retried at every refresh, and `lgp leave` names it and why.
 - `lgp result` lists each preference item: applied, skipped (with the reason), failed
   or removed. User-scope Local Users and Groups items are listed as not supported yet.
 

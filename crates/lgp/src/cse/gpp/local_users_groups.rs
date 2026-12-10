@@ -1021,6 +1021,13 @@ impl Lug {
         if item.action == Action::Create {
             return Ok(None); // Create leaves an existing account alone.
         }
+        // Disabling (or expiring) the last administrator is like deleting it: with no
+        // root password, nobody could get administrator rights back.
+        if !is_expired(&shadow_field(sys, &name, 7)) && is_expired(&expire) {
+            if let Some(why) = self.last_admin(sys, &name) {
+                return Ok(Some(format!("refused to disable user {name}: {why}")));
+            }
+        }
         let r = rec.user.get_or_insert_with(UserRecord::default);
         r.name = name.clone();
         r.target = target;
@@ -1150,6 +1157,14 @@ fn expire_days(item: &Item) -> Result<String> {
     let day = chrono::NaiveDate::parse_from_str(date.get(..10).unwrap_or(date), "%Y-%m-%d").with_context(|| format!("invalid expiry date {date:?}"))?;
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
     Ok(((day - epoch).num_days() + 1).max(1).to_string())
+}
+
+/// Whether an `/etc/shadow` account expiry (days since 1970, `""`: never) is
+/// today or earlier: the account cannot log in.
+fn is_expired(expire: &str) -> bool {
+    let Ok(day) = expire.trim().parse::<i64>() else { return false };
+    let today = (chrono::Local::now().date_naive() - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date")).num_days();
+    (0..=today).contains(&day)
 }
 
 /// The GECOS field an item asks for, or `None` to leave it. Update keeps the

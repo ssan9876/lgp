@@ -703,3 +703,72 @@ fn sudo_file_is_checked_before_it_is_in_place() {
     assert_eq!(r.items[0].outcome, ItemOutcome::Skipped);
     assert!(r.items[0].detail.as_deref().unwrap().contains("visudo is not installed"), "{:?}", r.items);
 }
+
+#[test]
+fn refused_removal_of_a_disabled_item_is_reported_not_hidden() {
+    // The only administrators are the domain group this item gave sudo rights.
+    let mut h = lab();
+    h.put("/etc/group", &GROUP.replace("sudo:x:27:admin,asmith", "sudo:x:27:"));
+    let admins = r#"groupSid="S-1-5-32-544" groupName="Administrators (built-in)""#;
+    gpo(&mut h, "G", &groups_xml(&group_item("1", r#"removePolicy="1""#, admins, &member("CORP\\Linux Admins", "ADD", 1104))));
+    run(&mut h);
+    assert!(h.file(ADMIN_SUDOERS).is_some());
+
+    // Disabled, still in the file: its removal would leave no administrator.
+    gpo(&mut h, "G", &groups_xml(&group_item("1", r#"removePolicy="1" disabled="1""#, admins, &member("CORP\\Linux Admins", "ADD", 1104))));
+    let r = run(&mut h);
+    assert!(h.file(ADMIN_SUDOERS).is_some(), "sudo rights kept");
+    let outcomes: Vec<_> = r.items.iter().map(|i| (i.outcome, i.detail.clone().unwrap_or_default())).collect();
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert_eq!(outcomes[0].0, ItemOutcome::Skipped, "{outcomes:?}");
+    assert!(outcomes[0].1.starts_with("not removed: refused to remove every member"), "{outcomes:?}");
+    assert_eq!(outcomes[1], (ItemOutcome::Skipped, "disabled".to_string()));
+    assert!(r.warnings.iter().any(|w| w.contains("not removed: refused to remove every member")), "{:?}", r.warnings);
+
+    // The record keeps the reason, for `lgp leave`.
+    let pending = crate::cse::gpp::pending_removals(&h.state.cse["gpp-groups"]).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].starts_with("Local group \"g\" (GPO G): refused to remove every member"), "{pending:?}");
+}
+
+#[test]
+fn failed_removal_of_a_disabled_item_is_reported() {
+    let mut h = lab();
+    h.put("/etc/group", &format!("{GROUP}devs:x:1005:\n"));
+    gpo(&mut h, "G", &groups_xml(&group_item("1", r#"removePolicy="1""#, r#"groupName="devs""#, &member("CORP\\jdoe", "ADD", 1105))));
+    run(&mut h);
+    h.put("/etc/group", &format!("{GROUP}devs:x:1005:jdoe\n"));
+    gpo(&mut h, "G", &groups_xml(&group_item("1", r#"removePolicy="1" disabled="1""#, r#"groupName="devs""#, &member("CORP\\jdoe", "ADD", 1105))));
+    h.fake.respond("gpasswd -d jdoe devs", 1, "");
+    let r = h.run(&LocalUsersGroups);
+    assert_eq!(r.status, CseStatus::Error);
+    assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+    assert!(r.items[0].detail.as_deref().unwrap().starts_with("not removed (tried again"), "{:?}", r.items);
+    assert_eq!(r.items[1].outcome, ItemOutcome::Skipped);
+    let pending = crate::cse::gpp::pending_removals(&h.state.cse["gpp-groups"]).unwrap();
+    assert!(pending[0].contains("gpasswd"), "{pending:?}");
+}
+
+#[test]
+fn disabling_or_expiring_the_last_administrator_is_refused() {
+    let only_admin = GROUP.replace("sudo:x:27:admin,asmith", "sudo:x:27:admin");
+    for props in [r#"action="U" userName="admin" acctDisabled="1""#, r#"action="U" userName="admin" expires="2020-01-01""#] {
+        let mut h = lab();
+        h.put("/etc/group", &only_admin);
+        gpo(&mut h, "G", &groups_xml(&user_item("1", "", props)));
+        let r = run(&mut h);
+        assert!(changes(&h).is_empty(), "{props}: {:?}", changes(&h));
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped);
+        assert!(r.items[0].detail.as_deref().unwrap().contains("refused to disable user admin: admin is the last member"), "{:?}", r.items);
+    }
+    // Another administrator stays: allowed. An expiry in the future is not disabling.
+    let mut h = lab();
+    gpo(&mut h, "G", &groups_xml(&user_item("1", "", r#"action="U" userName="admin" acctDisabled="1""#)));
+    run(&mut h);
+    assert_eq!(changes(&h), vec!["chage -E 1 admin"]);
+    let mut h = lab();
+    h.put("/etc/group", &only_admin);
+    gpo(&mut h, "G", &groups_xml(&user_item("1", "", r#"action="U" userName="admin" expires="2999-12-31""#)));
+    run(&mut h);
+    assert_eq!(changes(&h).len(), 1, "{:?}", changes(&h));
+}

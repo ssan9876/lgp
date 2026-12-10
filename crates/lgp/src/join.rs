@@ -327,6 +327,34 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
     crate::cse::all().iter().filter(|c| c.scope() == Scope::User).flat_map(|c| st.users_of(c.id())).collect()
 }
 
+/// What policy is still applied after a full revert, one line each: files lgp
+/// still manages, CSE records, and preference items whose removal is pending,
+/// with the reason (a safety rail's refusal, or an error). Preference items
+/// applied "once" are memory, not changes, and are not listed.
+fn leftovers(st: &State) -> Vec<String> {
+    let mut out: Vec<String> = st.files.keys().map(|f| format!("{f} (still managed by lgp)")).collect();
+    for (k, v) in &st.cse {
+        if k.as_str() == OWNER || crate::cse::gpp::is_runonce_key(k) || !state::holds_records(v) {
+            continue;
+        }
+        match crate::cse::gpp::pending_removals(v) {
+            Some(items) if !items.is_empty() => out.extend(items.into_iter().map(|i| format!("{k}: {i}"))),
+            _ => out.push(format!("{k} (records left to revert)")),
+        }
+    }
+    out
+}
+
+fn leftovers_warning(unfinished: &[String]) -> String {
+    format!(
+        "policy was not fully reverted:\n      - {}\n    Fix what is named above (in GPMC, or on this computer), then run `lgp leave` again; \
+         or run `lgp leave --keep-policy` to leave with it in place. Kept {} and {} so that `lgp leave` can finish it.",
+        unfinished.join("\n      - "),
+        state::STATE_FILE,
+        crate::config::CONFIG_PATH
+    )
+}
+
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
@@ -391,15 +419,11 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
     // what another `lgp leave` needs to finish the job: the state with join's own
-    // record, and lgp.toml (leave refuses to run without it). Preference items applied
-    // "once" are memory, not changes, and preference items without "Remove this item
-    // when it is no longer applied" are never recorded: both stay as they are.
-    let unfinished: Vec<String> = st
-        .files
-        .keys()
-        .cloned()
-        .chain(st.cse.iter().filter(|(k, v)| k.as_str() != OWNER && !crate::cse::gpp::is_runonce_key(k) && state::holds_records(v)).map(|(k, _)| k.clone()))
-        .collect();
+    // record, and lgp.toml (leave refuses to run without it), and say what is left and
+    // why (a preference removal a safety rail refused names the reason). Preference
+    // items applied "once" are memory, not changes, and preference items without
+    // "Remove this item when it is no longer applied" are never reverted: both stay.
+    let unfinished = leftovers(&st);
     let retry = !args.keep_policy && !unfinished.is_empty();
     if !retry {
         st.cse.remove(OWNER);
@@ -409,12 +433,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         sys.remove_file(PAM_ENV_FILE)?;
     }
     if retry {
-        warnings.push(format!(
-            "policy was not fully reverted ({}); kept {} and {} so that running `lgp leave` again can finish it",
-            unfinished.join(", "),
-            state::STATE_FILE,
-            crate::config::CONFIG_PATH
-        ));
+        warnings.push(leftovers_warning(&unfinished));
         st.save(sys)?;
     } else if args.keep_policy {
         // The state is what lets the policy be reverted later.
@@ -601,6 +620,34 @@ mod tests {
                 st.cse.remove("retired");
             },
         );
+    }
+
+    #[test]
+    fn leave_names_the_preference_items_a_safety_rail_held_back() {
+        let mut st = State::default();
+        st.cse_set(
+            "gpp-groups",
+            &serde_json::json!({"items": {
+                "{G}/{1}": {"gpo": "{G}", "gpo_name": "Linux Admins", "kind": "Local user", "name": "temp1", "seq": 1,
+                            "pending": "local user temp1 was not deleted: temp1 is the last member of the administrators group sudo",
+                            "record": {"user": {"name": "temp1", "created": true}}},
+                "{G}/{2}": {"gpo": "{G}", "gpo_name": "Linux Admins", "kind": "Local group", "name": "ops", "seq": 2, "tattoo": true, "record": {}}
+            }, "next": 2}),
+        );
+        st.cse_set("gpp-runonce", &serde_json::json!(["{X}"]));
+        st.cse_set("retired", &serde_json::json!({"installed_by_lgp": ["htop"]}));
+        let left = leftovers(&st);
+        assert_eq!(
+            left,
+            vec![
+                "gpp-groups: Local user \"temp1\" (GPO Linux Admins): local user temp1 was not deleted: temp1 is the last member of the administrators group sudo"
+                    .to_string(),
+                "retired (records left to revert)".to_string(),
+            ]
+        );
+        let w = leftovers_warning(&left);
+        assert!(w.contains("last member of the administrators group sudo"), "{w}");
+        assert!(w.contains("in GPMC, or on this computer") && w.contains("run `lgp leave` again") && w.contains("lgp leave --keep-policy"), "{w}");
     }
 
     #[test]

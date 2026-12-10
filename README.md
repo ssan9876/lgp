@@ -105,7 +105,9 @@ exists (Linux paths), Environment variable, and the AND/OR, "Item is not" and
 collection logic. "Apply once and do not reapply" is remembered. An Operating System
 target is always false (no Windows version matches Linux). An item that uses any
 other targeting item (WMI query, language, battery...) is **not applied**, with a
-warning in `lgp result`. A target that depends on something lgp does not know (a
+warning in `lgp result`. Computer preferences run as SYSTEM on Windows, so a Security
+Group target in user context ("the user is in group", GPMC's default) is simply false
+for them on Linux too; in User Configuration the user's token decides. A target that depends on something lgp does not know (a
 Security Group without a SID, a computer token never read from the domain, no DN or
 site yet) is neither true nor false, also under "Item is not": the item is then
 neither applied nor removed, with a warning, until lgp knows.
@@ -121,13 +123,14 @@ removed while lgp cannot tell whether an item still applies: its GPO could not b
 or the refresh is offline and the GPO is not in the cache. An item edited to target
 another group or account has its old target reverted first. A removal that fails, or
 that a safety rail refuses, keeps its record: it is reported and tried again at every
-refresh.
+refresh. `lgp leave` then keeps its state and `lgp.toml` and names each such item and why:
+fix it (in GPMC or on the computer) and run `lgp leave` again, or use `--keep-policy`.
 
 **Safety rails**: lgp never changes, renames, locks or deletes root or a system account
 (uid outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`), never removes root from a
 group, and never deletes or renames the admin group, `users`, a system group, a group
 that is some user's primary group or a group that sudoers names. It never leaves the
-admin group without a member: neither by removing members nor by deleting its last
+admin group without a member: neither by removing members nor by deleting or disabling (or expiring) its last
 member (groups in `/etc/sudoers.d/lgp-admins` count only when `/etc/sudoers` includes
 `/etc/sudoers.d`). When a refresh both removes and adds administrators (Delete all
 member users + new members), members that stay are never touched and additions are
