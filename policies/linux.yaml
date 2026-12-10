@@ -478,6 +478,46 @@ policies:
       changes existing accounts only with this policy, so a Default Domain Policy cannot make the
       passwords of existing local accounts expire.
 
+  # ---------------------------------------------------------------- Certificates
+  - id: EnterpriseRoots
+    category: Linux_Security
+    class: Machine
+    key: Certificates
+    name: Trust the enterprise root CAs published in Active Directory
+    explain: |
+      Windows domain members trust the root certification authorities published in Active Directory without
+      any policy: those in the Certification Authorities container of Public Key Services in the configuration
+      partition, where an enterprise CA publishes its certificate (or `certutil -dspublish -f ca.cer RootCA`
+      puts one). lgp does the same.
+
+      If you enable or do not configure this policy, each of them is added to the system trust store
+      (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL and
+      its rebuilds), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it has not
+      expired. When the domain cannot be reached, the roots read last stay.
+
+      If you disable this policy, they are not trusted, and those lgp added are removed.
+
+      Root certificates in a GPO's Computer Configuration > Windows Settings > Security Settings > Public Key
+      Policies > Trusted Root Certification Authorities are added in either case. `lgp result` lists every
+      root lgp added and where it came from.
+
+  - id: SmartcardNtAuth
+    category: Linux_Security
+    class: Machine
+    key: Certificates
+    name: Trust the NTAuth store for smart-card logon (SSSD)
+    explain: |
+      Windows accepts a smart-card logon certificate only from a CA in the domain's NTAuth store
+      (CN=NTAuthCertificates in Public Key Services).
+
+      If you enable this policy, the CAs of the NTAuth store that pass the checks (they parse, are CAs and have
+      not expired) are written to /etc/sssd/pki/lgp-ntauth.pem, and SSSD's pam_cert_db_path points at that file
+      (in /etc/sssd/conf.d/90-lgp-ntauth.conf). If the computer already sets pam_cert_db_path, lgp leaves that
+      setting alone and says so in `lgp result`. Smart-card logon itself is turned on in SSSD
+      (pam_cert_auth = True), which this policy does not set.
+
+      If you disable or do not configure this policy, lgp removes both files, and SSSD's own setting applies.
+
   # ---------------------------------------------------------------- Desktop (GNOME)
   - id: GnomeScreenLock
     category: Linux_Desktop

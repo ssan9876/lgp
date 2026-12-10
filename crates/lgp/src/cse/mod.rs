@@ -5,6 +5,7 @@
 //! so it can undo what it did before: a CSE must converge to "nothing
 //! managed" when it has no settings.
 
+pub mod certs;
 pub mod environment;
 pub mod firewall;
 pub mod gnome;
@@ -162,10 +163,12 @@ pub struct CseResult {
     pub items: Vec<gpp::ItemResult>,
 }
 
-/// All CSEs, in processing order: software first (later CSEs may configure
+/// All CSEs, in processing order: trusted roots first (packages may come from
+/// a repository behind an internal CA), then software (later CSEs may configure
 /// what it installs), scripts last.
 pub fn all() -> Vec<Box<dyn Cse>> {
     vec![
+        Box::new(certs::TrustedRoots),
         Box::new(packages::Packages),
         Box::new(gpp::local_users_groups::LocalUsersGroups),
         Box::new(gpp::local_users_groups::LocalUsersGroupsUser),
