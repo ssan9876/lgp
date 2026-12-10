@@ -18,6 +18,7 @@
       <string id="Cat_Linux_Environment">Environment</string>
       <string id="Cat_Linux_Security">Local Account Security</string>
       <string id="Cat_Linux_Desktop">Desktop (GNOME)</string>
+      <string id="Cat_Linux_GroupPolicy">Group Policy</string>
       <string id="SshPermitRootLogin">Permit root login over SSH</string>
       <string id="SshPermitRootLogin_Help">Controls whether the root account may log in over SSH (sshd PermitRootLogin).
 
@@ -119,6 +120,12 @@ Written to /etc/profile.d/lgp-environment.sh (login shells), /etc/environment.d/
 A value containing # is not set for PAM sessions (pam_env reads it as a comment); values with line breaks are ignored.</string>
       <string id="Proxy">Proxy server</string>
       <string id="Proxy_Help">If you enable this policy, the http_proxy, https_proxy and no_proxy variables (both cases) are set for every new process, in the same files as &quot;System environment variables&quot;: login shells, systemd user sessions, PAM sessions (ssh commands, su, cron) and system services started after the refresh.</string>
+      <string id="UserEnvironmentVariables">User environment variables</string>
+      <string id="UserEnvironmentVariables_Help">If you enable this policy, each entry defines an environment variable for the user, like a Windows user environment variable: the value name is the variable name and the value is its value. User variables override system variables; a user PATH is added to the end of the system PATH, as on Windows, each element only when PATH does not have it yet.
+
+The variables go to the same per-user file as User Configuration &gt; Preferences &gt; Environment (/etc/lgp/user-environment/&lt;uid&gt;.sh), which login shells and the user&apos;s systemd manager (graphical sessions, user services) read when they start. Non-login sessions (ssh host command) do not see them. A variable set both here and by a preference item takes this policy&apos;s value, with a warning.
+
+Applied at logon and at every background refresh of user policy. Values with line breaks are ignored.</string>
       <string id="PasswordQuality">Password quality for local accounts</string>
       <string id="PasswordQuality_Help">If you enable this policy, new passwords for local Linux accounts must meet these requirements (pam_pwquality, /etc/security/pwquality.conf.d/90-lgp.conf).
 
@@ -132,6 +139,57 @@ Domain account passwords are governed by your domain password policy, not by thi
   org/gnome/desktop/media-handling/automount false
 
 With &quot;Lock these settings&quot; checked, users cannot change them.</string>
+      <string id="UserGnomeWallpaper">Desktop wallpaper</string>
+      <string id="UserGnomeWallpaper_Help">If you enable this policy, the user&apos;s GNOME desktop background is this picture, like &quot;Desktop Wallpaper&quot; on Windows, in the light and the dark style. Enter an absolute path on the Linux computer, for example /usr/share/backgrounds/corp.png, or a file:// URI; the user must be able to read the picture.
+
+With &quot;Prevent users from changing it&quot; checked, users cannot pick another background.
+
+User settings are applied at logon and at every background refresh of user policy, with a dconf database for the user; computers without dconf ignore them. A key Computer Configuration also sets (GNOME settings, Screen lock) keeps the computer&apos;s value.</string>
+      <string id="UserGnomeWallpaper_Style_0">Fill</string>
+      <string id="UserGnomeWallpaper_Style_1">Fit</string>
+      <string id="UserGnomeWallpaper_Style_2">Stretch</string>
+      <string id="UserGnomeWallpaper_Style_3">Center</string>
+      <string id="UserGnomeWallpaper_Style_4">Tile</string>
+      <string id="UserGnomeWallpaper_Style_5">Span</string>
+      <string id="UserGnomeScreenSaver">Screen saver (blank the screen when idle)</string>
+      <string id="UserGnomeScreenSaver_Help">If you enable this policy, GNOME blanks the user&apos;s screen after they have been idle for this long, like &quot;Enable screen saver&quot; and &quot;Screen saver timeout&quot; on Windows. Whether it then locks is set by &quot;Password protect the screen (lock screen)&quot;.
+
+If you disable this policy, the screen never blanks.
+
+With &quot;Prevent users from changing it&quot; checked, users cannot change these settings. A key Computer Configuration also sets (&quot;Screen lock&quot;) keeps the computer&apos;s value.</string>
+      <string id="UserGnomeScreenLock">Password protect the screen (lock screen)</string>
+      <string id="UserGnomeScreenLock_Help">If you enable this policy, GNOME locks the user&apos;s screen when it blanks, after the grace period, like &quot;Password protect the screen saver&quot; on Windows. The idle time comes from &quot;Screen saver (blank the screen when idle)&quot; or the user&apos;s own setting.
+
+If you disable this policy, the screen does not lock when it blanks (users can still lock it themselves).
+
+With &quot;Prevent users from changing it&quot; checked, users cannot change these settings. A key Computer Configuration also sets (&quot;Screen lock&quot;) keeps the computer&apos;s value.</string>
+      <string id="UserGnomeFavoriteApps">Favorite applications</string>
+      <string id="UserGnomeFavoriteApps_Help">If you enable this policy, these applications are the user&apos;s favorites in the GNOME dash (Ubuntu Dock), in this order. Enter desktop file names, for example firefox.desktop or org.gnome.Nautilus.desktop (&quot;.desktop&quot; is added when missing); an application that is not installed is not shown.
+
+With &quot;Prevent users from changing them&quot; checked, users cannot add or remove favorites.</string>
+      <string id="UserGnomeProxy">Network proxy (GNOME)</string>
+      <string id="UserGnomeProxy_Help">If you enable this policy, the user&apos;s GNOME network proxy (Settings &gt; Network &gt; Network Proxy) is set, which GNOME applications and browsers that follow the desktop settings use, like the Internet Explorer proxy settings on Windows.
+
+Manual: enter proxies as host:port (http://host:port is accepted too). Automatic: enter the URL of the proxy auto-configuration (PAC) file. The hosts to bypass are separated by commas.
+
+Shell programs and system services use the environment instead: see &quot;Proxy server&quot; (Computer Configuration) and &quot;User environment variables&quot;.</string>
+      <string id="UserGnomeProxy_Mode_0">Manual</string>
+      <string id="UserGnomeProxy_Mode_1">Automatic (PAC file)</string>
+      <string id="UserGnomeProxy_Mode_2">None (direct connection)</string>
+      <string id="UserGnomeSettings">GNOME settings for the user (dconf)</string>
+      <string id="UserGnomeSettings_Help">If you enable this policy, each entry sets a dconf key for the user, like &quot;GNOME settings (dconf)&quot; in Computer Configuration does for every user. The value name is the full key path and the value is a GVariant literal, for example:
+  org/gnome/desktop/interface/clock-format   &apos;24h&apos;
+  org/gnome/desktop/interface/color-scheme   &apos;prefer-dark&apos;
+
+With &quot;Lock these settings&quot; checked, the user cannot change them. A key Computer Configuration also sets keeps the computer&apos;s value.</string>
+      <string id="UserPolicyRefresh">User Group Policy refresh interval</string>
+      <string id="UserPolicyRefresh_Help">User policy (User Configuration) is applied when a domain user logs on, and then again in the background while the user has a session, so that changes made since apply without a new logon, like on Windows. The background refresh runs with the computer&apos;s credentials; each user&apos;s next one comes after the interval plus a random delay of up to the offset, so that users do not all refresh at once.
+
+If you enable this policy, choose the interval and the largest random offset, in minutes (an interval of 0 is one minute).
+
+If you disable this policy, user policy is applied only at logon.
+
+If you do not configure this policy, the Windows setting &quot;Set Group Policy refresh interval for users&quot; applies when the user&apos;s GPOs set it, otherwise every 90 minutes plus up to 30. &quot;Turn off background refresh of Group Policy&quot; (Computer Configuration) turns this refresh off as well.</string>
     </stringTable>
     <presentationTable>
       <presentation id="SshPermitRootLogin">
@@ -213,6 +271,9 @@ With &quot;Lock these settings&quot; checked, users cannot change them.</string>
         <textBox refId="HttpsProxy"><label>HTTPS proxy (http://host:port):</label></textBox>
         <textBox refId="NoProxy"><label>Bypass the proxy for:</label><defaultValue>localhost,127.0.0.1,::1</defaultValue></textBox>
       </presentation>
+      <presentation id="UserEnvironmentVariables">
+        <listBox refId="Variables">Variables:</listBox>
+      </presentation>
       <presentation id="PasswordQuality">
         <decimalTextBox refId="MinLength" defaultValue="14">Minimum length:</decimalTextBox>
         <decimalTextBox refId="MinClasses" defaultValue="3">Character classes required (0-4):</decimalTextBox>
@@ -227,6 +288,39 @@ With &quot;Lock these settings&quot; checked, users cannot change them.</string>
       <presentation id="GnomeSettings">
         <listBox refId="Settings">Keys and values:</listBox>
         <checkBox refId="Lock" defaultChecked="true">Lock these settings so users cannot change them</checkBox>
+      </presentation>
+      <presentation id="UserGnomeWallpaper">
+        <textBox refId="Picture"><label>Picture (path or file:// URI):</label></textBox>
+        <dropdownList refId="Style" noSort="true" defaultItem="0">Style:</dropdownList>
+        <checkBox refId="Lock" defaultChecked="true">Prevent users from changing it</checkBox>
+      </presentation>
+      <presentation id="UserGnomeScreenSaver">
+        <decimalTextBox refId="IdleDelaySeconds" defaultValue="900">Idle time before the screen blanks (seconds):</decimalTextBox>
+        <checkBox refId="Lock" defaultChecked="true">Prevent users from changing it</checkBox>
+      </presentation>
+      <presentation id="UserGnomeScreenLock">
+        <decimalTextBox refId="LockDelaySeconds" defaultValue="0">Grace period before locking (seconds):</decimalTextBox>
+        <checkBox refId="Lock" defaultChecked="true">Prevent users from changing it</checkBox>
+      </presentation>
+      <presentation id="UserGnomeFavoriteApps">
+        <listBox refId="Apps">Applications (desktop file names):</listBox>
+        <checkBox refId="Lock" defaultChecked="false">Prevent users from changing them</checkBox>
+      </presentation>
+      <presentation id="UserGnomeProxy">
+        <dropdownList refId="Mode" noSort="true" defaultItem="0">Proxy:</dropdownList>
+        <textBox refId="HttpProxy"><label>HTTP proxy (host:port):</label></textBox>
+        <textBox refId="HttpsProxy"><label>HTTPS proxy (host:port):</label></textBox>
+        <textBox refId="AutoConfigUrl"><label>Configuration URL (automatic):</label></textBox>
+        <textBox refId="IgnoreHosts"><label>Bypass the proxy for:</label><defaultValue>localhost, 127.0.0.0/8, ::1</defaultValue></textBox>
+        <checkBox refId="Lock" defaultChecked="true">Prevent users from changing it</checkBox>
+      </presentation>
+      <presentation id="UserGnomeSettings">
+        <listBox refId="Settings">Keys and values:</listBox>
+        <checkBox refId="Lock" defaultChecked="true">Lock these settings so the user cannot change them</checkBox>
+      </presentation>
+      <presentation id="UserPolicyRefresh">
+        <decimalTextBox refId="IntervalMinutes" defaultValue="90">Refresh user policy every (minutes):</decimalTextBox>
+        <decimalTextBox refId="OffsetMinutes" defaultValue="30">Plus a random delay of up to (minutes):</decimalTextBox>
       </presentation>
     </presentationTable>
   </resources>

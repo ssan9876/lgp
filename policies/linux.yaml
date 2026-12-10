@@ -36,6 +36,7 @@ categories:
   - { id: Linux_Environment, parent: Linux, name: Environment }
   - { id: Linux_Security, parent: Linux, name: Local Account Security }
   - { id: Linux_Desktop, parent: Linux, name: Desktop (GNOME) }
+  - { id: Linux_GroupPolicy, parent: Linux, name: Group Policy }
 
 policies:
   # ---------------------------------------------------------------- SSH Server
@@ -414,6 +415,26 @@ policies:
       - { type: text, id: HttpsProxy, label: "HTTPS proxy (http://host:port):" }
       - { type: text, id: NoProxy, label: "Bypass the proxy for:", default: "localhost,127.0.0.1,::1" }
 
+  - id: UserEnvironmentVariables
+    category: Linux_Environment
+    class: User
+    key: Environment
+    name: User environment variables
+    explain: |
+      If you enable this policy, each entry defines an environment variable for the user, like a Windows user
+      environment variable: the value name is the variable name and the value is its value. User variables
+      override system variables; a user PATH is added to the end of the system PATH, as on Windows, each
+      element only when PATH does not have it yet.
+
+      The variables go to the same per-user file as User Configuration > Preferences > Environment
+      (/etc/lgp/user-environment/<uid>.sh), which login shells and the user's systemd manager (graphical
+      sessions, user services) read when they start. Non-login sessions (ssh host command) do not see them. A
+      variable set both here and by a preference item takes this policy's value, with a warning.
+
+      Applied at logon and at every background refresh of user policy. Values with line breaks are ignored.
+    elements:
+      - { type: list, id: Variables, label: "Variables:", explicit_value: true }
+
   # ---------------------------------------------------------------- Local account security
   - id: PasswordQuality
     category: Linux_Security
@@ -462,3 +483,158 @@ policies:
     elements:
       - { type: list, id: Settings, label: "Keys and values:", explicit_value: true }
       - { type: boolean, id: Lock, label: "Lock these settings so users cannot change them", default: true }
+
+  # ---------------------------------------------------------------- Desktop (GNOME), per user
+  # User Configuration: a dconf database per user, below the computer's (see README).
+  - id: UserGnomeWallpaper
+    category: Linux_Desktop
+    class: User
+    key: Desktop\GNOME
+    name: Desktop wallpaper
+    explain: |
+      If you enable this policy, the user's GNOME desktop background is this picture, like "Desktop Wallpaper"
+      on Windows, in the light and the dark style. Enter an absolute path on the Linux computer, for example
+      /usr/share/backgrounds/corp.png, or a file:// URI; the user must be able to read the picture.
+
+      With "Prevent users from changing it" checked, users cannot pick another background.
+
+      User settings are applied at logon and at every background refresh of user policy, with a dconf database
+      for the user; computers without dconf ignore them. A key Computer Configuration also sets (GNOME settings,
+      Screen lock) keeps the computer's value.
+    elements:
+      - { type: text, id: Picture, label: "Picture (path or file:// URI):" }
+      - type: enum
+        id: Style
+        label: "Style:"
+        default: 0
+        items:
+          - { name: "Fill", value: "zoom" }
+          - { name: "Fit", value: "scaled" }
+          - { name: "Stretch", value: "stretched" }
+          - { name: "Center", value: "centered" }
+          - { name: "Tile", value: "wallpaper" }
+          - { name: "Span", value: "spanned" }
+      - { type: boolean, id: Lock, label: "Prevent users from changing it", default: true }
+
+  - id: UserGnomeScreenSaver
+    category: Linux_Desktop
+    class: User
+    key: Desktop\GNOME
+    name: Screen saver (blank the screen when idle)
+    explain: |
+      If you enable this policy, GNOME blanks the user's screen after they have been idle for this long, like
+      "Enable screen saver" and "Screen saver timeout" on Windows. Whether it then locks is set by "Password
+      protect the screen (lock screen)".
+
+      If you disable this policy, the screen never blanks.
+
+      With "Prevent users from changing it" checked, users cannot change these settings. A key Computer
+      Configuration also sets ("Screen lock") keeps the computer's value.
+    elements:
+      - { type: decimal, id: IdleDelaySeconds, label: "Idle time before the screen blanks (seconds):", min: 1, max: 86400, default: 900 }
+      - { type: boolean, id: Lock, label: "Prevent users from changing it", default: true }
+
+  - id: UserGnomeScreenLock
+    category: Linux_Desktop
+    class: User
+    key: Desktop\GNOME
+    name: Password protect the screen (lock screen)
+    explain: |
+      If you enable this policy, GNOME locks the user's screen when it blanks, after the grace period, like
+      "Password protect the screen saver" on Windows. The idle time comes from "Screen saver (blank the screen
+      when idle)" or the user's own setting.
+
+      If you disable this policy, the screen does not lock when it blanks (users can still lock it themselves).
+
+      With "Prevent users from changing it" checked, users cannot change these settings. A key Computer
+      Configuration also sets ("Screen lock") keeps the computer's value.
+    elements:
+      - { type: decimal, id: LockDelaySeconds, label: "Grace period before locking (seconds):", min: 0, max: 3600, default: 0 }
+      - { type: boolean, id: Lock, label: "Prevent users from changing it", default: true }
+
+  - id: UserGnomeFavoriteApps
+    category: Linux_Desktop
+    class: User
+    key: Desktop\GNOME
+    name: Favorite applications
+    explain: |
+      If you enable this policy, these applications are the user's favorites in the GNOME dash (Ubuntu Dock),
+      in this order. Enter desktop file names, for example firefox.desktop or org.gnome.Nautilus.desktop
+      (".desktop" is added when missing); an application that is not installed is not shown.
+
+      With "Prevent users from changing them" checked, users cannot add or remove favorites.
+    elements:
+      - { type: list, id: Apps, label: "Applications (desktop file names):" }
+      - { type: boolean, id: Lock, label: "Prevent users from changing them", default: false }
+
+  - id: UserGnomeProxy
+    category: Linux_Desktop
+    class: User
+    key: Desktop\GNOME
+    name: Network proxy (GNOME)
+    explain: |
+      If you enable this policy, the user's GNOME network proxy (Settings > Network > Network Proxy) is set,
+      which GNOME applications and browsers that follow the desktop settings use, like the Internet Explorer
+      proxy settings on Windows.
+
+      Manual: enter proxies as host:port (http://host:port is accepted too). Automatic: enter the URL of the
+      proxy auto-configuration (PAC) file. The hosts to bypass are separated by commas.
+
+      Shell programs and system services use the environment instead: see "Proxy server" (Computer
+      Configuration) and "User environment variables".
+    elements:
+      - type: enum
+        id: Mode
+        label: "Proxy:"
+        default: 0
+        items:
+          - { name: "Manual", value: "manual" }
+          - { name: "Automatic (PAC file)", value: "auto" }
+          - { name: "None (direct connection)", value: "none" }
+      - { type: text, id: HttpProxy, label: "HTTP proxy (host:port):" }
+      - { type: text, id: HttpsProxy, label: "HTTPS proxy (host:port):" }
+      - { type: text, id: AutoConfigUrl, label: "Configuration URL (automatic):" }
+      - { type: text, id: IgnoreHosts, label: "Bypass the proxy for:", default: "localhost, 127.0.0.0/8, ::1" }
+      - { type: boolean, id: Lock, label: "Prevent users from changing it", default: true }
+
+  - id: UserGnomeSettings
+    category: Linux_Desktop
+    class: User
+    key: Desktop\GNOME
+    name: GNOME settings for the user (dconf)
+    explain: |
+      If you enable this policy, each entry sets a dconf key for the user, like "GNOME settings (dconf)" in
+      Computer Configuration does for every user. The value name is the full key path and the value is a
+      GVariant literal, for example:
+        org/gnome/desktop/interface/clock-format   '24h'
+        org/gnome/desktop/interface/color-scheme   'prefer-dark'
+
+      With "Lock these settings" checked, the user cannot change them. A key Computer Configuration also sets
+      keeps the computer's value.
+    elements:
+      - { type: list, id: Settings, label: "Keys and values:", explicit_value: true }
+      - { type: boolean, id: Lock, label: "Lock these settings so the user cannot change them", default: true }
+
+  # ---------------------------------------------------------------- Group Policy
+  - id: UserPolicyRefresh
+    category: Linux_GroupPolicy
+    class: Machine
+    key: GroupPolicy
+    name: User Group Policy refresh interval
+    explain: |
+      User policy (User Configuration) is applied when a domain user logs on, and then again in the background
+      while the user has a session, so that changes made since apply without a new logon, like on Windows. The
+      background refresh runs with the computer's credentials; each user's next one comes after the interval
+      plus a random delay of up to the offset, so that users do not all refresh at once.
+
+      If you enable this policy, choose the interval and the largest random offset, in minutes (an interval of 0
+      is one minute).
+
+      If you disable this policy, user policy is applied only at logon.
+
+      If you do not configure this policy, the Windows setting "Set Group Policy refresh interval for users"
+      applies when the user's GPOs set it, otherwise every 90 minutes plus up to 30. "Turn off background refresh
+      of Group Policy" (Computer Configuration) turns this refresh off as well.
+    elements:
+      - { type: decimal, id: IntervalMinutes, label: "Refresh user policy every (minutes):", min: 0, max: 44640, default: 90 }
+      - { type: decimal, id: OffsetMinutes, label: "Plus a random delay of up to (minutes):", min: 0, max: 1440, default: 30 }

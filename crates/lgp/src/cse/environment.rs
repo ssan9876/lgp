@@ -184,6 +184,48 @@ impl Cse for Environment {
     }
 }
 
+/// User Configuration > Linux > Environment > User environment variables:
+/// written with the user's Environment preferences to their variable file
+/// ([`super::gpp::environment::write_user_file`]), the policy's value winning
+/// for a variable both set.
+pub struct EnvironmentUser;
+
+impl Cse for EnvironmentUser {
+    fn id(&self) -> &'static str {
+        "environment-user"
+    }
+    fn name(&self) -> &'static str {
+        "Environment (user)"
+    }
+    fn scope(&self) -> Scope {
+        Scope::User
+    }
+
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        let Some(user) = ctx.user else {
+            return Ok(Outcome::NotApplicable("no user".into()));
+        };
+        // uid 0: root, or (lgp leave) a user that cannot be resolved; leave still
+        // removes the user's file, which the state names.
+        if (user.uid == 0 || user.name.chars().any(char::is_control)) && !ctx.target.leaving {
+            return Ok(Outcome::NotApplicable("no user environment variables for root".into()));
+        }
+        let mut vars = Vec::new();
+        let p = ctx.settings.policy("UserEnvironmentVariables");
+        if p.enabled() {
+            for (k, v) in p.pairs("Variables") {
+                if valid_var(&k) && !v.chars().any(|c| c.is_control() && c != '\t') {
+                    vars.push((k, v));
+                } else {
+                    ctx.warnings.push(format!("ignored invalid variable {k:?}"));
+                }
+            }
+        }
+        super::gpp::environment::write_user_file(ctx, user, &vars)?;
+        Ok(Outcome::Applied)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -231,13 +231,17 @@ fn run(cli: Cli) -> Result<i32> {
             std::fs::write(&adml_path, admx::render_adml(d))?;
             println!("Wrote {} and {}", admx_path.display(), adml_path.display());
             println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
-            println!("The settings then appear in GPMC under Computer Configuration > Policies > Administrative Templates > Linux.");
+            println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
         }
         Command::Policies => {
             let d = Definitions::builtin();
             for p in &d.policies {
-                println!("{} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
-                println!("    HKLM\\{}  {}", d.policy_key(p), p.id);
+                let (tree, hive) = match p.class {
+                    lgp_core::defs::PolicyClass::User => ("User", "HKCU"),
+                    _ => ("Computer", "HKLM"),
+                };
+                println!("{tree} Configuration > {} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
+                println!("    {hive}\\{}  {}", d.policy_key(p), p.id);
                 for e in &p.elements {
                     let kind = match e {
                         Element::Boolean { .. } => "checkbox",
