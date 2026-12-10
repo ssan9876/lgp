@@ -18,18 +18,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written as NSS spells them), delete all member users/groups. Administrators
   (S-1-5-32-544) is `sudo` or `wheel`, Users (S-1-5-32-545) is `users`; a group added
   to Administrators gets the administrators' sudo rights in `/etc/sudoers.d/lgp-admins`,
-  since Linux groups cannot contain groups. Safety rails: root and system accounts are
-  never changed or deleted, root is never removed from a group, primary groups, system
-  groups and the admin group are never deleted, the admin group is never emptied, and
-  members are added before any are removed.
+  since Linux groups cannot contain groups (checked with `visudo` before it is moved
+  into place). Safety rails: root and system accounts are never changed, renamed or
+  deleted; root is never removed from a group; primary groups, system groups, groups
+  sudoers names and the admin group are never deleted or renamed; the admin group is
+  never emptied, by removals or by deleting its last member; members are added before
+  any are removed; a domain member is never matched to a local account; an item with a
+  member that cannot be resolved changes nothing. Deleted users keep their home
+  directory.
 - Item-level targeting for preferences: computer name, security group (AD token SIDs),
   user, OU, site, IP range, file/folder exists, environment variable, "Apply once and
   do not reapply", AND/OR/NOT and collections. Operating System targets are false; any
-  other targeting item keeps the item from applying, with a warning.
+  other targeting item keeps the item from applying, with a warning. Facts lgp does
+  not know (no SID, no token yet) are neither true nor false: such an item is neither
+  applied nor removed.
 - Preference items processed like Windows: GPO link order, then file order (the last
   item wins); "Remove this item when it is no longer applied" reverts exactly what the
   item changed when it stops applying; items without it stay (tattooed), and
-  `lgp leave` reverts only the former.
+  `lgp leave` reverts only the former. Nothing is removed for a GPO that could not be
+  read or, offline, is not in the cache; an item retargeted to another group or
+  account reverts its old target first; a removal that fails or is refused is kept and
+  retried at every refresh.
 - `lgp result` lists each preference item: applied, skipped (with the reason), failed
   or removed. User-scope Local Users and Groups items are listed as not supported yet.
 

@@ -92,7 +92,11 @@ preferences are read and listed as "not supported yet".
 | New Local User | `useradd`, password locked (a password in the GPO is ignored with a warning: MS14-025) |
 | Full name, Description | GECOS `Full name,,,,Description` |
 | Account is disabled / Account expires / Password never expires | `chage -E 1` / `chage -E <date>` / `chage -M -1` |
-| Rename to, Delete | `usermod -l` / `groupmod -n`, `userdel` (home kept) / `groupdel` |
+| Rename to, Delete | `usermod -l` / `groupmod -n`, `userdel` / `groupdel` |
+
+Deleting a user (Delete, or removing an item that created it) keeps its home
+directory, like Windows keeps the profile: on Rocky and other distributions where
+`useradd` creates `/home/<user>`, it stays after `userdel`.
 
 **Item-level targeting** (Common tab > Item-level targeting) works with: Computer
 name (NetBIOS or DNS, wildcards), Security Group (by SID, from the computer's or
@@ -101,7 +105,10 @@ exists (Linux paths), Environment variable, and the AND/OR, "Item is not" and
 collection logic. "Apply once and do not reapply" is remembered. An Operating System
 target is always false (no Windows version matches Linux). An item that uses any
 other targeting item (WMI query, language, battery...) is **not applied**, with a
-warning in `lgp result`.
+warning in `lgp result`. A target that depends on something lgp does not know (a
+Security Group without a SID, a computer token never read from the domain, no DN or
+site yet) is neither true nor false, also under "Item is not": the item is then
+neither applied nor removed, with a warning, until lgp knows.
 
 **Removing preferences works as on Windows.** An item with "Remove this item when it is
 no longer applied" (Common tab) is undone when it stops applying: GPO unlinked or
@@ -109,16 +116,27 @@ filtered out, item deleted or disabled, targeting now false. lgp records what ea
 item changed and reverts exactly that (deletes the group or user it created, takes back
 the members it added, puts back the ones it removed, restores names and account
 settings). Items **without** that option stay as they are ("tattooed"), exactly like
-Windows. `lgp leave` therefore reverts only the items with that option.
+Windows. `lgp leave` therefore reverts only the items with that option. Nothing is
+removed while lgp cannot tell whether an item still applies: its GPO could not be read,
+or the refresh is offline and the GPO is not in the cache. An item edited to target
+another group or account has its old target reverted first. A removal that fails, or
+that a safety rail refuses, keeps its record: it is reported and tried again at every
+refresh.
 
-**Safety rails**: lgp never changes, locks or deletes root or a system account (uid
-outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`), never removes root from a group,
-never deletes a group that is some user's primary group, a system group or the admin
-group, and never removes the last member of the admin group. When a refresh both
-removes and adds administrators (Delete all member users + new members), members that
-stay are never touched and additions are written before removals, so there is no
-moment without administrators. Each refused action is a warning in `lgp result`,
-which lists every preference item as applied, skipped (and why), failed or removed.
+**Safety rails**: lgp never changes, renames, locks or deletes root or a system account
+(uid outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`), never removes root from a
+group, and never deletes or renames the admin group, `users`, a system group, a group
+that is some user's primary group or a group that sudoers names. It never leaves the
+admin group without a member: neither by removing members nor by deleting its last
+member (groups in `/etc/sudoers.d/lgp-admins` count only when `/etc/sudoers` includes
+`/etc/sudoers.d`). When a refresh both removes and adds administrators (Delete all
+member users + new members), members that stay are never touched and additions are
+written before removals, so there is no moment without administrators. A domain member
+(`CORP\name`) is never matched to a local account of the same name, also when NSS
+cannot find it; an item with a member that cannot be resolved changes nothing. The
+sudoers file is checked with `visudo` before it is moved into place, and not written
+at all without `visudo`. Each refused action is a warning in `lgp result`, which lists
+every preference item as applied, skipped (and why), failed or removed.
 
 ## Supported distributions
 
