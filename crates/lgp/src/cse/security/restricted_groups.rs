@@ -167,6 +167,19 @@ pub struct GroupRecord {
     /// lgp's to remove (not tried again), listed by `lgp result` while they stay.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<Entry>,
+    /// The group as it was before lgp changed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Before>,
+}
+
+/// A group before lgp changed it: its members and (administrators) the groups
+/// with the administrators' sudo rights.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Before {
+    pub members: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sudo: Vec<String>,
 }
 
 impl GroupRecord {
@@ -186,11 +199,15 @@ pub struct RgState {
     /// the line that asked for each (kept while a line cannot be resolved).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sudo: BTreeMap<String, String>,
+    /// Groups of that part a rail kept when reverting (removing them would leave
+    /// nobody with administrator rights): not tried again, listed by `lgp result`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sudo_kept: Vec<String>,
 }
 
 impl RgState {
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.sudo.is_empty()
+        self.groups.is_empty() && self.sudo.is_empty() && self.sudo_kept.is_empty()
     }
 }
 
@@ -818,9 +835,12 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
                 detail.push("not fully reverted: tried again at the next refresh".into());
                 Some(ItemOutcome::Skipped)
             }
-            // Reverted, but for members a rail kept: said once with a warning, then only here.
-            Ok(()) if !rec.kept.is_empty() => {
-                let kept: Vec<&str> = rec.kept.iter().map(|e| e.name.as_str()).collect();
+            // Reverted, but for what a rail kept: said once with a warning, then only here.
+            Ok(()) if !rec.kept.is_empty() || (facts.admin.as_deref() == Some(name.as_str()) && !st.restricted.sudo_kept.is_empty()) => {
+                let mut kept: Vec<String> = rec.kept.iter().map(|e| e.name.clone()).collect();
+                if facts.admin.as_deref() == Some(name.as_str()) {
+                    kept.extend(st.restricted.sudo_kept.iter().map(|g| format!("group {g}'s sudo rights")));
+                }
                 detail.push(format!("kept by a safety rail when reverted, and no longer changed by lgp: {}", kept.join(", ")));
                 Some(ItemOutcome::Removed)
             }
@@ -839,7 +859,13 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
             // Nothing more to say about them once lgp is gone.
             rec.kept.clear();
         }
-        if !rec.is_empty() {
+        // The administrators group's record (what it was before) stays while
+        // Restricted Groups' sudo part does.
+        let sudo_part = facts.admin.as_deref() == Some(name.as_str()) && {
+            let f = AdminSudo::read(sys);
+            !f.restricted.is_empty() || f.exclusive
+        };
+        if !rec.is_empty() || (sudo_part && rec.before.is_some()) {
             st.restricted.groups.insert(name, rec);
         }
     }
@@ -869,6 +895,13 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
     let held = !want.hold.is_empty();
     let exact = want.exact.is_some();
     let live = g.members;
+    if rec.before.is_none() && rec.added.is_empty() && rec.removed.is_empty() && rec.kept.is_empty() {
+        let file = AdminSudo::read(sys);
+        if !is_admin || (file.restricted.is_empty() && !file.exclusive) {
+            let sudo = if is_admin { file.effective().into_iter().cloned().collect() } else { Vec::new() };
+            rec.before = Some(Before { members: live.clone(), sudo });
+        }
+    }
     let listed = want.listed();
     let (pref_added, pref_removed) = preference_members(ctx.state, group);
 
@@ -974,9 +1007,11 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
     let mut sudo = before.clone();
     if is_admin {
         let mut groups = want.sudo_groups();
+        // Groups a rail kept when reverting stay while they are in the file.
+        st.restricted.sudo_kept.retain(|s| before.restricted.contains(s));
         for s in &before.restricted {
             // Kept while a line that may name it cannot be resolved.
-            if want.may_ask(s, st.restricted.sudo.get(s).map_or("", String::as_str)) {
+            if want.may_ask(s, st.restricted.sudo.get(s).map_or("", String::as_str)) || st.restricted.sudo_kept.contains(s) {
                 groups.insert(s.clone());
             }
         }
@@ -1030,7 +1065,9 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
                 done.kept.extend(keep.iter().map(|m| format!("{m} (local administrator)")));
             }
         }
-        // Never left with no member and no sudo group.
+        // Never left with no member and no sudo group. Reverting (only lgp's own
+        // additions go: members, and groups of Restricted Groups' sudo part) may
+        // empty it if it was empty before lgp changed it.
         fn humans(m: &[String]) -> usize {
             m.iter().filter(|m| m.as_str() != "root").count()
         }
@@ -1038,11 +1075,38 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
         let after_count = humans(&after(&remove)) + sudo_count(&sudo);
         let before_count = humans(&live) + sudo_count(&before);
         if after_count == 0 && before_count > 0 {
-            ctx.warnings
-                .push(format!("group {group}: refused to remove every member of the administrators group: nobody would be left with administrator rights"));
-            done.kept.extend(remove.drain(..).map(|m| format!("{m} (the administrators group is never emptied)")));
-            if f.sudo_counts {
-                sudo = before.clone();
+            let (was, now) = (before.effective(), sudo.effective());
+            // Leaving the preferences' groups out is applying a policy; Restricted
+            // Groups' own groups going is reverting.
+            let sudo_applying = was.iter().any(|g| !now.contains(*g) && !before.restricted.contains(*g));
+            let reverting_only = !applying && !sudo_applying;
+            let empty_before = match &rec.before {
+                Some(b) => humans(&b.members) == 0 && b.sudo.is_empty(),
+                None => humans(&original) == 0,
+            };
+            if reverting_only && empty_before {
+                // Back to the group as it was: empty.
+            } else if reverting_only {
+                // Kept for good: said once, recorded, not tried again.
+                ctx.warnings.push(format!(
+                    "group {group}: what Restricted Groups added stays: removing it would leave nobody with administrator rights; lgp no longer removes it"
+                ));
+                done.kept.extend(remove.drain(..).map(|m| format!("{m} (the administrators group is never emptied)")));
+                if f.sudo_counts {
+                    for g in before.restricted.iter().filter(|g| !sudo.restricted.contains(*g)) {
+                        done.kept.push(format!("group {g}'s sudo rights (the administrators group is never emptied)"));
+                        st.restricted.sudo_kept.push(g.clone());
+                    }
+                    sudo.restricted.extend(st.restricted.sudo_kept.iter().filter(|g| !sudo.restricted.contains(*g)).cloned().collect::<Vec<_>>());
+                    sudo.restricted.sort();
+                }
+            } else {
+                ctx.warnings
+                    .push(format!("group {group}: refused to remove every member of the administrators group: nobody would be left with administrator rights"));
+                done.kept.extend(remove.drain(..).map(|m| format!("{m} (the administrators group is never emptied)")));
+                if f.sudo_counts {
+                    sudo = before.clone();
+                }
             }
         }
     }

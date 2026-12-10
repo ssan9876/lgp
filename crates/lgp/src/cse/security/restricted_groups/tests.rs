@@ -1007,3 +1007,81 @@ fn a_member_a_rail_keeps_when_reverting_is_said_once_and_left_alone() {
         assert!(!h.state.cse.contains_key(ID), "{family}");
     }
 }
+
+/// An empty administrators group (cloud-init gives its user sudo rights in a file
+/// of its own), whose members Restricted Groups sets to a domain group.
+fn empty_admins_set_to_a_domain_group(family: &str) -> (Harness, &'static str) {
+    let admin = if family == "rocky" { "wheel" } else { "sudo" };
+    let mut h = lab(family);
+    h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,alice", ":"));
+    gpo(&mut h, "RG", &format!("*S-1-5-32-544__Members = *{DOM}-1104\n"));
+    let r = run(&mut h);
+    assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+    assert_eq!(sudo_groups(&h), ["linux admins"], "{family}");
+    assert!(members(&h, admin).is_empty());
+    (h, admin)
+}
+
+#[test]
+fn reverting_the_sudo_rights_of_an_empty_administrators_group_empties_it_again() {
+    for family in ["ubuntu", "rocky"] {
+        let (mut h, admin) = empty_admins_set_to_a_domain_group(family);
+        unlink(&mut h, "RG");
+        let r = run(&mut h);
+        assert!(h.file(ADMIN_SUDOERS).is_none(), "{family}: {:?}", h.file(ADMIN_SUDOERS));
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert!(!h.state.cse.contains_key(ID), "{family}: {:?}", h.state.cse.get(ID));
+        let r = run(&mut h);
+        assert!(r.warnings.is_empty() && r.changes.is_empty() && r.items.is_empty(), "{family}: quiet: {:?}", r.items);
+        assert!(members(&h, admin).is_empty());
+
+        // lgp leave alike.
+        let (mut h, _) = empty_admins_set_to_a_domain_group(family);
+        h.gpo_dirs.clear();
+        h.target = CseTarget { leaving: true, ..Default::default() };
+        let r = h.run(&SecuritySettings);
+        assert!(h.file(ADMIN_SUDOERS).is_none(), "{family}");
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert!(!h.state.cse.contains_key(ID), "{family}");
+    }
+}
+
+#[test]
+fn reverting_sudo_rights_that_would_leave_nobody_keeps_them_once_and_quietly() {
+    for family in ["ubuntu", "rocky"] {
+        let admin = if family == "rocky" { "wheel" } else { "sudo" };
+        // Before: admin was the administrator; Restricted Groups gave Linux Admins
+        // sudo rights; then admin was taken out by hand.
+        let mut h = lab(family);
+        h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,alice", ":admin"));
+        gpo(&mut h, "RG", &format!("*{DOM}-1104__Memberof = *S-1-5-32-544\n"));
+        run(&mut h);
+        h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin\n", ":\n"));
+        unlink(&mut h, "RG");
+        let r = run(&mut h);
+        assert_eq!(sudo_groups(&h), ["linux admins"], "{family}");
+        assert_eq!(r.warnings.iter().filter(|w| w.contains("what Restricted Groups added stays")).count(), 1, "{family}: {:?}", r.warnings);
+        for _ in 0..2 {
+            let r = run(&mut h);
+            assert!(r.warnings.is_empty() && r.changes.is_empty(), "{family}: {:?} {:?}", r.warnings, r.changes);
+            let i = item(&r, admin);
+            assert_eq!(i.detail.as_deref(), Some("kept by a safety rail when reverted, and no longer changed by lgp: group linux admins's sudo rights"));
+        }
+    }
+}
+
+#[test]
+fn applying_a_list_that_empties_the_administrators_group_is_still_refused() {
+    for family in ["ubuntu", "rocky"] {
+        let admin = if family == "rocky" { "wheel" } else { "sudo" };
+        // Only a domain user, and a preference's sudo group the list leaves out.
+        let mut h = lab(family);
+        h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,alice", ":jdoe"));
+        h.put(ADMIN_SUDOERS, &sudo_file(&["lgp ops".into()], &[]));
+        gpo(&mut h, "RG", "*S-1-5-32-544__Members =\n");
+        let r = run(&mut h);
+        assert_eq!(members(&h, admin), ["jdoe"], "{family}");
+        assert_eq!(sudo_groups(&h), ["lgp ops"], "{family}");
+        assert!(r.warnings.iter().any(|w| w.contains("refused to remove every member")), "{family}: {:?}", r.warnings);
+    }
+}

@@ -705,8 +705,9 @@ fn sudo_file_is_checked_before_it_is_in_place() {
 }
 
 #[test]
-fn refused_removal_of_a_disabled_item_is_reported_not_hidden() {
-    // The only administrators are the domain group this item gave sudo rights.
+fn removal_of_the_only_sudo_rights_goes_back_to_an_empty_administrators_group() {
+    // The administrators group was empty (sudo rights come from elsewhere, as with
+    // cloud-init's file); this item gave a domain group sudo rights.
     let mut h = lab();
     h.put("/etc/group", &GROUP.replace("sudo:x:27:admin,asmith", "sudo:x:27:"));
     let admins = r#"groupSid="S-1-5-32-544" groupName="Administrators (built-in)""#;
@@ -714,21 +715,28 @@ fn refused_removal_of_a_disabled_item_is_reported_not_hidden() {
     run(&mut h);
     assert!(h.file(ADMIN_SUDOERS).is_some());
 
-    // Disabled, still in the file: its removal would leave no administrator.
+    // Disabled, still in the file: reverted to what it was, an empty group, quietly.
     gpo(&mut h, "G", &groups_xml(&group_item("1", r#"removePolicy="1" disabled="1""#, admins, &member("CORP\\Linux Admins", "ADD", 1104))));
     let r = run(&mut h);
-    assert!(h.file(ADMIN_SUDOERS).is_some(), "sudo rights kept");
+    assert!(h.file(ADMIN_SUDOERS).is_none(), "{:?}", h.file(ADMIN_SUDOERS));
     let outcomes: Vec<_> = r.items.iter().map(|i| (i.outcome, i.detail.clone().unwrap_or_default())).collect();
-    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
-    assert_eq!(outcomes[0].0, ItemOutcome::Skipped, "{outcomes:?}");
-    assert!(outcomes[0].1.starts_with("not removed: refused to remove every member"), "{outcomes:?}");
-    assert_eq!(outcomes[1], (ItemOutcome::Skipped, "disabled".to_string()));
-    assert!(r.warnings.iter().any(|w| w.contains("not removed: refused to remove every member")), "{:?}", r.warnings);
+    assert_eq!(outcomes, [(ItemOutcome::Removed, String::new()), (ItemOutcome::Skipped, "disabled".to_string())]);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert!(h.state.cse.get("gpp-groups").and_then(crate::cse::gpp::pending_removals).unwrap_or_default().is_empty());
+    let r = run(&mut h);
+    assert!(r.warnings.is_empty() && r.changes.is_empty(), "{:?} {:?}", r.warnings, r.changes);
+}
 
-    // The record keeps the reason, for `lgp leave`.
-    let pending = crate::cse::gpp::pending_removals(&h.state.cse["gpp-groups"]).unwrap();
-    assert_eq!(pending.len(), 1);
-    assert!(pending[0].starts_with("Local group \"g\" (GPO G): refused to remove every member"), "{pending:?}");
+#[test]
+fn an_item_that_would_empty_the_administrators_group_is_refused() {
+    // Applying (not reverting): an item that deletes every member and adds none.
+    let mut h = lab();
+    h.put("/etc/group", &GROUP.replace("sudo:x:27:admin,asmith", "sudo:x:27:asmith"));
+    let admins = r#"deleteAllUsers="1" groupSid="S-1-5-32-544" groupName="Administrators (built-in)""#;
+    gpo(&mut h, "G", &groups_xml(&group_item("1", r#"removePolicy="1""#, admins, "")));
+    let r = run(&mut h);
+    assert_eq!(local_group(&h.sys, "sudo").unwrap().members, ["asmith"]);
+    assert!(r.warnings.iter().any(|w| w.contains("refused to remove every member")), "{:?}", r.warnings);
 }
 
 #[test]

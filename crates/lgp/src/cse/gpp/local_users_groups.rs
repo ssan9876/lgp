@@ -1460,18 +1460,31 @@ impl Handler for Lug {
         let after_members = humans(live.iter().filter(|m| !removed(&plan, m)).chain(plan.current.iter().filter(|m| !live.contains(m))));
         let sudo_now = self.sudo_count(sys, None);
         let sudo_after = self.sudo_count(sys, sudo_plan.as_ref().map(|s| s.current.as_slice()));
-        if after_members + sudo_after == 0 && humans(live.iter()) + sudo_now > 0 {
-            let why = format!(
-                "refused to remove every member of the administrators group {admin}: nobody would be left with administrator rights; its members were kept"
-            );
+        // Removals that only revert items (no item applying removes anything) go back
+        // to the group as it was: allowed if it had no member before the
+        // preferences (or Restricted Groups) added theirs.
+        let reverting_only = plan.removed_by.iter().chain(sudo_plan.iter().flat_map(|s| s.removed_by.iter())).all(|(_, k)| k.ends_with("#revert"));
+        let added_by_lgp = preference_members(ctx.state, &admin).0;
+        let empty_before = humans(live.iter().filter(|m| !added_by_lgp.contains(*m) && !self.overrides.added(&admin, m))) == 0;
+        if after_members + sudo_after == 0 && humans(live.iter()) + sudo_now > 0 && !(reverting_only && empty_before) {
             let mut keys = plan.keep_all();
             if let Some(s) = &mut sudo_plan {
                 keys.extend(s.keep_all());
             }
-            if keys.is_empty() {
-                ctx.warnings.push(why.clone());
+            if reverting_only {
+                // Kept for good: said once, and the removal is not tried again.
+                ctx.warnings.push(format!(
+                    "group {admin}: what removed items added stays: removing it would leave nobody with administrator rights; lgp no longer removes it"
+                ));
+            } else {
+                let why = format!(
+                    "refused to remove every member of the administrators group {admin}: nobody would be left with administrator rights; its members were kept"
+                );
+                if keys.is_empty() {
+                    ctx.warnings.push(why.clone());
+                }
+                out.extend(keys.into_iter().map(|k| (k, Unfinished::Refused(why.clone()))));
             }
-            out.extend(keys.into_iter().map(|k| (k, Unfinished::Refused(why.clone()))));
         }
 
         let keys: Vec<String> = plan.keys.iter().chain(sudo_plan.iter().flat_map(|s| s.keys.iter())).cloned().collect();

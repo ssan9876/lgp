@@ -648,8 +648,10 @@ Safety rails:
   cloud image whose account logs in with an SSH key only), every local member that may
   log in (the same test without the password and `/etc/shells`) stays, with a warning.
   Domain users and groups, and a locked account in the list, do not count, so a domain
-  outage cannot shut every administrator out. Administrators is also never left with
-  no member and no sudo group at all. On Debian and Ubuntu the same holds for the
+  outage cannot shut every administrator out. Applying a policy never leaves
+  Administrators with no member and no sudo group at all; reverting may, if that is how
+  it was before lgp changed it (an empty `wheel` on a cloud image whose user gets sudo
+  rights from a file of cloud-init's). On Debian and Ubuntu the same holds for the
   `admin` group when `/etc/sudoers` names it (`%admin`).
 * **Reverting** (a line no longer applies, the GPO is unlinked, `lgp leave`) goes back
   to the members from before: a member lgp added is removed as long as a local member
