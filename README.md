@@ -93,8 +93,12 @@ the Windows *Set Group Policy refresh interval for users* in the user's GPOs app
 and *Turn off background refresh of Group Policy* stops it too. The background refresh
 is `sudo lgp update --user <name>`: it reads the user's OU, groups (nested, from
 `tokenGroups` or a transitive member search) and GPOs with the **computer's** Kerberos
-ticket, so it needs nothing from the user. One user's failed refresh does not hold up
-the others. Nothing user policy does depends on the logoff hook (which SELinux may
+ticket, so it needs nothing from the user. Only uids SSSD resolves, that are not in
+`/etc/passwd`, and that the system resolves to the same name are refreshed; a lookup
+that fails is tried again later. One user's failed refresh does not hold up the others,
+and a logon waiting for the refresh lock goes first: the background refresh gives way
+before it starts and between extensions, and is due again two minutes later.
+Nothing user policy does depends on the logoff hook (which SELinux may
 keep from lgp's files on RHEL). `lgp result --user <name>` shows the last user
 refresh, with every user setting and the GPO that won it.
 
@@ -110,41 +114,59 @@ User Configuration > Policies > Administrative Templates > Linux:
 | Desktop (GNOME) > GNOME settings for the user (dconf) | any dconf key, as a GVariant literal |
 | Environment > User environment variables | the user's variable file, shared with Environment preferences ([below](#environment)) |
 
-**GNOME, per user.** Each user with GNOME settings gets a dconf database,
-`/etc/dconf/db/lgp-user-<uid>.d/90-lgp` (and `locks/90-lgp`), compiled by `dconf update`
-into `/etc/dconf/db/lgp-user-<uid>`, and a **runtime profile** `/run/dconf/user/<uid>`,
-which dconf reads instead of `/etc/dconf/profile/user` when `DCONF_PROFILE` is not set
-(dconf 0.19 and later). lgp writes it at every user refresh (`/run` is emptied at boot)
-as a copy of the profile the user would get otherwise (`/etc/dconf/profile/user`, else
-the distribution's in `/usr/share/dconf/profile`, else `user-db:user`), with the user's
-database added right after `system-db:local`:
+**GNOME, per user.** Each user with GNOME settings gets a dconf database: lgp writes
+its key files to `/etc/lgp/dconf/lgp-user-<uid>.d/90-lgp` (and `locks/90-lgp`) and
+compiles them with `dconf compile` into `/etc/dconf/db/lgp-user-<uid>`. They are kept
+out of `/etc/dconf/db` so that `dconf update` never compiles them: `dconf update`
+compiles every changed `*.d` folder, skips one it cannot parse (its old database stays)
+and exits 1, so one bad user value would fail every update. A user database that does
+not compile fails that user's refresh only (lgp puts the key files back; the compiled
+database in place stays). Values are checked first (no control character, quotes
+closed, brackets matched), and choices such as the wallpaper style must be one of the
+policy's. The user reads the database through a **runtime profile**
+`/run/dconf/user/<uid>`, which dconf reads instead of `/etc/dconf/profile/user` when
+`DCONF_PROFILE` is not set (dconf 0.19 and later). lgp writes it at every user refresh
+(`/run` is emptied at boot) as a copy of the profile the user would get otherwise
+(`/etc/dconf/profile/user`, else the distribution's in `/usr/share/dconf/profile`, else
+`user-db:user`), with the user's database right above `system-db:local`, which it always
+lists (lgp compiles an empty `local` database when there is none):
 
 ```text
 user-db:user                 the user's own changes
-system-db:local              Computer Configuration (lgp's 90-lgp, and the admin's local.d)
 system-db:lgp-user-<uid>     User Configuration
+system-db:local              Computer Configuration (lgp's 90-lgp, and the admin's local.d)
 system-db:site ...           what the profile lists after local (Fedora, RHEL)
 ```
 
-dconf takes each key from the first database that has it, unless a database further
-down locks it. So a user's own change wins over a policy value that is not locked, and a
-key is locked only when the policy says so ("Prevent users from changing it"). The
-computer's database comes first: for a key both set the computer's value wins, as on
-Windows; since a lock in the user's database would override it, such a key is left out
-of the user's database with a warning naming it. Users with no user GNOME settings get
-no profile and no database: nothing changes for them. A running session sees changed
-values at once (`dconf update` tells it), but a session that started before the user
-had any user GNOME settings reads its profile only at the next logon. GNOME's own
-programs ignore keys of schemas they do not have; computers without `dconf` skip these
-policies. To look at what a user gets without a desktop:
+dconf takes each key from the first database that has it, unless a database locks it:
+then from the lowest database that locks it. So a user's own change wins over a policy
+value that is not locked, and a key is locked only when the policy says so ("Prevent
+users from changing it"). With `local` below the user's database, a key the computer
+locks is the computer's whatever the user's database holds. A key the computer sets
+without a lock would be the user database's, so every key the computer sets or locks
+(`local.d` and `local.d/locks`, lgp's and the admin's) is left out of the user's
+database with a warning naming it: the computer wins, as on Windows. When Computer
+Configuration changes the computer's database or the default profile, lgp filters every
+user database again and rewrites every runtime profile; an admin's own edit of `local.d`
+or of the profile reaches the users at their next refresh (the computer's locks win
+meanwhile). Users with no user GNOME settings get no profile and no database: nothing
+changes for them. A running session sees changed values at once (lgp marks the
+replaced database stale, as `dconf update` does), but dconf reads the profile once,
+when a program starts: a new or changed profile (the user's first GNOME settings, a
+new profile from the computer) reaches a running session at its next logon. GNOME's
+own programs ignore keys of schemas they do not have; computers without `dconf` skip
+these policies. To look at what a user gets without a desktop:
 `sudo DCONF_PROFILE=/run/dconf/user/<uid> dconf dump /` and `... dconf list-locks /`.
+A uid's files belong to whoever has the uid now: after a rename or a reused uid, the
+new name takes them over.
 
 **Removal.** When a user policy stops applying (the GPO is unlinked or filtered out, the
 user moves to another OU), the next refresh for that user, at logon or in the
 background, removes what it set: the keys, and with the last one the user's database,
 its compiled file and the runtime profile; the user's variable file loses the variables.
 `lgp leave` does this for every user lgp holds something for, also users SSSD no longer
-knows.
+knows. It takes the refresh lock, stops the daemon, reverts, and keeps the lock until
+lgp's PAM hook is gone, so no refresh can put policy back.
 
 ## Group Policy Preferences
 

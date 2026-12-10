@@ -15,21 +15,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the screen (lock screen)*, *Favorite applications*, *Network proxy (GNOME)*, *GNOME
   settings for the user (dconf)*; Environment > *User environment variables*. 37
   policies now.
-- GNOME settings per user: a dconf database per user
-  (`/etc/dconf/db/lgp-user-<uid>.d`, compiled by `dconf update`) and a dconf runtime
-  profile `/run/dconf/user/<uid>`, the user's default profile with that database right
-  after `system-db:local`. The computer's settings win: a key Computer Configuration
-  also sets is left out of the user's database, with a warning naming it. Keys are
-  locked only when the policy says so. Users without user GNOME settings get no profile
-  and no database.
+- GNOME settings per user: a dconf database per user (key files in
+  `/etc/lgp/dconf/lgp-user-<uid>.d`, compiled on their own with `dconf compile` into
+  `/etc/dconf/db/lgp-user-<uid>`, so `dconf update` never sees them and a value dconf
+  cannot parse fails that user's refresh only) and a dconf runtime profile
+  `/run/dconf/user/<uid>`: the user's default profile with that database right above
+  `system-db:local`, which it always lists (an empty `local` database is compiled when
+  there is none). The computer's settings win: its locks structurally (dconf takes a
+  locked key from the lowest database that locks it), and a key Computer Configuration
+  sets or locks (`local.d`, `local.d/locks`) is left out of the user's database, with a
+  warning naming it; when Computer Configuration changes, every user database is
+  filtered again and every runtime profile rewritten. Keys are locked only when the
+  policy says so. Users without user GNOME settings get no profile and no database. A
+  uid's files are taken over by whoever has the uid now (rename, reused uid).
 - *User environment variables* go to the user's variable file of Environment
   preferences (`/etc/lgp/user-environment/<uid>.sh`, same hooks, same user manager
   refresh); for a variable both set, the policy's value wins, with a warning, as on the
   computer side.
 - **Background refresh of user policy**: the daemon refreshes user policy for each
   domain user (SSSD) with an open logind session every 90 minutes plus a random 0-30 per
-  user, with the computer's credentials; one user's failure does not stop the others.
-  New computer policy Linux > Group Policy > *User Group Policy refresh interval*
+  user, with the computer's credentials. Only uids SSSD resolves, that are not in
+  `/etc/passwd` and that the system resolves to the same name; a failed lookup is
+  tried again after 5 minutes, doubling up to an hour. One user's failure, even a
+  crash, does not stop the others, and the thread is started again if it stops. A logon
+  waiting for the refresh lock goes first: the background refresh gives way before it
+  starts and between extensions, and is due again two minutes later. New computer policy Linux > Group Policy > *User Group Policy refresh interval*
   (Disabled: at logon only); when it is not configured, the Windows *Set Group Policy
   refresh interval for users* applies; *Turn off background refresh of Group Policy*
   stops it too. Preferences apply at that refresh too; drive maps already connected
@@ -43,11 +53,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `lgp leave` takes the refresh lock, stops `lgp.service`, then reverts, and keeps the
+  lock until lgp's PAM hook is gone (a refresh waiting for the lock could write policy
+  back after the revert).
 - The user's variable file is written by the new Environment (user) CSE, after
   Environment preferences; a file lgp 0.1.0-alpha.4 recorded under the preferences'
-  CSE is taken over.
+  CSE is taken over, with the variables it lists (so the ones that are gone are unset
+  in the user's systemd manager).
 - dconf keys in *GNOME settings (dconf)* with `[`, `]`, `=`, `#`, a control character or
-  an empty path segment are ignored with a warning (they would break the key file).
+  an empty path segment, and values that cannot be GVariant text (a control character,
+  an unclosed quote, unmatched brackets), are ignored with a warning (they would break
+  the key file, or `dconf update` for every database).
+
+### Fixed
+
+- An enum value in Registry.pol that is none of the policy's choices (such as one with
+  a newline) is no longer written as is: the default choice applies (SSH *Permit root
+  login*, firewall default policy), or, for the user GNOME policies, the setting is
+  skipped with a warning.
 
 ## [0.1.0-alpha.4] - 2026-12-10
 
