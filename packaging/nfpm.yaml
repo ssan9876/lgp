@@ -112,6 +112,7 @@ overrides:
       - libpam-sss
       - ldap-utils
       - smbclient
+      - cifs-utils
   rpm:
     depends:
       - adcli
@@ -124,6 +125,7 @@ overrides:
       - oddjob
       - oddjob-mkhomedir
       - authselect
+      - cifs-utils
 
 # The package never enables, starts or configures anything, SSSD included:
 # `lgp join` does. See the scripts for what they do on install and removal.

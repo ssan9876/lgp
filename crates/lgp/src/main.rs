@@ -13,6 +13,7 @@ mod join;
 mod pam;
 mod pam_setup;
 mod rsop;
+mod sessions;
 mod source;
 mod state;
 mod sys;
@@ -137,11 +138,13 @@ pub fn update_machine(sys: &Sys, force: bool) -> Result<Rsop> {
 }
 
 /// User policy refresh for one domain user.
-pub fn update_user(sys: &Sys, user: &UserInfo, ccache: Option<String>, lock_timeout_secs: u64) -> Result<Rsop> {
+/// A user refresh; `logon` when it runs at the user's logon (the PAM session hook).
+pub fn update_user(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, lock_timeout_secs: u64) -> Result<Rsop> {
     let _lock = engine::lock_within(sys, Some(std::time::Duration::from_secs(lock_timeout_secs)))?;
     let cfg = Config::require(sys)?;
-    let engine = Engine::new(sys, Some(&cfg));
-    let principal = Principal::User { name: user.name.clone(), ccache };
+    let mut engine = Engine::new(sys, Some(&cfg));
+    let principal = Principal::User { name: user.name.clone(), ccache: logon.as_ref().and_then(|l| l.ccache.clone()) };
+    engine.logon = logon;
     match AdSource::connect(sys, &cfg, false) {
         Ok(src) => engine.refresh(Some(&src), &principal, Some(user), vec![]),
         Err(e) => engine.refresh(None, &principal, Some(user), vec![format!("{e:#}")]),

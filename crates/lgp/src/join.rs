@@ -81,12 +81,22 @@ fn step(msg: &str) {
 
 pub fn required_packages(family: Family) -> Vec<&'static str> {
     match family {
-        Family::Debian => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "libnss-sss", "libpam-sss", "krb5-user", "ldap-utils", "smbclient"],
-        Family::RedHat => {
-            vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-workstation", "openldap-clients", "samba-client", "oddjob", "oddjob-mkhomedir", "authselect"]
-        }
-        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client"],
-        Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient"],
+        Family::Debian => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "libnss-sss", "libpam-sss", "krb5-user", "ldap-utils", "smbclient", "cifs-utils"],
+        Family::RedHat => vec![
+            "adcli",
+            "sssd",
+            "sssd-ad",
+            "sssd-tools",
+            "krb5-workstation",
+            "openldap-clients",
+            "samba-client",
+            "oddjob",
+            "oddjob-mkhomedir",
+            "authselect",
+            "cifs-utils",
+        ],
+        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client", "cifs-utils"],
+        Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient", "cifs-utils"],
         Family::Unknown => vec![],
     }
 }
@@ -377,6 +387,59 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
     crate::cse::all().iter().filter(|c| c.scope() == Scope::User).flat_map(|c| st.users_of(c.id())).collect()
 }
 
+/// What policy is still applied after a full revert, one line each: files lgp
+/// still manages, CSE records, and preference items whose removal is pending,
+/// with the reason (a safety rail's refusal, or an error). Preference items
+/// applied "once" are memory, not changes, and are not listed.
+fn leftovers(st: &State) -> Vec<String> {
+    let mut out: Vec<String> = st.files.keys().map(|f| format!("{f} (still managed by lgp)")).collect();
+    for (k, v) in &st.cse {
+        if k.as_str() == OWNER || crate::cse::gpp::is_runonce_key(k) || !state::holds_records(v) {
+            continue;
+        }
+        match crate::cse::gpp::pending_removals(v) {
+            Some(items) if !items.is_empty() => out.extend(items.into_iter().map(|i| format!("{k}: {i}"))),
+            _ => out.push(format!("{k} (records left to revert)")),
+        }
+    }
+    out
+}
+
+fn leftovers_warning(unfinished: &[String]) -> String {
+    format!(
+        "policy was not fully reverted:\n      - {}\n    Fix what is named above (in GPMC, or on this computer), then run `lgp leave` again; \
+         or run `lgp leave --keep-policy` to leave with it in place. Kept {} and {} so that `lgp leave` can finish it.",
+        unfinished.join("\n      - "),
+        state::STATE_FILE,
+        crate::config::CONFIG_PATH
+    )
+}
+
+/// For `lgp leave`, before the revert: disconnects every drive lgp mapped and
+/// removes its home links, and removes every lgp scheduled task unit,
+/// preference items without removePolicy included (a plain refresh never
+/// removes those). Returns what it did and what it could not do.
+fn leave_preferences(sys: &Sys) -> Result<Vec<String>> {
+    use crate::cse::gpp::{drives, scheduled_tasks, Records};
+    let st = State::load(sys)?;
+    let mut lines = Vec::new();
+    let mut users: BTreeSet<String> = st.users_of("gpp-drives");
+    users.extend(drives::runtime_users(sys));
+    for name in users {
+        let records: Records<drives::Record> = st.cse_get(&format!("gpp-drives:{name}"));
+        let records: Vec<drives::Record> = records.items.into_values().map(|r| r.record).collect();
+        let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
+        let (done, failed) = drives::leave(sys, &user, &records);
+        lines.extend(done.into_iter().map(|d| format!("Drive Maps: {d}")));
+        lines.extend(failed.into_iter().map(|f| format!("Drive Maps: FAILED: {f}")));
+    }
+    match scheduled_tasks::remove_all(sys) {
+        Ok(done) => lines.extend(done.into_iter().map(|d| format!("Scheduled Tasks: {d}"))),
+        Err(e) => lines.push(format!("Scheduled Tasks: FAILED: {e:#}")),
+    }
+    Ok(lines)
+}
+
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
@@ -387,14 +450,21 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     if !args.keep_policy {
         step("Reverting Group Policy settings");
         let _lock = crate::engine::lock(sys)?;
+        // Leaving the domain leaves no domain-defined task running and no share
+        // mounted, also those of preference items without removePolicy.
+        let mut lines = leave_preferences(sys)?;
         let engine = Engine::new(sys, Some(&cfg));
         let mut results = engine.revert_all(Scope::Machine, None)?;
         // User policy too (logon scripts): every user the state still holds something for.
         for name in users_with_state(&State::load(sys)?) {
-            // Name-only fallback is enough because the only user-scope CSE (logon scripts)
-            // reverts by name; uid, gid and home are unset for users SSSD cannot resolve.
+            // Name-only fallback is enough because the user-scope CSEs revert by name (logon
+            // scripts) or by the paths they recorded (drive maps); uid, gid and home are unset
+            // for users SSSD cannot resolve.
             let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
             results.extend(engine.revert_all(Scope::User, Some(&user))?);
+        }
+        for line in lines.drain(..) {
+            println!("    {line}");
         }
         for r in results {
             if r.status == CseStatus::Error {
@@ -447,9 +517,11 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
     // what another `lgp leave` needs to finish the job: the state with join's own
-    // record, and lgp.toml (leave refuses to run without it).
-    let unfinished: Vec<String> =
-        st.files.keys().cloned().chain(st.cse.iter().filter(|(k, v)| k.as_str() != OWNER && state::holds_records(v)).map(|(k, _)| k.clone())).collect();
+    // record, and lgp.toml (leave refuses to run without it), and say what is left and
+    // why (a preference removal a safety rail refused names the reason). Preference
+    // items applied "once" are memory, not changes, and preference items without
+    // "Remove this item when it is no longer applied" are never reverted: both stay.
+    let unfinished = leftovers(&st);
     let retry = !args.keep_policy && !unfinished.is_empty();
     if !retry {
         st.cse.remove(OWNER);
@@ -459,12 +531,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         sys.remove_file(PAM_ENV_FILE)?;
     }
     if retry {
-        warnings.push(format!(
-            "policy was not fully reverted ({}); kept {} and {} so that running `lgp leave` again can finish it",
-            unfinished.join(", "),
-            state::STATE_FILE,
-            crate::config::CONFIG_PATH
-        ));
+        warnings.push(leftovers_warning(&unfinished));
         st.save(sys)?;
     } else if args.keep_policy {
         // The state is what lets the policy be reverted later.
@@ -581,10 +648,22 @@ mod tests {
 
     #[test]
     fn leave_removes_all_of_lgps_state_including_user_scope() {
-        let (_d, sys, _fake) = testing::sys();
+        let (_d, sys, fake) = testing::sys();
         joined_with_policy_state(&sys);
         assert_eq!(users_with_state(&State::load(&sys).unwrap()), BTreeSet::from(["jdoe".to_owned()]));
+        // A scheduled task and a mapped drive of preference items without removePolicy.
+        for f in ["lgp-task-backup-0123abcd.service", "lgp-task-backup-0123abcd.timer"] {
+            sys.write_file(format!("/etc/systemd/system/{f}"), b"[Unit]\n", 0o644).unwrap();
+        }
+        let drives = r#"{"user":"jdoe","uid":1500,"mounts":{"/media/jdoe/H":{"device":"//fs01/home/jdoe","session":"3"}}}"#;
+        sys.write_file("/run/lgp/drives/jdoe.json", drives.as_bytes(), 0o600).unwrap();
+        sys.write_file("/proc/self/mountinfo", b"40 22 0:50 / /media/jdoe/H rw - cifs //fs01/home/jdoe rw\n", 0o644).unwrap();
+        let info = sys.path("/proc/self/mountinfo");
+        fake.on_run("umount", move || std::fs::write(&info, "").unwrap());
         leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists("/etc/systemd/system/lgp-task-backup-0123abcd.timer") && !sys.exists("/etc/systemd/system/lgp-task-backup-0123abcd.service"));
+        assert!(fake.ran(&format!("umount {}/media/jdoe/H", sys.path("/").display().to_string().trim_end_matches('/'))), "{:?}", fake.commands());
+        assert!(!sys.exists("/run/lgp/drives/jdoe.json"));
         assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
         assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived leave");
         assert!(!sys.exists(PAM_ENV_FILE), "the pam_env file survived leave");
@@ -688,6 +767,34 @@ mod tests {
                 st.cse.remove("retired");
             },
         );
+    }
+
+    #[test]
+    fn leave_names_the_preference_items_a_safety_rail_held_back() {
+        let mut st = State::default();
+        st.cse_set(
+            "gpp-groups",
+            &serde_json::json!({"items": {
+                "{G}/{1}": {"gpo": "{G}", "gpo_name": "Linux Admins", "kind": "Local user", "name": "temp1", "seq": 1,
+                            "pending": "local user temp1 was not deleted: temp1 is the last member of the administrators group sudo",
+                            "record": {"user": {"name": "temp1", "created": true}}},
+                "{G}/{2}": {"gpo": "{G}", "gpo_name": "Linux Admins", "kind": "Local group", "name": "ops", "seq": 2, "tattoo": true, "record": {}}
+            }, "next": 2}),
+        );
+        st.cse_set("gpp-runonce", &serde_json::json!(["{X}"]));
+        st.cse_set("retired", &serde_json::json!({"installed_by_lgp": ["htop"]}));
+        let left = leftovers(&st);
+        assert_eq!(
+            left,
+            vec![
+                "gpp-groups: Local user \"temp1\" (GPO Linux Admins): local user temp1 was not deleted: temp1 is the last member of the administrators group sudo"
+                    .to_string(),
+                "retired (records left to revert)".to_string(),
+            ]
+        );
+        let w = leftovers_warning(&left);
+        assert!(w.contains("last member of the administrators group sudo"), "{w}");
+        assert!(w.contains("in GPMC, or on this computer") && w.contains("run `lgp leave` again") && w.contains("lgp leave --keep-policy"), "{w}");
     }
 
     #[test]

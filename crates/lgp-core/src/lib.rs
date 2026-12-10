@@ -10,6 +10,8 @@
 //!   policy registry, keeping track of which GPO won each value.
 //! * [`resolve`]  decides which GPOs apply, and in what order: Site, Domain,
 //!   OUs, link order, Enforced, Block Inheritance, security filtering, WMI.
+//! * [`gpp`]      parses Group Policy Preferences XML and evaluates item-level
+//!   targeting.
 //! * [`defs`]     the Linux policy definitions (one YAML file) and typed access
 //!   to settings; [`admx`] renders the same definitions as ADMX/ADML.
 
@@ -18,6 +20,7 @@ pub mod defs;
 pub mod dn;
 pub mod gplink;
 pub mod gpo;
+pub mod gpp;
 pub mod inifile;
 pub mod registry;
 pub mod regpol;

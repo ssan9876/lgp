@@ -18,6 +18,7 @@
 | Scripts: Startup, Shutdown, Logon, Logoff | native GPMC Scripts extension, `.sh`/shebang entries |
 | Logon rights (Allow/Deny log on locally / via RDS) | SSSD `ad_gpo_access_control` + *Restrict logons* policy |
 | Settings removed when a GPO no longer applies | managed files with backups; services/sysctl/packages restored |
+| Group Policy Preferences: Local Users and Groups (computer), item-level targeting, "Remove this item when it is no longer applied" | `cse::gpp`; Administrators → `sudo`/`wheel` |
 
 ## Next (highest value first)
 
@@ -26,9 +27,9 @@
 2. **Packaging**: `.deb` and `.rpm` with the units and PAM profiles, so `lgp` comes
    from a repository instead of being copied around; a static musl build.
 3. **Group Policy Preferences** (`Preferences\*.xml`, edited in GPMC as on Windows):
-   Files, Folders, Environment, Local Users and Groups (domain group → `sudo`,
-   `wheel`, `docker`), Drive Maps (CIFS mounts at logon), Scheduled Tasks
-   (systemd timers), Shortcuts (`.desktop`). Item-level targeting.
+   Files, Folders, Environment, Drive Maps (CIFS mounts at logon), Scheduled Tasks
+   (systemd timers), Shortcuts (`.desktop`), user-scope Local Users and Groups. (Local
+   Users and Groups for the computer and item-level targeting are done.)
 4. **Security Settings** (`GptTmpl.inf`): Restricted Groups → local groups; account
    lockout and password policy → `faillock` / `pwquality` for local accounts;
    "Interactive logon: Message text" → `/etc/issue`.

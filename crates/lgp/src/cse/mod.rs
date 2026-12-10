@@ -8,6 +8,7 @@
 pub mod environment;
 pub mod firewall;
 pub mod gnome;
+pub mod gpp;
 pub mod groups;
 pub mod kernel;
 pub mod logon;
@@ -28,6 +29,7 @@ use anyhow::Result;
 use lgp_core::defs::Settings;
 use lgp_core::gpo::Scope;
 use lgp_core::resolve::AppliedGpo;
+use lgp_core::sid::Sid;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -47,6 +49,44 @@ pub struct UserInfo {
     pub home: String,
 }
 
+/// A computer or user as Active Directory describes it, for item-level targeting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    /// sAMAccountName (`LINUX01$`, `jdoe`).
+    pub name: String,
+    pub dn: Option<String>,
+    pub sid: Option<Sid>,
+    /// Token SIDs (own SID, nested groups, well-known); `None` when unknown
+    /// (no refresh has reached the domain yet).
+    pub sids: Option<Vec<Sid>>,
+}
+
+/// Who policy is being processed for: what item-level targeting looks at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Target {
+    pub computer: Identity,
+    /// The user (user refreshes only).
+    pub user: Option<Identity>,
+    /// The computer's AD site.
+    pub site: Option<String>,
+    /// The domain was not reached: the GPO list comes from the last refresh and
+    /// the cache, so a GPO missing from `gpo_dirs` may still apply.
+    pub offline: bool,
+    /// The user refresh runs at the user's logon (the PAM session hook).
+    pub logon: Option<Logon>,
+}
+
+/// A user's logon, as the PAM session hook sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Logon {
+    /// The user's Kerberos credential cache (`KRB5CCNAME`); `None` when the logon
+    /// left none in the PAM environment (an SSH logon with a key, for example).
+    pub ccache: Option<String>,
+    /// The logind session lgp recorded for this logon ([`crate::sessions`]);
+    /// `None` outside logind: what the logon sets up then stays until reboot.
+    pub session: Option<String>,
+}
+
 pub struct CseCtx<'a> {
     pub sys: &'a Sys,
     pub settings: Settings<'a>,
@@ -56,8 +96,11 @@ pub struct CseCtx<'a> {
     pub directory: Option<&'a dyn Directory>,
     pub gpo_dirs: &'a [GpoDir],
     pub user: Option<&'a UserInfo>,
+    pub target: &'a Target,
     pub changes: Vec<String>,
     pub warnings: Vec<String>,
+    /// Per-item outcomes (Group Policy Preferences) for `lgp result`.
+    pub items: Vec<gpp::ItemResult>,
     /// Owner tag for managed files and state.
     pub owner: String,
 }
@@ -110,6 +153,9 @@ pub struct CseResult {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Preference items and what happened to each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<gpp::ItemResult>,
 }
 
 /// All CSEs, in processing order: software first (later CSEs may configure
@@ -117,6 +163,9 @@ pub struct CseResult {
 pub fn all() -> Vec<Box<dyn Cse>> {
     vec![
         Box::new(packages::Packages),
+        Box::new(gpp::local_users_groups::LocalUsersGroups),
+        Box::new(gpp::local_users_groups::LocalUsersGroupsUser),
+        Box::new(gpp::drives::DriveMaps),
         Box::new(services::Services),
         Box::new(ssh::Ssh),
         Box::new(sudo::Sudo),
@@ -128,6 +177,8 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(pwquality::PasswordQuality),
         Box::new(gnome::Gnome),
         Box::new(firewall::Firewall),
+        Box::new(gpp::scheduled_tasks::ScheduledTasks),
+        Box::new(gpp::scheduled_tasks::ScheduledTasksUser),
         Box::new(scripts::MachineScripts),
         Box::new(scripts::UserScripts),
     ]
@@ -150,7 +201,7 @@ pub fn run(cse: &dyn Cse, mut ctx: CseCtx) -> CseResult {
     for w in &ctx.warnings {
         log::warn!("{}: {w}", cse.name());
     }
-    CseResult { id: cse.id().into(), name: cse.name().into(), status, changes: ctx.changes, warnings: ctx.warnings, detail }
+    CseResult { id: cse.id().into(), name: cse.name().into(), status, changes: ctx.changes, warnings: ctx.warnings, detail, items: ctx.items }
 }
 
 /// Header written at the top of every managed config file.
@@ -183,6 +234,7 @@ pub mod testing {
         pub distro: Distro,
         pub cfg: Config,
         pub gpo_dirs: Vec<GpoDir>,
+        pub target: Target,
     }
 
     impl Harness {
@@ -206,6 +258,18 @@ pub mod testing {
                     network_timeout_secs: 5,
                 },
                 gpo_dirs: Vec::new(),
+                target: Target {
+                    computer: Identity {
+                        name: "LINUX01$".into(),
+                        dn: Some("CN=LINUX01,OU=Servers,OU=Linux,DC=corp,DC=example,DC=com".into()),
+                        sid: Some(Sid::well_known("S-1-5-21-1-2-3-1600")),
+                        sids: Some(vec![Sid::well_known("S-1-5-21-1-2-3-1600"), Sid::well_known("S-1-5-21-1-2-3-515")]),
+                    },
+                    user: None,
+                    site: Some("Default-First-Site-Name".into()),
+                    offline: false,
+                    logon: None,
+                },
             }
         }
 
@@ -276,8 +340,10 @@ pub mod testing {
                 directory: dir,
                 gpo_dirs: &self.gpo_dirs,
                 user,
+                target: &self.target,
                 changes: Vec::new(),
                 warnings: Vec::new(),
+                items: Vec::new(),
                 owner: cse.id().to_owned(),
             };
             run(cse, ctx)

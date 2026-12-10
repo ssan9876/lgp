@@ -50,13 +50,20 @@ impl<'a> GroupNames<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<String> {
-        let out = self.sys.query(Cmd::new("getent").args(["group", name]).timeout_secs(30)).ok()?;
-        if !out.ok() {
-            return None;
-        }
-        let found = out.stdout.lines().next()?.split(':').next()?.trim();
-        (!found.is_empty()).then(|| found.to_owned())
+        nss_name(self.sys, "group", name)
     }
+}
+
+/// The name NSS reports for `name` in `database` (`group` or `passwd`), or
+/// `None` if NSS does not know it. With SSSD this is the spelling to write into
+/// config files and `/etc/group` (often lower case, sometimes `name@domain`).
+pub fn nss_name(sys: &Sys, database: &str, name: &str) -> Option<String> {
+    let out = sys.query(Cmd::new("getent").args([database, name]).timeout_secs(30)).ok()?;
+    if !out.ok() {
+        return None;
+    }
+    let found = out.stdout.lines().next()?.split(':').next()?.trim();
+    (!found.is_empty()).then(|| found.to_owned())
 }
 
 fn sssd_case(sys: &Sys) -> Case {

@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Group Policy Preferences, first type: **Local Users and Groups** (Computer
+  Configuration > Preferences > Control Panel Settings), read from each applied GPO's
+  `Machine/Preferences/Groups/Groups.xml` (UTF-8 with or without BOM, or UTF-16).
+  Users: create (password locked; GPO passwords are ignored with a warning, MS14-025),
+  full name and description, disabled, account expiry, password never expires, rename,
+  delete. Groups: create, rename, delete, add and remove members (local or domain users,
+  written as NSS spells them), delete all member users/groups. Administrators
+  (S-1-5-32-544) is `sudo` or `wheel`, Users (S-1-5-32-545) is `users`; a group added
+  to Administrators gets the administrators' sudo rights in `/etc/sudoers.d/lgp-admins`,
+  since Linux groups cannot contain groups (checked with `visudo` before it is moved
+  into place). Safety rails: root and system accounts are never changed, renamed or
+  deleted; root is never removed from a group; primary groups, system groups, groups
+  sudoers names and the admin group are never deleted or renamed; the admin group is
+  never emptied, by removals or by deleting or disabling its last member; members are added before
+  any are removed; a domain member is never matched to a local account; an item with a
+  member that cannot be resolved changes nothing. Deleted users keep their home
+  directory.
+- Item-level targeting for preferences: computer name, security group (AD token SIDs),
+  user, OU, site, IP range, file/folder exists, environment variable, "Apply once and
+  do not reapply", AND/OR/NOT and collections. Operating System targets are false; any
+  other targeting item keeps the item from applying, with a warning. Facts lgp does
+  not know (no SID, no token yet) are neither true nor false: such an item is neither
+  applied nor removed.
+- Preference items processed like Windows: GPO link order, then file order (the last
+  item wins); "Remove this item when it is no longer applied" reverts exactly what the
+  item changed when it stops applying; items without it stay (tattooed), and
+  `lgp leave` reverts only the former. Nothing is removed for a GPO that could not be
+  read or, offline, is not in the cache; an item retargeted to another group or
+  account reverts its old target first; a removal that fails or is refused is kept and
+  retried at every refresh, and `lgp leave` names it and why.
+- `lgp result` lists each preference item: applied, skipped (with the reason), failed
+  or removed. User-scope Local Users and Groups items are listed as not supported yet.
+- Preferences: **Drive Maps** (User Configuration). At the user's logon the PAM session
+  hook mounts each share with `mount.cifs` and the user's own Kerberos ticket
+  (`sec=krb5,cruid=<uid>`, the user's uid/gid, files 0600, folders 0700, `vers=3`,
+  `nosuid,nodev`) at `/media/<user>/<label, letter or share>`, with a link in the home
+  folder (`~/H`, `~/Home Drive`; none for "Hide this drive"). The drives are unmounted
+  when the user has no session left (lgp records each logon's logind session; when
+  logind cannot be read they stay), and with the link when the item is removed
+  (removePolicy) or deleted; `lgp leave` disconnects every drive and removes the links,
+  tattooed items' too. `mount.cifs`, `umount` and `klist` run with a clean environment;
+  a mount the user stacks on a share is unmounted first. A logon without a ticket (SSH with a key) skips them with
+  that reason. Passwords in the GPO are ignored with a warning (MS14-025). lgp never
+  mounts over a folder that is not empty or a mount it did not make, never writes
+  through an existing file or link in the home folder, and refuses paths with commas,
+  line breaks or `..`. `lgp join` and the packages now install `cifs-utils`.
+- Preferences: **Scheduled Tasks** (Computer Configuration): Task and Immediate Task
+  (Windows 7 and Windows XP formats) become systemd units
+  `lgp-task-<name>-<hash>.service` with a `.timer` (one time, daily, weekly, monthly,
+  monthly day-of-week, random delay, run when missed, synchronized across time zones)
+  and a `-boot.timer` (at startup), checked with `systemd-analyze verify`; start and end
+  dates become `ExecCondition=`. Tasks are keyed by name: of same-named tasks the one
+  with precedence wins. A task lgp does not apply stops its earlier schedule; root tasks
+  refuse programs and start folders others can change; local accounts come from
+  `/etc/passwd` only; `lgp leave` removes every lgp task unit. Programs run as root, a DynamicUser (LOCAL
+  SERVICE, NETWORK SERVICE) or the task's user, with their arguments split as on Windows
+  and passed as an argv; the time limit, Enabled, run-on-demand and delete-when-expired
+  settings are honoured. Immediate tasks run once per version of the item. Windows
+  programs, other action types and triggers lgp cannot map (at log on, events, idle,
+  session changes, every N days or weeks) are skipped with a warning. User-scope tasks
+  are listed as not supported yet.
+- Preference variables (`%LogonUser%`, `%ComputerName%`, `%SystemDrive%`, ...) and the
+  mapping of Windows paths without a drive letter to Linux paths, shared by the
+  preference types. `%Temp%` is known in user scope only.
+- Logoff work (logoff scripts, disconnecting drives) is done by the lgp daemon when the
+  PAM hook cannot read lgp's files at logoff: on RHEL-family systems with SELinux
+  enforcing, sshd runs the hook in `sshd_t`. There logoff scripts run right after the
+  session ends instead of inside it. Each session's logoff work runs once.
+
+### Changed
+
+- The RSoP keeps the computer's and user's token SIDs, so an offline refresh can still
+  evaluate item-level targeting.
+
 ### Fixed
 
 - Computers joined by an earlier lgp get this version's PAM setup on upgrade, without

@@ -10,6 +10,8 @@ crates/lgp-core   I/O-free Group Policy logic (unit-tested without a domain)
   resolve.rs      which GPOs apply and in what order — MS-GPOL 3.2.5.1
   secdesc.rs      security filtering: "Apply Group Policy" right from nTSecurityDescriptor
   wmi.rs          msWMI-Parm2 parsing and a WQL evaluator for root\LinuxGP
+  gpp.rs, gpp/    Group Policy Preferences XML (items, common options) and
+                  item-level targeting
   defs.rs         policy definitions (policies/linux.yaml) and typed setting access
   admx.rs         ADMX/ADML rendering of the same definitions
   sid.rs, dn.rs, gpo.rs, inifile.rs
@@ -19,9 +21,14 @@ crates/lgp        the agent and CLI
                   LDAP via ldapsearch -Y GSSAPI (signing/sealing), SYSVOL via smbclient -k
   engine.rs       gather (online or cached) → resolve → merge → run CSEs → RSoP
   cse/            client-side extensions, one per policy area
+  cse/gpp/        Group Policy Preferences: order, targeting, removePolicy records
+                  (shared), and one module per preference type
   state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
   join.rs         lgp join / lgp leave
-  daemon.rs       background refresh;  pam.rs  user policy at logon
+  daemon.rs       background refresh, and the session watch;  pam.rs  user policy
+                  (and drive maps) at logon, logoff work at logoff
+  sessions.rs     logon sessions: recorded at logon, logoff work (logoff scripts,
+                  drive disconnection) claimed once by the close hook or the daemon
   sys.rs          every path and command goes through Sys (fake root + fake runner in tests)
 
 policies/linux.yaml   the single source of truth for Linux policies
