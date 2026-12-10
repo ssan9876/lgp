@@ -438,8 +438,8 @@ for x86_64 and aarch64 (one static binary for every distribution of a family), w
 anything until `lgp join`:
 
 ```bash
-sudo apt install ./lgp_0.1.0-alpha.3-1_amd64.deb      # Debian 12/13, Ubuntu 22.04/24.04
-sudo dnf install ./lgp-0.1.0-alpha.3-1.x86_64.rpm     # RHEL, Rocky, Alma 9/10, Fedora
+sudo apt install ./lgp_0.1.0-alpha.4-1_amd64.deb      # Debian 12/13, Ubuntu 22.04/24.04
+sudo dnf install ./lgp-0.1.0-alpha.4-1.x86_64.rpm     # RHEL, Rocky, Alma 9/10, Fedora
 sudo lgp join corp.example.com -U Administrator
 ```
 
@@ -460,7 +460,7 @@ and installs the dependencies: adcli, sssd (AD provider), MIT Kerberos client (`
 OpenLDAP client (`ldapsearch`), Samba client (`smbclient`), cifs-utils (Drive Maps).
 
 ```bash
-tar xf lgp-v0.1.0-alpha.3-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
+tar xf lgp-v0.1.0-alpha.4-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
 sudo ./lgp join corp.example.com -U Administrator
 ```
 
