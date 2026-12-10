@@ -642,15 +642,22 @@ Safety rails:
 * **Administrators never loses its last local administrator.** That is a local account
   from `UID_MIN` to `UID_MAX` that can log in with a password: a password hash that is
   not locked (`!`, `*`, empty), not expired or inactive, and a shell `/etc/shells`
-  lists that is not nologin, false, true or git-shell. If Administrators has one, at
-  least one stays: when a list would remove them all, lgp keeps the one with the lowest
-  uid ("kept <user>: last local administrator"). If it has none (a cloud image whose
-  account logs in with an SSH key only), every local member that may log in (the same
-  test without the password and `/etc/shells`) stays, with a warning. Domain users and
-  groups, and a locked account in the list, do not count, so a domain outage cannot
-  shut every administrator out. Administrators is also never left with no member and
-  no sudo group at all. On Debian and Ubuntu the same holds for the `admin` group when
-  `/etc/sudoers` names it (`%admin`).
+  lists that is not nologin, false, true or git-shell. If Administrators had one before
+  lgp changed it, at least one stays: when a list would remove them all, lgp keeps the
+  one with the lowest uid ("kept <user>: last local administrator"). If it had none (a
+  cloud image whose account logs in with an SSH key only), every local member that may
+  log in (the same test without the password and `/etc/shells`) stays, with a warning.
+  Domain users and groups, and a locked account in the list, do not count, so a domain
+  outage cannot shut every administrator out. Administrators is also never left with
+  no member and no sudo group at all. On Debian and Ubuntu the same holds for the
+  `admin` group when `/etc/sudoers` names it (`%admin`).
+* **Reverting** (a line no longer applies, the GPO is unlinked, `lgp leave`) goes back
+  to the members from before: a member lgp added is removed as long as a local member
+  who may log in (the test without the password and `/etc/shells`) stays, or if there
+  was none before lgp changed the group either. If a rail still keeps a member lgp
+  added (it would leave the group with nobody), lgp says so once, stops removing it,
+  and `lgp result` lists it as "kept by a safety rail when reverted" without a warning
+  at later refreshes.
 * Root is never removed from a group; system accounts (uid outside `UID_MIN`..`UID_MAX`)
   are never added or removed; no user is removed from their primary group.
 * A member lgp cannot resolve now (offline, where the domain cannot name a SID; a name

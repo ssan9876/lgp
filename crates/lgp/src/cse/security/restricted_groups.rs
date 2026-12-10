@@ -43,7 +43,11 @@
 //!   password and `/etc/shells`) stays. Domain users and groups do not count, so
 //!   a domain outage cannot shut every administrator out. Nor is the group ever
 //!   left with no member and no sudo group. The same holds for Debian's `admin`
-//!   group when `/etc/sudoers` names it.
+//!   group when `/etc/sudoers` names it. "Before" is before lgp changed the group.
+//! * Reverting (no line asks for a member lgp added) goes back to the members from
+//!   before: the member goes while a local member who may log in stays, or if none
+//!   could before either. A member a rail keeps then is said once and recorded as
+//!   kept (`GroupRecord::kept`): its removal is not tried again at every refresh.
 //! * An entry lgp cannot resolve now (offline, a name NSS does not find) holds
 //!   back the group's removals (members, and the preference's sudo groups left
 //!   out): what is resolved is added, and what lgp added that no line names any
@@ -159,11 +163,15 @@ pub struct GroupRecord {
     /// The GPOs of the lines, for `lgp result` once they are gone.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gpo: String,
+    /// Members lgp added that a rail kept when their removal was reverted: no longer
+    /// lgp's to remove (not tried again), listed by `lgp result` while they stay.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<Entry>,
 }
 
 impl GroupRecord {
     fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.exact.is_none() && self.memberof.is_empty()
+        self.added.is_empty() && self.removed.is_empty() && self.exact.is_none() && self.memberof.is_empty() && self.kept.is_empty()
     }
 }
 
@@ -810,6 +818,12 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
                 detail.push("not fully reverted: tried again at the next refresh".into());
                 Some(ItemOutcome::Skipped)
             }
+            // Reverted, but for members a rail kept: said once with a warning, then only here.
+            Ok(()) if !rec.kept.is_empty() => {
+                let kept: Vec<&str> = rec.kept.iter().map(|e| e.name.as_str()).collect();
+                detail.push(format!("kept by a safety rail when reverted, and no longer changed by lgp: {}", kept.join(", ")));
+                Some(ItemOutcome::Removed)
+            }
             Ok(()) if !done.summary().is_empty() || !was.added.is_empty() || !was.removed.is_empty() => Some(ItemOutcome::Removed),
             Ok(()) => None,
         };
@@ -820,6 +834,10 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
         }
         if applies {
             rec.gpo = want.gpo();
+        }
+        if ctx.target.leaving {
+            // Nothing more to say about them once lgp is gone.
+            rec.kept.clear();
         }
         if !rec.is_empty() {
             st.restricted.groups.insert(name, rec);
@@ -861,6 +879,9 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
     // every entry is resolved.
     let mut add: Vec<String> = Vec::new();
     let mut remove: Vec<String> = Vec::new();
+    // Removals that revert an addition of lgp's (no line asks for the member any more).
+    let mut reverting: Vec<String> = Vec::new();
+    rec.kept.retain(|e| live.contains(&e.name));
     for e in rec.added.clone() {
         if want.may_ask(&e.name, &e.line) {
             continue;
@@ -877,6 +898,7 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
         let now = account(sys, &e.name);
         if now.is_none() || e.matches(now) {
             push_once(&mut remove, &e.name);
+            reverting.push(e.name.clone());
         } else {
             ctx.warnings.push(format!("{} stays in group {group}: it is not the account lgp added (another uid, or local instead of domain)", e.name));
             take(&mut rec.added, &e.name);
@@ -963,14 +985,34 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
         sudo.exclusive = exact && (!held || before.exclusive);
     }
 
+    // Members a rail keeps although lgp added them and no line asks for them any more.
+    let mut rail_kept: Vec<String> = Vec::new();
     if f.admins(group) {
         let after = |remove: &[String]| -> Vec<String> { live.iter().filter(|m| !remove.contains(m)).chain(add.iter()).cloned().collect() };
+        // The members from before lgp changed the group.
+        let original: Vec<String> = live.iter().filter(|m| !has(&rec.added, m)).cloned().chain(rec.removed.iter().map(|e| e.name.clone())).collect();
+        let now = after(&remove);
+        let applying = remove.iter().any(|m| !reverting.contains(m));
         // The last local administrator who can log in with a password stays (the
         // lowest uid); with none such (a cloud image's key-only account), every
-        // local one who may log in stays.
-        let strict_before: Vec<(u32, String)> = live.iter().filter_map(|m| f.strict(sys, m).map(|uid| (uid, m.clone()))).collect();
-        let now = after(&remove);
-        if let Some((_, keep)) = strict_before.iter().min() {
+        // local one who may log in stays. Only the members from before lgp count
+        // as being there before.
+        let strict_before: Vec<(u32, String)> =
+            original.iter().filter(|m| live.contains(m)).filter_map(|m| f.strict(sys, m).map(|uid| (uid, m.clone()))).collect();
+        if !applying {
+            // Only reverting lgp's own additions, back to the members from before:
+            // fine while someone who may log in stays, or if nobody could before.
+            if !remove.is_empty() && !now.iter().any(|m| f.loose(sys, m).is_some()) && original.iter().any(|m| f.loose(sys, m).is_some()) {
+                let mut able: Vec<(bool, u32, String)> =
+                    remove.iter().filter_map(|m| f.loose(sys, m).map(|uid| (f.strict(sys, m).is_none(), uid, m.clone()))).collect();
+                able.sort();
+                if let Some((_, _, keep)) = able.into_iter().next() {
+                    remove.retain(|m| *m != keep);
+                    done.kept.push(format!("{keep} (last local administrator who can log in)"));
+                    rail_kept.push(keep);
+                }
+            }
+        } else if let Some((_, keep)) = strict_before.iter().min() {
             if !now.iter().any(|m| f.strict(sys, m).is_some()) {
                 let keep = keep.clone();
                 remove.retain(|m| *m != keep);
@@ -1003,6 +1045,26 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
                 sudo = before.clone();
             }
         }
+    }
+
+    // A member lgp added that a rail keeps when reverting stays for good: it is
+    // said once, and its removal is not tried again at every refresh.
+    for m in &reverting {
+        if !remove.contains(m) && !rail_kept.contains(m) {
+            rail_kept.push(m.clone());
+        }
+    }
+    let mut settled = false;
+    for m in rail_kept {
+        if let Some(e) = rec.added.iter().find(|e| e.name == m).cloned() {
+            take(&mut rec.added, &m);
+            rec.kept.push(e);
+            settled = true;
+            ctx.warnings.push(format!("group {group}: {m}, which lgp added, stays: a safety rail keeps it; lgp no longer removes it"));
+        }
+    }
+    if settled {
+        checkpoint(ctx, st, group, rec);
     }
 
     // Additions, then the sudo rights, then removals. A record grows before its

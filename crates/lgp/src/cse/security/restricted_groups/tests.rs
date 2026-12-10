@@ -932,3 +932,78 @@ fn a_member_restricted_groups_added_and_the_preference_removed_is_never_put_back
     assert_eq!(members(&h, "devs"), ["bob"]);
     assert!(!h.state.cse.contains_key(ID));
 }
+
+/// The lab's case: the only administrator from before logs in with a key only
+/// (admin), and Restricted Groups adds bob, who has a password.
+fn key_only_admin_and_bob_added(family: &str) -> (Harness, &'static str) {
+    let admin = if family == "rocky" { "wheel" } else { "sudo" };
+    let mut h = lab(family);
+    h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,alice", ":admin"));
+    h.put("/etc/shadow", "root:*:20000:0:99999:7:::\nadmin:!:20000:0:99999:7:::\nalice:$y$x:20000:0:99999:7:::\nbob:$y$x:20000:0:99999:7:::\n");
+    gpo(&mut h, "RG", "bob__Memberof = Administrators\n");
+    run(&mut h);
+    assert_eq!(members(&h, admin), ["admin", "bob"], "{family}");
+    (h, admin)
+}
+
+#[test]
+fn reverting_removes_a_member_lgp_added_while_someone_who_may_log_in_stays() {
+    for family in ["ubuntu", "rocky"] {
+        let (mut h, admin) = key_only_admin_and_bob_added(family);
+        unlink(&mut h, "RG");
+        let r = run(&mut h);
+        assert_eq!(changes(&h), [format!("gpasswd -d bob {admin}")], "{family}");
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert!(!h.state.cse.contains_key(ID), "{family}");
+        let r = run(&mut h);
+        assert!(changes(&h).is_empty() && r.warnings.is_empty() && r.items.is_empty(), "{family}: quiet: {:?}", r.items);
+
+        // lgp leave alike.
+        let (mut h, admin) = key_only_admin_and_bob_added(family);
+        h.gpo_dirs.clear();
+        h.target = CseTarget { leaving: true, ..Default::default() };
+        let r = h.run(&SecuritySettings);
+        assert_eq!(members(&h, admin), ["admin"], "{family}");
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert!(!h.state.cse.contains_key(ID), "{family}");
+    }
+}
+
+#[test]
+fn a_member_a_rail_keeps_when_reverting_is_said_once_and_left_alone() {
+    for family in ["ubuntu", "rocky"] {
+        // The administrator from before was taken out by hand: removing bob would
+        // leave nobody.
+        let (mut h, admin) = key_only_admin_and_bob_added(family);
+        h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,bob", ":bob"));
+        unlink(&mut h, "RG");
+        let r = run(&mut h);
+        assert!(changes(&h).is_empty(), "{family}: {:?}", changes(&h));
+        assert!(
+            r.warnings.iter().any(|w| w == &format!("group {admin}: bob, which lgp added, stays: a safety rail keeps it; lgp no longer removes it")),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(names(&state(&h).groups[admin].kept), ["bob"]);
+        assert!(state(&h).groups[admin].added.is_empty());
+        // Quiet afterwards: no warning, no change, the item says why bob is there.
+        for _ in 0..2 {
+            let r = run(&mut h);
+            assert!(changes(&h).is_empty() && r.warnings.is_empty(), "{family}: {:?} {:?}", changes(&h), r.warnings);
+            let i = item(&r, admin);
+            assert_eq!(i.outcome, ItemOutcome::Removed);
+            assert_eq!(i.detail.as_deref(), Some("kept by a safety rail when reverted, and no longer changed by lgp: bob"));
+        }
+        assert_eq!(members(&h, admin), ["bob"]);
+
+        // lgp leave: bob stays, nothing left in the state.
+        let (mut h, admin) = key_only_admin_and_bob_added(family);
+        h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,bob", ":bob"));
+        h.gpo_dirs.clear();
+        h.target = CseTarget { leaving: true, ..Default::default() };
+        let r = h.run(&SecuritySettings);
+        assert_eq!(members(&h, admin), ["bob"], "{family}");
+        assert_eq!(r.warnings.iter().filter(|w| w.contains("bob, which lgp added, stays")).count(), 1, "{:?}", r.warnings);
+        assert!(!h.state.cse.contains_key(ID), "{family}");
+    }
+}
