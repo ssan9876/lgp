@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- New category **Linux > System** with three Computer Configuration policies, each
+  reverted when unset and on `lgp leave`:
+  - **Time servers**: the domain controllers of the computer's site (else of the
+    domain), from DNS SRV records looked up at each refresh, or a list of servers, for
+    the time service in use. chrony gets `lgp.sources` in its sourcedir (else
+    `lgp.conf` in its confdir, else the servers appended to chrony.conf) and a reload;
+    systemd-timesyncd gets `/etc/systemd/timesyncd.conf.d/60-lgp.conf` and a restart.
+    The distribution's servers are turned off unless asked to stay: chrony's `pool` and
+    `server` lines are commented out with `#lgp-off:` and restored byte for byte.
+    When the policy is not configured, the Windows policy **Configure Windows NTP
+    Client** applies: `NT5DS`/`AllSync` = the domain controllers, `NTP` = the hosts of
+    `NtpServer` without their flags, `NoSync` = left alone.
+  - **Automatic updates**: Off, Download only, Install security updates or Install
+    all updates, a daily run time and an optional restart time. Debian and Ubuntu:
+    `/etc/apt/apt.conf.d/52lgp-unattended-upgrades` (the origins replace those of
+    50unattended-upgrades) and a drop-in for `apt-daily-upgrade.timer`; RHEL family:
+    `/etc/dnf/automatic.conf` (restored byte for byte) and `dnf-automatic.timer` with a
+    drop-in, enabled by lgp and disabled again only if lgp enabled it. "Off" also stops
+    Ubuntu's default security updates. A missing unattended-upgrades or dnf-automatic
+    is a warning naming the package.
+  - **System journal (journald)**: storage, maximum disk use, space to keep free,
+    retention, forwarding to syslog and compression, in
+    `/etc/systemd/journald.conf.d/60-lgp.conf` with only the settings given.
+
 ## [0.1.0-alpha.5] - 2026-12-10
 
 ### Added
