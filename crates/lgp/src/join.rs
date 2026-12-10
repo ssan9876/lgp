@@ -921,7 +921,8 @@ mod tests {
 
     /// parity-trusted-roots AC7: when the trust store's update tool fails during leave,
     /// the roots lgp removed may still be trusted: leave keeps the state and lgp.toml and
-    /// names the command to run; the next leave runs it again and finishes.
+    /// names the command to run, also on a second leave while it still fails; a leave
+    /// after it works runs it again and finishes.
     #[test]
     fn leave_keeps_the_state_when_the_trust_store_update_fails() {
         let (_d, sys, fake) = testing::sys();
@@ -939,6 +940,19 @@ mod tests {
         assert!(sys.exists(state::STATE_FILE), "state.json was deleted while the bundle may still trust the root");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
         let left = leftovers(&State::load(&sys).unwrap());
+        assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
+
+        // A second leave while the tool still fails: it runs it again, and keeps the
+        // record, the state and lgp.toml, and names the command again.
+        let runs = || fake.commands().iter().filter(|c| c.as_str() == "update-ca-certificates").count();
+        let before = runs();
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(runs(), before + 1, "the second leave retries the update tool");
+        assert!(sys.exists(state::STATE_FILE), "state.json was deleted on the second leave");
+        assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted on the second leave");
+        let st = State::load(&sys).unwrap();
+        assert!(crate::cse::certs::pending_update(&st.cse["trusted-roots"]).is_some(), "the record was dropped");
+        let left = leftovers(&st);
         assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
 
         fake.respond("update-ca-certificates", 0, "");

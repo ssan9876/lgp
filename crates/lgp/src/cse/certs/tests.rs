@@ -158,7 +158,7 @@ fn accept_takes_a_ca_and_refuses_the_rest() {
         (FUTURE, "not valid yet (from 2099-01-01 00:00 UTC)"),
         (LEAF, "not a CA"),
         (NO_EXTENSIONS, "not a CA"),
-        (EXPIRED, "expired"),
+        (EXPIRED, ") has expired"),
         (&b"not a certificate"[..], "does not parse"),
         (&ROOT[..ROOT.len() - 1], "does not parse"),
         (&[][..], "empty"),
@@ -269,7 +269,7 @@ fn ac3_bad_certificates_are_skipped_with_a_warning_naming_gpo_and_thumbprint() {
         for (thumb, why) in [
             (mismatch, "not the thumbprint"),
             (LEAF_SHA1, "not a CA"),
-            (EXPIRED_SHA1, "expired"),
+            (EXPIRED_SHA1, ") has expired"),
             (NO_EXTENSIONS_SHA1, "not a CA"),
             (GARBAGE_SHA1, "does not parse"),
             (malformed, "truncated"),

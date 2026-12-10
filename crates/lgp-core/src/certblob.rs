@@ -32,13 +32,17 @@ pub const CERT_ENHKEY_USAGE_PROP_ID: u32 = 9;
 /// `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID`: purposes Windows disables for it.
 pub const CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID: u32 = 122;
 
-/// Properties (wincrypt.h `CERT_*_PROP_ID`) that only cache or describe what the
-/// certificate already says, so trusting the certificate alone loses nothing:
-/// SHA-1 (3), MD5 (4), friendly name (11), description (13), signature hash (15),
-/// key identifier (20), issuer public key MD5 (24), subject public key MD5 (25),
-/// issuer and serial MD5 (28), subject name MD5 (29), public key bit length (92),
-/// SHA-256 (107). Any other property may change how Windows trusts it, and is refused.
-pub const HARMLESS_PROPERTIES: &[u32] = &[3, 4, 11, 13, 15, 20, 24, 25, 28, 29, 92, 107];
+/// Properties (wincrypt.h `CERT_*_PROP_ID`, Windows SDK 10.0.26100) that only cache
+/// or describe what the certificate already says, so trusting the certificate alone
+/// loses nothing: SHA-1 (3), MD5 (4), friendly name (11), description (13),
+/// signature hash (15), key identifier (20), issuer public key MD5 (24), subject
+/// public key MD5 (25), issuer and serial MD5 (28), subject name MD5 (29), and the
+/// values CryptoAPI caches from the certificate while building chains: signature
+/// hash algorithm (89), subject public key bit length (92), CNG public key bit
+/// length (93), issuer public key bit length (94), issuer chain signature hash
+/// algorithm (95) and public key bit length (96); SHA-256 (107). Any other property
+/// may change how Windows trusts it, and is refused.
+pub const HARMLESS_PROPERTIES: &[u32] = &[3, 4, 11, 13, 15, 20, 24, 25, 28, 29, 89, 92, 93, 94, 95, 96, 107];
 
 /// Registry key (under HKLM) of the GPO's Trusted Root Certification Authorities.
 pub const ROOT_CERTIFICATES_KEY: &str = r"Software\Policies\Microsoft\SystemCertificates\Root\Certificates";
@@ -173,8 +177,17 @@ mod tests {
         assert_eq!(unsupported_property(&[3, 4, 11, 15, 20, 25, 32]), None);
         assert_eq!(unsupported_property(&[3, 9, 32]).map(|p| p.0), Some(9));
         assert_eq!(unsupported_property(&[122, 32]).map(|p| p.0), Some(122));
-        assert_eq!(unsupported_property(&[32, 83]).map(|p| p.0), Some(83), "root program name constraints");
         assert_eq!(unsupported_property(&[2, 32]).map(|p| p.0), Some(2), "not on the list: refused");
+        // Cached chain-building values CryptoAPI sets from the certificate itself.
+        assert_eq!(unsupported_property(&[3, 89, 92, 93, 94, 95, 96, 107, 32]), None);
+        // Each property that restricts or conditions trust stays refused: enhanced key
+        // usage (9), root program certificate policies (83), name constraints (84),
+        // disallowed filetime (104), root program chain policies (105), disallowed
+        // enhanced key usage (122), not-before filetime (126) and its key usage (127).
+        for id in [9, 83, 84, 104, 105, 122, 126, 127] {
+            assert!(!HARMLESS_PROPERTIES.contains(&id), "{id}");
+            assert_eq!(unsupported_property(&[3, id, 32]).map(|p| p.0), Some(id), "{id}");
+        }
     }
 
     #[test]
