@@ -40,7 +40,7 @@ use super::{process, Handler, PrefItem};
 use crate::cse::environment::valid_var;
 use crate::cse::{header, Cse, CseCtx, Outcome};
 use crate::state::{DesiredFile, State};
-use crate::sys::{sh_quote, Sys};
+use crate::sys::{sh_quote, Cmd, Sys};
 use anyhow::{Context, Result};
 use lgp_core::gpo::Scope;
 use lgp_core::gpp::{Action, Item};
@@ -486,6 +486,7 @@ impl Cse for EnvironmentPrefsUser {
             return Ok(Outcome::NotApplicable("no user environment variables for root".into()));
         }
         let mut h = Env::new(ctx, Scope::User);
+        let before: Vec<String> = ctx.state.cse_get::<VarMap>(&h.key).into_keys().collect();
         let outcome = process(ctx, Scope::User, FILE, &mut h);
         if ctx.target.leaving {
             ctx.state.cse.remove(&h.key);
@@ -516,8 +517,36 @@ impl Cse for EnvironmentPrefsUser {
             give_to(ctx.sys, &path, user.uid, user.gid)?;
         }
         hooks(ctx)?;
+        if written.as_ref().is_ok_and(|changed| *changed) && user.uid != 0 {
+            let removed: Vec<String> = before.into_iter().filter(|k| k != "PATH" && !vars.iter().any(|(n, _)| n == k)).collect();
+            refresh_manager(ctx, user.uid, &removed);
+        }
         written?;
         outcome
+    }
+}
+
+/// Best effort: the user's running systemd manager (started by pam_systemd
+/// before lgp's session hook wrote the file, at the first logon) re-runs its
+/// environment generators (`daemon-reload` does; seen on systemd 259, and the
+/// lab checks 252 and 255), so graphical sessions and user services see the
+/// change now. Variables that are gone are unset first, in case a manager keeps
+/// what an earlier run of the generator printed.
+fn refresh_manager(ctx: &mut CseCtx, uid: u32, removed: &[String]) {
+    if !ctx.sys.exists(format!("/run/user/{uid}/systemd")) || !ctx.sys.have("systemctl") {
+        return;
+    }
+    let machine = format!("{uid}@");
+    let systemctl = || Cmd::new("systemctl").args(["--user", "-M", machine.as_str()]).timeout_secs(30);
+    let mut result = Ok(());
+    if !removed.is_empty() {
+        result = ctx.sys.exec_ok(systemctl().arg("unset-environment").args(removed.iter().map(String::as_str))).map(|_| ());
+    }
+    if result.is_ok() {
+        result = ctx.sys.exec_ok(systemctl().arg("daemon-reload")).map(|_| ());
+    }
+    if let Err(e) = result {
+        ctx.warnings.push(format!("the user's systemd manager (graphical session, user services) gets the new variables at the next logon: {e:#}"));
     }
 }
 
@@ -554,8 +583,19 @@ fn user_script(user: &str, vars: &[(String, String)]) -> String {
     s.push_str(&format!("_lgp_vars={}\n", sh_quote(&names.join(" "))));
     for (k, v) in vars {
         if k == "PATH" {
-            // Appended to the system PATH, as Windows does with a user Path.
-            s.push_str(&format!("export PATH=\"${{PATH:+$PATH:}}\"{}\n", sh_quote(v)));
+            // Appended to the system PATH, as Windows does with a user Path, each
+            // element only when PATH does not have it yet (a .bashrc may add ~/bin
+            // too; the generator runs again on every reload).
+            let mut seen = Vec::new();
+            for e in split_elements(v) {
+                if seen.contains(&e) {
+                    continue;
+                }
+                let q = sh_quote(&e);
+                s.push_str(&format!("case \":${{PATH-}}:\" in *:{q}:*) ;; *) PATH=\"${{PATH:+$PATH:}}\"{q} ;; esac\n"));
+                seen.push(e);
+            }
+            s.push_str("export PATH\n");
         } else {
             s.push_str(&format!("export {k}={}\n", sh_quote(v)));
         }
@@ -620,6 +660,7 @@ mod tests {
     use crate::cse::gpp::{ItemOutcome, Records};
     use crate::cse::testing::{Harness, Val};
     use crate::cse::CseStatus;
+    use crate::sys::testing::install;
 
     fn var(uid: &str, name: &str, value: &str, action: &str, extra: &str, props: &str) -> String {
         let image = match action {
@@ -754,6 +795,23 @@ mod tests {
         assert_eq!(pam_vars(&h), vec!["MANPATH=\"/opt/man:/opt/man2\""], "PATH is back to its base, which lgp does not write");
     }
 
+    /// Windows' Partial adds an element only when the list does not have it.
+    #[test]
+    fn partial_system_elements_are_never_doubled() {
+        let mut h = Harness::new();
+        h.put("/etc/environment", "PATH=\"/usr/local/bin:/usr/bin:/opt/acme/bin\"\n");
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &vars_xml(&[var("1", "PATH", "/opt/acme/bin;/opt/new;/opt/new", "U", RP, PARTIAL), var("2", "PATH", "/opt/new", "U", RP, PARTIAL)]),
+        );
+        run(&mut h);
+        run(&mut h);
+        assert_eq!(pam_vars(&h), vec!["PATH=\"/usr/local/bin:/usr/bin:/opt/acme/bin:/opt/new\"".to_string()]);
+    }
+
     #[test]
     fn whole_value_items_revert_to_what_was_there() {
         let mut h = Harness::new();
@@ -876,7 +934,7 @@ mod tests {
         assert_eq!(file_mode.unwrap(), 0o600, "only the user (who owns it on a real system) reads it");
         assert!(f.contains("_lgp_vars='EDITOR PATH'\n"), "{f}");
         assert!(f.contains("export EDITOR='vim'\n"), "{f}");
-        assert!(f.contains("export PATH=\"${PATH:+$PATH:}\"'/home/jdoe/bin'\n"), "{f}");
+        assert!(f.contains("case \":${PATH-}:\" in *:'/home/jdoe/bin':*) ;; *) PATH=\"${PATH:+$PATH:}\"'/home/jdoe/bin' ;; esac\nexport PATH\n"), "{f}");
         assert!(h.file(PROFILE_HOOK).unwrap().contains("/etc/lgp/user-environment/$(id -u).sh"));
         let generator = h.file(GENERATOR_HOOK).unwrap();
         assert!(generator.starts_with("#!/bin/sh\n") && generator.contains("for v in $_lgp_vars; do"), "{generator}");
@@ -901,6 +959,46 @@ mod tests {
         assert!(h.file("/etc/lgp/user-environment/1500.sh").is_none());
         assert!(h.file(PROFILE_HOOK).is_none() && h.file(GENERATOR_HOOK).is_none());
         assert!(!h.sys.path(USER_DIR).exists());
+    }
+
+    /// First logon: pam_systemd started the user's manager before lgp wrote the
+    /// file, so lgp has it re-run its environment generators (and unset what went).
+    #[test]
+    fn the_running_user_manager_is_refreshed() {
+        let mut h = Harness::new();
+        install(&h.sys, "systemctl");
+        let u = jdoe();
+        let reloads = |h: &Harness| h.fake.commands().iter().filter(|c| *c == "systemctl --user -M 1500@ daemon-reload").count();
+        let items = |editor: bool| {
+            let mut v = vec![var("2", "LGP_DOLLAR", "a$HOME b", "U", RP, r#"user="1" partial="0""#)];
+            if editor {
+                v.push(var("1", "EDITOR", "vim", "U", RP, r#"user="1" partial="0""#));
+            }
+            vars_xml(&v)
+        };
+        // No manager running: nothing to tell.
+        gpo(&mut h, "G", "User", FILE, &items(true));
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        assert_eq!(reloads(&h), 0);
+        // Running: reloaded once per change, not when nothing changed.
+        std::fs::create_dir_all(h.sys.path("/run/user/1500/systemd")).unwrap();
+        gpo(&mut h, "G", "User", FILE, &items(true).replace("vim", "nano"));
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        assert_eq!(reloads(&h), 1);
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        assert_eq!(reloads(&h), 1);
+        // A variable goes: unset in the manager, then reload.
+        gpo(&mut h, "G", "User", FILE, &items(false));
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        let cmds = h.fake.commands();
+        let n = cmds.len();
+        assert_eq!(cmds[n - 2..], ["systemctl --user -M 1500@ unset-environment EDITOR".to_string(), "systemctl --user -M 1500@ daemon-reload".into()]);
+        // Best effort: a failure is a warning, not an error.
+        h.fake.respond("systemctl --user", 1, "");
+        gpo(&mut h, "G", "User", FILE, &items(true));
+        let r = h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(r.warnings.iter().any(|w| w.contains("next logon")), "{:?}", r.warnings);
     }
 
     #[test]
@@ -972,6 +1070,20 @@ mod tests {
         // What systemd makes of it: the values, literally.
         assert_eq!(systemd_env_pairs(&out), vec![("A".to_string(), tricky.to_string()), ("PATH".into(), "/usr/bin:/bin:/opt/b".into())]);
         assert_eq!(sh(&prof("printf '%s|%s|%s' \"$A\" \"$PATH\" \"$_lgp_vars\"")), format!("{tricky}|/usr/bin:/bin:/opt/b|"));
+
+        // Partial PATH elements are added only when missing, like Windows: a
+        // .bashrc that adds them too, or the generator run again on a reload.
+        std::fs::write(&file, user_script(&me, &[("PATH".into(), "/home/x/bin:/opt/c:/opt/c".into())])).unwrap();
+        let with = |path: &str, script: &str| {
+            let out = std::process::Command::new("/bin/sh").args(["-c", script]).env("PATH", path).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let once = with("/usr/bin:/bin:/home/x/bin", &prof("printf '%s' \"$PATH\""));
+        assert_eq!(once, "/usr/bin:/bin:/home/x/bin:/opt/c");
+        assert_eq!(with(&once, &prof("printf '%s' \"$PATH\"")), once, "sourced twice: unchanged");
+        let gen_out = with("/usr/bin:/bin", &gen);
+        assert_eq!(gen_out, "PATH=\"/usr/bin:/bin:/home/x/bin:/opt/c\"\n");
+        assert_eq!(with("/usr/bin:/bin:/home/x/bin:/opt/c", &gen), gen_out, "a reload does not append again");
 
         // A file naming someone else (a uid used again) is ignored by both hooks.
         std::fs::write(&file, user_script("someone-else", &[("A".into(), "x".into())])).unwrap();

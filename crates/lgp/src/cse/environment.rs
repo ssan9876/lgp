@@ -1,7 +1,11 @@
 //! Environment variables and proxy, made visible to every new process like a
 //! Windows system environment variable:
 //! - `/etc/profile.d/lgp-environment.sh`: login shells;
-//! - `/etc/environment.d/90-lgp.conf`: systemd user managers and their services;
+//! - `/etc/environment.d/99-lgp.conf`: systemd user managers and their services.
+//!   Named to sort after Ubuntu's `99-environment.conf` (a link to
+//!   `/etc/environment`, whose `PATH` would otherwise replace lgp's) and before
+//!   `990-snapd.conf` (`-` sorts before `0`); `90-lgp.conf` from older versions
+//!   is removed;
 //! - `/etc/lgp/environment`: every PAM session (ssh commands, su, login, cron),
 //!   read by the `pam_env` line of lgp's PAM profile ([`crate::units::PAM_ENV_LINE`]);
 //! - `/etc/systemd/system.conf.d/90-lgp.conf`: system services started after the
@@ -19,7 +23,9 @@ use anyhow::Result;
 use lgp_core::gpo::Scope;
 
 pub const PROFILE: &str = "/etc/profile.d/lgp-environment.sh";
-pub const ENVIRONMENT_D: &str = "/etc/environment.d/90-lgp.conf";
+pub const ENVIRONMENT_D: &str = "/etc/environment.d/99-lgp.conf";
+/// Where older lgp versions wrote [`ENVIRONMENT_D`].
+pub const OLD_ENVIRONMENT_D: &str = "/etc/environment.d/90-lgp.conf";
 /// pam_env's `envfile` for lgp. Join leaves a comment-only file here so pam_env
 /// does not log a missing file at every session; leave deletes it.
 pub const PAM_ENV_FILE: &str = "/etc/lgp/environment";
@@ -157,6 +163,15 @@ impl Cse for Environment {
                 DesiredFile::new(SYSTEMD_CONF, format!("{}[Manager]\nDefaultEnvironment={}\n", header("#", what), words.join(" ")), 0o644),
             ]
         };
+        // Older versions wrote 90-lgp.conf (sorted before Ubuntu's 99-environment.conf,
+        // whose PATH won). A managed one is released by sync_files; one the state lost
+        // is removed if lgp wrote it.
+        if !ctx.state.files.contains_key(OLD_ENVIRONMENT_D)
+            && ctx.sys.read_string_opt(OLD_ENVIRONMENT_D)?.is_some_and(|t| t.starts_with("# Managed by Linux Group Policy"))
+        {
+            ctx.sys.remove_file(OLD_ENVIRONMENT_D)?;
+            ctx.changes.push(format!("removed {OLD_ENVIRONMENT_D}"));
+        }
         let before = ctx.sys.read_opt(SYSTEMD_CONF)?;
         ctx.sync_files(&desired)?;
         if ctx.sys.read_opt(SYSTEMD_CONF)? != before && ctx.sys.have("systemctl") {
@@ -208,6 +223,32 @@ mod tests {
             assert!(h.file(f).is_none(), "{f} survived the revert");
         }
         assert_eq!(h.fake.commands().iter().filter(|c| *c == "systemctl daemon-reload").count(), 2);
+    }
+
+    /// Sorting: after Ubuntu's 99-environment.conf (its PATH would replace
+    /// lgp's), before 990-snapd.conf; the older 90-lgp.conf goes on upgrade.
+    #[test]
+    fn environment_d_sorts_after_etc_environment() {
+        let mut names = vec!["99-environment.conf", "990-snapd.conf", "60-flatpak.conf", ENVIRONMENT_D.rsplit('/').next().unwrap()];
+        names.sort();
+        assert_eq!(names, ["60-flatpak.conf", "99-environment.conf", "99-lgp.conf", "990-snapd.conf"]);
+
+        let mut h = Harness::new();
+        install(&h.sys, "systemctl");
+        // What an older lgp left: its file, managed by this CSE.
+        h.put(OLD_ENVIRONMENT_D, "PATH=\"/old\"\n");
+        h.state.files.insert(OLD_ENVIRONMENT_D.into(), crate::state::ManagedFile { owner: Environment.id().into(), backup: None });
+        h.enable("EnvironmentVariables", &[("Variables", Val::Pairs(&[("COMPANY", "Acme")]))]);
+        h.run(&Environment);
+        assert!(h.file(OLD_ENVIRONMENT_D).is_none() && !h.state.files.contains_key(OLD_ENVIRONMENT_D));
+        assert!(h.file(ENVIRONMENT_D).unwrap().contains("COMPANY=\"Acme\""));
+        // An unmanaged leftover lgp wrote (state lost) goes too; someone else's stays.
+        h.put(OLD_ENVIRONMENT_D, &format!("{}PATH=\"/old\"\n", header("#", "environment variables")));
+        h.run(&Environment);
+        assert!(h.file(OLD_ENVIRONMENT_D).is_none());
+        h.put(OLD_ENVIRONMENT_D, "MINE=1\n");
+        h.run(&Environment);
+        assert!(h.file(OLD_ENVIRONMENT_D).is_some());
     }
 
     #[test]
