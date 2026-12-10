@@ -62,11 +62,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaced from a backup.
 - `lgp leave` also removes the variables that tattooed Environment preference items
   set, since they live only in lgp's own files.
+- Preference file safety: in Computer Configuration lgp follows only symbolic links root
+  owns and changes files only in folders no other user can write to (elsewhere it only
+  creates new ones); the deny-list also covers the Kerberos keytab and configuration,
+  `/etc/security`, `/etc/cron*`, `/etc/systemd`, `/etc/sssd`, `/etc/selinux`,
+  `/etc/apparmor*`, `/root`, `/usr` (not `/usr/local`), `/var/spool/cron`, `/lib*`,
+  `/bin` and `/sbin`. User Configuration switches only the file-system credentials, so
+  users cannot signal lgp; reads are bounded and operations time out after 30 s. User
+  environment files are owned by the user (0600) and read only by them. `LD_*`,
+  `BASH_ENV` and similar variables are refused as system variables.
 
 ### Changed
 
 - The RSoP keeps the computer's and user's token SIDs, so an offline refresh can still
   evaluate item-level targeting.
+- smbclient downloads (SYSVOL and preference Files) require Kerberos and SMB signing;
+  there is no fallback to `-k` any more (Samba 4.15 or later is needed).
 
 ## [0.1.0-alpha.3] - 2026-12-08
 

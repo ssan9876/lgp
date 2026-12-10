@@ -223,7 +223,7 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 27 | User Configuration > Preferences > Windows Settings > Environment > New: User variable `EDITOR` = `vim` and `PATH` = `%UserProfile%/bin` (GPO linked to jdoe's OU) | log in as jdoe (ssh, and a desktop session if there is one): `echo $EDITOR $PATH`; `systemctl --user show-environment`; `ls -l /etc/lgp/user-environment/` | `vim`, PATH ends with `:/home/jdoe/bin`, both in the shell and the user manager; a root-owned `<uid>.sh` |
 | 28 | Computer Configuration > Preferences > Windows Settings > Files > New: source `\\corp.example.com\NETLOGON\linux\acme.conf` (copy a file there first), destination `%ProgramData%\Acme\acme.conf`, Replace, *Read-only*, *Remove this item...*; a second item with `\\<dc>\NETLOGON\linux\*.conf` → `/etc/acme`; a third with destination `C:\ProgramData\x` | `ls -l /var/lib/Acme/acme.conf /etc/acme`; `sudo lgp result` | copied, mode `0444`; every `.conf` in `/etc/acme`; the third skipped as not an absolute Linux path |
 | 29 | Unlink the GPO of 28 | `sudo lgp update`; `ls /var/lib/Acme` | the removePolicy file and its folder gone; the second item's files stay (tattooed) |
-| 30 | Folders > New: `%ProgramData%\Acme\cache`, Update; and `/tmp/acme-old`, Delete with every option ticked (create it with files and a subfolder first); and `/etc`, Delete | `ls -ld /var/lib/Acme/cache /tmp/acme-old`; `sudo lgp result` | created; deleted; the `/etc` item skipped with a warning, nothing deleted |
+| 30 | Folders > New: `%ProgramData%\Acme\cache`, Update; and `/srv/acme-old`, Delete with every option ticked (create it with files and a subfolder first, with sudo); `/tmp/jdoe-old` likewise, created by jdoe; and `/etc`, Delete | `ls -ld /var/lib/Acme/cache /srv/acme-old /tmp/jdoe-old`; `sudo lgp result` | created; `/srv/acme-old` deleted; `/tmp/jdoe-old` kept (another user's folder) and `/etc` refused, each with a warning |
 | 31 | Shortcuts > New (computer): URL `https://intranet.corp.example.com`, location *Start Menu*, name Intranet; File System Object `/usr/bin/gnome-terminal`, *Programs*; a Control Panel shell object. User Configuration: `/usr/bin/firefox` on the *Desktop* | `cat /usr/local/share/applications/Intranet.desktop`; log in to a desktop as jdoe; `ls -l ~/Desktop` | launchers in the application menu and on jdoe's desktop (executable, owned by jdoe; GNOME may need "Allow Launching"); the shell object skipped |
 | 32 | Path rules: Files items with destination `/etc/passwd`, `/etc/sudoers.d/x`, and `/opt/link/x` where `sudo ln -s /etc /opt/link` | `sudo lgp result`; `ls /etc/sudoers.d` | all skipped with "refused"; nothing written |
 
@@ -232,8 +232,14 @@ Things worth watching closely because they are guesses until tested:
   `\\corp.example.com\NETLOGON` through the domain controller lgp uses and a file
   server by its own name with the computer's ticket (the computer account needs read
   access to the share); that user-scope items create files owned by the user (the file
-  operations run on a thread that drops to the user); what GPMC writes for each
+  operations run on a thread with the user's file-system ids); what GPMC writes for each
   Shortcut location (`%DesktopDir%`, `%StartMenuDir%`, `%ProgramsDir%`, ...).
+* **SMB signing and Kerberos** (rows 28-29 and every refresh): SYSVOL and Files
+  downloads pass `--use-kerberos=required --option='client signing=required'`; check
+  both work on Samba 4.19 (Ubuntu 24.04, Rocky 9) against Server 2025.
+* **User-scope file operations** (rows 28-31 in User Configuration): created files
+  belong to the user; while one runs, `kill -STOP <lgp pid>` as the user fails; a
+  computer-scope item into `/tmp/<user's link>` or a home folder is refused.
 * **User environment variables** (row 27): that the systemd user generator in
   `/etc/systemd/user-environment-generators/` runs (check `systemctl --user
   show-environment` after a fresh login with no lingering user manager), and whether

@@ -125,7 +125,11 @@ through `/etc/profile.d/lgp-user-environment.sh` and the user's systemd manager
 (graphical sessions, user services) through a user environment generator, when it
 starts. They override system variables; a user `PATH` is appended to the system
 `PATH`, as on Windows. Non-login sessions (`ssh host command`) do not see user
-variables.
+variables. The file is owned by the user, mode 0600, and names them: the hooks read it
+only when the running user owns it and is the one named (a uid used again by someone
+else gets nothing), and lgp removes it with the user's last variable. The generator
+prints `NAME="value"` lines with `\`, `"`, `` ` `` and `$` escaped; systemd reads a
+generator's output literally (it expands variables only in `environment.d` files).
 
 * Create sets a variable that is not set yet (by preferences or `/etc/environment`);
   Update and Replace set it; Delete removes it.
@@ -139,6 +143,13 @@ variables.
 * Skipped with a warning: a user variable in Computer Configuration (on Windows it
   belongs to the SYSTEM account), a system variable in User Configuration, invalid
   names, values with line breaks.
+* Refused as **system** variables, since they would reach root's sessions and every
+  service: `LD_*` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, ...), `BASH_ENV`, `ENV`,
+  `BASH_FUNC_*`, `SHELLOPTS`, `PS4`, `PROMPT_COMMAND`, `IFS`, the glibc loader and
+  resolver variables (`GCONV_PATH`, `LOCPATH`, `HOSTALIASES`, `RES_OPTIONS`, ...),
+  interpreter paths and options (`PYTHONPATH`, `PERL5LIB`, `PERL5OPT`, `RUBYOPT`,
+  `NODE_OPTIONS`, ...) and Kerberos/TLS locations (`KRB5_CONFIG`, `KRB5CCNAME`,
+  `SSL_CERT_FILE`, ...). Windows has no such variables.
 * Variables set outside lgp (`/etc/environment`, `/etc/profile`) are never edited;
   deleting one only warns. Items without "Remove this item when it is no longer
   applied" stay set (tattooed) until a Delete item removes them. `lgp leave` removes
@@ -175,23 +186,46 @@ Computer shortcuts go to `/usr/local/share/applications`: every desktop reads it
 package manager never touches it.
 
 **Safety rails.** lgp never writes or deletes under `/proc`, `/sys`, `/dev`, `/run`,
-`/boot`, `/etc/sudoers.d`, `/etc/pam.d`, `/etc/lgp`, `/var/lib/lgp`, `/var/cache/lgp`;
-never `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/sudoers` or
-their siblings (`passwd-`, `shadow.lock`, `.pwd.lock`, ...), nor
+`/boot`, `/bin`, `/sbin`, `/lib*`, `/usr` (`/usr/local` is allowed), `/root`,
+`/etc/sudoers.d`, `/etc/pam.d`, `/etc/security`, `/etc/systemd`, `/etc/sssd`,
+`/etc/selinux`, `/etc/apparmor*`, `/etc/cron*`, `/var/spool/cron`, `/etc/lgp`,
+`/var/lib/lgp`, `/var/cache/lgp`; never `/etc/passwd`, `/etc/shadow`, `/etc/group`,
+`/etc/gshadow`, `/etc/sudoers`, `/etc/krb5.keytab`, `/etc/krb5.conf` or their siblings
+(`passwd-`, `shadow.lock`, `.pwd.lock`, `krb5.conf.d`, ...), nor
 `/etc/ssh/sshd_config*`; and it never deletes `/` or anything directly in it (a Folder
-item does not empty `/etc` or `/home` either). Symbolic links are resolved before
-these checks; the operation then walks the path without following any link, so a link
-swapped in afterwards makes it fail instead of escaping, and a deletion removes a link,
-never its target. Every write is atomic (a temporary file renamed into place). In User
-Configuration every file operation runs **as the user** (a thread that drops to the
-user's uid and primary group), so it can do only what the user could. A Delete action
-deletes what is there whoever created it, as on Windows, within these rules.
+item does not empty `/etc` or `/home` either).
+
+* **Symbolic links** are resolved before these checks. In Computer Configuration lgp
+  follows only a link root owns; a link anyone else owns refuses the item, naming the
+  link (a stricter `protected_symlinks`). The operation then walks the path without
+  following any link, so a link swapped in afterwards makes it fail instead of
+  escaping, and a deletion removes a link, never its target.
+* **Folders other users can write to** (Computer Configuration): lgp changes and
+  deletes only in folders root owns that nobody else can write to, and in a sticky
+  root folder such as `/tmp`, only entries root owns. Elsewhere (a home folder, a
+  world-writable folder) it only creates new files and folders, exclusively, and
+  refuses the rest: use User Configuration for users' files.
+* Every write is atomic (a temporary file renamed into place).
+* In User Configuration every file operation runs **as the user**: on a thread whose
+  file-system ids and groups are the user's (`setfsuid`), so the kernel checks the
+  user's rights and new files are theirs, while the user still cannot signal or
+  `prlimit` lgp. It never runs as root: during `lgp leave`, the items of a user who
+  cannot be resolved are kept, and leave names them.
+* Bounded: files open without blocking (a FIFO is refused, not waited on), each
+  operation gives up after 30 s (a hung network or FUSE mount in a home folder fails
+  the item instead of stalling the logon), `~/.config/user-dirs.dirs` is read as the
+  user up to 64 KiB, and files over 16 MiB are not replaced (nor backed up).
+
+A Delete action deletes what is there whoever created it, as on Windows, within these
+rules.
 
 **Files.** The source is a network path, `\\server\share\dir\file` or a wildcard such
 as `\\server\share\conf\*.conf` (the target is then a folder), fetched with
 `smbclient` and the computer's Kerberos ticket like SYSVOL; a path on the domain name
-(`\\corp.example.com\NETLOGON\...`) is read from the domain controller lgp uses. Local
-sources are refused. Create copies a missing file, Replace copies it (keeping the
+(`\\corp.example.com\NETLOGON\...`) is read from the domain controller lgp uses. Like
+SYSVOL, the download requires Kerberos (no NTLM or guest fallback) and SMB signing.
+In User Configuration it also uses the **computer's** ticket, where Windows uses the
+user's: the share must let the computer account read it. Local sources are refused. Create copies a missing file, Replace copies it (keeping the
 file's owner and mode), Update copies a missing file and otherwise only sets the
 attributes, Delete deletes (wildcards allowed, folders never). Read-only removes every
 write bit (new files are 0644, or 0444); Archive and Hidden are ignored; missing
