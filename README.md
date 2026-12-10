@@ -37,7 +37,7 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it.
-* **38 Linux policies** in 12 areas (see `lgp policies`): SSH server, sudo, logon
+* **40 Linux policies** in 12 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
   quality and password ages of existing local accounts, GNOME settings and screen
@@ -61,6 +61,10 @@ Security filtering, WMI filters                                         sshd, su
   local accounts (pwquality, `login.defs`, pam_pwhistory, pam_faillock; `chage` on request),
   and Restricted Groups (the exact members of Administrators, which is `sudo` or
   `wheel`, and other local groups). See [Security Settings](#security-settings).
+* **Trusted root certificates** — the root CAs of a GPO's Public Key Policies and the
+  enterprise roots published in Active Directory go into the system trust store, as
+  on Windows; the NTAuth store can feed SSSD's smart-card logon. See
+  [Trusted root certificates](#trusted-root-certificates).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
@@ -691,6 +695,46 @@ account of that name is still the one recorded (else a warning). A member a pref
 item had removed is not lgp's addition. `lgp result` lists each group with the GPO that
 set it, the members it was given, what was added and removed, and who was kept by a
 rail.
+
+## Trusted root certificates
+
+A Windows domain member trusts the domain's root CAs without anyone copying files; lgp
+does the same for the system trust store, which OpenSSL, GnuTLS, NSS (through p11-kit
+on RHEL), curl, package managers and most programs read.
+
+* **Roots in a GPO**: Computer Configuration > Policies > Windows Settings > Security
+  Settings > Public Key Policies > Trusted Root Certification Authorities (right-click,
+  *Import*). GPMC stores each certificate in the GPO's Registry.pol under
+  `Software\Policies\Microsoft\SystemCertificates\Root\Certificates\<SHA-1 thumbprint>`;
+  lgp merges them across GPOs like any registry policy, so unlinking the GPO removes them.
+* **Enterprise roots**: the certificates in `CN=Certification Authorities,CN=Public Key
+  Services,CN=Services` of the configuration partition, where an enterprise CA (AD CS)
+  publishes itself and `certutil -dspublish -f ca.cer RootCA` puts a CA. They are trusted
+  by default; Administrative Templates > Linux > Local Account Security > *Trust the
+  enterprise root CAs published in Active Directory* Disabled turns them off. When the
+  domain cannot be reached, the set read last stays.
+* **NTAuth (opt-in)**: *Trust the NTAuth store for smart-card logon (SSSD)* Enabled writes
+  the CAs of `CN=NTAuthCertificates` (`certutil -dspublish -f ca.cer NTAuthCA`) to
+  `/etc/sssd/pki/lgp-ntauth.pem` and sets SSSD's `pam_cert_db_path` to it in
+  `/etc/sssd/conf.d/90-lgp-ntauth.conf`, unless the computer already sets
+  `pam_cert_db_path`, which lgp then leaves alone (with a warning). Turning smart-card
+  logon on in SSSD (`pam_cert_auth`) is up to you.
+
+Before a certificate is trusted, OpenSSL must parse it, it must be a CA
+(`basicConstraints CA:TRUE`) that has not expired, and a GPO's certificate must have the
+SHA-1 its registry key names (`sha1sum`). One that fails is skipped with a warning naming
+the GPO and thumbprint. Intermediate CAs, Enterprise Trust, Trusted Publishers,
+Untrusted Certificates, per-user stores and certificate autoenrollment are not handled.
+
+| Distribution | lgp writes | then runs |
+|---|---|---|
+| Debian, Ubuntu | `/usr/local/share/ca-certificates/lgp/<sha1>.crt` | `update-ca-certificates` |
+| RHEL, Rocky, Alma, Fedora | `/etc/pki/ca-trust/source/anchors/lgp-<sha1>.pem` | `update-ca-trust extract` |
+
+The update tool runs only when the set changed (and again at the next refresh if it
+failed). lgp only ever removes its own files: CA files an admin put in those folders stay.
+`lgp result` lists each root with its subject, thumbprint and where it came from (the GPO,
+or "AD enterprise root"); `lgp leave` removes them all.
 
 ## Supported distributions
 

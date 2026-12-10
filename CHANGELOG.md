@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Trusted root certificates** (new extension "Trusted Root Certificates", run first so
+  packages can come from a repository behind an internal CA). The roots of a GPO's
+  Computer Configuration > Windows Settings > Security Settings > Public Key Policies >
+  Trusted Root Certification Authorities (read from Registry.pol, merged across GPOs) and
+  the enterprise roots published in Active Directory (`CN=Certification Authorities` in
+  Public Key Services, trusted by default as on Windows; the new Linux policy
+  *Trust the enterprise root CAs published in Active Directory* Disabled turns them off;
+  offline the set read last stays) go to `/usr/local/share/ca-certificates/lgp/` with
+  `update-ca-certificates` (Debian, Ubuntu) or `/etc/pki/ca-trust/source/anchors/lgp-*.pem`
+  with `update-ca-trust extract` (RHEL family), the tool run only when the set changed.
+  Each certificate must parse (`openssl x509`), be a CA (`basicConstraints CA:TRUE`) that
+  has not expired, and for a GPO match the SHA-1 thumbprint it is stored under
+  (`sha1sum`); one that fails is skipped with a warning naming the GPO and thumbprint.
+  The new policy *Trust the NTAuth store for smart-card logon (SSSD)* writes the NTAuth
+  store to `/etc/sssd/pki/lgp-ntauth.pem` and points SSSD's `pam_cert_db_path` at it
+  (`/etc/sssd/conf.d/90-lgp-ntauth.conf`) unless the computer already sets it. `lgp
+  result` lists each root with its subject, thumbprint and source; unlinking, Disabled
+  and `lgp leave` remove them, and CA files lgp did not write are never touched.
+
 ## [0.1.0-alpha.5] - 2026-12-10
 
 ### Added
