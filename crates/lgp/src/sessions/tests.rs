@@ -164,7 +164,15 @@ fn when_sessions_cannot_be_known_drives_stay() {
     assert_eq!(sweep(&sys, "jdoe", 1500, None, Duration::ZERO).unwrap(), 0);
     assert!(mounted(&sys));
     drop(lock);
-    tick(&sys, &mut BTreeMap::new(), Duration::ZERO);
+    // A process another test forks holds a copy of the lock's descriptor until it
+    // execs, so one try may find the lock busy: retry, as the daemon does.
+    for _ in 0..100 {
+        tick(&sys, &mut BTreeMap::new(), Duration::ZERO);
+        if !mounted(&sys) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(!mounted(&sys));
 }
 
