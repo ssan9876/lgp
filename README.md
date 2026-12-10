@@ -45,9 +45,11 @@ Security filtering, WMI filters                                         sshd, su
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
   "Deny log on through Remote Desktop Services" → SSH) via SSSD, and the Group
   Policy refresh / loopback settings.
-* **Group Policy Preferences** — Local Users and Groups (computer), with
-  item-level targeting: add a domain group to Administrators and its members get
-  `sudo` on Linux. See [Preferences](#group-policy-preferences).
+* **Group Policy Preferences** — Local Users and Groups (computer), Environment,
+  Files, Folders and Shortcuts (computer and user), with item-level targeting: add a
+  domain group to Administrators and its members get `sudo` on Linux; copy a file
+  from a share, put a launcher in the application menu. See
+  [Preferences](#group-policy-preferences).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
@@ -75,12 +77,23 @@ background refresh). `lgp result` shows what applied.
 
 ## Group Policy Preferences
 
-lgp reads the preferences GPMC writes (Computer Configuration > Preferences, stored in
-`<GPO>\Machine\Preferences\<Type>\<Type>.xml`) and applies them like Windows: GPO by
+lgp reads the preferences GPMC writes (Computer and User Configuration > Preferences,
+stored in `<GPO>\{Machine,User}\Preferences\<Type>\<Type>.xml`; user preferences are
+applied at logon) and applies them like Windows: GPO by
 GPO in link order, items in the order GPMC lists them, so for the same account or group
-the item processed last wins. Supported so far: **Local Users and Groups**
-(Control Panel Settings > Local Users and Groups), computer scope. User Configuration
-preferences are read and listed as "not supported yet".
+the item processed last wins. Supported so far:
+
+| Preference (GPMC) | Computer | User | Linux |
+|---|---|---|---|
+| Control Panel Settings > Local Users and Groups | yes | listed as "not supported yet" | accounts, groups, sudo (below) |
+| Windows Settings > Environment | yes | yes | environment variables of new sessions ([below](#environment)) |
+| Windows Settings > Files | yes | yes, as the user | files copied from an SMB share ([below](#files-folders-and-shortcuts)) |
+| Windows Settings > Folders | yes | yes, as the user | folders created, emptied, deleted |
+| Windows Settings > Shortcuts | yes | yes, as the user | freedesktop `.desktop` launchers |
+
+Other preference types are not applied yet.
+
+### Local Users and Groups
 
 | GPMC | Linux |
 |---|---|
@@ -97,6 +110,113 @@ preferences are read and listed as "not supported yet".
 Deleting a user (Delete, or removing an item that created it) keeps its home
 directory, like Windows keeps the profile: on Rocky and other distributions where
 `useradd` creates `/home/<user>`, it stays after `userdel`.
+
+### Environment
+
+Computer Configuration items with "System variable" (`user="0"`) are written where the
+Environment policy writes its variables, so every new session and service sees them:
+`/etc/lgp/environment` (pam_env: ssh, su, cron), `/etc/environment.d` (systemd user
+managers), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironment`. A
+variable set both by a preference and by the Environment policy takes the **policy's
+value** (on Windows, policy is applied after preferences), with a warning. User
+Configuration items with "User variable" (`user="1"`) are written at logon (the `lgp
+pam` session hook) to `/etc/lgp/user-environment/<uid>.sh`, which login shells read
+through `/etc/profile.d/lgp-user-environment.sh` and the user's systemd manager
+(graphical sessions, user services) through a user environment generator, when it
+starts. They override system variables; a user `PATH` is appended to the system
+`PATH`, as on Windows. Non-login sessions (`ssh host command`) do not see user
+variables.
+
+* Create sets a variable that is not set yet (by preferences or `/etc/environment`);
+  Update and Replace set it; Delete removes it.
+* **Partial** (for lists such as `PATH`) adds or removes one element (several when
+  separated by `;` or `:`), joined with `:`. A system variable starts from its value
+  in `/etc/environment`, and `PATH` without one from systemd's default
+  (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`).
+* `%NAME%` in a value expands: the GPP variables in the table below, then the
+  variables lgp sets and `/etc/environment`; an unknown one stays as it is, with a
+  warning. `%%` is a literal `%`.
+* Skipped with a warning: a user variable in Computer Configuration (on Windows it
+  belongs to the SYSTEM account), a system variable in User Configuration, invalid
+  names, values with line breaks.
+* Variables set outside lgp (`/etc/environment`, `/etc/profile`) are never edited;
+  deleting one only warns. Items without "Remove this item when it is no longer
+  applied" stay set (tattooed) until a Delete item removes them. `lgp leave` removes
+  every variable lgp set, tattooed or not, since they live only in lgp's own files.
+
+### Files, Folders and Shortcuts
+
+These write and delete files as root from SYSVOL data, so they follow strict rules.
+
+**Paths.** GPMC expects Windows paths; lgp accepts a target only when, after variable
+expansion, it is an **absolute Linux path**. Backslashes count as separators, so
+`%ProgramData%\Acme\app.conf` is `/var/lib/Acme/app.conf`. Anything else (`C:\...`,
+`\\server\...`, relative paths, `..`) is skipped with a warning naming the item. The
+GPP variables (also used by Environment values) are:
+
+| Variable | Computer Configuration | User Configuration |
+|---|---|---|
+| `%ComputerName%` | NetBIOS name (`LINUX01`) | same |
+| `%DomainName%` | DNS domain (`corp.example.com`) | same |
+| `%LogonUser%`, `%UserName%` | not mapped | the user's name |
+| `%ProgramData%`, `%CommonAppDataDir%`, `%AllUsersProfile%` | `/var/lib` | `/var/lib` |
+| `%UserProfile%`, `%HomeDrive%%HomePath%` | not mapped | the user's home |
+| `%AppDataDir%` / `%LocalAppDataDir%` | not mapped | `~/.config` / `~/.local/share` |
+| `%DesktopDir%` | not mapped (Linux has no shared desktop) | the XDG desktop folder (`~/Desktop`) |
+| `%MyDocumentsDir%` | not mapped | the XDG documents folder |
+| `%StartMenuDir%`, `%ProgramsDir%` | `/usr/local/share/applications` | `~/.local/share/applications` |
+| `%CommonStartMenuDir%`, `%CommonProgramsDir%` | `/usr/local/share/applications` | same |
+| `%StartUpDir%` / `%CommonStartUpDir%` | `/etc/xdg/autostart` | `~/.config/autostart` / `/etc/xdg/autostart` |
+| `%TempDir%`, `%Temp%`, `%Tmp%` | `/tmp` | `/tmp` |
+| `%SystemDrive%`, `%WinDir%`, `%SystemRoot%`, `%ProgramFiles%`, `%CommonDesktopDir%`, ... | not mapped | not mapped |
+
+A path with a variable that is not mapped, or unknown, is skipped with a warning.
+Computer shortcuts go to `/usr/local/share/applications`: every desktop reads it and the
+package manager never touches it.
+
+**Safety rails.** lgp never writes or deletes under `/proc`, `/sys`, `/dev`, `/run`,
+`/boot`, `/etc/sudoers.d`, `/etc/pam.d`, `/etc/lgp`, `/var/lib/lgp`, `/var/cache/lgp`;
+never `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/sudoers` or
+their siblings (`passwd-`, `shadow.lock`, `.pwd.lock`, ...), nor
+`/etc/ssh/sshd_config*`; and it never deletes `/` or anything directly in it (a Folder
+item does not empty `/etc` or `/home` either). Symbolic links are resolved before
+these checks; the operation then walks the path without following any link, so a link
+swapped in afterwards makes it fail instead of escaping, and a deletion removes a link,
+never its target. Every write is atomic (a temporary file renamed into place). In User
+Configuration every file operation runs **as the user** (a thread that drops to the
+user's uid and primary group), so it can do only what the user could. A Delete action
+deletes what is there whoever created it, as on Windows, within these rules.
+
+**Files.** The source is a network path, `\\server\share\dir\file` or a wildcard such
+as `\\server\share\conf\*.conf` (the target is then a folder), fetched with
+`smbclient` and the computer's Kerberos ticket like SYSVOL; a path on the domain name
+(`\\corp.example.com\NETLOGON\...`) is read from the domain controller lgp uses. Local
+sources are refused. Create copies a missing file, Replace copies it (keeping the
+file's owner and mode), Update copies a missing file and otherwise only sets the
+attributes, Delete deletes (wildcards allowed, folders never). Read-only removes every
+write bit (new files are 0644, or 0444); Archive and Hidden are ignored; missing
+folders are created.
+
+**Folders.** Create and Update make the folder and missing parents (Update also sets
+Read-only on an existing one); Delete follows the item's options (delete the files,
+recurse into subfolders, delete the folder if emptied, allow read-only, ignore
+errors); Replace deletes that way, then creates.
+
+**Shortcuts** become freedesktop `.desktop` launchers (`.desktop` is added to the
+name). A file system target gives `Type=Application`, `Exec=` the target (an absolute
+Linux path) with its arguments quoted, and `Path=` the "Start in" folder; a URL gives
+`Type=Link`; a shell object (Control Panel, ...) is skipped with a warning. `Name=` is
+the shortcut's name; `Comment=` and `Icon=` (a Linux path or an icon name) come from
+the item. Every value is checked (no line breaks) and escaped as the Desktop Entry
+Specification says. Window style and shortcut key are ignored. Launchers outside an
+`applications` or `autostart` folder (the desktop) are executable, as desktops require.
+
+**Removing** a File, Folder or Shortcut item ("Remove this item when it is no longer
+applied") deletes the files and empty folders it created, restores a file it replaced
+from lgp's backup (content, mode, owner) and restores a mode it changed. What Delete
+and Replace deleted is not brought back.
+
+### Targeting and removal
 
 **Item-level targeting** (Common tab > Item-level targeting) works with: Computer
 name (NetBIOS or DNS, wildcards), Security Group (by SID, from the computer's or

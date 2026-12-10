@@ -218,10 +218,31 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 22 | Item-level targeting on the 20 group: Security Group *Linux Servers* (computer), AND a collection (Computer name `LINUX01` OR DNS `*.lab.corp.example.com`), AND NOT Site `Branch`; then add a WMI Query target | `sudo lgp result` | applied only on the matching client; with the WMI target: skipped with a warning naming FilterWmi, and the group removed |
 | 23 | New > Local User *Administrator (built-in)*; a Local Group *Remote Desktop Users (built-in)*; Delete action on group `sudo` and user `root` | `sudo lgp result` | all skipped with a warning, nothing changed |
 | 24 | `sudo lgp leave` after 18-22 | `getent group sudo`; `getent passwd svc-test`; `ls /etc/sudoers.d/` | removePolicy items reverted, the rest kept (jdoe stays in sudo, `lgp-admins` stays) |
+| 25 | Computer Configuration > Preferences > Windows Settings > Environment > New: System variable `ACME_HOME` = `%ProgramData%/Acme`, Update; and `PATH` = `/opt/acme/bin`, *Partial*, Update, Common: *Remove this item when it is no longer applied* | `ssh jdoe@ubu01 'echo $ACME_HOME $PATH'`; `sudo systemd-run --wait -P sh -c 'echo $ACME_HOME'`; `sudo lgp result` | `/var/lib/Acme` and the old PATH plus `:/opt/acme/bin`, both times |
+| 26 | In 25, also set `ACME_HOME` in *Linux > Environment > System environment variables* (policy) to `policy` | `ssh jdoe@ubu01 'echo $ACME_HOME'`; `sudo lgp result` | `policy`, with a warning naming ACME_HOME |
+| 27 | User Configuration > Preferences > Windows Settings > Environment > New: User variable `EDITOR` = `vim` and `PATH` = `%UserProfile%/bin` (GPO linked to jdoe's OU) | log in as jdoe (ssh, and a desktop session if there is one): `echo $EDITOR $PATH`; `systemctl --user show-environment`; `ls -l /etc/lgp/user-environment/` | `vim`, PATH ends with `:/home/jdoe/bin`, both in the shell and the user manager; a root-owned `<uid>.sh` |
+| 28 | Computer Configuration > Preferences > Windows Settings > Files > New: source `\\corp.example.com\NETLOGON\linux\acme.conf` (copy a file there first), destination `%ProgramData%\Acme\acme.conf`, Replace, *Read-only*, *Remove this item...*; a second item with `\\<dc>\NETLOGON\linux\*.conf` → `/etc/acme`; a third with destination `C:\ProgramData\x` | `ls -l /var/lib/Acme/acme.conf /etc/acme`; `sudo lgp result` | copied, mode `0444`; every `.conf` in `/etc/acme`; the third skipped as not an absolute Linux path |
+| 29 | Unlink the GPO of 28 | `sudo lgp update`; `ls /var/lib/Acme` | the removePolicy file and its folder gone; the second item's files stay (tattooed) |
+| 30 | Folders > New: `%ProgramData%\Acme\cache`, Update; and `/tmp/acme-old`, Delete with every option ticked (create it with files and a subfolder first); and `/etc`, Delete | `ls -ld /var/lib/Acme/cache /tmp/acme-old`; `sudo lgp result` | created; deleted; the `/etc` item skipped with a warning, nothing deleted |
+| 31 | Shortcuts > New (computer): URL `https://intranet.corp.example.com`, location *Start Menu*, name Intranet; File System Object `/usr/bin/gnome-terminal`, *Programs*; a Control Panel shell object. User Configuration: `/usr/bin/firefox` on the *Desktop* | `cat /usr/local/share/applications/Intranet.desktop`; log in to a desktop as jdoe; `ls -l ~/Desktop` | launchers in the application menu and on jdoe's desktop (executable, owned by jdoe; GNOME may need "Allow Launching"); the shell object skipped |
+| 32 | Path rules: Files items with destination `/etc/passwd`, `/etc/sudoers.d/x`, and `/opt/link/x` where `sudo ln -s /etc /opt/link` | `sudo lgp result`; `ls /etc/sudoers.d` | all skipped with "refused"; nothing written |
 
 Things worth watching closely because they are guesses until tested:
-* **Preferences** (rows 18-24): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
-  are hand-written to GPMC's format; save the real `Groups.xml` from SYSVOL and compare.
+* **Preference files and folders** (rows 28-32): that `smbclient` reaches
+  `\\corp.example.com\NETLOGON` through the domain controller lgp uses and a file
+  server by its own name with the computer's ticket (the computer account needs read
+  access to the share); that user-scope items create files owned by the user (the file
+  operations run on a thread that drops to the user); what GPMC writes for each
+  Shortcut location (`%DesktopDir%`, `%StartMenuDir%`, `%ProgramsDir%`, ...).
+* **User environment variables** (row 27): that the systemd user generator in
+  `/etc/systemd/user-environment-generators/` runs (check `systemctl --user
+  show-environment` after a fresh login with no lingering user manager), and whether
+  GNOME on Wayland and Xorg sessions pick the values up.
+* **Preferences** (rows 18-32): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
+  are hand-written to GPMC's format; save the real `Groups.xml`,
+  `EnvironmentVariables.xml`, `Files.xml`, `Folders.xml` and `Shortcuts.xml` from
+  SYSVOL and compare (attribute names, the `image` numbers, what GPMC writes for the
+  Folder delete options and for each Shortcut location in `shortcutPath`).
   Check how SSSD spells domain users and groups in `/etc/group` and sudoers (`jdoe` or
   `jdoe@corp.example.com`, lower case), that `getent passwd 'CORP\jdoe'` resolves (lgp
   tries `DOMAIN\name`, then `name@domain`, then `name`), that `gpasswd -a/-d` accepts the

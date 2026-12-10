@@ -41,6 +41,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retried at every refresh, and `lgp leave` names it and why.
 - `lgp result` lists each preference item: applied, skipped (with the reason), failed
   or removed. User-scope Local Users and Groups items are listed as not supported yet.
+- Preferences: **Environment** (Computer and User Configuration). System variables go
+  where the Environment policy writes its own (pam_env, environment.d, profile.d,
+  systemd), and the policy wins for a variable both set. User variables are written at
+  logon for login shells and the user's systemd manager; a user `PATH` is appended to
+  the system one. Create, Replace, Update, Delete; partial items add or remove one
+  element of a list such as `PATH`; `%NAME%` references expand.
+- Preferences: **Files** (copied from an SMB share with the computer's Kerberos ticket,
+  wildcard sources, Read-only, Delete with wildcards), **Folders** (create, attributes,
+  delete with GPMC's options) and **Shortcuts** (freedesktop `.desktop` launchers for
+  file and URL targets; shell objects are skipped), in Computer and User Configuration,
+  user items running as the user. Targets must be absolute Linux paths after variable
+  expansion; GPP variables map to Linux in one place (`%ProgramData%` is `/var/lib`,
+  `%DesktopDir%` the user's XDG desktop, `%StartMenuDir%` the application menu;
+  Windows folders are not mapped). Safety rails: never under `/proc`, `/sys`, `/dev`,
+  `/run`, `/boot`, `/etc/sudoers.d`, `/etc/pam.d` or lgp's own folders, never the
+  account and sudoers files or the SSH server configuration, never deleting `/` or a
+  folder directly in it; symbolic links are resolved before the checks and never
+  followed while writing; writes are atomic; removing an item restores a file it
+  replaced from a backup.
+- `lgp leave` also removes the variables that tattooed Environment preference items
+  set, since they live only in lgp's own files.
 
 ### Changed
 
