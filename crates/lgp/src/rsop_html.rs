@@ -18,6 +18,7 @@ use crate::sys::Sys;
 use anyhow::{anyhow, Context, Result};
 use lgp_core::gpo::Scope;
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 /// Facts about the report itself, not about a refresh.
 pub struct HostInfo {
@@ -63,6 +64,55 @@ pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Vec<Rso
         out.extend(users);
     }
     Ok(out)
+}
+
+/// Writes the report to the file `out`, or to `stdout` when `out` is `-`.
+/// Returns whether a file was written.
+pub fn write_report(out: &Path, report: &str, stdout: &mut dyn std::io::Write) -> Result<bool> {
+    if out.as_os_str() == "-" {
+        stdout.write_all(report.as_bytes())?;
+        stdout.flush()?;
+        return Ok(false);
+    }
+    write_file(out, report.as_bytes())?;
+    Ok(true)
+}
+
+/// Writes a fresh temp file next to `out` and renames it over `out`. A failed
+/// write never leaves a truncated report, and a symlink at `out` is replaced,
+/// not followed. The temp file is created with O_EXCL, so a file or symlink
+/// planted under its name (`out` may be in a world-writable /tmp) is never
+/// written through.
+fn write_file(out: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let dir = match out.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = out.file_name().with_context(|| format!("{} is not a file name", out.display()))?.to_string_lossy();
+    let (tmp, mut f) = create_temp(dir, &name)?;
+    let written = f
+        .write_all(content)
+        .and_then(|_| f.sync_all())
+        .with_context(|| format!("cannot write {}", tmp.display()))
+        .and_then(|_| std::fs::rename(&tmp, out).with_context(|| format!("cannot write {}", out.display())));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn create_temp(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    for n in 0..100 {
+        let tmp = dir.join(format!(".{name}.{}-{n}.lgp-tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot create a file in {}", dir.display())),
+        }
+    }
+    anyhow::bail!("cannot create a temporary file in {}", dir.display())
 }
 
 /// HTML-escapes text for element content and double- or single-quoted attributes.
@@ -570,6 +620,54 @@ mod tests {
         let user = html.find("<section class=\"rsop\" id=\"rsop-1\">").unwrap();
         assert!(computer < user);
         assert!(html.contains("<h2><span class=\"scope\">USER</span> jdoe</h2>"));
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn dash_writes_the_report_to_stdout_and_no_file() {
+        let mut stdout = Vec::new();
+        assert!(!write_report(Path::new("-"), "<p>report</p>\n", &mut stdout).unwrap());
+        assert_eq!(stdout, b"<p>report</p>\n");
+        assert!(std::fs::symlink_metadata("-").is_err(), "a file named - was created");
+    }
+
+    #[test]
+    fn a_symlink_at_the_target_is_replaced_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other.txt");
+        std::fs::write(&other, "keep me").unwrap();
+        let out = d.path().join("report.html");
+        std::os::unix::fs::symlink(&other, &out).unwrap();
+
+        let mut stdout = Vec::new();
+        assert!(write_report(&out, "<p>a longer first report</p>", &mut stdout).unwrap());
+        assert!(stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&out).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<p>a longer first report</p>");
+
+        // A shorter report replaces the old one whole, and no temp file is left.
+        write_report(&out, "<p>short</p>", &mut stdout).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<p>short</p>");
+        assert_eq!(entries(d.path()), ["other.txt", "report.html"]);
+    }
+
+    #[test]
+    fn a_failed_write_removes_its_temp_file_and_leaves_the_target() {
+        let d = tempfile::tempdir().unwrap();
+        // A directory at the target: the rename over it fails after the temp file is written.
+        let out = d.path().join("report.html");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("keep"), "x").unwrap();
+        let err = format!("{:#}", write_report(&out, "<p>report</p>", &mut Vec::new()).unwrap_err());
+        assert!(err.contains(&format!("cannot write {}", out.display())), "{err}");
+        assert_eq!(entries(d.path()), ["report.html"]);
+        assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
     }
 
     /// The labels moved into shared helpers: the text report must read as before.

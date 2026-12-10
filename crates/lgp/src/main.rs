@@ -215,10 +215,7 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Result { user, html: Some(out), all_users, .. } => {
             let rsops = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
             let report = rsop_html::render_html(&rsops, &rsop_html::HostInfo::read(&sys)?);
-            if out.as_os_str() == "-" {
-                print!("{report}");
-            } else {
-                std::fs::write(out, report).with_context(|| format!("cannot write {}", out.display()))?;
+            if rsop_html::write_report(out, &report, &mut std::io::stdout())? {
                 println!("Wrote {}", out.display());
             }
         }
@@ -376,17 +373,26 @@ mod tests {
         };
         rsop::save(&sys, "machine", &saved("LINUX01$", "machine")).unwrap();
         rsop::save(&sys, "user-jdoe", &saved("jdoe", "user")).unwrap();
-        assert_eq!(run(cli(&html).unwrap()).unwrap(), 0);
-        let report = std::fs::read_to_string(&out).unwrap();
-        assert!(report.starts_with("<!DOCTYPE html>") && report.contains("LINUX01$") && !report.contains("jdoe"));
+        rsop::save(&sys, "user-asmith", &saved("asmith", "user")).unwrap();
+        // Each run starts with no report, so every assertion reads that run's file.
+        let report = |extra: &[&str]| {
+            let _ = std::fs::remove_file(&out);
+            assert_eq!(run(cli(&[&html[..], extra].concat()).unwrap()).unwrap(), 0);
+            std::fs::read_to_string(&out).unwrap()
+        };
+        let jdoe = "<span class=\"scope\">USER</span> jdoe";
+        let asmith = "<span class=\"scope\">USER</span> asmith";
 
-        assert_eq!(run(cli(&[&html[..], &["--user", "jdoe"]].concat()).unwrap()).unwrap(), 0);
-        assert!(std::fs::read_to_string(&out).unwrap().contains("<span class=\"scope\">USER</span> jdoe"));
-        assert_eq!(run(cli(&[&html[..], &["--all-users"]].concat()).unwrap()).unwrap(), 0);
-        assert!(std::fs::read_to_string(&out).unwrap().contains("<span class=\"scope\">USER</span> jdoe"));
+        let computer = report(&[]);
+        assert!(computer.starts_with("<!DOCTYPE html>") && computer.contains("LINUX01$") && !computer.contains("USER</span>"));
+        let one = report(&["--user", "jdoe"]);
+        assert!(one.contains(jdoe) && !one.contains(asmith));
+        let all = report(&["--all-users"]);
+        let (a, j) = (all.find(asmith).expect("asmith's section"), all.find(jdoe).expect("jdoe's section"));
+        assert!(all.find("LINUX01$").unwrap() < a && a < j);
 
-        let err = format!("{:#}", run(cli(&[&html[..], &["--user", "asmith"]].concat()).unwrap()).unwrap_err());
-        assert!(err.contains("user asmith"), "{err}");
+        let err = format!("{:#}", run(cli(&[&html[..], &["--user", "nosuchuser"]].concat()).unwrap()).unwrap_err());
+        assert!(err.contains("user nosuchuser"), "{err}");
 
         // --json with --html, and --all-users without --html, are usage errors.
         assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
