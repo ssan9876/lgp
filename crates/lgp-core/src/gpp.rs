@@ -276,7 +276,15 @@ mod tests {
     #[test]
     fn decodes_every_encoding_gpmc_and_editors_write() {
         let utf16 = |s: &str, le: bool, bom: bool| {
-            let mut b: Vec<u8> = if bom { if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] } } else { Vec::new() };
+            let mut b: Vec<u8> = if bom {
+                if le {
+                    vec![0xFF, 0xFE]
+                } else {
+                    vec![0xFE, 0xFF]
+                }
+            } else {
+                Vec::new()
+            };
             b.extend(s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }));
             b
         };

@@ -194,7 +194,9 @@ pub fn wildcard(pattern: &str, text: &str) -> bool {
 /// Whether the object `dn` is in the OU `ou` (directly when `direct`). Compares
 /// RDNs case-insensitively, ignoring spaces around separators.
 pub fn in_ou(dn: &str, ou: &str, direct: bool) -> bool {
-    let norm = |s: &str| split_dn(s).iter().map(|r| r.split_once('=').map(|(t, v)| format!("{}={}", t.trim(), v.trim())).unwrap_or_default().to_lowercase()).collect::<Vec<_>>();
+    let norm = |s: &str| {
+        split_dn(s).iter().map(|r| r.split_once('=').map(|(t, v)| format!("{}={}", t.trim(), v.trim())).unwrap_or_default().to_lowercase()).collect::<Vec<_>>()
+    };
     let obj = norm(dn);
     let ou = norm(ou);
     if ou.is_empty() || obj.len() < 2 {
