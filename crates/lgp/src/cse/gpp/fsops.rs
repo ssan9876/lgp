@@ -266,6 +266,8 @@ fn check(r: libc::c_int) -> io::Result<()> {
     }
 }
 
+// dev_t and ino_t are u64 on the supported targets, not on every libc.
+#[allow(clippy::unnecessary_cast)]
 fn meta_of(st: &libc::stat) -> Meta {
     let kind = match st.st_mode & libc::S_IFMT {
         libc::S_IFREG => Kind::File,
