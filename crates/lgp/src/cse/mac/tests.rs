@@ -683,3 +683,89 @@ fn ac1_only_ascii_blanks_count_before_the_value() {
     h.run(&MacMode);
     assert_eq!(h.file(SELINUX_CONFIG).unwrap(), config);
 }
+
+/// /etc/selinux/config without lgp's mark line, as a tool that strips comments leaves it.
+fn strip_mark(h: &Harness) {
+    let conf = h.file(SELINUX_CONFIG).unwrap();
+    let stripped: String = conf.split_inclusive('\n').filter(|l| !l.starts_with("# Set by Linux Group Policy")).collect();
+    assert_ne!(stripped, conf, "no mark to strip");
+    h.put(SELINUX_CONFIG, &stripped);
+}
+
+/// AC1: the mark stripped (comments removed by a tool), lgp's line still there: the
+/// revert still puts the recorded original line back.
+#[test]
+fn ac1_mark_stripped_at_revert_still_restores_the_line() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    strip_mark(&h);
+    h.clear();
+    h.run(&MacMode);
+    let conf = h.file(SELINUX_CONFIG).unwrap();
+    assert!(conf.contains("\nSELINUX=enforcing\n") && !conf.contains("SELINUX=permissive"), "{conf:?}");
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+}
+
+/// AC1: the mark stripped while the policy still applies: lgp keeps its record of the
+/// original line (and puts its mark back), so a later revert still restores it.
+#[test]
+fn ac1_mark_stripped_at_apply_keeps_the_record() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let applied = h.file(SELINUX_CONFIG).unwrap();
+    strip_mark(&h);
+    h.run(&MacMode);
+    assert_eq!(state(&h).selinux.map(|r| r.line), Some(Some("SELINUX=enforcing".to_owned())));
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), applied);
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+}
+
+/// AC1: a config converted to CRLF after lgp wrote it (`SELINUX=permissive\r`) is still
+/// lgp's line: the revert puts the original back, in the file's new line ends.
+#[test]
+fn ac1_config_converted_to_crlf_is_still_restored() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let crlf = h.file(SELINUX_CONFIG).unwrap().replace('\n', "\r\n");
+    h.put(SELINUX_CONFIG, &crlf);
+    h.clear();
+    let r = h.run(&MacMode);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace('\n', "\r\n"), "{r:?}");
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+}
+
+/// The record of lgp's force-complain link made to name the device and inode of the
+/// link there now, as when the file system hands lgp's freed inode to the next symlink.
+fn pretend_inode_reused(h: &mut Harness) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(h.sys.path(format!("{FORCE_COMPLAIN_DIR}/{CUPSD}"))).unwrap();
+    let id = &mut h.state.cse.get_mut(ID).unwrap()["complain"][0]["id"];
+    if id.is_array() {
+        *id = serde_json::json!([m.dev(), m.ino()]);
+    } else {
+        id["dev"] = m.dev().into();
+        id["ino"] = m.ino().into();
+    }
+}
+
+/// AC4: the admin removes lgp's link and makes their own to the same target, and the
+/// file system gives it lgp's freed inode: still theirs, and it stays.
+#[test]
+fn ac4_an_admins_link_on_a_reused_inode_is_theirs() {
+    let mut h = ubuntu();
+    h.enable("AppArmorComplainProfiles", &[("Profiles", Val::List(&[CUPSD]))]);
+    h.run(&MacMode);
+    let l = h.sys.path(format!("{FORCE_COMPLAIN_DIR}/{CUPSD}"));
+    std::fs::remove_file(&l).unwrap();
+    std::os::unix::fs::symlink("/etc/apparmor.d/usr.sbin.cupsd", &l).unwrap();
+    pretend_inode_reused(&mut h);
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(link(&h, CUPSD).unwrap(), std::path::Path::new("/etc/apparmor.d/usr.sbin.cupsd"));
+    assert_eq!(h.fake.commands().len(), 1, "{:?}", h.fake.commands());
+}

@@ -715,9 +715,10 @@ what to put back. When the policy is disabled, unlinked or no longer applies, an
 `setenforce` to the mode SELinux ran in before lgp first changed it, even when that
 differs from what the line names (an earlier `setenforce` by hand). Only without that
 record does it use the mode the line names. It removes the force-complain symlinks it
-created (the same files, not just the same names) and reloads those profiles as their
-files say (`apparmor_parser -r`). A force-complain symlink lgp did not create is never
-removed, and neither is a `SELINUX=` line someone changed after lgp set it. If
+created, told apart from others by device, inode and change time, not just by name.
+It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
+symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone
+changed after lgp set it. If
 `setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only
 towards enforcing, keeps its record and tries again at the next refresh. Where
 `apparmor_parser` is missing, profiles stay in complain mode, with a warning, until a

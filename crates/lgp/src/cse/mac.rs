@@ -11,7 +11,7 @@
 //! still leaves it what to put back, and it puts back only what it recorded:
 //! [`restore_selinux_line`] returns the replaced `SELINUX=` line byte for byte, and
 //! [`restore_profiles`] removes only the force-complain symlinks lgp created (the same
-//! file, by device and inode). A failed `setenforce` or `apparmor_parser` undoes that
+//! file, by device, inode and change time). A failed `setenforce` or `apparmor_parser` undoes that
 //! change, never towards permissive or complain. lgp never writes `SELINUX=disabled`,
 //! and never enables or disables SELinux or AppArmor.
 
@@ -64,14 +64,26 @@ pub struct SelinuxRecord {
     pub written: String,
 }
 
+/// What tells one file from another at the same path: device and inode, and the change
+/// time, since a file system may give a freed inode to the next file (ext4 often hands it
+/// to the next symlink). A symlink's change time moves only when the link is made or
+/// renamed, which is why it tells lgp's link from one made later in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkId {
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
 /// A force-complain symlink lgp created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComplainLink {
     pub name: String,
-    /// The symlink's device and inode: a link with lgp's target but another inode is
-    /// someone else's. None while lgp is making it (recorded first, inode not known yet).
+    /// Which file the symlink is: a link with lgp's target but another id is someone
+    /// else's. None while lgp is making it (recorded first, the file not there yet).
     #[serde(default)]
-    pub id: Option<[u64; 2]>,
+    pub id: Option<LinkId>,
     /// lgp took the symlink away and the profile still needs `apparmor_parser -r` to
     /// leave complain mode.
     #[serde(default)]
@@ -252,30 +264,46 @@ pub fn set_selinux_line(text: &str, enforcing: bool) -> (String, SelinuxRecord) 
 /// `text` with lgp's edit undone, the inverse of [`set_selinux_line`]: lgp's line and its
 /// mark back to the line they replaced, byte for byte, or taken out when there was none.
 /// The line put back is the recorded one, or, without a record, the one the mark names:
-/// lgp's own line is never taken for the original. A line below the mark that lgp did
-/// not write is someone else's and stays: only the mark goes, and the bool is false.
+/// lgp's own line is never taken for the original. With a record, lgp's line is undone
+/// also when its mark is gone (a tool that strips comments). A file converted to CRLF
+/// since keeps its line ends. A line that lgp did not write is someone else's and stays:
+/// only the mark goes, and the bool is false.
 pub fn restore_selinux_line(text: &str, rec: Option<&SelinuxRecord>) -> (String, bool) {
     if let Some(r) = selinux_line(text) {
+        let line = &text[r.clone()];
+        let (body, cr) = match line.strip_suffix('\r') {
+            Some(body) => (body, true),
+            None => (line, false),
+        };
+        // `start` onwards (lgp's mark, if any, and its line) replaced by `original`.
+        let put_back = |start: usize, original: Option<String>| match original {
+            Some(l) => {
+                let cr = if cr && !l.ends_with('\r') { "\r" } else { "" };
+                format!("{}{l}{cr}{}", &text[..start], &text[r.end..])
+            }
+            None => {
+                let end = if text[r.end..].starts_with('\n') { r.end + 1 } else { r.end };
+                format!("{}{}", &text[..start], &text[end..])
+            }
+        };
         let above = text[..r.start].strip_suffix('\n').map(|t| {
             let s = t.rfind('\n').map_or(0, |i| i + 1);
             (s, &t[s..])
         });
-        if let Some((s, said)) = above.and_then(|(s, m)| m.strip_prefix(SELINUX_MARK).map(|said| (s, said))) {
-            let original = match rec {
-                Some(rec) => Some(rec.line.clone()),
-                None if said == NO_LINE => Some(None),
-                None if said.starts_with(SELINUX_KEY) => Some(Some(said.to_owned())),
-                None => None,
-            };
-            if let (Some(original), true) = (original, LGP_LINES.contains(&&text[r.clone()])) {
-                return match original {
-                    Some(line) => (format!("{}{line}{}", &text[..s], &text[r.end..]), true),
-                    None => {
-                        let end = if text[r.end..].starts_with('\n') { r.end + 1 } else { r.end };
-                        (format!("{}{}", &text[..s], &text[end..]), true)
-                    }
+        match (above.and_then(|(s, m)| m.strip_prefix(SELINUX_MARK).map(|said| (s, said))), rec) {
+            (Some((s, said)), rec) => {
+                let original = match rec {
+                    Some(rec) => Some(rec.line.clone()),
+                    None if said.trim_end_matches('\r') == NO_LINE => Some(None),
+                    None if said.starts_with(SELINUX_KEY) => Some(Some(said.to_owned())),
+                    None => None,
                 };
+                if let (Some(original), true) = (original, LGP_LINES.contains(&body)) {
+                    return (put_back(s, original), true);
+                }
             }
+            (None, Some(rec)) if body == rec.written => return (put_back(r.start, rec.line.clone()), true),
+            (None, _) => {}
         }
     }
     match lines(text).find(|(_, l)| l.starts_with(SELINUX_MARK)) {
@@ -459,13 +487,19 @@ fn complain_link(name: &str) -> String {
     format!("{FORCE_COMPLAIN_DIR}/{name}")
 }
 
-fn link_id(sys: &Sys, name: &str) -> Option<[u64; 2]> {
-    std::fs::symlink_metadata(sys.path(complain_link(name))).ok().map(|m| [m.dev(), m.ino()])
+impl LinkId {
+    fn of(m: &std::fs::Metadata) -> LinkId {
+        LinkId { dev: m.dev(), ino: m.ino(), ctime: m.ctime(), ctime_nsec: m.ctime_nsec() }
+    }
+}
+
+fn link_id(sys: &Sys, name: &str) -> Option<LinkId> {
+    std::fs::symlink_metadata(sys.path(complain_link(name))).ok().map(|m| LinkId::of(&m))
 }
 
 /// Whether the force-complain entry of `rec` is the symlink lgp made: the same file
-/// (device and inode), pointing to the profile's file by absolute path. The target must
-/// be readable: apparmor_parser checks the entry with access(R_OK), so a dangling link
+/// ([`LinkId`]), pointing to the profile's file by absolute path. The target must be
+/// readable: apparmor_parser checks the entry with access(R_OK), so a dangling link
 /// would not count.
 fn is_our_link(sys: &Sys, rec: &ComplainLink) -> bool {
     let p = sys.path(complain_link(&rec.name));
@@ -473,7 +507,7 @@ fn is_our_link(sys: &Sys, rec: &ComplainLink) -> bool {
         return false;
     };
     let same = match rec.id {
-        Some(id) => id == [m.dev(), m.ino()],
+        Some(id) => id == LinkId::of(&m),
         None => true,
     };
     m.file_type().is_symlink() && same && std::fs::read_link(&p).is_ok_and(|t| t.as_os_str() == profile_file(&rec.name).as_str())
