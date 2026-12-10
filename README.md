@@ -37,11 +37,12 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it; `lgp result --html` writes it as one HTML file, like `gpresult /h`.
-* **41 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
+* **42 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
   quality and password ages of existing local accounts, GNOME settings and screen
-  lock, and System: time servers (chrony or systemd-timesyncd: the site's domain
+  lock, Group Policy (the user refresh interval and the change watch), and System:
+  time servers (chrony or systemd-timesyncd: the site's domain
   controllers or a list), automatic updates (unattended-upgrades or dnf-automatic:
   off, download only, security or all updates, run and restart times) and the
   system journal (journald storage, size, retention); and in User Configuration, per
@@ -94,7 +95,8 @@ background refresh). `lgp result` shows what applied.
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file
 to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). It holds the
-computer's result: name, time, domain controller, site, online or offline, the
+computer's result: name, time, domain controller, site, online or offline, the link
+to the domain controller ([Slow links](#slow-links)), the change watch, the
 applied GPOs in order with their link and Enforced, the GPOs not applied with the
 reason, each extension with its status, changes, items and warnings, every setting
 with its values and the GPO that won it, and the errors. Add `--user <name>` for one

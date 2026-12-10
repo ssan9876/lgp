@@ -182,11 +182,17 @@ fn section(o: &mut String, i: usize, r: &Rsop) {
     fact(o, "Policy source", &rsop::refresh_source(r));
     fact(o, "Domain controller", r.dc.as_deref().unwrap_or("(none)"));
     fact(o, "Site", r.site.as_deref().unwrap_or("(unknown)"));
+    if let Some(link) = rsop::link_label(r) {
+        fact(o, "Link to DC", &link);
+    }
     if let Some(m) = r.native.loopback_mode {
         fact(o, "Loopback processing", rsop::loopback_label(m));
     }
     if let Some(when) = rsop::user_refresh_label(&r.native) {
         fact(o, "User policy refresh", &when);
+    }
+    if let Some(watch) = rsop::change_watch_label(r) {
+        fact(o, "Change watch", &watch);
     }
     o.push_str("</dl>\n");
     applied(o, r);
@@ -692,6 +698,29 @@ mod tests {
         offline.native.user_refresh_disabled = true;
         let text = rsop::render(&offline, false);
         assert!(text.contains("(OFFLINE: local policy only)") && text.contains("  User policy refresh: at logon only\n"));
+    }
+
+    /// The link to the DC and the change watch: the HTML header says what the text one does.
+    #[test]
+    fn link_and_change_watch_as_in_the_text_report() {
+        let mut r = fixture();
+        r.link = Some(crate::link::LinkInfo { kbps: Some(400), slow: true, threshold_kbps: 500, device: Some("wlan0".into()) });
+        r.native.change_watch_minutes = Some(1);
+        let (html, text) = (render_html(std::slice::from_ref(&r), &host()), rsop::render(&r, false));
+        assert!(html.contains("<dt>Link to DC</dt><dd>400 kbps via wlan0 (SLOW: 400 kbps &lt; 500 kbps)</dd>"), "{html}");
+        assert!(text.contains("  Link to DC:          400 kbps via wlan0 (SLOW: 400 kbps < 500 kbps)\n"), "{text}");
+        assert!(html.contains("<dt>Change watch</dt><dd>every minute</dd>") && text.contains("  Change watch:        every minute\n"));
+
+        let mut offline = bare("machine", "local");
+        offline.online = false;
+        offline.native.change_watch_disabled = true;
+        let html = render_html(&[offline], &host());
+        assert!(html.contains("<dt>Link to DC</dt><dd>unknown (offline)</dd>") && html.contains("<dt>Change watch</dt><dd>off</dd>"), "{html}");
+
+        // Never measured (saved before lgp measured links), and a user's result: neither line.
+        let html = render_html(&[bare("machine", "LINUX01$"), bare("user", "jdoe")], &host());
+        assert!(!html.contains("Link to DC"), "{html}");
+        assert_eq!(html.matches("<dt>Change watch</dt><dd>every 5 minutes</dd>").count(), 1, "{html}");
     }
 
     #[test]

@@ -149,22 +149,6 @@ pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
     sys.write_file(path(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
-/// "1000000 kbps via eth0 (fast; threshold 500 kbps)". Nothing for an online
-/// RSOP saved before lgp measured the link.
-fn link_line(r: &Rsop) -> Option<String> {
-    let Some(l) = &r.link else { return (!r.online).then(|| "unknown (offline)".to_owned()) };
-    let speed = l.kbps.map(|k| format!("{k} kbps")).unwrap_or_else(|| "unknown speed".into());
-    let via = l.device.as_deref().map(|d| format!(" via {d}")).unwrap_or_default();
-    let verdict = if l.slow {
-        format!("SLOW: {}", l.why_slow())
-    } else if l.threshold_kbps == 0 {
-        "fast; slow link detection is off".to_owned()
-    } else {
-        format!("fast; threshold {} kbps", l.threshold_kbps)
-    };
-    Some(format!("{speed}{via} ({verdict})"))
-}
-
 pub fn render(r: &Rsop, verbose: bool) -> String {
     let mut o = String::new();
     let who = scope_label(r.scope);
@@ -179,7 +163,7 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     if let Some(site) = &r.site {
         let _ = writeln!(o, "  Site:                {site}");
     }
-    if let Some(link) = link_line(r) {
+    if let Some(link) = link_label(r) {
         let _ = writeln!(o, "  Link to DC:          {link}");
     }
     if let Some(m) = r.native.loopback_mode {
@@ -188,12 +172,7 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     if let Some(when) = user_refresh_label(&r.native) {
         let _ = writeln!(o, "  User policy refresh: {when}");
     }
-    if r.scope == Scope::Machine {
-        let watch = match r.native.change_watch() {
-            Some(1) => "every minute".to_owned(),
-            Some(m) => format!("every {m} minutes"),
-            None => "off".to_owned(),
-        };
+    if let Some(watch) = change_watch_label(r) {
         let _ = writeln!(o, "  Change watch:        {watch}");
     }
 
@@ -281,6 +260,34 @@ pub fn loopback_label(mode: u32) -> &'static str {
     } else {
         "Merge"
     }
+}
+
+/// "1000000 kbps via eth0 (fast; threshold 500 kbps)". Nothing for an online
+/// RSOP saved before lgp measured the link.
+pub fn link_label(r: &Rsop) -> Option<String> {
+    let Some(l) = &r.link else { return (!r.online).then(|| "unknown (offline)".to_owned()) };
+    let speed = l.kbps.map(|k| format!("{k} kbps")).unwrap_or_else(|| "unknown speed".into());
+    let via = l.device.as_deref().map(|d| format!(" via {d}")).unwrap_or_default();
+    let verdict = if l.slow {
+        format!("SLOW: {}", l.why_slow())
+    } else if l.threshold_kbps == 0 {
+        "fast; slow link detection is off".to_owned()
+    } else {
+        format!("fast; threshold {} kbps", l.threshold_kbps)
+    };
+    Some(format!("{speed}{via} ({verdict})"))
+}
+
+/// How often the daemon checks the domain for changes: computer results only.
+pub fn change_watch_label(r: &Rsop) -> Option<String> {
+    if r.scope != Scope::Machine {
+        return None;
+    }
+    Some(match r.native.change_watch() {
+        Some(1) => "every minute".to_owned(),
+        Some(m) => format!("every {m} minutes"),
+        None => "off".to_owned(),
+    })
 }
 
 /// When user policy is refreshed, if a policy says so.

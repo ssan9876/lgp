@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`lgp result --html <FILE>`**: the result of the last refresh as one self-contained
   HTML file to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). It has
-  the computer's section (name, time, DC, site, online or offline, applied and
+  the computer's section (name, time, DC, site, online or offline, the link to the DC,
+  the change watch, applied and
   not-applied GPOs, each extension's status, changes, items and warnings, every setting
   with its winning GPO, the native Group Policy settings, the errors), plus one user's
   with `--user <name>` or every saved user's with `--all-users`. It is made from the
