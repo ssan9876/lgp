@@ -7,15 +7,23 @@
 //! |---|---|---|
 //! | the servers | `server <host> iburst` in `<sourcedir>/lgp.sources`, else `<confdir>/lgp.conf`, else appended to chrony.conf | `NTP=` in `/etc/systemd/timesyncd.conf.d/60-lgp.conf` |
 //! | distribution's servers off | their `pool`/`server` lines commented out with [`OFF_MARK`] (managed copies, restored byte for byte) | `FallbackNTP=` (empty) |
+//! | domain controllers | `maxdistance 16` in `<confdir>/lgp.conf`, else in chrony.conf (never in a sources file) | `RootDistanceMaxSec=16` |
+//!
+//! The domain controllers are those `adcli info` finds (the DNS SRV records and
+//! CLDAP pings Windows uses). A DC whose clock is the domain's root, running on
+//! its local clock, reports a root dispersion near 10 s, more than chrony (3 s)
+//! and timesyncd (5 s) accept by default: Windows members take time from it
+//! anyway, so lgp allows 16 s for DCs. Listed servers keep the defaults.
 //!
 //! A sources file alone is reloaded (`chronyc reload sources`); any other change
-//! restarts the service, if it runs (`systemctl try-restart`).
+//! restarts the service, if it runs (`systemctl try-restart`). A reload that
+//! failed is tried again at the next refresh.
 
-mod dns;
 #[cfg(test)]
 mod tests;
 
 use super::{header, valid_name, Cse, CseCtx, Outcome};
+use crate::ad::discover;
 use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Result};
@@ -34,8 +42,12 @@ const TIMESYNCD_UNIT: &str = "systemd-timesyncd";
 const CHRONY: [(&str, &str); 2] = [("/etc/chrony/chrony.conf", "chrony"), ("/etc/chrony.conf", "chronyd")];
 /// Put in front of a distribution's `pool` or `server` line that lgp turns off.
 pub const OFF_MARK: &str = "#lgp-off: ";
-/// Starts the servers lgp appends to a chrony.conf that includes no directory.
+/// Starts what lgp appends to a chrony.conf without a directory for it.
 const SERVERS_BLOCK: &str = "\n# Time servers set by Linux Group Policy (lgp):\n";
+/// The root distance (seconds) allowed for domain controllers.
+const DC_MAX_DISTANCE: u32 = 16;
+/// At most this many domain controllers are used.
+const MAX_DCS: usize = 4;
 const SOURCES_NAME: &str = "lgp.sources";
 const CONFDIR_NAME: &str = "lgp.conf";
 const ID: &str = "time";
@@ -66,28 +78,35 @@ pub fn servers_from_w32time(reg: &PolicyRegistry) -> Option<Servers> {
     })
 }
 
-/// Looks up a DNS SRV name: the target hosts, best first.
-pub type SrvLookup<'a> = &'a dyn Fn(&str) -> Result<Vec<String>>;
-
-/// The domain controllers of `site`, else of the domain, from their SRV records.
-pub fn domain_controllers(lookup: SrvLookup, domain: &str, site: Option<&str>) -> Result<Vec<String>> {
-    if let Some(site) = site.filter(|s| valid_name(s, "-_")) {
-        if let Ok(dcs) = lookup(&format!("_ldap._tcp.{site}._sites.dc._msdcs.{domain}")) {
-            if !dcs.is_empty() {
-                return Ok(dcs);
-            }
+/// The domain controllers `adcli info` finds, at most [`MAX_DCS`]. adcli names
+/// the site of only the DC it picked: that one comes first when it is in the
+/// computer's site, otherwise adcli's order stays.
+pub fn domain_controllers(sys: &Sys, domain: &str) -> Result<Vec<String>> {
+    let info = discover::adcli_info(sys, domain, None)?;
+    let picked = info.domain_controller.to_ascii_lowercase();
+    let mut dcs: Vec<String> = Vec::new();
+    let in_site = info.computer_site.is_some() && info.domain_controller_site == info.computer_site;
+    let listed = info.domain_controllers.iter().map(|d| d.to_ascii_lowercase());
+    for dc in std::iter::once(picked.clone()).filter(|_| in_site).chain(listed).chain(std::iter::once(picked)) {
+        if valid_name(&dc, ".-") && !dcs.contains(&dc) {
+            dcs.push(dc);
         }
     }
-    lookup(&format!("_ldap._tcp.dc._msdcs.{domain}"))
+    dcs.truncate(MAX_DCS);
+    Ok(dcs)
 }
 
 pub struct TimeSync;
 
 #[derive(Default, Serialize, Deserialize)]
 struct TimeState {
-    /// The domain controllers DNS gave last: used while DNS cannot be reached.
+    /// The domain controllers adcli gave last: used while it finds none.
     #[serde(default)]
     dcs: Vec<String>,
+    /// Restarting or reloading the time service failed: try again at the next
+    /// refresh, even if no file changes.
+    #[serde(default)]
+    reload_pending: bool,
 }
 
 impl Cse for TimeSync {
@@ -102,67 +121,64 @@ impl Cse for TimeSync {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let sys = ctx.sys;
-        apply(ctx, &|name| dns::lookup_srv(sys, name))
-    }
-}
-
-/// [`TimeSync`] with the DNS lookup given (tests use a fake one).
-fn apply(ctx: &mut CseCtx, lookup: SrvLookup) -> Result<Outcome> {
-    let (servers, keep) = wanted(ctx);
-    let mut st: TimeState = ctx.state.cse_get(ID);
-    let hosts = match servers {
-        Servers::Leave => {
-            st.dcs.clear();
-            Vec::new()
-        }
-        Servers::Hosts(list) => {
-            st.dcs.clear();
-            let hosts = checked(ctx, list);
-            if hosts.is_empty() {
-                ctx.warnings.push("no time servers given: time servers left to the distribution".into());
-            }
-            hosts
-        }
-        Servers::DomainControllers => {
-            let found = match ctx.cfg {
-                Some(cfg) => domain_controllers(lookup, &cfg.domain, ctx.target.site.as_deref()),
-                None => Err(anyhow::anyhow!("the computer is not joined to a domain")),
-            };
-            match found.map(|dcs| dcs.into_iter().filter(|h| valid_name(h, ".-")).collect::<Vec<_>>()) {
-                Ok(dcs) if !dcs.is_empty() => {
-                    st.dcs = dcs.clone();
-                    dcs
-                }
-                other => {
-                    let why = other.err().map_or_else(|| "no SRV records".to_owned(), |e| format!("{e:#}"));
-                    if st.dcs.is_empty() {
-                        ctx.warnings.push(format!("cannot find the domain controllers in DNS ({why}): time servers left as they are"));
-                        return Ok(Outcome::Applied);
-                    }
-                    ctx.warnings.push(format!("cannot find the domain controllers in DNS ({why}): using those found before, {}", st.dcs.join(", ")));
-                    st.dcs.clone()
-                }
-            }
-        }
-    };
-
-    let desired = if hosts.is_empty() {
-        Vec::new()
-    } else {
-        match detect(ctx.sys)? {
-            None => {
-                ctx.warnings.push("neither chrony nor systemd-timesyncd is installed: time servers not set".into());
+        let (servers, keep) = wanted(ctx);
+        let dcs = servers == Servers::DomainControllers;
+        let mut st: TimeState = ctx.state.cse_get(ID);
+        let hosts = match servers {
+            Servers::Leave => {
+                st.dcs.clear();
                 Vec::new()
             }
-            Some(Daemon::Timesyncd) => vec![timesyncd_file(&hosts, keep)],
-            Some(Daemon::Chrony { conf, .. }) => chrony_files(ctx, conf, &hosts, keep)?,
-        }
-    };
-    let changed = ctx.sync_files_changed(&desired)?;
-    ctx.state.cse_set(ID, &st);
-    reload(ctx, &changed)?;
-    Ok(Outcome::Applied)
+            Servers::Hosts(list) => {
+                st.dcs.clear();
+                let hosts = checked(ctx, list);
+                if hosts.is_empty() {
+                    ctx.warnings.push("no time servers given: time servers left to the distribution".into());
+                }
+                hosts
+            }
+            Servers::DomainControllers => {
+                let found = match ctx.cfg {
+                    Some(cfg) => domain_controllers(ctx.sys, &cfg.domain),
+                    None => Err(anyhow::anyhow!("the computer is not joined to a domain")),
+                };
+                match found {
+                    Ok(dcs) if !dcs.is_empty() => {
+                        st.dcs = dcs.clone();
+                        dcs
+                    }
+                    other => {
+                        let why = other.err().map_or_else(|| "adcli info listed none".to_owned(), |e| format!("{e:#}"));
+                        if st.dcs.is_empty() {
+                            ctx.warnings.push(format!("cannot find the domain controllers ({why}): time servers left as they are"));
+                            return Ok(Outcome::Applied);
+                        }
+                        ctx.warnings.push(format!("cannot find the domain controllers ({why}): using those found before, {}", st.dcs.join(", ")));
+                        st.dcs.clone()
+                    }
+                }
+            }
+        };
+
+        let desired = if hosts.is_empty() {
+            Vec::new()
+        } else {
+            match detect(ctx.sys)? {
+                None => {
+                    ctx.warnings.push("neither chrony nor systemd-timesyncd is installed: time servers not set".into());
+                    Vec::new()
+                }
+                Some(Daemon::Timesyncd) => vec![timesyncd_file(&hosts, keep, dcs)],
+                Some(Daemon::Chrony { conf, .. }) => chrony_files(ctx, conf, &hosts, keep, dcs)?,
+            }
+        };
+        let changed = ctx.sync_files_changed(&desired)?;
+        let reloaded = reload(ctx, &changed, st.reload_pending);
+        st.reload_pending = reloaded.is_err();
+        ctx.state.cse_set(ID, &st);
+        reloaded?;
+        Ok(Outcome::Applied)
+    }
 }
 
 /// The servers asked for, and whether the distribution's servers stay.
@@ -230,27 +246,46 @@ fn detect(sys: &Sys) -> Result<Option<Daemon>> {
     })
 }
 
-fn timesyncd_file(hosts: &[String], keep: bool) -> DesiredFile {
+/// The drop-in for `hosts`; `dcs`: they are domain controllers.
+fn timesyncd_file(hosts: &[String], keep: bool, dcs: bool) -> DesiredFile {
     let mut s = format!("{}[Time]\nNTP={}\n", header("#", "time servers"), hosts.join(" "));
     if !keep {
         s.push_str("FallbackNTP=\n");
+    }
+    if dcs {
+        s.push_str(&format!("RootDistanceMaxSec={DC_MAX_DISTANCE}\n"));
     }
     DesiredFile::new(TIMESYNCD_DROPIN, s, 0o644)
 }
 
 /// chrony's files for `hosts`: the servers in the sourcedir, else the confdir,
-/// else the configuration file; unless `keep`, the distribution's sources in
-/// all of them commented out. Edited files are built from their originals.
-fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool) -> Result<Vec<DesiredFile>> {
+/// else the configuration file; for domain controllers (`dcs`), `maxdistance`
+/// in the confdir, else the configuration file (a sources file takes only
+/// sources); unless `keep`, the distribution's sources in all of them commented
+/// out. Edited files are built from their originals.
+fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool, dcs: bool) -> Result<Vec<DesiredFile>> {
     // Without lgp's edits, should the original be the managed copy (a lost backup).
     let original = uncomment(text(ctx.original(conf)?).split(SERVERS_BLOCK).next().unwrap_or_default());
     let (sourcedir, confdir) = chrony_dirs(&original);
     let servers: String = hosts.iter().map(|h| format!("server {h} iburst\n")).collect();
+    let distance = if dcs { format!("maxdistance {DC_MAX_DISTANCE}\n") } else { String::new() };
+    let head = header("#", "time servers");
     let mut files = Vec::new();
+    // What goes into chrony.conf itself.
+    let mut block = String::new();
     match (&sourcedir, &confdir) {
-        (Some(dir), _) => files.push(DesiredFile::new(format!("{dir}/{SOURCES_NAME}"), format!("{}{servers}", header("#", "time servers")), 0o644)),
-        (None, Some(dir)) => files.push(DesiredFile::new(format!("{dir}/{CONFDIR_NAME}"), format!("{}{servers}", header("#", "time servers")), 0o644)),
-        (None, None) => {}
+        (Some(sdir), Some(cdir)) => {
+            files.push(DesiredFile::new(format!("{sdir}/{SOURCES_NAME}"), format!("{head}{servers}"), 0o644));
+            if dcs {
+                files.push(DesiredFile::new(format!("{cdir}/{CONFDIR_NAME}"), format!("{head}{distance}"), 0o644));
+            }
+        }
+        (Some(sdir), None) => {
+            files.push(DesiredFile::new(format!("{sdir}/{SOURCES_NAME}"), format!("{head}{servers}"), 0o644));
+            block = distance;
+        }
+        (None, Some(cdir)) => files.push(DesiredFile::new(format!("{cdir}/{CONFDIR_NAME}"), format!("{head}{servers}{distance}"), 0o644)),
+        (None, None) => block = format!("{servers}{distance}"),
     }
     let mut main = if keep { original.clone() } else { comment_sources(&original) };
     if !keep {
@@ -265,12 +300,12 @@ fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool) -> Resul
             }
         }
     }
-    if sourcedir.is_none() && confdir.is_none() {
+    if !block.is_empty() {
         if !main.is_empty() && !main.ends_with('\n') {
             main.push('\n');
         }
         main.push_str(SERVERS_BLOCK);
-        main.push_str(&servers);
+        main.push_str(&block);
     }
     if main != original {
         files.push(DesiredFile::new(conf, main, mode_of(ctx.sys, conf)));
@@ -335,10 +370,17 @@ fn text(bytes: Option<Vec<u8>>) -> String {
     String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
 }
 
-/// Makes the time service read the changed files.
-fn reload(ctx: &mut CseCtx, changed: &[String]) -> Result<()> {
+/// Makes the time service read the changed files; with `pending` (the last
+/// attempt failed), restarts the time services whatever changed.
+fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
     let chrony = chrony_installed(ctx.sys);
     let mut restart = BTreeSet::new();
+    if pending {
+        restart.extend(chrony.map(|(_, unit)| unit));
+        if TIMESYNCD.iter().any(|p| ctx.sys.exists(p)) {
+            restart.insert(TIMESYNCD_UNIT);
+        }
+    }
     let mut sources = false;
     for p in changed {
         if p == TIMESYNCD_DROPIN {

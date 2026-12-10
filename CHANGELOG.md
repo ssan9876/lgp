@@ -11,9 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - New category **Linux > System** with three Computer Configuration policies, each
   reverted when unset and on `lgp leave`:
-  - **Time servers**: the domain controllers of the computer's site (else of the
-    domain), from DNS SRV records looked up at each refresh, or a list of servers, for
-    the time service in use. chrony gets `lgp.sources` in its sourcedir (else
+  - **Time servers**: up to four domain controllers of the domain, found with `adcli
+    info` at each refresh (the one in the computer's site first), or a list of servers,
+    for the time service in use. For domain controllers lgp allows a root distance of
+    16 s (chrony `maxdistance 16`, timesyncd `RootDistanceMaxSec=16`), which a DC on its
+    local clock needs; listed servers keep the defaults. chrony gets `lgp.sources` in its sourcedir (else
     `lgp.conf` in its confdir, else the servers appended to chrony.conf) and a reload;
     systemd-timesyncd gets `/etc/systemd/timesyncd.conf.d/60-lgp.conf` and a restart.
     The distribution's servers are turned off unless asked to stay: chrony's `pool` and

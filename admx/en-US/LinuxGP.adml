@@ -200,7 +200,7 @@ With &quot;Lock these settings&quot; checked, the user cannot change them. A key
       <string id="TimeServers_Help">Sets the servers the computer synchronizes its clock with. Kerberos needs the clocks of the computer and the domain controllers to be within 5 minutes of each other, so &quot;Domain controllers&quot; is the safe choice.
 
 If you enable this policy, choose where the time comes from:
-  - Domain controllers: the domain controllers of the computer&apos;s site, or of the domain if the site has none, from DNS (_ldap._tcp.&lt;site&gt;._sites.dc._msdcs.&lt;domain&gt;), looked up at every refresh.
+  - Domain controllers: up to four domain controllers of the domain, found at every refresh with adcli info (DNS and CLDAP, as Windows does), the one in the computer&apos;s site first.
   - These servers: the host names or addresses in the list.
 The distribution&apos;s own servers are turned off, unless &quot;Also use the distribution&apos;s servers&quot; is checked.
 
@@ -210,7 +210,7 @@ If you do not configure this policy, the Windows policy &quot;Configure Windows 
 
 If you disable this policy, lgp leaves the time servers alone, also when the Windows policy is set.
 
-The domain controllers must serve good time: a PDC emulator that runs on its local clock reports a large root dispersion, and chrony and systemd-timesyncd may then refuse it. Give the PDC emulator a reliable time source, as Windows recommends.</string>
+A domain controller whose clock is the domain&apos;s root, running on its local clock, reports a root distance of about 10 seconds, more than chrony and systemd-timesyncd accept by default. Windows computers take the time from it anyway, so for domain controllers lgp allows up to 16 seconds (chrony: maxdistance 16; systemd-timesyncd: RootDistanceMaxSec=16). The servers of &quot;These servers&quot; or of the Windows policy&apos;s NTP type keep the defaults. Giving the PDC emulator a reliable time source, as Windows recommends, is still best.</string>
       <string id="TimeServers_Source_0">Domain controllers</string>
       <string id="TimeServers_Source_1">These servers</string>
       <string id="AutomaticUpdates">Automatic updates</string>

@@ -652,7 +652,7 @@ policies:
       the domain controllers to be within 5 minutes of each other, so "Domain controllers" is the safe choice.
 
       If you enable this policy, choose where the time comes from:
-        - Domain controllers: the domain controllers of the computer's site, or of the domain if the site has none, from DNS (_ldap._tcp.<site>._sites.dc._msdcs.<domain>), looked up at every refresh.
+        - Domain controllers: up to four domain controllers of the domain, found at every refresh with adcli info (DNS and CLDAP, as Windows does), the one in the computer's site first.
         - These servers: the host names or addresses in the list.
       The distribution's own servers are turned off, unless "Also use the distribution's servers" is checked.
 
@@ -670,9 +670,11 @@ policies:
 
       If you disable this policy, lgp leaves the time servers alone, also when the Windows policy is set.
 
-      The domain controllers must serve good time: a PDC emulator that runs on its local clock reports a large
-      root dispersion, and chrony and systemd-timesyncd may then refuse it. Give the PDC emulator a reliable
-      time source, as Windows recommends.
+      A domain controller whose clock is the domain's root, running on its local clock, reports a root distance
+      of about 10 seconds, more than chrony and systemd-timesyncd accept by default. Windows computers take
+      the time from it anyway, so for domain controllers lgp allows up to 16 seconds (chrony: maxdistance 16;
+      systemd-timesyncd: RootDistanceMaxSec=16). The servers of "These servers" or of the Windows policy's NTP
+      type keep the defaults. Giving the PDC emulator a reliable time source, as Windows recommends, is still best.
     elements:
       - type: enum
         id: Source
