@@ -168,8 +168,19 @@ pub struct Watched {
     /// ticket (a logon): that RSOP's time, and the first fingerprint the watch
     /// read for it with the computer's, which later polls compare with.
     baselines: BTreeMap<String, (String, String)>,
-    /// Where the last poll that worked read; found again after one that failed.
-    connection: Option<crate::ad::Connection>,
+    /// Where the last poll that worked read; found again after one that
+    /// failed, after [`WATCH_REDISCOVER`], or when the configured domain
+    /// controller changed.
+    connection: Option<Found>,
+}
+
+/// A [`crate::ad::Connection`] the change watch found, when, and the domain
+/// controller configured then.
+#[derive(Debug, Clone)]
+struct Found {
+    conn: crate::ad::Connection,
+    at: Instant,
+    configured_dc: Option<String>,
 }
 
 impl Watched {
@@ -183,6 +194,7 @@ impl Watched {
                 Some((time, fp)) if *time == r.time => Some(fp.clone()),
                 _ => {
                     self.baselines.insert(key.to_owned(), (r.time, polled.to_owned()));
+                    self.triggered.remove(key);
                     return false;
                 }
             },
@@ -201,6 +213,13 @@ impl Watched {
         self.triggered.insert(key.to_owned(), polled.to_owned());
         true
     }
+
+    /// Forgets what it remembers of principals no longer watched (a user who
+    /// logged off): their next logon starts afresh.
+    fn forget_others(&mut self, keys: &std::collections::BTreeSet<String>) {
+        self.triggered.retain(|k, _| keys.contains(k));
+        self.baselines.retain(|k, _| keys.contains(k));
+    }
 }
 
 /// The data, also after a thread panicked holding the lock (it is only maps).
@@ -218,17 +237,19 @@ pub struct Polled {
 
 /// Reads the fingerprint of the computer and of each user in `src`. The
 /// computer's failing fails the poll; a user whose read fails is left out
-/// until the next one. Stops early when a logon waits for the refresh lock
-/// (which the poll holds).
+/// until the next one. Stops before each read when a logon waits for the
+/// refresh lock (the logon goes first; the domain controller may be slow).
 pub fn poll(sys: &Sys, src: &dyn PolicySource, users: &BTreeMap<u32, String>) -> Result<Polled> {
     use anyhow::Context;
+    if logon_waits(sys) {
+        return Ok(Polled::default());
+    }
     let machine = src.fingerprint(&Principal::Machine).context("cannot read the computer's GPOs")?;
     // Under loopback the user's GPOs come from the computer's chain too.
     let loopback = rsop::load(sys, "machine").ok().flatten().is_some_and(|r| r.native.loopback_mode.is_some());
     let mut polled = Polled { machine: Some(machine.clone()), users: BTreeMap::new() };
     for (uid, name) in users {
-        if crate::engine::logon_pending(sys) {
-            log::debug!("change watch: a logon waits; the other users at the next check");
+        if logon_waits(sys) {
             break;
         }
         match src.fingerprint(&Principal::User { name: name.clone(), ccache: None }) {
@@ -275,38 +296,50 @@ fn watch_loop(sys: &Sys, shared: &Mutex<Watched>) {
     }
 }
 
-/// How long a check waits for the refresh lock; a refresh holds it: skipped.
-const WATCH_LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Whether a logon waits for the refresh lock: the watch then stops its check.
+fn logon_waits(sys: &Sys) -> bool {
+    let waits = crate::engine::logon_pending(sys);
+    if waits {
+        log::debug!("change watch: a logon waits; stopping this check");
+    }
+    waits
+}
+
 /// A ticket the watch reuses must stay valid for this much longer.
 const WATCH_TGT_MIN: Duration = Duration::from_secs(10 * 60);
+/// The watch finds a domain controller again at least this often.
+const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
 
-/// [`poll`] on the domain, with the computer's credentials (read only), under
-/// the refresh lock: a refresh's `kinit` rewrites the ticket cache the poll
-/// reads with. Reuses the computer's ticket while it is valid, and where the
-/// last poll read (a domain controller found again only after a failure),
-/// with the site of the last computer refresh, so that both read the same SOMs.
+/// [`poll`] on the domain, with the computer's credentials (read only). It
+/// takes no refresh lock, so a slow domain controller never keeps a logon
+/// waiting: it has its own ticket cache ([`crate::ad::WATCH_CCACHE`]), reused
+/// while valid, and writes nothing a refresh reads. It reads from the domain
+/// controller and site of the last computer refresh (so that both read the
+/// same SOMs) unless one is configured, with the naming contexts it found,
+/// found again after a failed poll, every hour, or when the configured domain
+/// controller changed.
 fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>) -> Result<Polled> {
-    let _lock = match crate::engine::lock_within(sys, Some(WATCH_LOCK_WAIT)) {
-        Ok(l) => l,
-        Err(e) => {
-            log::debug!("change watch: skipping this check ({e:#})");
-            return Ok(Polled::default());
-        }
-    };
+    if logon_waits(sys) {
+        return Ok(Polled::default());
+    }
     let read = || -> Result<Polled> {
         let cfg = crate::config::Config::require(sys)?;
         let ccache = crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)?;
-        let cached = watched(shared).connection.clone();
-        let conn = match cached {
-            Some(c) => c,
-            None => crate::ad::AdSource::discover(sys, &cfg, &ccache)?,
+        let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
+        let found = match cached {
+            Some(f) => f,
+            None if logon_waits(sys) => return Ok(Polled::default()),
+            None => Found { conn: crate::ad::AdSource::discover(sys, &cfg, &ccache)?, at: Instant::now(), configured_dc: cfg.domain_controller.clone() },
         };
-        let mut at = conn.clone();
+        let mut at = found.conn.clone();
         if let Some(r) = rsop::load(sys, "machine").ok().flatten().filter(|r| r.online) {
+            if cfg.domain_controller.is_none() {
+                at.dc = r.dc.unwrap_or(at.dc);
+            }
             at.site = r.site;
         }
         let polled = poll(sys, &crate::ad::AdSource::with_connection(sys, &cfg, at, ccache, false), users)?;
-        watched(shared).connection = Some(conn);
+        watched(shared).connection = Some(found);
         Ok(polled)
     };
     let result = read();
@@ -343,9 +376,11 @@ pub fn watch_tick(
     let now = Instant::now();
     let machine_due = {
         let mut w = watched(shared);
+        let user_key = |name: &String| rsop::key_for(&Principal::User { name: name.clone(), ccache: None });
+        w.forget_others(&users.values().map(user_key).chain(["machine".to_owned()]).collect());
         for (uid, fp) in &polled.users {
             let Some(name) = users.get(uid) else { continue };
-            if w.should_refresh(sys, &rsop::key_for(&Principal::User { name: name.clone(), ccache: None }), fp) {
+            if w.should_refresh(sys, &user_key(name), fp) {
                 let jitter = watch_jitter(random());
                 log::info!("change watch: Group Policy for {name} changed in the domain; refreshing it in {} seconds", jitter.as_secs());
                 w.due.insert(*uid, now + jitter);
@@ -1035,47 +1070,46 @@ mod tests {
         assert!(shorter.windows(2).all(|w| w[1] - w[0] == 60), "{shorter:?}");
     }
 
-    /// The poll on the domain: it skips while a refresh holds the lock (and
-    /// reads nothing), reuses a valid ticket and the domain controller and
-    /// naming contexts it found, finds them again after a failure, and reads
-    /// the site the last computer refresh used.
-    #[test]
-    fn the_poll_reuses_what_it_can_and_yields_to_a_refresh() {
-        let (_d, sys, fake) = testing::sys();
-        sys.write_file(
-            crate::config::CONFIG_PATH,
-            b"domain = \"corp.example.com\"\nrealm = \"CORP.EXAMPLE.COM\"\ncomputer_account = \"LINUX01$\"\nkeytab = \"/etc/krb5.keytab\"\n",
-            0o644,
-        )
-        .unwrap();
-        refresh_machine_from(&sys, &Fixture::new(&sys, Snapshot { site: Some("HQ".into()), ..domain() }));
+    /// A domain where the poll on the domain works: lgp.toml, a computer
+    /// refresh from "dc1" in site HQ, a valid ticket, `adcli info` answering
+    /// "dc9" in site Branch. Returns the computer's account search.
+    fn polled_domain(sys: &Sys, fake: &crate::sys::testing::FakeRunner, extra_config: &str) -> String {
+        let config = format!(
+            "domain = \"corp.example.com\"\nrealm = \"CORP.EXAMPLE.COM\"\ncomputer_account = \"LINUX01$\"\nkeytab = \"/etc/krb5.keytab\"\n{extra_config}"
+        );
+        sys.write_file(crate::config::CONFIG_PATH, config.as_bytes(), 0o644).unwrap();
+        refresh_machine_from(sys, &Fixture::new(sys, Snapshot { site: Some("HQ".into()), ..domain() }));
         let expires = chrono::Local::now() + chrono::Duration::hours(9);
         fake.respond("klist -s", 0, "");
         fake.respond("klist -c", 0, &format!("{0}  {0}  krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n", expires.format("%m/%d/%y %H:%M:%S")));
-        fake.respond("adcli info", 0, "domain-controller = dc1.corp.example.com\ncomputer-site = Branch\n");
+        fake.respond("adcli info", 0, "domain-controller = dc9.corp.example.com\ncomputer-site = Branch\n");
         // Any other search: the rootDSE (and SOMs without links).
         fake.respond(
             "ldapsearch",
             0,
             "dn: \ndefaultNamingContext: DC=corp,DC=example,DC=com\nconfigurationNamingContext: CN=Configuration,DC=corp,DC=example,DC=com\n",
         );
-        const P: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=20 -l 20 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
-        let computer = format!("{P}DC=corp,DC=example,DC=com -s sub (&(objectCategory=computer)(sAMAccountName=LINUX01$))");
-        fake.respond(&computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        let computer = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=20 -l 20 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b \
+                        DC=corp,DC=example,DC=com -s sub (&(objectCategory=computer)(sAMAccountName=LINUX01$))";
+        fake.respond(computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        fake.log.lock().unwrap().clear();
+        computer.to_owned()
+    }
+
+    /// The poll on the domain reuses a valid ticket in its own cache and the
+    /// naming contexts it found, finds them again after a failure or an hour,
+    /// and reads from the domain controller and site the last computer refresh used.
+    #[test]
+    fn the_poll_reuses_what_it_can() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
         let shared = Mutex::new(Watched::default());
         let none = BTreeMap::new();
-        fake.log.lock().unwrap().clear();
-
-        // A refresh holds the lock: skipped, nothing read.
-        {
-            let _refreshing = crate::engine::lock(&sys).unwrap();
-            assert_eq!(poll_domain(&sys, &shared, &none).unwrap(), Polled::default());
-            assert!(fake.commands().is_empty(), "{:?}", fake.commands());
-        }
         assert!(poll_domain(&sys, &shared, &none).unwrap().machine.is_some());
         assert!(poll_domain(&sys, &shared, &none).unwrap().machine.is_some());
         let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
-        assert_eq!((ran("adcli info"), ran("kinit")), (1, 0), "found once, the ticket reused: {:?}", fake.commands());
+        assert_eq!((ran("adcli info"), ran("kinit"), ran(&computer)), (1, 0, 2), "found once, the ticket reused: {:?}", fake.commands());
+        assert!(fake.commands().iter().all(|c| !c.contains("machine.ccache")), "the refreshes' cache untouched");
         assert!(fake.commands().iter().any(|c| c.contains("-b CN=HQ,CN=Sites,CN=Configuration")), "the refresh's site");
         assert!(!fake.commands().iter().any(|c| c.contains("CN=Branch")));
         // The domain controller fails: found again at the next poll.
@@ -1085,6 +1119,112 @@ mod tests {
         fake.respond(&computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
         assert!(poll_domain(&sys, &shared, &none).is_ok());
         assert_eq!(ran("adcli info"), 2);
+        // An hour later: found again.
+        let hour_ago = Instant::now().checked_sub(WATCH_REDISCOVER).unwrap();
+        watched(&shared).connection.as_mut().unwrap().at = hour_ago;
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!(ran("adcli info"), 3);
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!(ran("adcli info"), 3);
+    }
+
+    /// A domain controller configured in lgp.toml wins, and a new one there
+    /// is used at the next poll.
+    #[test]
+    fn the_poll_follows_the_configured_domain_controller() {
+        let (_d, sys, fake) = testing::sys();
+        polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+        let shared = Mutex::new(Watched::default());
+        let none = BTreeMap::new();
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        let config = std::fs::read_to_string(sys.path(crate::config::CONFIG_PATH)).unwrap();
+        sys.write_file(crate::config::CONFIG_PATH, config.replace("dc1.", "dc2.").as_bytes(), 0o644).unwrap();
+        fake.log.lock().unwrap().clear();
+        let _ = poll_domain(&sys, &shared, &none);
+        assert!(fake.ran("adcli info --domain-controller=dc2.corp.example.com"), "{:?}", fake.commands());
+        let reads: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("ldapsearch")).collect();
+        assert!(!reads.is_empty() && reads.iter().all(|c| c.contains("ldap://dc2.corp.example.com")), "{reads:?}");
+    }
+
+    /// The poll takes no refresh lock: a logon (or any refresh) can take it at
+    /// any moment of a poll, also one that fails; and the poll stops before
+    /// its next read when a logon waits.
+    #[test]
+    fn a_poll_never_keeps_a_logon_waiting() {
+        let (d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let shared = Mutex::new(Watched::default());
+        let users = BTreeMap::from([(1500, "jdoe".to_owned())]);
+        // Each command of the poll: can a logon take the lock now?
+        let root = d.path().to_path_buf();
+        let took = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let t = took.clone();
+        fake.on_run("", move || {
+            let logon = Sys::new(root.clone(), false, Box::new(crate::sys::testing::FakeRunner::default()));
+            t.lock().unwrap().push(crate::engine::lock_within(&logon, Some(Duration::ZERO)).is_ok());
+        });
+        assert!(poll_domain(&sys, &shared, &users).is_ok());
+        fake.respond(&computer, 1, "");
+        assert!(poll_domain(&sys, &shared, &users).is_err());
+        let took = took.lock().unwrap().clone();
+        assert!(took.len() > 5 && took.iter().all(|t| *t), "{took:?}");
+
+        // A logon waits: nothing is read.
+        let pending = sys.path("/run/lgp/logon-pending/4242");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(&pending, b"").unwrap();
+        fake.log.lock().unwrap().clear();
+        assert_eq!(poll_domain(&sys, &shared, &users).unwrap(), Polled::default());
+        assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+        std::fs::remove_file(&pending).unwrap();
+        // A logon starts waiting during the computer's read: no user is read.
+        fake.respond(&computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        let mark = pending.clone();
+        fake.on_run(&computer, move || std::fs::write(&mark, b"").unwrap());
+        let polled = poll_domain(&sys, &shared, &users).unwrap();
+        assert!(polled.users.is_empty());
+        assert!(!fake.commands().iter().any(|c| c.contains("sAMAccountName=jdoe")), "{:?}", fake.commands());
+    }
+
+    /// What the watch remembers of a user goes when the user logs off: a
+    /// refresh started for one directory (B) that did not finish, a logoff,
+    /// a logon back at A, then B again is a change again.
+    #[test]
+    fn a_user_who_logs_off_starts_afresh() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        refresh_user_from(&sys, &src, "jdoe", 1500);
+        // B: jdoe is due; the refresh does not happen (jdoe logs off first).
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        refresh_machine_from(&sys, &src);
+        tick(&sys, &shared, &src);
+        assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500]);
+        assert!(watched(&shared).triggered.contains_key("user-jdoe"));
+        // Logoff.
+        {
+            let mut w = watched(&shared);
+            w.users.clear();
+            w.due.clear();
+        }
+        tick(&sys, &shared, &src);
+        assert!(!watched(&shared).triggered.contains_key("user-jdoe") && watched(&shared).baselines.is_empty(), "forgotten");
+        // Back to A; jdoe logs on (the user's own ticket).
+        src.snap.gpos.get_mut("{B}").unwrap().version = 1;
+        refresh_machine_from(&sys, &src);
+        let logon = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let principal = Principal::User { name: "jdoe".into(), ccache: Some("FILE:/tmp/krb5cc_1500".into()) };
+        Engine::new(&sys, None).refresh(Some(&src), &principal, Some(&logon), vec![]).unwrap();
+        watched(&shared).users.insert(1500, "jdoe".into());
+        tick(&sys, &shared, &src);
+        assert!(watched(&shared).due.is_empty(), "the logon's baseline");
+        // B again: a change.
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        refresh_machine_from(&sys, &src);
+        tick(&sys, &shared, &src);
+        assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500], "B is a change again, not a refresh already started");
     }
 
     /// AC4: off by policy, the watch reads nothing (no kinit, no LDAP); on, it

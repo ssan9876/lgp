@@ -32,15 +32,25 @@ const GPO_ATTRS: &[&str] = &[
     "gPCWQLFilter",
 ];
 
-fn ccache_name(sys: &Sys) -> String {
-    format!("FILE:{}", sys.path(format!("{STATE_DIR}/machine.ccache")).display())
+/// The refreshes' credential cache.
+const MACHINE_CCACHE: &str = "machine.ccache";
+/// The change watch's own credential cache, so that a poll never rewrites the
+/// cache a refresh is reading with (and needs no refresh lock).
+pub const WATCH_CCACHE: &str = "watch.ccache";
+
+fn ccache_name(sys: &Sys, file: &str) -> String {
+    format!("FILE:{}", sys.path(format!("{STATE_DIR}/{file}")).display())
 }
 
 /// Gets a TGT for the computer account from the host keytab into lgp's own
 /// credential cache, and returns the cache name.
 pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
+    kinit(sys, cfg, MACHINE_CCACHE)
+}
+
+fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
     sys.create_dir_all(STATE_DIR)?;
-    let ccache = ccache_name(sys);
+    let ccache = ccache_name(sys, file);
     let out = sys.query(Cmd::new("kinit").args(["-k", "-t", &cfg.keytab, "-c", &ccache, &cfg.machine_principal()]).timeout_secs(30))?;
     if !out.ok() {
         bail!(
@@ -53,24 +63,30 @@ pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
             out.error_text()
         );
     }
+    // kinit makes the cache 0600; make sure of it (it holds the computer's TGT).
+    let path = sys.path(format!("{STATE_DIR}/{file}"));
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot protect {}", path.display()))?;
+    }
     Ok(ccache)
 }
 
-/// For the change watch only: the computer's ticket already in lgp's cache
-/// when it stays valid for at least `min` more, so that a poll every few
-/// minutes does not ask the KDC each time; otherwise a new one
-/// ([`machine_ccache`]). A refresh always gets a new one.
+/// For the change watch only, in its own cache ([`WATCH_CCACHE`]): the
+/// computer's ticket already there when it stays valid for at least `min`
+/// more, so that a poll every few minutes does not ask the KDC each time;
+/// otherwise a new one. A refresh always gets a new one, in its own cache.
 pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result<String> {
-    let ccache = ccache_name(sys);
-    match tgt_valid_for(sys, &ccache) {
+    let ccache = ccache_name(sys, WATCH_CCACHE);
+    match tgt_valid_for(sys, &ccache, &cfg.realm) {
         Some(left) if left >= min => Ok(ccache),
-        _ => machine_ccache(sys, cfg),
+        _ => kinit(sys, cfg, WATCH_CCACHE),
     }
 }
 
-/// How much longer the TGT in `ccache` is valid; `None` when there is none,
-/// it expired, or `klist` says something this cannot read (then: a new one).
-fn tgt_valid_for(sys: &Sys, ccache: &str) -> Option<std::time::Duration> {
+/// How much longer the TGT for `realm` in `ccache` is valid; `None` when there
+/// is none, it expired, or `klist` says something this cannot read (then: a new one).
+fn tgt_valid_for(sys: &Sys, ccache: &str, realm: &str) -> Option<std::time::Duration> {
     // -s: exit status only, 0 for a TGT that has not expired.
     if !sys.query(Cmd::new("klist").args(["-s", "-c", ccache]).timeout_secs(10)).ok()?.ok() {
         return None;
@@ -79,15 +95,16 @@ fn tgt_valid_for(sys: &Sys, ccache: &str) -> Option<std::time::Duration> {
     if !out.ok() {
         return None;
     }
-    let expires = tgt_expiry(&out.stdout)?;
+    let expires = tgt_expiry(&out.stdout, realm)?;
     (expires - chrono::Local::now()).to_std().ok()
 }
 
-/// The expiry of the TGT in MIT `klist` output under `LC_ALL=C`: the line
-/// "<start date> <time>  <expiry date> <time>  krbtgt/REALM@REALM".
-fn tgt_expiry(klist: &str) -> Option<chrono::DateTime<chrono::Local>> {
+/// The expiry of the TGT of `realm` in MIT `klist` output under `LC_ALL=C`:
+/// the line "<start date> <time>  <expiry date> <time>  krbtgt/REALM@REALM".
+fn tgt_expiry(klist: &str, realm: &str) -> Option<chrono::DateTime<chrono::Local>> {
     use chrono::TimeZone;
-    let line = klist.lines().find(|l| l.contains("krbtgt/"))?;
+    let tgt = format!("krbtgt/{realm}@{realm}");
+    let line = klist.lines().find(|l| l.split_whitespace().nth(4).is_some_and(|p| p.eq_ignore_ascii_case(&tgt)))?;
     let words: Vec<&str> = line.split_whitespace().collect();
     let when = format!("{} {}", words.get(2)?, words.get(3)?);
     let naive = ["%m/%d/%y %H:%M:%S", "%m/%d/%Y %H:%M:%S"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(&when, f).ok())?;
@@ -389,31 +406,54 @@ mod tests {
     #[test]
     fn the_watch_reuses_a_ticket_that_is_still_valid() {
         let ten = std::time::Duration::from_secs(600);
-        let klist = |expires: chrono::DateTime<chrono::Local>, fmt: &str| {
+        let klist_for = |principal: &str, expires: chrono::DateTime<chrono::Local>, fmt: &str| {
             format!(
-                "Ticket cache: FILE:/var/lib/lgp/machine.ccache\nDefault principal: LINUX01$@CORP.EXAMPLE.COM\n\nValid starting     Expires            Service principal\n{}  {}  krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n\trenew until {}\n",
+                "Ticket cache: FILE:/var/lib/lgp/watch.ccache\nDefault principal: LINUX01$@CORP.EXAMPLE.COM\n\nValid starting     Expires            Service principal\n{}  {}  {principal}\n\trenew until {}\n",
                 (expires - chrono::Duration::hours(10)).format(fmt),
                 expires.format(fmt),
                 expires.format(fmt)
             )
         };
+        let klist = |expires, fmt: &str| klist_for("krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM", expires, fmt);
         let now = chrono::Local::now();
+        let nine = now + chrono::Duration::hours(9);
         let cases = [
-            ("9 hours left", 0, klist(now + chrono::Duration::hours(9), "%m/%d/%y %H:%M:%S"), false),
-            ("9 hours left, 4-digit year", 0, klist(now + chrono::Duration::hours(9), "%m/%d/%Y %H:%M:%S"), false),
+            ("9 hours left", 0, klist(nine, "%m/%d/%y %H:%M:%S"), false),
+            ("9 hours left, 4-digit year", 0, klist(nine, "%m/%d/%Y %H:%M:%S"), false),
             ("5 minutes left", 0, klist(now + chrono::Duration::minutes(5), "%m/%d/%y %H:%M:%S"), true),
-            ("expired (klist -s fails)", 1, klist(now + chrono::Duration::hours(9), "%m/%d/%y %H:%M:%S"), true),
+            ("expired (klist -s fails)", 1, klist(nine, "%m/%d/%y %H:%M:%S"), true),
             ("unreadable", 0, "Ticket cache: FILE:x\nkrbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n".to_owned(), true),
+            ("another realm's TGT", 0, klist_for("krbtgt/OTHER.EXAMPLE.COM@OTHER.EXAMPLE.COM", nine, "%m/%d/%y %H:%M:%S"), true),
+            ("a cross-realm TGT", 0, klist_for("krbtgt/OTHER.EXAMPLE.COM@CORP.EXAMPLE.COM", nine, "%m/%d/%y %H:%M:%S"), true),
+            ("a service ticket only", 0, klist_for("ldap/dc1.corp.example.com@CORP.EXAMPLE.COM", nine, "%m/%d/%y %H:%M:%S"), true),
         ];
         for (what, s_code, listing, kinit) in cases {
             let (_d, sys, fake) = crate::sys::testing::sys();
             fake.respond("klist -s", s_code, "");
             fake.respond("klist -c", 0, &listing);
             let ccache = watch_ccache(&sys, &config(), ten).unwrap();
-            assert!(ccache.ends_with("/var/lib/lgp/machine.ccache"), "{what}: {ccache}");
+            // Its own cache, never the one refreshes use.
+            assert!(ccache.ends_with("/var/lib/lgp/watch.ccache"), "{what}: {ccache}");
             assert_eq!(fake.ran("kinit"), kinit, "{what}: {:?}", fake.commands());
+            assert!(fake.commands().iter().all(|c| !c.contains("machine.ccache")), "{what}: {:?}", fake.commands());
             assert!(fake.cmds_of("klist -c").iter().all(|c| c.env.iter().any(|(k, v)| k == "LC_ALL" && v == "C")), "{what}");
         }
+    }
+
+    /// The watch's cache holds the computer's TGT: only root may read it.
+    #[test]
+    fn the_watch_cache_is_for_root_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        fake.respond("klist -s", 1, "");
+        let file = sys.path("/var/lib/lgp/watch.ccache");
+        let made = file.clone();
+        fake.on_run("kinit", move || {
+            std::fs::write(&made, b"tgt").unwrap();
+            std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o644)).unwrap();
+        });
+        watch_ccache(&sys, &config(), std::time::Duration::from_secs(600)).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
