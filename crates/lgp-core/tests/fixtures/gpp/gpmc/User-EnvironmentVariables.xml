@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<EnvironmentVariables clsid="{BF141A63-327B-438a-B9BF-2C188F13B7AD}"><EnvironmentVariable clsid="{78570023-8373-4a19-BA80-2F150738EA19}" name="GPMC_USER" status="GPMC_USER = from-gpmc" image="2" changed="2026-12-10 04:36:30" uid="{86D5D143-9301-4897-9BED-9255BD273D60}"><Properties action="U" name="GPMC_USER" value="from-gpmc" user="1" partial="0"/></EnvironmentVariable>
+</EnvironmentVariables>

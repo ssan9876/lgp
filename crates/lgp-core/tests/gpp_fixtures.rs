@@ -2,8 +2,8 @@
 //!
 //! The files under `fixtures/gpp/` are hand-written to GPMC's format (Windows
 //! Server 2025: one line after the XML declaration, CRLF, GPMC's element and
-//! attribute names, casing and attribute order) pending a real GPMC export from
-//! the lab. `Groups.xml` is UTF-8 with a byte order mark, as SYSVOL files often
+//! attribute names, casing and attribute order). `gpmc/` holds files the real
+//! editor saved (see [`gpmc`]). `Groups.xml` is UTF-8 with a byte order mark, as SYSVOL files often
 //! are; `Groups-utf16.xml` is the same document in UTF-16LE with a byte order mark.
 //! `EnvironmentVariables.xml`, `Files.xml`, `Folders.xml` and `Shortcuts.xml`
 //! are hand-written the same way, with GPMC's class ids, property names and
@@ -185,4 +185,81 @@ fn shortcuts_xml() {
     );
     assert_eq!(f.items[0].prop("comment"), "Company intranet");
     assert!(f.items.iter().all(|i| i.tag == "Shortcut" && i.clsid == "{4F2F7C55-2790-433e-8127-0739D1CFA327}" && i.action == Action::Update));
+}
+
+/// Files under `fixtures/gpp/gpmc/` were saved by the Group Policy Management
+/// Editor of Windows Server 2025 (one GPO, items made in the editor's dialogs),
+/// byte for byte except for names: the domain, host, account and domain SID were
+/// replaced with `corp.example.com`, `dc01`, `LINUX01`, `CORP\gpadmin`,
+/// `CORP\Linux Admins` and `S-1-5-21-1111111111-2222222222-3333333333`. GPMC writes
+/// UTF-8 **without** a byte order mark, CRLF, a tab before each later item, and
+/// `<Task version="1.2">` without the Task Scheduler namespace.
+fn gpmc(name: &str) -> gpp::PreferenceFile {
+    let bytes = fixture(&format!("gpmc/{name}"));
+    assert!(!bytes.starts_with(b"\xEF\xBB\xBF") && bytes.windows(2).any(|w| w == b"\r\n"), "{name}: not as GPMC writes it");
+    gpp::parse(&bytes).unwrap()
+}
+
+#[test]
+fn gpmc_saved_computer_preferences() {
+    let g = gpmc("Machine-Groups.xml");
+    let [admins] = &g.items[..] else { panic!("{:?}", g.items) };
+    assert_eq!((admins.name.as_str(), admins.action, admins.prop("groupSid")), ("Administrators (built-in)", Action::Update, "S-1-5-32-544"));
+    let m = admins.properties.child("Members").unwrap().children_named("Member").next().unwrap();
+    assert_eq!((m.attr("name"), m.attr("action")), (Some("CORP\\Linux Admins"), Some("ADD")));
+    assert_eq!(m.attr("sid"), Some("S-1-5-21-1111111111-2222222222-3333333333-1118"));
+
+    let e = gpmc("Machine-EnvironmentVariables.xml");
+    let got: Vec<_> = e.items.iter().map(|i| (i.prop("name"), i.prop("value"), i.prop("user"), i.prop("partial"))).collect();
+    assert_eq!(got, vec![("GPMC_SYS", "from-gpmc", "0", "0"), ("PATH", "/opt/gpmc/bin", "0", "1")]);
+    // The editor's item-level targeting: Computer Name, NetBIOS.
+    let lab = Lab { dns: "linux01.corp.example.com", site: "", in_linux_servers: false };
+    assert_eq!(gpp::evaluate(&e.items[0].filters, &lab), Targeting::Apply);
+    assert!(e.items[1].filters.is_empty());
+
+    // The Files dialog refuses "/" in a destination ("A character in the file name is
+    // invalid"): admins type backslashes, which lgp reads as a Linux path.
+    let f = gpmc("Machine-Files.xml");
+    let got: Vec<_> = f.items.iter().map(|i| (i.prop("fromPath"), i.prop("targetPath"), i.action, i.remove_policy)).collect();
+    assert_eq!(
+        got,
+        vec![
+            (r"\\dc01.corp.example.com\deploy\linux\hello.txt", r"\var\lib\gpmc\hello.txt", Action::Replace, true),
+            (r"\\dc01.corp.example.com\deploy\linux\*.conf", r"\etc\gpmc", Action::Update, false),
+        ]
+    );
+    let linux: Vec<_> = f.items.iter().map(|i| gpp::vars::linux_path(i.prop("targetPath"))).collect();
+    assert_eq!(linux, vec![Some("/var/lib/gpmc/hello.txt".to_string()), Some("/etc/gpmc".to_string())]);
+
+    // The Folders dialog takes "/" as it is.
+    let d = gpmc("Machine-Folders.xml");
+    assert_eq!((d.items[0].prop("path"), d.items[0].action), ("/var/lib/gpmc/data", Action::Update));
+
+    // A computer shortcut gets userContext="1" from the editor.
+    let s = gpmc("Machine-Shortcuts.xml");
+    let sc = &s.items[0];
+    assert_eq!(
+        (sc.prop("targetType"), sc.prop("targetPath"), sc.prop("shortcutPath")),
+        ("URL", "https://intranet.corp.example.com/gpmc", r"%StartMenuDir%\GPMC Intranet")
+    );
+    assert!(sc.user_context);
+
+    let t = gpmc("Machine-ScheduledTasks.xml");
+    let task = &t.items[0];
+    assert_eq!((task.tag.as_str(), task.prop("runAs"), task.prop("logonType")), ("TaskV2", r"NT AUTHORITY\System", "InteractiveToken"));
+    assert!(task.properties.child("Task").is_some());
+}
+
+#[test]
+fn gpmc_saved_user_preferences() {
+    let d = gpmc("User-Drives.xml");
+    let drive = &d.items[0];
+    assert_eq!((drive.name.as_str(), drive.action), ("G:", Action::Update));
+    assert_eq!(
+        (drive.prop("path"), drive.prop("label"), drive.prop("letter"), drive.prop("persistent")),
+        (r"\\dc01.corp.example.com\deploy\linux", "GPMC Share", "G", "0")
+    );
+
+    let e = gpmc("User-EnvironmentVariables.xml");
+    assert_eq!((e.items[0].prop("name"), e.items[0].prop("value"), e.items[0].prop("user")), ("GPMC_USER", "from-gpmc", "1"));
 }

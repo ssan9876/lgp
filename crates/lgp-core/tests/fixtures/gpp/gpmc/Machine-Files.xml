@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Files clsid="{215B2E53-57CE-475c-80FE-9EEC14635851}"><File clsid="{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}" name="hello.txt" status="hello.txt" image="1" removePolicy="1" bypassErrors="1" changed="2026-12-10 04:39:17" uid="{28127FF4-D053-4CFA-A592-F3832764C772}"><Properties action="R" fromPath="\\dc01.corp.example.com\deploy\linux\hello.txt" targetPath="\var\lib\gpmc\hello.txt" readOnly="0" archive="1" hidden="0" suppress="0"/></File>
+	<File clsid="{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}" name="gpmc" status="gpmc" image="2" changed="2026-12-10 04:39:37" uid="{7DEBDB44-CA8D-4D89-8ACD-EE2916F47837}"><Properties action="U" fromPath="\\dc01.corp.example.com\deploy\linux\*.conf" targetPath="\etc\gpmc" readOnly="0" archive="1" hidden="0" suppress="0"/></File>
+</Files>

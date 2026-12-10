@@ -169,9 +169,12 @@ These write and delete files as root from SYSVOL data, so they follow strict rul
 
 **Paths.** GPMC expects Windows paths; lgp accepts a target only when, after variable
 expansion, it is an **absolute Linux path**. Backslashes count as separators, so
-`%ProgramData%\Acme\app.conf` is `/var/lib/Acme/app.conf`. Anything else (`C:\...`,
-`\\server\...`, relative paths, `..`) is skipped with a warning naming the item. The
-GPP variables (also used by Environment values) are:
+`%ProgramData%\Acme\app.conf` is `/var/lib/Acme/app.conf`, and `\etc\acme\app.conf`
+is `/etc/acme/app.conf`. Type paths with backslashes in the Files dialog: GPMC refuses
+a `/` there ("A character in the file name is invalid"); the Folders and Scheduled
+Tasks dialogs take `/` as it is (checked with Windows Server 2025). Anything else
+(`C:\...`, `\\server\...`, relative paths, `..`) is skipped with a warning naming the
+item. The GPP variables (also used by Environment values) are:
 
 | Variable | Computer Configuration | User Configuration |
 |---|---|---|

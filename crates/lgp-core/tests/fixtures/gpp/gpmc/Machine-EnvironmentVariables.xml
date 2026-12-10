@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<EnvironmentVariables clsid="{BF141A63-327B-438a-B9BF-2C188F13B7AD}"><EnvironmentVariable clsid="{78570023-8373-4a19-BA80-2F150738EA19}" name="GPMC_SYS" status="GPMC_SYS = from-gpmc" image="2" bypassErrors="1" changed="2026-12-10 04:31:30" uid="{EDC28581-7F9E-433B-B59D-A5D6D39B10F5}"><Properties action="U" name="GPMC_SYS" value="from-gpmc" user="0" partial="0"/><Filters><FilterComputer bool="AND" not="0" type="NETBIOS" name="LINUX01"/></Filters></EnvironmentVariable>
+	<EnvironmentVariable clsid="{78570023-8373-4a19-BA80-2F150738EA19}" name="PATH" status="PATH = /opt/gpmc/bin" image="2" changed="2026-12-10 04:31:52" uid="{08320F4E-950A-4774-B7B9-6326D1617847}"><Properties action="U" name="PATH" value="/opt/gpmc/bin" user="0" partial="1"/></EnvironmentVariable>
+</EnvironmentVariables>

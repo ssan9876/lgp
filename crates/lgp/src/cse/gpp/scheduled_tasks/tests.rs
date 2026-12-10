@@ -763,3 +763,25 @@ fn leave_removes_every_task_unit() {
     assert!(h.fake.ran("systemctl stop lgp-task-*-registered.timer"));
     assert!(h.fake.ran("systemctl daemon-reload"));
 }
+
+/// A task made in the Group Policy Management Editor of Windows Server 2025
+/// (names replaced, see lgp-core's `tests/fixtures/gpp/gpmc`): `<Task>` without the
+/// Task Scheduler namespace, InteractiveToken, CRLF and tabs.
+#[test]
+fn gpmc_saved_task() {
+    let xml = include_str!("../../../../../lgp-core/tests/fixtures/gpp/gpmc/Machine-ScheduledTasks.xml");
+    let mut h = harness();
+    gpo(&mut h, xml);
+    let r = run(&mut h);
+    assert_eq!(r.items.iter().map(|i| (i.name.as_str(), i.outcome)).collect::<Vec<_>>(), vec![("gpmc task", ItemOutcome::Applied)]);
+    let dir = h.sys.path(UNIT_DIR);
+    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[0].starts_with("lgp-task-gpmc-task-") && names[0].ends_with(".service") && names[1].ends_with(".timer"), "{names:?}");
+    let service = unit(&h, &names[0]).unwrap();
+    assert!(service.contains("ExecStart=/usr/bin/logger \"-t\" \"gpmc-task\" \"ran\"\n"), "{service}");
+    assert!(!service.contains("User="), "runs as root: {service}");
+    let timer = unit(&h, &names[1]).unwrap();
+    assert!(timer.contains("OnCalendar=*-*-* 07:00:00\n"), "{timer}");
+}

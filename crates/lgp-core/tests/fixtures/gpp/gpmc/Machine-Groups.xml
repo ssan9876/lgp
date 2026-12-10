@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Groups clsid="{3125E937-EB16-4b4c-9934-544FC6D24D26}"><Group clsid="{6D4A79E4-529C-4481-ABD0-F5BD7EA93BA7}" name="Administrators (built-in)" image="2" changed="2026-12-10 04:30:26" uid="{5A742A60-12AE-4DD9-A60E-2BE97CDD09FA}"><Properties action="U" newName="" description="" deleteAllUsers="0" deleteAllGroups="0" removeAccounts="0" groupSid="S-1-5-32-544" groupName="Administrators (built-in)"><Members><Member name="CORP\Linux Admins" action="ADD" sid="S-1-5-21-1111111111-2222222222-3333333333-1118"/></Members></Properties></Group>
+</Groups>
