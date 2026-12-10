@@ -1,0 +1,2 @@
+# Keep the fixtures byte for byte as GPMC writes them (CRLF, byte order marks, UTF-16).
+* -text
