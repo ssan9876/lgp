@@ -160,6 +160,9 @@ pub struct Meta {
     pub uid: u32,
     pub gid: u32,
     pub size: u64,
+    /// Device and inode: which file or folder this is.
+    pub dev: u64,
+    pub ino: u64,
 }
 
 impl Meta {
@@ -270,7 +273,7 @@ fn meta_of(st: &libc::stat) -> Meta {
         libc::S_IFLNK => Kind::Symlink,
         _ => Kind::Other,
     };
-    Meta { kind, mode: st.st_mode & 0o7777, uid: st.st_uid, gid: st.st_gid, size: st.st_size.max(0) as u64 }
+    Meta { kind, mode: st.st_mode & 0o7777, uid: st.st_uid, gid: st.st_gid, size: st.st_size.max(0) as u64, dev: st.st_dev as u64, ino: st.st_ino as u64 }
 }
 
 fn lstat_at(dir: &OwnedFd, name: &str) -> io::Result<Option<Meta>> {
@@ -676,13 +679,34 @@ impl<'a> Fs<'a> {
 
     pub fn meta(&self, path: &str) -> Result<Option<Meta>> {
         if path == "/" {
-            return Ok(Some(Meta { kind: Kind::Dir, mode: 0o755, uid: 0, gid: 0, size: 0 }));
+            return Ok(Some(Meta { kind: Kind::Dir, mode: 0o755, uid: 0, gid: 0, size: 0, dev: 0, ino: 0 }));
         }
         let (parent, leaf) = owned_split(path)?;
         let shown = path.to_owned();
         self.run(move |w| match w.open_existing(&parent)? {
             Some((dir, _)) => io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}")),
             None => Ok(None),
+        })
+    }
+
+    /// Which folder `path` is now (device, inode), walking it without
+    /// following any link: `None` when it is missing, or a link or not a
+    /// folder is on the way. A record keeps it, so a removal can tell that the
+    /// folder it wrote in was replaced (and its file went with it).
+    pub fn dir_id(&self, path: &str) -> Result<Option<(u64, u64)>> {
+        let path = path.to_owned();
+        self.run(move |w| {
+            let root = w.root.to_string_lossy();
+            let mut fd = io_ctx(openat(libc::AT_FDCWD, &root, libc::O_RDONLY | libc::O_DIRECTORY, 0), || format!("cannot open {root}"))?;
+            for comp in components(&path) {
+                fd = match openat(fd.as_raw_fd(), comp, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => return Ok(None),
+                    Err(e) => bail!("cannot open {path}: {e}"),
+                };
+            }
+            let m = io_ctx(fstat(&fd), || format!("cannot stat {path}"))?;
+            Ok(Some((m.dev, m.ino)))
         })
     }
 

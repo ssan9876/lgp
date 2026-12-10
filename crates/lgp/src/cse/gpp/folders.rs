@@ -173,17 +173,19 @@ impl Handler for FoldersHandler {
 
 impl FoldersHandler {
     fn revert_with(&self, ctx: &mut CseCtx, fs: &Fs, record: &FolderRecord) -> Result<Option<String>> {
+        // A folder whose parent is gone or now a link is not followed.
+        let reachable = |p: &str| -> Result<bool> { Ok(fs.dir_id(super::fsops::split(p)?.0)?.is_some()) };
         if let Some((p, mode)) = &record.moded {
             if let Some(why) = refused(p, false) {
                 return Ok(Some(why));
             }
-            if fs.meta(p)?.is_some_and(|m| m.kind == Kind::Dir) {
+            if reachable(p)? && fs.meta(p)?.is_some_and(|m| m.kind == Kind::Dir) {
                 fs.chmod(p, *mode)?;
                 ctx.changes.push(format!("set the mode of {p} back to {mode:o}"));
             }
         }
         for d in record.created.iter().rev() {
-            if refused(d, true).is_some() {
+            if refused(d, true).is_some() || !reachable(d)? {
                 continue;
             }
             if fs.meta(d)?.is_some_and(|m| m.kind == Kind::Dir) {

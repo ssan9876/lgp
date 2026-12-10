@@ -62,6 +62,9 @@ pub struct Written {
     pub mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<(u32, u32)>,
+    /// The folder it is in (device, inode) when lgp wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<(u64, u64)>,
 }
 
 /// What a File or Shortcut item changed.
@@ -168,6 +171,7 @@ pub(crate) fn put_file(
                     backup: Some(backup),
                     mode: Some(meta.mode),
                     owner: Some((meta.uid, meta.gid)),
+                    dir: fs.dir_id(split(&resolved)?.0)?,
                 });
             }
             let owner = if fs.user.is_none() { Some((meta.uid, meta.gid)) } else { None };
@@ -181,6 +185,10 @@ pub(crate) fn put_file(
             let dirs = fs.write(&resolved, bytes, mode_for(new_mode, read_only), None)?;
             if track {
                 record.dirs.extend(dirs);
+                let dir = fs.dir_id(split(&resolved)?.0)?;
+                if let Some(w) = record.files.iter_mut().find(|w| w.path == resolved && w.created && w.dir.is_none()) {
+                    w.dir = dir;
+                }
             }
             ctx.changes.push(format!("wrote {resolved}"));
         }
@@ -188,7 +196,8 @@ pub(crate) fn put_file(
             let mode = mode_for(meta.mode, read_only);
             if mode != meta.mode {
                 if track && !known {
-                    record.files.push(Written { path: resolved.clone(), created: false, backup: None, mode: Some(meta.mode), owner: None });
+                    let dir = fs.dir_id(split(&resolved)?.0)?;
+                    record.files.push(Written { path: resolved.clone(), created: false, backup: None, mode: Some(meta.mode), owner: None, dir });
                 }
                 fs.chmod(&resolved, mode)?;
                 ctx.changes.push(format!("set the mode of {resolved} to {mode:o}"));
@@ -204,6 +213,17 @@ pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Re
     for w in record.files.iter().rev() {
         if let Some(why) = refused(&w.path, true) {
             return Ok(Some(why));
+        }
+        // The folder lgp wrote in was removed or replaced (by another folder, or
+        // a link that now leads elsewhere): the file went with it. Never follow
+        // the new path to delete or restore there.
+        let now = fs.dir_id(split(&w.path)?.0)?;
+        if now.is_none() || w.dir.is_some_and(|d| Some(d) != now) {
+            ctx.warnings.push(format!("{}: the folder lgp wrote it in is gone or was replaced; the file went with it, nothing to undo", w.path));
+            if let Some(b) = &w.backup {
+                ctx.sys.remove_file(b)?;
+            }
+            continue;
         }
         if w.created {
             match fs.meta(&w.path)? {
@@ -231,7 +251,7 @@ pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Re
         }
     }
     for d in record.dirs.iter().rev() {
-        if refused(d, true).is_none() && fs.rmdir(d)? {
+        if refused(d, true).is_none() && fs.dir_id(split(d)?.0)?.is_some() && fs.rmdir(d)? {
             ctx.changes.push(format!("removed {d}"));
         }
     }
@@ -830,6 +850,45 @@ mod tests {
         // Resolved again, the removal goes through.
         h.run_with(&FilesUser, None, Some(&u));
         assert!(h.file("/home/jdoe/app.conf").is_none());
+    }
+
+    /// The lab's case: a File item wrote /opt/link/x while /opt/link was a
+    /// folder; the admin then made /opt/link a (root's) link to /etc. The file
+    /// went with the folder: the removal is done, with one warning, and nothing
+    /// is deleted through the link. Likewise for a folder made again (another inode).
+    #[test]
+    fn a_replaced_folder_ends_the_removal_without_following_it() {
+        for relink in [true, false] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "new")]);
+            std::fs::create_dir_all(h.sys.path("/opt/link")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/opt/link/x", "U", RP, "")]));
+            h.run(&Files);
+            assert_eq!(h.file("/opt/link/x").as_deref(), Some("new"));
+            if relink {
+                std::fs::remove_dir_all(h.sys.path("/opt/link")).unwrap();
+                h.put("/etc/x", "etc's own");
+                std::os::unix::fs::symlink("/etc", h.sys.path("/opt/link")).unwrap();
+            } else {
+                // Moved away (so the new folder cannot reuse its inode), and made again.
+                std::fs::rename(h.sys.path("/opt/link"), h.sys.path("/opt/link-old")).unwrap();
+                h.put("/opt/link/x", "someone else's");
+            }
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+            assert_eq!(r.warnings.iter().filter(|w| w.contains("gone or was replaced")).count(), 1, "{:?}", r.warnings);
+            if relink {
+                assert_eq!(h.file("/etc/x").as_deref(), Some("etc's own"));
+            } else {
+                assert_eq!(h.file("/opt/link/x").as_deref(), Some("someone else's"));
+            }
+            // Dropped: not retried at the next refresh.
+            let r = h.run(&Files);
+            assert!(r.items.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.items, r.warnings);
+            assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+        }
     }
 
     #[test]
