@@ -232,6 +232,17 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 36 | Edit 29's task: run as `.\Administrator` (no such local account); then back to SYSTEM with program `%TEMP%\x.sh`; then `/opt/tools/x.sh` after `chmod 777 /opt/tools` | `sudo lgp update`; `systemctl is-enabled lgp-task-lgp-test-*.timer`; `sudo lgp result` | each time skipped with the reason ("no local account", "%TEMP%", "writable by users other than root") and "the task's earlier schedule is stopped": the timer disabled, not firing |
 | 37 | A daily task synchronized across time zones (*Synchronize across time zones* ticked; the DC in another zone than the client), and one with *Activate* a week ahead and *Expire* a month ahead | `systemctl cat lgp-task-*`; `systemd-analyze calendar "<the OnCalendar= value>"` | `OnCalendar=... Etc/GMT±N` (the DC's offset) that `systemd-analyze` accepts, next elapse at the right moment; the dated task has `ExecCondition=` with the two dates and does not run before the first |
 | 38 | With 25 mounted and 29-33 applied (tattooed items included): `sudo lgp leave` | `findmnt -t cifs`; `ls -l ~jdoe/`; `ls /etc/systemd/system/lgp-task-*` | every lgp drive unmounted and its link gone, every lgp task unit removed (timers disabled first) |
+| 39 | Computer Configuration > Preferences > Windows Settings > Environment > New: System variable `ACME_HOME` = `%ProgramData%/Acme`, Update; and `PATH` = `/opt/acme/bin`, *Partial*, Update, Common: *Remove this item when it is no longer applied* | `ssh jdoe@ubu01 'echo $ACME_HOME $PATH'`; `sudo systemd-run --wait -P sh -c 'echo $ACME_HOME'`; `sudo lgp result` | `/var/lib/Acme` and the old PATH plus `:/opt/acme/bin`, both times |
+| 40 | In 39, also set `ACME_HOME` in *Linux > Environment > System environment variables* (policy) to `policy` | `ssh jdoe@ubu01 'echo $ACME_HOME'`; `sudo lgp result` | `policy`, with a warning naming ACME_HOME |
+| 41 | User Configuration > Preferences > Windows Settings > Environment > New: User variable `EDITOR` = `vim` and `PATH` = `%UserProfile%/bin` (GPO linked to jdoe's OU) | log in as jdoe (ssh, and a desktop session if there is one): `echo $EDITOR $PATH`; `systemctl --user show-environment`; `ls -l /etc/lgp/user-environment/` | `vim`, PATH ends with `:/home/jdoe/bin`, both in the shell and the user manager; a root-owned `<uid>.sh` |
+| 42 | Computer Configuration > Preferences > Windows Settings > Files > New: source `\\corp.example.com\NETLOGON\linux\acme.conf` (copy a file there first), destination `%ProgramData%\Acme\acme.conf`, Replace, *Read-only*, *Remove this item...*; a second item with `\\<dc>\NETLOGON\linux\*.conf` → `/etc/acme`; a third with destination `C:\ProgramData\x` | `ls -l /var/lib/Acme/acme.conf /etc/acme`; `sudo lgp result` | copied, mode `0444`; every `.conf` in `/etc/acme`; the third skipped as not an absolute Linux path |
+| 43 | Unlink the GPO of 42 | `sudo lgp update`; `ls /var/lib/Acme` | the removePolicy file and its folder gone; the second item's files stay (tattooed) |
+| 44 | Folders > New: `%ProgramData%\Acme\cache`, Update; and `/srv/acme-old`, Delete with every option ticked (create it with files and a subfolder first, with sudo); `/tmp/jdoe-old` likewise, created by jdoe; and `/etc`, Delete | `ls -ld /var/lib/Acme/cache /srv/acme-old /tmp/jdoe-old`; `sudo lgp result` | created; `/srv/acme-old` deleted; `/tmp/jdoe-old` kept (another user's folder) and `/etc` refused, each with a warning |
+| 45 | Shortcuts > New (computer): URL `https://intranet.corp.example.com`, location *Start Menu*, name Intranet; File System Object `/usr/bin/gnome-terminal`, *Programs*; a Control Panel shell object. User Configuration: `/usr/bin/firefox` on the *Desktop* | `cat /usr/local/share/applications/Intranet.desktop`; log in to a desktop as jdoe; `ls -l ~/Desktop` | launchers in the application menu and on jdoe's desktop (executable, owned by jdoe; GNOME may need "Allow Launching"); the shell object skipped |
+| 46 | Path rules: Files items with destination `/etc/passwd`, `/etc/sudoers.d/x`, and `/opt/link/passwd` where `sudo ln -s /etc /opt/link` (a link root owns is followed; the rules apply to where it leads) | `sudo lgp result`; `ls -l /etc/passwd /etc/sudoers.d` | all skipped with "refused"; nothing written |
+| 47 | A user's link: as jdoe, `mkdir -p /tmp/victim && echo keep > /tmp/victim/a.log && ln -s /tmp/victim /tmp/build`; a computer Files item Delete `/tmp/build/*.log` | `sudo lgp result`; `cat /tmp/victim/a.log` | skipped, naming the link `/tmp/build` and its owner; `keep` |
+| 48 | A File item (*Remove this item...*) writes `/opt/dir/x`; then `sudo rm -r /opt/dir && sudo ln -s /etc /opt/dir`; unlink the GPO | `sudo lgp update`, twice; `sudo lgp result` | the item removed with one warning (its folder was replaced), nothing deleted in `/etc`; the second refresh says nothing |
+| 49 | First logon with row 41's GPO (no `user@` manager running before) | as jdoe: `systemctl --user show-environment \| grep -E 'EDITOR\|PATH'` | `EDITOR` set and the user PATH element once, without restarting the manager |
 
 Things worth watching closely because they are guesses until tested:
 * **Drive Maps** (rows 25-28): that `cifs.upcall` finds the ticket through the
@@ -250,8 +261,32 @@ Things worth watching closely because they are guesses until tested:
   GPMC writes for an Immediate Task's trigger. Check `systemd-analyze calendar` accepts
   every `OnCalendar=` lgp writes (`*-*~07/1`, `01..07`) on Debian 13, Ubuntu 24.04 and
   Rocky 9.
-* **Preferences** (rows 18-24): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
-  are hand-written to GPMC's format; save the real `Groups.xml` from SYSVOL and compare.
+* **Preference files and folders** (rows 42-48): that `smbclient` reaches
+  `\\corp.example.com\NETLOGON` through the domain controller lgp uses and a file
+  server by its own name with the computer's ticket (the computer account needs read
+  access to the share); that user-scope items create files owned by the user (the file
+  operations run on a thread with the user's file-system ids); what GPMC writes for each
+  Shortcut location (`%DesktopDir%`, `%StartMenuDir%`, `%ProgramsDir%`, ...).
+* **SMB signing and Kerberos** (rows 42-43 and every refresh): SYSVOL and Files
+  downloads pass `--use-kerberos=required --option='client signing=required'`; check
+  both work on Samba 4.19 (Ubuntu 24.04, Rocky 9) against Server 2025.
+* **User-scope file operations** (rows 42-45 in User Configuration): created files
+  belong to the user; while one runs, `kill -STOP <lgp pid>` as the user fails; a
+  computer-scope item into `/tmp/<user's link>` or a home folder is refused.
+* **The user manager refresh** (row 49): after writing a user's variable file lgp runs
+  `systemctl --user -M <uid>@ daemon-reload` (after `unset-environment` for variables
+  that went). On systemd 259 that re-runs the environment generators and drops what
+  they no longer print; check 252 (Rocky 9) and 255 (Ubuntu 24.04), and SELinux on
+  Rocky (the hook runs from pam_exec).
+* **User environment variables** (row 41): that the systemd user generator in
+  `/etc/systemd/user-environment-generators/` runs (check `systemctl --user
+  show-environment` after a fresh login with no lingering user manager), and whether
+  GNOME on Wayland and Xorg sessions pick the values up.
+* **Preferences** (rows 18-24, 39-49): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
+  are hand-written to GPMC's format; save the real `Groups.xml`,
+  `EnvironmentVariables.xml`, `Files.xml`, `Folders.xml` and `Shortcuts.xml` from
+  SYSVOL and compare (attribute names, the `image` numbers, what GPMC writes for the
+  Folder delete options and for each Shortcut location in `shortcutPath`).
   Check how SSSD spells domain users and groups in `/etc/group` and sudoers (`jdoe` or
   `jdoe@corp.example.com`, lower case), that `getent passwd 'CORP\jdoe'` resolves (lgp
   tries `DOMAIN\name`, then `name@domain`, then `name`), that `gpasswd -a/-d` accepts the

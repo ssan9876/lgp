@@ -18,11 +18,13 @@ crates/lgp-core   I/O-free Group Policy logic (unit-tested without a domain)
 
 crates/lgp        the agent and CLI
   ad/             Kerberos machine ticket, DC/site discovery (adcli info),
-                  LDAP via ldapsearch -Y GSSAPI (signing/sealing), SYSVOL via smbclient -k
+                  LDAP via ldapsearch -Y GSSAPI (signing/sealing), SYSVOL via smbclient (Kerberos + signing required)
   engine.rs       gather (online or cached) → resolve → merge → run CSEs → RSoP
   cse/            client-side extensions, one per policy area
   cse/gpp/        Group Policy Preferences: order, targeting, removePolicy records
-                  (shared), and one module per preference type
+                  (shared), and one module per preference type; vars.rs maps GPP
+                  variables (%ProgramData%, %DesktopDir%...) to Linux, fsops.rs holds
+                  the path rules and symlink-safe, per-user file operations
   state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
   join.rs         lgp join / lgp leave
   daemon.rs       background refresh, and the session watch;  pam.rs  user policy

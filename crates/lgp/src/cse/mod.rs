@@ -74,6 +74,9 @@ pub struct Target {
     pub offline: bool,
     /// The user refresh runs at the user's logon (the PAM session hook).
     pub logon: Option<Logon>,
+    /// `lgp leave`: everything lgp set is being removed, also preference values
+    /// that would stay (tattooed) but live only in lgp's own files.
+    pub leaving: bool,
 }
 
 /// A user's logon, as the PAM session hook sees it.
@@ -173,7 +176,15 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(messages::Messages),
         Box::new(kernel::Sysctl),
         Box::new(kernel::Modules),
+        Box::new(gpp::environment::EnvironmentPrefs),
         Box::new(environment::Environment),
+        Box::new(gpp::environment::EnvironmentPrefsUser),
+        Box::new(gpp::folders::Folders),
+        Box::new(gpp::folders::FoldersUser),
+        Box::new(gpp::files::Files),
+        Box::new(gpp::files::FilesUser),
+        Box::new(gpp::shortcuts::Shortcuts),
+        Box::new(gpp::shortcuts::ShortcutsUser),
         Box::new(pwquality::PasswordQuality),
         Box::new(gnome::Gnome),
         Box::new(firewall::Firewall),
@@ -269,6 +280,7 @@ pub mod testing {
                     site: Some("Default-First-Site-Name".into()),
                     offline: false,
                     logon: None,
+                    leaving: false,
                 },
             }
         }

@@ -77,11 +77,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PAM hook cannot read lgp's files at logoff: on RHEL-family systems with SELinux
   enforcing, sshd runs the hook in `sshd_t`. There logoff scripts run right after the
   session ends instead of inside it. Each session's logoff work runs once.
+- Preferences: **Environment** (Computer and User Configuration). System variables go
+  where the Environment policy writes its own (pam_env, environment.d, profile.d,
+  systemd), and the policy wins for a variable both set. User variables are written at
+  logon for login shells and the user's systemd manager; a user `PATH` is appended to
+  the system one. Create, Replace, Update, Delete; partial items add or remove one
+  element of a list such as `PATH`; `%NAME%` references expand.
+- Preferences: **Files** (copied from an SMB share with the computer's Kerberos ticket,
+  wildcard sources, Read-only, Delete with wildcards), **Folders** (create, attributes,
+  delete with GPMC's options) and **Shortcuts** (freedesktop `.desktop` launchers for
+  file and URL targets; shell objects are skipped), in Computer and User Configuration,
+  user items running as the user. Targets must be absolute Linux paths after variable
+  expansion; GPP variables map to Linux in one place (`%ProgramData%` is `/var/lib`,
+  `%DesktopDir%` the user's XDG desktop, `%StartMenuDir%` the application menu;
+  Windows folders are not mapped). Safety rails: never under `/proc`, `/sys`, `/dev`,
+  `/run`, `/boot`, `/etc/sudoers.d`, `/etc/pam.d` or lgp's own folders, never the
+  account and sudoers files or the SSH server configuration, never deleting `/` or a
+  folder directly in it; symbolic links are resolved before the checks and never
+  followed while writing; writes are atomic; removing an item restores a file it
+  replaced from a backup.
+- `lgp leave` also removes the variables that tattooed Environment preference items
+  set, since they live only in lgp's own files.
+- Preference file safety: in Computer Configuration lgp follows only symbolic links root
+  owns and changes files only in folders no other user can write to (elsewhere it only
+  creates new ones); the deny-list also covers the Kerberos keytab and configuration,
+  `/etc/security`, `/etc/cron*`, `/etc/systemd`, `/etc/sssd`, `/etc/selinux`,
+  `/etc/apparmor*`, `/root`, `/usr` (not `/usr/local`), `/var/spool/cron`, `/lib*`,
+  `/bin` and `/sbin`. User Configuration switches only the file-system credentials, so
+  users cannot signal lgp; reads are bounded and operations time out after 30 s. User
+  environment files are owned by the user (0600) and read only by them. `LD_*`,
+  `BASH_ENV` and similar variables are refused as system variables.
+- User environment variables reach the user's already running systemd manager at the
+  first logon (`daemon-reload` re-runs its environment generators). A partial element
+  is never added twice. A preference removal whose folder was replaced since ends with
+  a warning instead of being retried forever.
 
 ### Changed
 
+- The Environment policy's systemd user-manager file is now
+  `/etc/environment.d/99-lgp.conf` (was `90-lgp.conf`, removed on upgrade): on Ubuntu,
+  `99-environment.conf` (`/etc/environment`) sorted after it and its `PATH` replaced
+  lgp's.
 - The RSoP keeps the computer's and user's token SIDs, so an offline refresh can still
   evaluate item-level targeting.
+- smbclient downloads (SYSVOL and preference Files) require Kerberos and SMB signing;
+  there is no fallback to `-k` any more (Samba 4.15 or later is needed).
 
 ### Fixed
 

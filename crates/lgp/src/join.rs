@@ -457,9 +457,11 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let mut results = engine.revert_all(Scope::Machine, None)?;
         // User policy too (logon scripts): every user the state still holds something for.
         for name in users_with_state(&State::load(sys)?) {
-            // Name-only fallback is enough because the user-scope CSEs revert by name (logon
-            // scripts) or by the paths they recorded (drive maps); uid, gid and home are unset
-            // for users SSSD cannot resolve.
+            // A user SSSD cannot resolve gets a name-only fallback (uid 0 = unknown). Logon
+            // scripts and the user's environment variable file revert by name and state, drive
+            // maps by the paths they recorded; preference Files, Folders and Shortcuts never
+            // touch a user's files as uid 0: their records stay, and the leftovers check below
+            // names them.
             let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
             results.extend(engine.revert_all(Scope::User, Some(&user))?);
         }

@@ -5,6 +5,9 @@
 //! attribute names, casing and attribute order) pending a real GPMC export from
 //! the lab. `Groups.xml` is UTF-8 with a byte order mark, as SYSVOL files often
 //! are; `Groups-utf16.xml` is the same document in UTF-16LE with a byte order mark.
+//! `EnvironmentVariables.xml`, `Files.xml`, `Folders.xml` and `Shortcuts.xml`
+//! are hand-written the same way, with GPMC's class ids, property names and
+//! `image` numbers (0 Create, 1 Replace, 2 Update, 3 Delete).
 
 use lgp_core::gpp::{self, Action, Facts, Targeting};
 use std::net::IpAddr;
@@ -110,4 +113,76 @@ fn fixture_targeting() {
 
     let f = gpp::parse(&fixture("Groups-unsupported-filter.xml")).unwrap();
     assert_eq!(gpp::evaluate(&f.items[0].filters, &Lab { dns: "", site: "", in_linux_servers: true }), Targeting::Unsupported("FilterWmi".into()));
+}
+
+#[test]
+fn environment_variables_xml() {
+    let f = gpp::parse(&fixture("EnvironmentVariables.xml")).unwrap();
+    assert_eq!((f.root.as_str(), f.clsid.as_str()), ("EnvironmentVariables", "{BF141A63-327B-438a-B9BF-2C188F13B7AD}"));
+    let got: Vec<_> =
+        f.items.iter().map(|i| (i.tag.as_str(), i.prop("name"), i.prop("value"), i.action, i.prop("user"), i.prop("partial"), i.remove_policy)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("EnvironmentVariable", "ACME_HOME", "%ProgramData%/Acme", Action::Update, "0", "0", false),
+            ("EnvironmentVariable", "PATH", "/opt/acme/bin", Action::Update, "0", "1", true),
+            ("EnvironmentVariable", "OLD_PROXY", "", Action::Delete, "0", "0", false),
+            ("EnvironmentVariable", "ACME_USER", "%ComputerName%", Action::Create, "1", "0", false),
+        ]
+    );
+    assert!(f.items.iter().all(|i| i.clsid == "{78570023-8373-4a19-BA80-2F150738EA19}"));
+    assert_eq!(f.items[0].attrs.get("status").map(String::as_str), Some("ACME_HOME = %ProgramData%/Acme"));
+}
+
+#[test]
+fn files_xml() {
+    let f = gpp::parse(&fixture("Files.xml")).unwrap();
+    assert_eq!((f.root.as_str(), f.clsid.as_str()), ("Files", "{215B2E53-57CE-475c-80FE-9EEC14635851}"));
+    let got: Vec<_> = f.items.iter().map(|i| (i.prop("fromPath"), i.prop("targetPath"), i.action, i.prop_bool("readOnly"), i.prop_bool("suppress"))).collect();
+    assert_eq!(
+        got,
+        vec![
+            (r"\\corp.example.com\NETLOGON\linux\acme.conf", "/etc/acme/acme.conf", Action::Update, true, false),
+            (r"\\fs01.corp.example.com\deploy\acme\*.conf", r"%ProgramData%\Acme\conf.d", Action::Replace, false, true),
+            ("", "/var/tmp/acme/*.tmp", Action::Delete, false, true),
+            (r"\\corp.example.com\NETLOGON\acme.ini", r"C:\ProgramData\Acme\acme.ini", Action::Update, false, false),
+        ]
+    );
+    assert!(f.items[0].remove_policy && f.items[3].prop_bool("hidden") && f.items[0].prop_bool("archive"));
+    assert!(f.items.iter().all(|i| i.tag == "File" && i.clsid == "{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}"));
+}
+
+#[test]
+fn folders_xml() {
+    let f = gpp::parse(&fixture("Folders.xml")).unwrap();
+    assert_eq!((f.root.as_str(), f.clsid.as_str()), ("Folders", "{77CC39E7-3D16-4f8f-AF86-EC0BBEE2C861}"));
+    let [acme, old] = &f.items[..] else { panic!("{:?}", f.items) };
+    assert_eq!((acme.tag.as_str(), acme.prop("path"), acme.action, acme.remove_policy), ("Folder", r"%ProgramData%\Acme", Action::Update, true));
+    assert_eq!((old.prop("path"), old.action), ("/var/cache/acme-old", Action::Delete));
+    let opts: Vec<bool> =
+        ["deleteIgnoreErrors", "deleteFolder", "deleteSubFolders", "deleteFiles", "deleteReadOnly"].iter().map(|o| old.prop_bool(o)).collect();
+    assert_eq!(opts, vec![true, true, true, true, false]);
+    assert_eq!(acme.clsid, "{07DA02F5-F9CD-4397-A550-4AE21B6B4BD3}");
+}
+
+#[test]
+fn shortcuts_xml() {
+    let f = gpp::parse(&fixture("Shortcuts.xml")).unwrap();
+    assert_eq!((f.root.as_str(), f.clsid.as_str()), ("Shortcuts", "{872ECB34-B2EC-401b-A585-D32574AA90EE}"));
+    let got: Vec<_> = f.items.iter().map(|i| (i.name.as_str(), i.prop("targetType"), i.prop("targetPath"), i.prop("shortcutPath"))).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("Intranet", "URL", "https://intranet.corp.example.com/", r"%StartMenuDir%\Intranet"),
+            ("Acme Tool", "FILESYSTEM", "/opt/acme/bin/acme", r"%CommonProgramsDir%\Acme Tool"),
+            ("Control Panel", "SHELL", "Control Panel", r"%StartMenuDir%\Control Panel"),
+        ]
+    );
+    let tool = &f.items[1];
+    assert_eq!(
+        (tool.prop("arguments"), tool.prop("startIn"), tool.prop("iconPath"), tool.prop("window")),
+        ("--profile \"Default Profile\"", r"%ProgramData%\Acme", "/opt/acme/share/acme.png", "MAX")
+    );
+    assert_eq!(f.items[0].prop("comment"), "Company intranet");
+    assert!(f.items.iter().all(|i| i.tag == "Shortcut" && i.clsid == "{4F2F7C55-2790-433e-8127-0739D1CFA327}" && i.action == Action::Update));
 }

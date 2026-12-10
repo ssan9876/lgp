@@ -10,6 +10,10 @@ use std::path::PathBuf;
 
 const VERSION_MARKER: &str = ".lgp-version";
 
+/// smbclient options for every download: Kerberos only (no NTLM or guest
+/// fallback) and SMB signing required (Samba 4.15 and later).
+pub const SMB_SECURITY: [&str; 2] = ["--use-kerberos=required", "--option=client signing=required"];
+
 pub struct Sysvol<'a> {
     pub sys: &'a Sys,
     pub server: String,
@@ -51,19 +55,14 @@ impl<'a> Sysvol<'a> {
             }
         }
         let script = format!("prompt OFF; recurse ON; lcd \"{}\"; cd \"{}\"; mget *", tmp.display(), rel);
-        let base = |kerberos: &[&str]| {
+        let out = self.sys.query(
             Cmd::new("smbclient")
                 .arg(format!("//{}/{}", self.server, share))
-                .args(kerberos.iter().copied())
+                .args(SMB_SECURITY)
                 .args(["-t", &self.timeout_secs.to_string(), "-c", &script])
                 .env("KRB5CCNAME", &self.ccache)
-                .timeout_secs(self.timeout_secs * 6 + 30)
-        };
-        let mut out = self.sys.query(base(&["--use-kerberos=required"]))?;
-        if !out.ok() && out.stderr.contains("use-kerberos") {
-            // Samba < 4.15 only knows -k.
-            out = self.sys.query(base(&["-k"]))?;
-        }
+                .timeout_secs(self.timeout_secs * 6 + 30),
+        )?;
         if !out.ok() || out.stdout.contains("NT_STATUS_") || out.stderr.contains("NT_STATUS_") {
             let _ = std::fs::remove_dir_all(&tmp);
             bail!("cannot download GPO {} ({}) from SYSVOL on {}: {}", gpo.name(), gpo.guid, self.server, out.error_text());
@@ -111,6 +110,20 @@ mod tests {
         assert_eq!(s, "SysVol");
         assert_eq!(r, r"corp.example.com\Policies\{31B2F340-016D-11D2-945F-00C04FB984F9}");
         assert!(parse_unc(r"\\server").is_err());
+    }
+
+    #[test]
+    fn downloads_require_kerberos_and_signing_without_fallback() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        // An old smbclient (or a refused session) fails: lgp does not retry with -k (NTLM or guest).
+        fake.respond("smbclient", 1, "");
+        let gpo =
+            Gpo { guid: "{G}".into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{G}".into(), version: 3, ..Default::default() };
+        let sv = Sysvol { sys: &sys, server: "dc01.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
+        assert!(sv.sync(&gpo).is_err());
+        let cmds = fake.commands();
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        assert!(cmds[0].starts_with("smbclient //dc01.corp.example.com/SysVol --use-kerberos=required --option=client signing=required -t 5 "), "{}", cmds[0]);
     }
 
     #[test]
