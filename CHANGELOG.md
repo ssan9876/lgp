@@ -21,7 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot parse fails that user's refresh only) and a dconf runtime profile
   `/run/dconf/user/<uid>`: the user's default profile with that database right above
   `system-db:local`, which it always lists (an empty `local` database is compiled when
-  there is none). The computer's settings win: its locks structurally (dconf takes a
+  there is none; it and the dconf folders lgp made go with the last GNOME policy, also
+  at `lgp leave`, unless the admin has put key files into `local.d`). Empty lists are
+  written typed (`@as []`); an empty *Bypass the proxy for* box means GNOME's default
+  `localhost, 127.0.0.0/8, ::1`. The computer's settings win: its locks structurally (dconf takes a
   locked key from the lowest database that locks it), and a key Computer Configuration
   sets or locks (`local.d`, `local.d/locks`) is left out of the user's database, with a
   warning naming it; when Computer Configuration changes, every user database is

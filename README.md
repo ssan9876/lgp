@@ -110,7 +110,7 @@ User Configuration > Policies > Administrative Templates > Linux:
 | Desktop (GNOME) > Screen saver (blank the screen when idle) | `org/gnome/desktop/session/idle-delay`, `org/gnome/desktop/screensaver/idle-activation-enabled`; Disabled: never blanks |
 | Desktop (GNOME) > Password protect the screen (lock screen) | `org/gnome/desktop/screensaver` `lock-enabled`, `lock-delay`; Disabled: does not lock |
 | Desktop (GNOME) > Favorite applications | `org/gnome/shell/favorite-apps` (the dash, Ubuntu Dock) |
-| Desktop (GNOME) > Network proxy (GNOME) | `org/gnome/system/proxy` `mode`, `autoconfig-url`, `ignore-hosts`, and `http`/`https` `host` and `port` |
+| Desktop (GNOME) > Network proxy (GNOME) | `org/gnome/system/proxy` `mode`, `autoconfig-url`, `ignore-hosts` (an empty box: GNOME's default `localhost, 127.0.0.0/8, ::1`), and `http`/`https` `host` and `port` |
 | Desktop (GNOME) > GNOME settings for the user (dconf) | any dconf key, as a GVariant literal |
 | Environment > User environment variables | the user's variable file, shared with Environment preferences ([below](#environment)) |
 
@@ -129,7 +129,9 @@ policy's. The user reads the database through a **runtime profile**
 (`/run` is emptied at boot) as a copy of the profile the user would get otherwise
 (`/etc/dconf/profile/user`, else the distribution's in `/usr/share/dconf/profile`, else
 `user-db:user`), with the user's database right above `system-db:local`, which it always
-lists (lgp compiles an empty `local` database when there is none):
+lists (lgp compiles an empty `local` database when there is none, and removes it, with
+the dconf folders it made, along with the last GNOME policy, unless the admin has put
+key files into `local.d` since):
 
 ```text
 user-db:user                 the user's own changes

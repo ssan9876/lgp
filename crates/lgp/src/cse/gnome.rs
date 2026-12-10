@@ -48,7 +48,9 @@
 //! `user-db` line when the default profile does not have it), so that computer
 //! settings made after the user's logon apply; when there is no `local`
 //! database, lgp compiles an empty one (dconf warns about a listed database it
-//! cannot open). dconf reads the profile once, when a program starts: a running
+//! cannot open). That database and the dconf folders lgp made go again with the
+//! last GNOME policy (also at `lgp leave`), unless the admin has put key files
+//! into `local.d` since. dconf reads the profile once, when a program starts: a running
 //! session sees a new or changed profile at the next logon, while changes to
 //! the databases it lists reach it at once.
 //!
@@ -61,6 +63,7 @@ use crate::sys::{Cmd, Sys};
 use anyhow::Result;
 use lgp_core::defs::Settings;
 use lgp_core::gpo::Scope;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DB_FILE: &str = "/etc/dconf/db/local.d/90-lgp";
@@ -106,7 +109,8 @@ impl Db {
                     if plausible_gvariant(&value) {
                         self.set(section, key, value, lock);
                     } else {
-                        warnings.push(format!("ignored {path}: {value:?} is not a GVariant value (quote strings: 'text')"));
+                        warnings
+                            .push(format!("ignored {path}: {value:?} is not a GVariant value (quote strings: 'text'; an empty list needs its type: @as [])"));
                     }
                 }
                 _ => warnings.push(format!("ignored invalid dconf key {path:?} (expected path/key)")),
@@ -192,6 +196,11 @@ fn plausible_gvariant(v: &str) -> bool {
     if v.trim().is_empty() || v.chars().any(char::is_control) {
         return false;
     }
+    // An empty array or dictionary without a type: dconf cannot infer one.
+    let bare: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+    if bare == "[]" || bare == "{}" {
+        return false;
+    }
     let mut open = Vec::new();
     let mut quote = None;
     let mut escaped = false;
@@ -258,6 +267,7 @@ impl Cse for Gnome {
         if !db.is_empty() {
             if !ctx.sys.have("dconf") {
                 ctx.sync_files(&[])?;
+                cleanup_created(ctx.sys, ctx.state, &mut ctx.changes);
                 return Ok(Outcome::NotApplicable("dconf is not installed (no GNOME desktop)".into()));
             }
             desired.push(DesiredFile::new(DB_FILE, db.keyfile("GNOME settings"), 0o644));
@@ -274,13 +284,22 @@ impl Cse for Gnome {
                 _ => desired.push(DesiredFile::new(PROFILE, "user-db:user\nsystem-db:local\n", 0o644)),
             }
         }
+        if !desired.is_empty() {
+            note_dirs(ctx.sys, ctx.state, &DCONF_DIRS);
+        }
+        let local = format!("{DB_DIR}/{LOCAL_DB}");
+        let had_local = ctx.sys.exists(&local);
         if ctx.sync_files(&desired)? && ctx.sys.have("dconf") {
             let updated = ctx.sys.exec_ok(Cmd::new("dconf").arg("update"));
+            if !had_local && ctx.sys.exists(&local) {
+                note_local_db(ctx.state);
+            }
             // The users' databases and runtime profiles follow, even when another
             // database in /etc/dconf/db failed to compile.
             refresh_users(ctx);
             updated?;
         }
+        cleanup_created(ctx.sys, ctx.state, &mut ctx.changes);
         Ok(Outcome::Applied)
     }
 }
@@ -334,10 +353,18 @@ pub fn gv_string(s: &str) -> Option<String> {
     Some(o)
 }
 
+/// A GVariant string array; an empty one typed (`@as []`): `dconf compile`
+/// cannot infer the type of a bare `[]`.
 fn gv_strings(items: &[String]) -> Option<String> {
+    if items.is_empty() {
+        return Some("@as []".into());
+    }
     let items: Option<Vec<String>> = items.iter().map(|s| gv_string(s)).collect();
     Some(format!("[{}]", items?.join(", ")))
 }
+
+/// GNOME's own `ignore-hosts` (org.gnome.system.proxy), also the policy's default.
+const DEFAULT_IGNORE_HOSTS: [&str; 3] = ["localhost", "127.0.0.0/8", "::1"];
 
 /// A picture as GNOME wants it: a `file://` URI (an absolute path is turned
 /// into one, with anything but unreserved characters and `/` percent-encoded).
@@ -451,7 +478,13 @@ fn user_settings(s: Settings, warnings: &mut Vec<String>) -> Db {
                                 None => warnings.push(format!("Network proxy: {v:?} is not host:port; ignored")),
                             }
                         }
-                        let hosts: Vec<String> = p.text("IgnoreHosts").split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect();
+                        let mut hosts: Vec<String> = p.text("IgnoreHosts").split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect();
+                        // An empty box (GPMC stores an empty string): GNOME's default, as
+                        // when the value is absent; an empty list would send local
+                        // traffic to the proxy.
+                        if hosts.is_empty() {
+                            hosts = DEFAULT_IGNORE_HOSTS.map(str::to_owned).to_vec();
+                        }
                         match gv_strings(&hosts).filter(|_| !hosts.iter().any(|h| h.contains(char::is_whitespace))) {
                             Some(v) => db.set(PROXY, "ignore-hosts", v, lock),
                             None => warnings.push("Network proxy: a host to bypass contains a space or a control character; the list is ignored".into()),
@@ -532,7 +565,7 @@ fn compile(sys: &Sys, db: &str, src: &str) -> Result<()> {
 
 /// The runtime profile lists `local`: when it does not exist, an empty (or the
 /// admin's never compiled) one. A warning when that fails.
-fn ensure_local_db(sys: &Sys, changes: &mut Vec<String>) -> Option<String> {
+fn ensure_local_db(sys: &Sys, state: &mut State, changes: &mut Vec<String>) -> Option<String> {
     let local = format!("{DB_DIR}/{LOCAL_DB}");
     if sys.exists(&local) {
         return None;
@@ -540,10 +573,76 @@ fn ensure_local_db(sys: &Sys, changes: &mut Vec<String>) -> Option<String> {
     match sys.create_dir_all(LOCAL_DIR).and_then(|_| compile(sys, LOCAL_DB, LOCAL_DIR)) {
         Ok(()) => {
             changes.push(format!("compiled {local}"));
+            note_local_db(state);
             None
         }
         Err(e) => Some(format!("there is no {local} (Computer Configuration): {e:#}")),
     }
+}
+
+/// What lgp made for GNOME policy that was not there before (state `gnome`):
+/// gone again once no GNOME policy is left ([`cleanup_created`]).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Created {
+    /// The `local` database.
+    #[serde(default)]
+    local_db: bool,
+    /// Folders (of [`DCONF_DIRS`]).
+    #[serde(default)]
+    dirs: Vec<String>,
+}
+
+const CREATED_KEY: &str = "gnome";
+/// The folders lgp's GNOME files may need.
+const DCONF_DIRS: [&str; 5] = ["/etc/dconf", "/etc/dconf/profile", DB_DIR, LOCAL_DIR, "/etc/dconf/db/local.d/locks"];
+
+/// Before lgp writes GNOME files: notes the folders that do not exist yet.
+fn note_dirs(sys: &Sys, state: &mut State, dirs: &[&str]) {
+    let mut c: Created = state.cse_get(CREATED_KEY);
+    for &d in dirs {
+        if !sys.exists(d) && !c.dirs.iter().any(|x| x == d) {
+            c.dirs.push(d.to_owned());
+        }
+    }
+    state.cse_set(CREATED_KEY, &c);
+}
+
+fn note_local_db(state: &mut State) {
+    let mut c: Created = state.cse_get(CREATED_KEY);
+    c.local_db = true;
+    state.cse_set(CREATED_KEY, &c);
+}
+
+/// Whether `dir` (and its subfolders) holds anything but folders.
+fn has_files(sys: &Sys, dir: &str) -> bool {
+    fn walk(p: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(p) else { return false };
+        entries.flatten().any(|e| if e.file_type().is_ok_and(|t| t.is_dir()) { walk(&e.path()) } else { true })
+    }
+    walk(&sys.path(dir))
+}
+
+/// Once no GNOME policy is left (no file of the computer's or of a user's):
+/// removes the `local` database lgp created, unless something went into
+/// `local.d` since (then it is the admin's), and the folders lgp created, when
+/// they are empty; then forgets them.
+fn cleanup_created(sys: &Sys, state: &mut State, changes: &mut Vec<String>) {
+    if !state.cse.contains_key(CREATED_KEY) || state.files.values().any(|m| m.owner == CREATED_KEY || is_user_owner(&m.owner)) {
+        return;
+    }
+    let c: Created = state.cse_get(CREATED_KEY);
+    let local = format!("{DB_DIR}/{LOCAL_DB}");
+    if c.local_db && sys.exists(&local) && !has_files(sys, LOCAL_DIR) && sys.remove_file(&local).is_ok() {
+        changes.push(format!("removed {local} (lgp made it, empty)"));
+    }
+    let mut dirs = c.dirs;
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.len()));
+    for d in dirs {
+        if !sys.dry_run && std::fs::remove_dir(sys.path(&d)).is_ok() {
+            changes.push(format!("removed {d} (lgp made it)"));
+        }
+    }
+    state.cse.remove(CREATED_KEY);
 }
 
 /// Makes `owner`'s files the key files and runtime profile of user `uid` with
@@ -565,7 +664,8 @@ fn sync_user(
     let previous: BTreeSet<String> = state.owned_by(owner).iter().filter_map(|p| db_of(p).map(str::to_owned)).collect();
     let mut desired = Vec::new();
     if let Some(db) = db {
-        warnings.extend(ensure_local_db(sys, changes));
+        note_dirs(sys, state, &["/etc/dconf", DB_DIR, LOCAL_DIR]);
+        warnings.extend(ensure_local_db(sys, state, changes));
         let what = format!("GNOME settings of user {name} (User Configuration)");
         desired.push(DesiredFile::new(user_keyfile(&db_name), db.keyfile(&what), 0o644));
         if let Some(locks) = db.locks_file(&format!("locked {what}")) {
@@ -593,6 +693,7 @@ fn sync_user(
             let _ = std::fs::remove_dir(sys.path(USER_SOURCE_DIR));
         }
     }
+    cleanup_created(sys, state, changes);
     Ok(())
 }
 
@@ -1053,6 +1154,66 @@ mod tests {
         for bad in ["", " ", "'abc", "['a', 'b'", "'a'\n", "(1]", "'a\\'", "1)"] {
             assert!(!plausible_gvariant(bad), "{bad:?}");
         }
+    }
+
+    /// An empty list is written with its type (`dconf compile` refuses a bare
+    /// `[]`); an empty bypass box is GNOME's default list.
+    #[test]
+    fn empty_lists() {
+        let mut h = Harness::new();
+        install(&h.sys, "dconf");
+        h.put("/etc/dconf/db/local", "compiled");
+        h.enable("UserGnomeFavoriteApps", &[("Apps", Val::List(&[]))]);
+        h.enable("UserGnomeProxy", &[("HttpProxy", Val::Str("proxy:3128")), ("IgnoreHosts", Val::Str(""))]);
+        h.enable("UserGnomeSettings", &[("Settings", Val::Pairs(&[("org/gnome/a/b", "[ ]"), ("org/gnome/a/c", "@as []")]))]);
+        let r = h.run_with(&GnomeUser, None, Some(&jdoe()));
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("org/gnome/a/b") && r.warnings[0].contains("@as []"), "{:?}", r.warnings);
+        let db = h.file(KEYFILE).unwrap();
+        assert!(db.contains("favorite-apps=@as []\n"), "{db}");
+        assert!(db.contains("ignore-hosts=['localhost', '127.0.0.0/8', '::1']\n"), "{db}");
+        assert!(db.contains("[org/gnome/a]\nc=@as []\n"), "{db}");
+        // Only commas and spaces: no empty entries, the default.
+        h.enable("UserGnomeProxy", &[("HttpProxy", Val::Str("proxy:3128")), ("IgnoreHosts", Val::Str(" , ,  "))]);
+        h.run_with(&GnomeUser, None, Some(&jdoe()));
+        assert!(h.file(KEYFILE).unwrap().contains("ignore-hosts=['localhost', '127.0.0.0/8', '::1']\n"));
+        h.enable("UserGnomeProxy", &[("HttpProxy", Val::Str("proxy:3128")), ("IgnoreHosts", Val::Str(",corp.local,, "))]);
+        h.run_with(&GnomeUser, None, Some(&jdoe()));
+        assert!(h.file(KEYFILE).unwrap().contains("ignore-hosts=['corp.local']\n"));
+        assert_eq!(gv_strings(&[]).unwrap(), "@as []");
+        assert!(!plausible_gvariant("{}") && plausible_gvariant("@a{sv} {}"));
+    }
+
+    /// The `local` database and the folders lgp made go with the last GNOME
+    /// policy (here at a revert, as at `lgp leave`), unless the admin used them.
+    #[test]
+    fn what_lgp_made_goes_with_the_last_policy() {
+        let mut h = Harness::new();
+        install(&h.sys, "dconf");
+        let compiled = h.sys.path("/etc/dconf/db/local");
+        h.fake.on_run("dconf compile /etc/dconf/db/local ", move || std::fs::write(&compiled, b"GVariant").unwrap());
+        h.enable("UserGnomeScreenLock", &[]);
+        h.enable("GnomeSettings", &[("Settings", Val::Pairs(&[("org/gnome/desktop/interface/clock-format", "'24h'")]))]);
+        assert_eq!(h.run(&Gnome).status, CseStatus::Ok);
+        assert_eq!(h.run_with(&GnomeUser, None, Some(&jdoe())).status, CseStatus::Ok);
+        assert!(h.file(PROFILE).is_some() && h.file("/etc/dconf/db/local").is_some());
+        // The computer's policy goes first: the user's database still needs local.
+        h.clear();
+        h.run(&Gnome);
+        assert!(h.file("/etc/dconf/db/local").is_some() && h.state.cse.contains_key("gnome"));
+        h.run_with(&GnomeUser, None, Some(&jdoe()));
+        assert!(!h.sys.path("/etc/dconf").exists(), "lgp's dconf folders survived");
+        assert!(!h.state.cse.contains_key("gnome") && h.state.files.is_empty());
+
+        // The admin puts a key file of their own into local.d: local is theirs now.
+        h.enable("UserGnomeScreenLock", &[]);
+        h.run_with(&GnomeUser, None, Some(&jdoe()));
+        h.put("/etc/dconf/db/local.d/00-site", "[org/x]\nk=1\n");
+        h.clear();
+        let r = h.run_with(&GnomeUser, None, Some(&jdoe()));
+        assert!(h.file("/etc/dconf/db/local").is_some() && h.file("/etc/dconf/db/local.d/00-site").is_some(), "{:?}", r.changes);
+        assert!(!h.state.cse.contains_key("gnome"), "forgotten all the same");
     }
 
     #[test]
