@@ -221,6 +221,10 @@ mod tests {
             assert!(!assess(measured(device, files), 0, true).slow);
         }
         assert!(!measured("eth0", &[("uevent", "INTERFACE=eth0\n")]).wwan);
+        // A modem driven by pppd is not recognised, and reports no speed: fast.
+        let ppp = measured("ppp0", &[("uevent", "INTERFACE=ppp0\n")]);
+        assert!(!ppp.wwan && ppp.kbps.is_none());
+        assert!(!assess(ppp, DEFAULT_THRESHOLD_KBPS, true).slow);
     }
 
     #[test]
