@@ -3,8 +3,8 @@
 [![CI](https://github.com/ssan9876/lgp/actions/workflows/ci.yml/badge.svg)](https://github.com/ssan9876/lgp/actions/workflows/ci.yml)
 
 > **Alpha.** lgp has been tested against Windows Server 2025 (domain functional level
-> 2025) with a Debian 13 client, and against Samba 4.19 with Ubuntu 24.04 and Rocky
-> Linux 9 clients. It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
+> 2025) with Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients, and against Samba 4.19
+> with Ubuntu 24.04 and Rocky Linux 9 clients. It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
 > not in production.
 
 Join Linux computers to Active Directory and manage them with **Group Policy, the
@@ -80,8 +80,8 @@ background refresh). `lgp result` shows what applied.
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
 
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
-Server 2025 (Debian 13 client) and Samba 4.19 (Ubuntu 24.04 and Rocky Linux 9
-clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
+Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
+(Ubuntu 24.04 and Rocky Linux 9 clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
 
 ## Installing
 
