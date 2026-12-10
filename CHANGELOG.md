@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Slow link detection**, as on Windows. Each online refresh finds the interface that
+  routes to the domain controller (`ip route get`) and reads its speed: sysfs, or `iw`
+  for Wi-Fi. It does not time pings. A speed that cannot be read (VPN, virtual devices)
+  counts as fast. lgp honours *Configure Group Policy slow link detection*
+  (`GroupPolicyMinTransferRate`, default 500 kbps, 0 = off; the User Configuration
+  policy sets the threshold for user refreshes; *Always treat WWAN connections as a slow
+  link*). Over a slow link Software and both Scripts extensions are not run, so they
+  keep what they applied before and nothing is reverted. *Allow processing across a slow
+  network connection* in *Configure scripts policy processing* / *Configure software
+  Installation policy processing* runs them anyway. Offline refreshes and `lgp leave`
+  skip nothing. `lgp result` shows `Link to DC: <kbps> via <device> (fast|SLOW ...)`,
+  and the RSOP JSON has `link`.
+
 ## [0.1.0-alpha.5] - 2026-12-10
 
 ### Added
