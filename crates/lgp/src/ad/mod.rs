@@ -16,6 +16,7 @@ use lgp_core::gplink::{parse_gplink, GPOPTIONS_BLOCK_INHERITANCE};
 use lgp_core::gpo::{normalize_guid, wmi_filter_id, Gpo};
 use lgp_core::resolve::{Som, SomKind};
 use lgp_core::sid::{Sid, AUTHENTICATED_USERS, EVERYONE, THIS_ORGANIZATION};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -31,11 +32,15 @@ const GPO_ATTRS: &[&str] = &[
     "gPCWQLFilter",
 ];
 
+fn ccache_name(sys: &Sys) -> String {
+    format!("FILE:{}", sys.path(format!("{STATE_DIR}/machine.ccache")).display())
+}
+
 /// Gets a TGT for the computer account from the host keytab into lgp's own
 /// credential cache, and returns the cache name.
 pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
     sys.create_dir_all(STATE_DIR)?;
-    let ccache = format!("FILE:{}", sys.path(format!("{STATE_DIR}/machine.ccache")).display());
+    let ccache = ccache_name(sys);
     let out = sys.query(Cmd::new("kinit").args(["-k", "-t", &cfg.keytab, "-c", &ccache, &cfg.machine_principal()]).timeout_secs(30))?;
     if !out.ok() {
         bail!(
@@ -51,6 +56,54 @@ pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
     Ok(ccache)
 }
 
+/// For the change watch only: the computer's ticket already in lgp's cache
+/// when it stays valid for at least `min` more, so that a poll every few
+/// minutes does not ask the KDC each time; otherwise a new one
+/// ([`machine_ccache`]). A refresh always gets a new one.
+pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result<String> {
+    let ccache = ccache_name(sys);
+    match tgt_valid_for(sys, &ccache) {
+        Some(left) if left >= min => Ok(ccache),
+        _ => machine_ccache(sys, cfg),
+    }
+}
+
+/// How much longer the TGT in `ccache` is valid; `None` when there is none,
+/// it expired, or `klist` says something this cannot read (then: a new one).
+fn tgt_valid_for(sys: &Sys, ccache: &str) -> Option<std::time::Duration> {
+    // -s: exit status only, 0 for a TGT that has not expired.
+    if !sys.query(Cmd::new("klist").args(["-s", "-c", ccache]).timeout_secs(10)).ok()?.ok() {
+        return None;
+    }
+    let out = sys.query(Cmd::new("klist").args(["-c", ccache]).env("LC_ALL", "C").timeout_secs(10)).ok()?;
+    if !out.ok() {
+        return None;
+    }
+    let expires = tgt_expiry(&out.stdout)?;
+    (expires - chrono::Local::now()).to_std().ok()
+}
+
+/// The expiry of the TGT in MIT `klist` output under `LC_ALL=C`: the line
+/// "<start date> <time>  <expiry date> <time>  krbtgt/REALM@REALM".
+fn tgt_expiry(klist: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+    let line = klist.lines().find(|l| l.contains("krbtgt/"))?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let when = format!("{} {}", words.get(2)?, words.get(3)?);
+    let naive = ["%m/%d/%y %H:%M:%S", "%m/%d/%Y %H:%M:%S"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(&when, f).ok())?;
+    chrono::Local.from_local_datetime(&naive).earliest()
+}
+
+/// Where policy is read: what [`AdSource::discover`] found. The change watch
+/// keeps it between polls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub dc: String,
+    pub site: Option<String>,
+    pub default_nc: String,
+    pub config_nc: String,
+}
+
 pub struct AdSource<'a> {
     sys: &'a Sys,
     cfg: &'a Config,
@@ -60,26 +113,48 @@ pub struct AdSource<'a> {
     config_nc: String,
     machine_ccache: String,
     force_download: bool,
+    /// What this source read, by (ticket, DN): a principal and the computer
+    /// (loopback, or the change watch's users) share SOMs and GPOs.
+    soms: RefCell<HashMap<(String, String), Option<Som>>>,
+    gpos: RefCell<HashMap<(String, String, bool), Option<Gpo>>>,
 }
 
 impl<'a> AdSource<'a> {
     pub fn connect(sys: &'a Sys, cfg: &'a Config, force_download: bool) -> Result<Self> {
         let machine_ccache = machine_ccache(sys, cfg)?;
+        let conn = Self::discover(sys, cfg, &machine_ccache)?;
+        Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download))
+    }
+
+    /// A domain controller and the computer's site (`adcli info`), and the
+    /// naming contexts (the rootDSE).
+    pub fn discover(sys: &Sys, cfg: &Config, ccache: &str) -> Result<Connection> {
         let info = discover::adcli_info(sys, &cfg.domain, cfg.domain_controller.as_deref())?;
         let dc = cfg.domain_controller.clone().unwrap_or(info.domain_controller);
         let site = cfg.site.clone().or(info.computer_site);
-        let probe = Ldap { sys, server: dc.clone(), ccache: machine_ccache.clone(), timeout_secs: cfg.network_timeout_secs };
+        let probe = Ldap { sys, server: dc.clone(), ccache: ccache.to_owned(), timeout_secs: cfg.network_timeout_secs };
         let root = probe.base("", &["defaultNamingContext", "configurationNamingContext"])?.context("cannot read the rootDSE")?;
-        Ok(Self {
-            sys,
-            cfg,
+        Ok(Connection {
             dc,
             site,
             default_nc: root.str("defaultNamingContext").context("rootDSE has no defaultNamingContext")?,
             config_nc: root.str("configurationNamingContext").context("rootDSE has no configurationNamingContext")?,
+        })
+    }
+
+    pub fn with_connection(sys: &'a Sys, cfg: &'a Config, conn: Connection, machine_ccache: String, force_download: bool) -> Self {
+        Self {
+            sys,
+            cfg,
+            dc: conn.dc,
+            site: conn.site,
+            default_nc: conn.default_nc,
+            config_nc: conn.config_nc,
             machine_ccache,
             force_download,
-        })
+            soms: RefCell::default(),
+            gpos: RefCell::default(),
+        }
     }
 
     fn ldap(&self, ccache: Option<&str>) -> Ldap<'a> {
@@ -87,18 +162,33 @@ impl<'a> AdSource<'a> {
     }
 
     fn read_som(&self, ldap: &Ldap, dn: &str, kind: SomKind) -> Result<Option<Som>> {
-        let Some(e) = ldap.base(dn, &["gPLink", "gPOptions"])? else { return Ok(None) };
-        Ok(Some(Som {
+        let key = (ldap.ccache.clone(), dn.to_ascii_lowercase());
+        if let Some(s) = self.soms.borrow().get(&key) {
+            return Ok(s.clone());
+        }
+        let som = ldap.base(dn, &["gPLink", "gPOptions"])?.map(|e| Som {
             dn: dn.to_owned(),
             kind,
             links: e.str("gPLink").map(|l| parse_gplink(&l)).unwrap_or_default(),
             block_inheritance: e.u32("gPOptions").unwrap_or(0) & GPOPTIONS_BLOCK_INHERITANCE != 0,
-        }))
+        });
+        self.soms.borrow_mut().insert(key, som.clone());
+        Ok(som)
     }
 
     /// A GPO's container; `sd`: with its security descriptor (security
     /// filtering), which the change watch does not need.
     fn read_gpo(&self, ldap: &Ldap, dn: &str, sd: bool) -> Result<Option<Gpo>> {
+        let key = (ldap.ccache.clone(), dn.to_ascii_lowercase(), sd);
+        if let Some(g) = self.gpos.borrow().get(&key) {
+            return Ok(g.clone());
+        }
+        let gpo = self.read_gpo_from(ldap, dn, sd)?;
+        self.gpos.borrow_mut().insert(key, gpo.clone());
+        Ok(gpo)
+    }
+
+    fn read_gpo_from(&self, ldap: &Ldap, dn: &str, sd: bool) -> Result<Option<Gpo>> {
         const FILTER: &str = "(objectClass=groupPolicyContainer)";
         let found = if sd {
             ldap.search_with_sd(dn, LScope::Base, FILTER, GPO_ATTRS)?
@@ -271,6 +361,61 @@ impl<'a> Directory for AdSource<'a> {
 mod tests {
     use super::*;
 
+    fn connection() -> Connection {
+        Connection {
+            dc: "dc1.corp.example.com".into(),
+            site: None,
+            default_nc: "DC=corp,DC=example,DC=com".into(),
+            config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
+        }
+    }
+
+    fn config() -> Config {
+        Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "LINUX01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        }
+    }
+
+    /// The change watch keeps a TGT that is valid for 10 more minutes; one
+    /// about to expire, an expired one, or `klist` output it cannot read
+    /// gets a new one.
+    #[test]
+    fn the_watch_reuses_a_ticket_that_is_still_valid() {
+        let ten = std::time::Duration::from_secs(600);
+        let klist = |expires: chrono::DateTime<chrono::Local>, fmt: &str| {
+            format!(
+                "Ticket cache: FILE:/var/lib/lgp/machine.ccache\nDefault principal: LINUX01$@CORP.EXAMPLE.COM\n\nValid starting     Expires            Service principal\n{}  {}  krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n\trenew until {}\n",
+                (expires - chrono::Duration::hours(10)).format(fmt),
+                expires.format(fmt),
+                expires.format(fmt)
+            )
+        };
+        let now = chrono::Local::now();
+        let cases = [
+            ("9 hours left", 0, klist(now + chrono::Duration::hours(9), "%m/%d/%y %H:%M:%S"), false),
+            ("9 hours left, 4-digit year", 0, klist(now + chrono::Duration::hours(9), "%m/%d/%Y %H:%M:%S"), false),
+            ("5 minutes left", 0, klist(now + chrono::Duration::minutes(5), "%m/%d/%y %H:%M:%S"), true),
+            ("expired (klist -s fails)", 1, klist(now + chrono::Duration::hours(9), "%m/%d/%y %H:%M:%S"), true),
+            ("unreadable", 0, "Ticket cache: FILE:x\nkrbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n".to_owned(), true),
+        ];
+        for (what, s_code, listing, kinit) in cases {
+            let (_d, sys, fake) = crate::sys::testing::sys();
+            fake.respond("klist -s", s_code, "");
+            fake.respond("klist -c", 0, &listing);
+            let ccache = watch_ccache(&sys, &config(), ten).unwrap();
+            assert!(ccache.ends_with("/var/lib/lgp/machine.ccache"), "{what}: {ccache}");
+            assert_eq!(fake.ran("kinit"), kinit, "{what}: {:?}", fake.commands());
+            assert!(fake.cmds_of("klist -c").iter().all(|c| c.env.iter().any(|(k, v)| k == "LC_ALL" && v == "C")), "{what}");
+        }
+    }
+
     #[test]
     fn kinit_failure_names_the_common_causes() {
         let (_d, sys, fake) = crate::sys::testing::sys();
@@ -306,16 +451,7 @@ mod tests {
             sssd_domain: None,
             network_timeout_secs: 5,
         };
-        let src = AdSource {
-            sys: &sys,
-            cfg: &cfg,
-            dc: "dc1.corp.example.com".into(),
-            site: None,
-            default_nc: "DC=corp,DC=example,DC=com".into(),
-            config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
-            machine_ccache: "FILE:/var/lib/lgp/machine.ccache".into(),
-            force_download: false,
-        };
+        let src = AdSource::with_connection(&sys, &cfg, connection(), "FILE:/var/lib/lgp/machine.ccache".into(), false);
         let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(Sid::well_known(s).to_bytes());
         const P: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
         let user = "CN=John Doe,OU=Staff,OU=Corp,DC=corp,DC=example,DC=com";
@@ -362,16 +498,7 @@ mod tests {
             sssd_domain: None,
             network_timeout_secs: 5,
         };
-        let src = AdSource {
-            sys: &sys,
-            cfg: &cfg,
-            dc: "dc1.corp.example.com".into(),
-            site: None,
-            default_nc: "DC=corp,DC=example,DC=com".into(),
-            config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
-            machine_ccache: "FILE:/var/lib/lgp/machine.ccache".into(),
-            force_download: false,
-        };
+        let src = AdSource::with_connection(&sys, &cfg, connection(), "FILE:/var/lib/lgp/machine.ccache".into(), false);
         const P: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
         let computer = "CN=LINUX01,OU=Linux,DC=corp,DC=example,DC=com";
         let sid = base64::engine::general_purpose::STANDARD.encode(Sid::well_known("S-1-5-21-1-2-3-1105").to_bytes());
@@ -397,6 +524,8 @@ mod tests {
         assert_eq!(snap.gpos.len(), 2);
         let refreshed = crate::source::fingerprint(&snap.soms, &snap.gpos);
 
+        // A new source, as each poll of the watch has.
+        let src = AdSource::with_connection(&sys, &cfg, connection(), "FILE:/var/lib/lgp/machine.ccache".into(), false);
         fake.log.lock().unwrap().clear();
         assert_eq!(src.fingerprint(&Principal::Machine).unwrap(), refreshed);
         let reads = fake.commands();
@@ -405,5 +534,15 @@ mod tests {
             reads.iter().all(|c| !c.contains(" -E ") && !c.contains("nTSecurityDescriptor") && !c.contains("tokenGroups") && !c.contains("member:")),
             "{reads:?}"
         );
+
+        // A user in the same OU, in the same poll: only the account is read.
+        fake.respond(
+            &format!("{P}DC=corp,DC=example,DC=com -s sub (&(objectCategory=user)(sAMAccountName=jdoe))"),
+            0,
+            &format!("dn: CN=John Doe,OU=Linux,DC=corp,DC=example,DC=com\nobjectSid:: {sid}\n"),
+        );
+        fake.log.lock().unwrap().clear();
+        assert_eq!(src.fingerprint(&Principal::User { name: "jdoe".into(), ccache: None }).unwrap(), refreshed);
+        assert_eq!(fake.commands().len(), 1, "{:?}", fake.commands());
     }
 }

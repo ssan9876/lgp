@@ -87,6 +87,10 @@ pub struct Rsop {
     /// it was offline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_fingerprint: Option<String>,
+    /// ...read with the user's own ticket (a logon), not the computer's, which
+    /// the watch polls with: the two may see different GPOs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_user_ticket: bool,
 }
 
 pub fn key_for(principal: &Principal) -> String {

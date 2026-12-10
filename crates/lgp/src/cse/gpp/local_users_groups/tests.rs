@@ -194,6 +194,7 @@ fn unsupported_filter_skips_the_item_with_a_warning_in_lgp_result() {
         errors: vec![],
         dry_run: false,
         watch_fingerprint: None,
+        watch_user_ticket: false,
     };
     let text = crate::rsop::render(&rsop, false);
     assert!(text.contains("* skipped  Local group \"auditors\" [GPO G]: unsupported targeting: FilterWmi"), "{text}");

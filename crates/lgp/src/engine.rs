@@ -35,8 +35,10 @@ struct Gathered {
     sids: Option<Vec<Sid>>,
     resolution: Resolution,
     dirs: Vec<GpoDir>,
-    /// The change watch's fingerprint of what was gathered online.
+    /// The change watch's fingerprint of what was gathered online, and whether
+    /// it was read with the user's own ticket.
     fingerprint: Option<String>,
+    user_ticket: bool,
 }
 
 pub struct Engine<'a> {
@@ -253,6 +255,12 @@ impl<'a> Engine<'a> {
             Principal::Machine => self.cfg.map(|c| c.computer_account.clone()).unwrap_or_else(|| "local".into()),
             Principal::User { name, .. } => name.clone(),
         };
+        // Offline: the last one read online, so that the watch still sees a
+        // change made while the domain was away, and nothing else.
+        let (watch_fingerprint, watch_user_ticket) = match gathered.fingerprint {
+            Some(fp) => (Some(fp), gathered.user_ticket),
+            None => previous.as_ref().map(|p| (p.watch_fingerprint.clone(), p.watch_user_ticket)).unwrap_or_default(),
+        };
         let rsop = Rsop {
             scope,
             principal: principal_name,
@@ -270,9 +278,8 @@ impl<'a> Engine<'a> {
             native: native_settings(self.defs, &reg, scope),
             errors,
             dry_run: self.sys.dry_run,
-            // Offline: the last one read online, so that the watch still sees a
-            // change made while the domain was away, and nothing else.
-            watch_fingerprint: gathered.fingerprint.or_else(|| previous.as_ref().and_then(|p| p.watch_fingerprint.clone())),
+            watch_fingerprint,
+            watch_user_ticket,
         };
         if !self.sys.dry_run {
             rsop::save(self.sys, &key, &rsop)?;
@@ -424,6 +431,7 @@ impl<'a> Engine<'a> {
             resolution,
             dirs,
             fingerprint: Some(fingerprint),
+            user_ticket: matches!(principal, Principal::User { ccache: Some(_), .. }),
         })
     }
 
@@ -439,6 +447,7 @@ impl<'a> Engine<'a> {
             resolution: Resolution::default(),
             dirs: Vec::new(),
             fingerprint: None,
+            user_ticket: false,
         };
         let Some(prev) = previous else { return g };
         g.dc = prev.dc.clone();
@@ -834,6 +843,7 @@ mod tests {
             errors: vec![],
             dry_run: false,
             watch_fingerprint: None,
+            watch_user_ticket: false,
         };
         rsop::save(&sys, "user-jdoe", &user_rsop).unwrap();
 
