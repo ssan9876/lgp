@@ -37,6 +37,7 @@ categories:
   - { id: Linux_Security, parent: Linux, name: Local Account Security }
   - { id: Linux_Desktop, parent: Linux, name: Desktop (GNOME) }
   - { id: Linux_GroupPolicy, parent: Linux, name: Group Policy }
+  - { id: Linux_System, parent: Linux, name: System }
 
 policies:
   # ---------------------------------------------------------------- SSH Server
@@ -639,6 +640,148 @@ policies:
     elements:
       - { type: list, id: Settings, label: "Keys and values:", explicit_value: true }
       - { type: boolean, id: Lock, label: "Lock these settings so the user cannot change them", default: true }
+
+  # ---------------------------------------------------------------- System
+  - id: TimeServers
+    category: Linux_System
+    class: Machine
+    key: System
+    name: Time servers
+    explain: |
+      Sets the servers the computer synchronizes its clock with. Kerberos needs the clocks of the computer and
+      the domain controllers to be within 5 minutes of each other, so "Domain controllers" is the safe choice.
+
+      If you enable this policy, choose where the time comes from:
+        - Domain controllers: the domain controllers of the computer's site, or of the domain if the site has none, from DNS (_ldap._tcp.<site>._sites.dc._msdcs.<domain>), looked up at every refresh.
+        - These servers: the host names or addresses in the list.
+      The distribution's own servers are turned off, unless "Also use the distribution's servers" is checked.
+
+      Written for the time service in use. chrony: a sources file in its sourcedir (for example
+      /etc/chrony/sources.d/lgp.sources), else a file in its confdir, else its configuration file; the
+      distribution's pool and server lines are commented out with "#lgp-off:" and restored exactly when the
+      policy is removed. systemd-timesyncd: /etc/systemd/timesyncd.conf.d/60-lgp.conf (NTP=, and an empty
+      FallbackNTP= to turn off the distribution's servers). If neither is installed, nothing is changed and lgp
+      result shows a warning.
+
+      If you do not configure this policy, the Windows policy "Configure Windows NTP Client" (System > Windows
+      Time Service > Time Providers) applies when a GPO sets it: Type NT5DS or AllSync uses the domain
+      controllers, NTP the servers in NtpServer (flags such as ",0x9" are ignored), and NoSync leaves the time
+      servers alone. So a GPO made for Windows computers also sets the time servers of Linux computers.
+
+      If you disable this policy, lgp leaves the time servers alone, also when the Windows policy is set.
+
+      The domain controllers must serve good time: a PDC emulator that runs on its local clock reports a large
+      root dispersion, and chrony and systemd-timesyncd may then refuse it. Give the PDC emulator a reliable
+      time source, as Windows recommends.
+    elements:
+      - type: enum
+        id: Source
+        label: "Synchronize with:"
+        default: 0
+        items:
+          - { name: "Domain controllers", value: "dcs" }
+          - { name: "These servers", value: "list" }
+      - { type: list, id: Servers, label: "Servers (for These servers):" }
+      - { type: boolean, id: KeepDistributionServers, label: "Also use the distribution's servers", default: false }
+
+  - id: AutomaticUpdates
+    category: Linux_System
+    class: Machine
+    key: System
+    name: Automatic updates
+    explain: |
+      Controls the distribution's automatic package updates: unattended-upgrades on Debian and Ubuntu,
+      dnf-automatic on RHEL, Rocky and Alma.
+
+      If you enable this policy, choose:
+        - Off: no automatic updates, also not the distribution's default (Ubuntu installs security updates every day by default).
+        - Download only: updates are downloaded, not installed.
+        - Install security updates.
+        - Install all updates: the distribution's updates (on Debian and Ubuntu, not those of other repositories).
+      The updates run every day at the given time (HH:MM, 24-hour clock, the computer's time zone). With
+      "When needed", the computer restarts at the restart time after an update that needs it (a new kernel, for
+      example).
+
+      Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for
+      apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original
+      is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in; lgp enables
+      the timer, and disables it again only if lgp enabled it.
+
+      The package (unattended-upgrades or dnf-automatic) must be installed: if it is not, nothing is changed and
+      lgp result shows a warning naming it. Install it with "Software > Install packages".
+
+      If you disable this policy, automatic updates are off, as with Off. If you do not configure it, the
+      distribution's settings apply.
+
+      The Windows policy "Configure Automatic Updates" does not apply to Linux computers.
+    elements:
+      - type: enum
+        id: Mode
+        label: "Updates:"
+        default: 2
+        items:
+          - { name: "Off", value: "off" }
+          - { name: "Download only", value: "download" }
+          - { name: "Install security updates", value: "security" }
+          - { name: "Install all updates", value: "all" }
+      - { type: text, id: Time, label: "Run every day at (HH:MM):", default: "03:00" }
+      - type: enum
+        id: Reboot
+        label: "Restart after updates:"
+        default: 0
+        items:
+          - { name: "Never", value: "never" }
+          - { name: "When needed, at the restart time", value: "when-needed" }
+      - { type: text, id: RebootTime, label: "Restart time (HH:MM):", default: "04:00" }
+
+  - id: JournaldLimits
+    category: Linux_System
+    class: Machine
+    key: System
+    name: System journal (journald)
+    explain: |
+      Sets where the system journal is kept and how much it may use, like the event log size and retention
+      settings on Windows.
+
+      If you enable this policy, only the settings you give are written, to
+      /etc/systemd/journald.conf.d/60-lgp.conf, and journald is restarted:
+        - Storage: Persistent keeps the journal on disk (/var/log/journal), Volatile in memory only, Automatic on disk only if /var/log/journal exists.
+        - Maximum disk use and the space to keep free, in MB (SystemMaxUse, SystemKeepFree).
+        - Delete entries older than a number of days (MaxRetentionSec).
+        - Forward to syslog (ForwardToSyslog) and compress large entries (Compress).
+      A value of 0 or "Distribution default" leaves that setting to the distribution.
+
+      If you disable or do not configure this policy, the distribution's settings apply. A journal kept on
+      disk stays there when the policy is removed.
+    elements:
+      - type: enum
+        id: Storage
+        label: "Storage:"
+        default: 0
+        items:
+          - { name: "Distribution default", value: "default" }
+          - { name: "Automatic", value: "auto" }
+          - { name: "Persistent (on disk)", value: "persistent" }
+          - { name: "Volatile (in memory)", value: "volatile" }
+      - { type: decimal, id: MaxUseMB, label: "Maximum disk use (MB, 0 = default):", min: 0, max: 1048576, default: 0 }
+      - { type: decimal, id: KeepFreeMB, label: "Keep free on disk (MB, 0 = default):", min: 0, max: 1048576, default: 0 }
+      - { type: decimal, id: MaxRetentionDays, label: "Delete entries older than (days, 0 = default):", min: 0, max: 36500, default: 0 }
+      - type: enum
+        id: ForwardToSyslog
+        label: "Forward to syslog:"
+        default: 0
+        items:
+          - { name: "Distribution default", value: "default" }
+          - { name: "Yes", value: "yes" }
+          - { name: "No", value: "no" }
+      - type: enum
+        id: Compress
+        label: "Compress large entries:"
+        default: 0
+        items:
+          - { name: "Distribution default", value: "default" }
+          - { name: "Yes", value: "yes" }
+          - { name: "No", value: "no" }
 
   # ---------------------------------------------------------------- Group Policy
   - id: UserPolicyRefresh

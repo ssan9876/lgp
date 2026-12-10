@@ -48,6 +48,9 @@
     <category name="Linux_GroupPolicy" displayName="$(string.Cat_Linux_GroupPolicy)">
       <parentCategory ref="Linux" />
     </category>
+    <category name="Linux_System" displayName="$(string.Cat_Linux_System)">
+      <parentCategory ref="Linux" />
+    </category>
   </categories>
   <policies>
     <policy name="SshPermitRootLogin" class="Machine" displayName="$(string.SshPermitRootLogin)" explainText="$(string.SshPermitRootLogin_Help)" presentation="$(presentation.SshPermitRootLogin)" key="Software\Policies\LinuxGP\SSH" valueName="SshPermitRootLogin">
@@ -414,6 +417,67 @@
       <elements>
         <list id="Settings" key="Software\Policies\LinuxGP\Desktop\GNOME\UserGnomeSettings_Settings" explicitValue="true" />
         <boolean id="Lock" valueName="UserGnomeSettings_Lock"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="TimeServers" class="Machine" displayName="$(string.TimeServers)" explainText="$(string.TimeServers_Help)" presentation="$(presentation.TimeServers)" key="Software\Policies\LinuxGP\System" valueName="TimeServers">
+      <parentCategory ref="Linux_System" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <enum id="Source" valueName="TimeServers_Source" required="true">
+          <item displayName="$(string.TimeServers_Source_0)"><value><string>dcs</string></value></item>
+          <item displayName="$(string.TimeServers_Source_1)"><value><string>list</string></value></item>
+        </enum>
+        <list id="Servers" key="Software\Policies\LinuxGP\System\TimeServers_Servers" valuePrefix="Item" />
+        <boolean id="KeepDistributionServers" valueName="TimeServers_KeepDistributionServers"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>
+      </elements>
+    </policy>
+    <policy name="AutomaticUpdates" class="Machine" displayName="$(string.AutomaticUpdates)" explainText="$(string.AutomaticUpdates_Help)" presentation="$(presentation.AutomaticUpdates)" key="Software\Policies\LinuxGP\System" valueName="AutomaticUpdates">
+      <parentCategory ref="Linux_System" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <enum id="Mode" valueName="AutomaticUpdates_Mode" required="true">
+          <item displayName="$(string.AutomaticUpdates_Mode_0)"><value><string>off</string></value></item>
+          <item displayName="$(string.AutomaticUpdates_Mode_1)"><value><string>download</string></value></item>
+          <item displayName="$(string.AutomaticUpdates_Mode_2)"><value><string>security</string></value></item>
+          <item displayName="$(string.AutomaticUpdates_Mode_3)"><value><string>all</string></value></item>
+        </enum>
+        <text id="Time" valueName="AutomaticUpdates_Time" maxLength="4096" />
+        <enum id="Reboot" valueName="AutomaticUpdates_Reboot" required="true">
+          <item displayName="$(string.AutomaticUpdates_Reboot_0)"><value><string>never</string></value></item>
+          <item displayName="$(string.AutomaticUpdates_Reboot_1)"><value><string>when-needed</string></value></item>
+        </enum>
+        <text id="RebootTime" valueName="AutomaticUpdates_RebootTime" maxLength="4096" />
+      </elements>
+    </policy>
+    <policy name="JournaldLimits" class="Machine" displayName="$(string.JournaldLimits)" explainText="$(string.JournaldLimits_Help)" presentation="$(presentation.JournaldLimits)" key="Software\Policies\LinuxGP\System" valueName="JournaldLimits">
+      <parentCategory ref="Linux_System" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <enum id="Storage" valueName="JournaldLimits_Storage" required="true">
+          <item displayName="$(string.JournaldLimits_Storage_0)"><value><string>default</string></value></item>
+          <item displayName="$(string.JournaldLimits_Storage_1)"><value><string>auto</string></value></item>
+          <item displayName="$(string.JournaldLimits_Storage_2)"><value><string>persistent</string></value></item>
+          <item displayName="$(string.JournaldLimits_Storage_3)"><value><string>volatile</string></value></item>
+        </enum>
+        <decimal id="MaxUseMB" valueName="JournaldLimits_MaxUseMB" minValue="0" maxValue="1048576" />
+        <decimal id="KeepFreeMB" valueName="JournaldLimits_KeepFreeMB" minValue="0" maxValue="1048576" />
+        <decimal id="MaxRetentionDays" valueName="JournaldLimits_MaxRetentionDays" minValue="0" maxValue="36500" />
+        <enum id="ForwardToSyslog" valueName="JournaldLimits_ForwardToSyslog" required="true">
+          <item displayName="$(string.JournaldLimits_ForwardToSyslog_0)"><value><string>default</string></value></item>
+          <item displayName="$(string.JournaldLimits_ForwardToSyslog_1)"><value><string>yes</string></value></item>
+          <item displayName="$(string.JournaldLimits_ForwardToSyslog_2)"><value><string>no</string></value></item>
+        </enum>
+        <enum id="Compress" valueName="JournaldLimits_Compress" required="true">
+          <item displayName="$(string.JournaldLimits_Compress_0)"><value><string>default</string></value></item>
+          <item displayName="$(string.JournaldLimits_Compress_1)"><value><string>yes</string></value></item>
+          <item displayName="$(string.JournaldLimits_Compress_2)"><value><string>no</string></value></item>
+        </enum>
       </elements>
     </policy>
     <policy name="UserPolicyRefresh" class="Machine" displayName="$(string.UserPolicyRefresh)" explainText="$(string.UserPolicyRefresh_Help)" presentation="$(presentation.UserPolicyRefresh)" key="Software\Policies\LinuxGP\GroupPolicy" valueName="UserPolicyRefresh">

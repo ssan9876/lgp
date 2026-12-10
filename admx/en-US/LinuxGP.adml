@@ -19,6 +19,7 @@
       <string id="Cat_Linux_Security">Local Account Security</string>
       <string id="Cat_Linux_Desktop">Desktop (GNOME)</string>
       <string id="Cat_Linux_GroupPolicy">Group Policy</string>
+      <string id="Cat_Linux_System">System</string>
       <string id="SshPermitRootLogin">Permit root login over SSH</string>
       <string id="SshPermitRootLogin_Help">Controls whether the root account may log in over SSH (sshd PermitRootLogin).
 
@@ -195,6 +196,67 @@ Shell programs and system services use the environment instead: see &quot;Proxy 
   org/gnome/desktop/interface/color-scheme   &apos;prefer-dark&apos;
 
 With &quot;Lock these settings&quot; checked, the user cannot change them. A key Computer Configuration also sets keeps the computer&apos;s value.</string>
+      <string id="TimeServers">Time servers</string>
+      <string id="TimeServers_Help">Sets the servers the computer synchronizes its clock with. Kerberos needs the clocks of the computer and the domain controllers to be within 5 minutes of each other, so &quot;Domain controllers&quot; is the safe choice.
+
+If you enable this policy, choose where the time comes from:
+  - Domain controllers: the domain controllers of the computer&apos;s site, or of the domain if the site has none, from DNS (_ldap._tcp.&lt;site&gt;._sites.dc._msdcs.&lt;domain&gt;), looked up at every refresh.
+  - These servers: the host names or addresses in the list.
+The distribution&apos;s own servers are turned off, unless &quot;Also use the distribution&apos;s servers&quot; is checked.
+
+Written for the time service in use. chrony: a sources file in its sourcedir (for example /etc/chrony/sources.d/lgp.sources), else a file in its confdir, else its configuration file; the distribution&apos;s pool and server lines are commented out with &quot;#lgp-off:&quot; and restored exactly when the policy is removed. systemd-timesyncd: /etc/systemd/timesyncd.conf.d/60-lgp.conf (NTP=, and an empty FallbackNTP= to turn off the distribution&apos;s servers). If neither is installed, nothing is changed and lgp result shows a warning.
+
+If you do not configure this policy, the Windows policy &quot;Configure Windows NTP Client&quot; (System &gt; Windows Time Service &gt; Time Providers) applies when a GPO sets it: Type NT5DS or AllSync uses the domain controllers, NTP the servers in NtpServer (flags such as &quot;,0x9&quot; are ignored), and NoSync leaves the time servers alone. So a GPO made for Windows computers also sets the time servers of Linux computers.
+
+If you disable this policy, lgp leaves the time servers alone, also when the Windows policy is set.
+
+The domain controllers must serve good time: a PDC emulator that runs on its local clock reports a large root dispersion, and chrony and systemd-timesyncd may then refuse it. Give the PDC emulator a reliable time source, as Windows recommends.</string>
+      <string id="TimeServers_Source_0">Domain controllers</string>
+      <string id="TimeServers_Source_1">These servers</string>
+      <string id="AutomaticUpdates">Automatic updates</string>
+      <string id="AutomaticUpdates_Help">Controls the distribution&apos;s automatic package updates: unattended-upgrades on Debian and Ubuntu, dnf-automatic on RHEL, Rocky and Alma.
+
+If you enable this policy, choose:
+  - Off: no automatic updates, also not the distribution&apos;s default (Ubuntu installs security updates every day by default).
+  - Download only: updates are downloaded, not installed.
+  - Install security updates.
+  - Install all updates: the distribution&apos;s updates (on Debian and Ubuntu, not those of other repositories).
+The updates run every day at the given time (HH:MM, 24-hour clock, the computer&apos;s time zone). With &quot;When needed&quot;, the computer restarts at the restart time after an update that needs it (a new kernel, for example).
+
+Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in; lgp enables the timer, and disables it again only if lgp enabled it.
+
+The package (unattended-upgrades or dnf-automatic) must be installed: if it is not, nothing is changed and lgp result shows a warning naming it. Install it with &quot;Software &gt; Install packages&quot;.
+
+If you disable this policy, automatic updates are off, as with Off. If you do not configure it, the distribution&apos;s settings apply.
+
+The Windows policy &quot;Configure Automatic Updates&quot; does not apply to Linux computers.</string>
+      <string id="AutomaticUpdates_Mode_0">Off</string>
+      <string id="AutomaticUpdates_Mode_1">Download only</string>
+      <string id="AutomaticUpdates_Mode_2">Install security updates</string>
+      <string id="AutomaticUpdates_Mode_3">Install all updates</string>
+      <string id="AutomaticUpdates_Reboot_0">Never</string>
+      <string id="AutomaticUpdates_Reboot_1">When needed, at the restart time</string>
+      <string id="JournaldLimits">System journal (journald)</string>
+      <string id="JournaldLimits_Help">Sets where the system journal is kept and how much it may use, like the event log size and retention settings on Windows.
+
+If you enable this policy, only the settings you give are written, to /etc/systemd/journald.conf.d/60-lgp.conf, and journald is restarted:
+  - Storage: Persistent keeps the journal on disk (/var/log/journal), Volatile in memory only, Automatic on disk only if /var/log/journal exists.
+  - Maximum disk use and the space to keep free, in MB (SystemMaxUse, SystemKeepFree).
+  - Delete entries older than a number of days (MaxRetentionSec).
+  - Forward to syslog (ForwardToSyslog) and compress large entries (Compress).
+A value of 0 or &quot;Distribution default&quot; leaves that setting to the distribution.
+
+If you disable or do not configure this policy, the distribution&apos;s settings apply. A journal kept on disk stays there when the policy is removed.</string>
+      <string id="JournaldLimits_Storage_0">Distribution default</string>
+      <string id="JournaldLimits_Storage_1">Automatic</string>
+      <string id="JournaldLimits_Storage_2">Persistent (on disk)</string>
+      <string id="JournaldLimits_Storage_3">Volatile (in memory)</string>
+      <string id="JournaldLimits_ForwardToSyslog_0">Distribution default</string>
+      <string id="JournaldLimits_ForwardToSyslog_1">Yes</string>
+      <string id="JournaldLimits_ForwardToSyslog_2">No</string>
+      <string id="JournaldLimits_Compress_0">Distribution default</string>
+      <string id="JournaldLimits_Compress_1">Yes</string>
+      <string id="JournaldLimits_Compress_2">No</string>
       <string id="UserPolicyRefresh">User Group Policy refresh interval</string>
       <string id="UserPolicyRefresh_Help">User policy (User Configuration) is applied when a domain user logs on, and then again in the background while the user has a session, so that changes made since apply without a new logon, like on Windows. The background refresh runs with the computer&apos;s credentials; each user&apos;s next one comes after the interval plus a random delay of up to the offset, so that users do not all refresh at once.
 
@@ -330,6 +392,25 @@ If you do not configure this policy, the Windows setting &quot;Set Group Policy 
       <presentation id="UserGnomeSettings">
         <listBox refId="Settings">Keys and values:</listBox>
         <checkBox refId="Lock" defaultChecked="true">Lock these settings so the user cannot change them</checkBox>
+      </presentation>
+      <presentation id="TimeServers">
+        <dropdownList refId="Source" noSort="true" defaultItem="0">Synchronize with:</dropdownList>
+        <listBox refId="Servers">Servers (for These servers):</listBox>
+        <checkBox refId="KeepDistributionServers" defaultChecked="false">Also use the distribution&apos;s servers</checkBox>
+      </presentation>
+      <presentation id="AutomaticUpdates">
+        <dropdownList refId="Mode" noSort="true" defaultItem="2">Updates:</dropdownList>
+        <textBox refId="Time"><label>Run every day at (HH:MM):</label><defaultValue>03:00</defaultValue></textBox>
+        <dropdownList refId="Reboot" noSort="true" defaultItem="0">Restart after updates:</dropdownList>
+        <textBox refId="RebootTime"><label>Restart time (HH:MM):</label><defaultValue>04:00</defaultValue></textBox>
+      </presentation>
+      <presentation id="JournaldLimits">
+        <dropdownList refId="Storage" noSort="true" defaultItem="0">Storage:</dropdownList>
+        <decimalTextBox refId="MaxUseMB" defaultValue="0">Maximum disk use (MB, 0 = default):</decimalTextBox>
+        <decimalTextBox refId="KeepFreeMB" defaultValue="0">Keep free on disk (MB, 0 = default):</decimalTextBox>
+        <decimalTextBox refId="MaxRetentionDays" defaultValue="0">Delete entries older than (days, 0 = default):</decimalTextBox>
+        <dropdownList refId="ForwardToSyslog" noSort="true" defaultItem="0">Forward to syslog:</dropdownList>
+        <dropdownList refId="Compress" noSort="true" defaultItem="0">Compress large entries:</dropdownList>
       </presentation>
       <presentation id="UserPolicyRefresh">
         <decimalTextBox refId="IntervalMinutes" defaultValue="90">Refresh user policy every (minutes):</decimalTextBox>
