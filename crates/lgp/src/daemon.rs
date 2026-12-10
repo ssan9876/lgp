@@ -27,6 +27,10 @@ fn random() -> u64 {
 
 pub fn run(sys: &Sys) -> Result<()> {
     log::info!("lgp daemon started");
+    match crate::join::refresh_join_files(sys) {
+        Ok(changed) => changed.iter().for_each(|c| log::info!("upgraded join setup: {c}")),
+        Err(e) => log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}"),
+    }
     loop {
         let native = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
         let delay = next_delay(native.refresh_minutes, native.refresh_offset_minutes, random());

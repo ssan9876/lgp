@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Computers joined by an earlier lgp get this version's PAM setup on upgrade, without
+  `lgp leave` and `lgp join`: when the daemon starts (the packages restart it after an
+  upgrade) it adds the pam_env line for the Environment policy to the Debian PAM profile
+  (then runs `pam-auth-update --package`) or to the authselect `custom/lgp` profile (then
+  runs `authselect apply-changes`), and creates `/etc/lgp/environment` when it is missing.
+
 ## [0.1.0-alpha.3] - 2026-12-08
 
 ### Added

@@ -250,6 +250,25 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     Ok(())
 }
 
+/// Brings what join set up up to this version on a computer joined by an
+/// earlier lgp, so an upgrade needs no leave and join: the daemon runs it at
+/// start, and the packages restart the daemon after an upgrade. Returns what
+/// changed; nothing when not joined or already current.
+pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
+    if Config::load(sys)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut changed = Vec::new();
+    // pam_env logs an error at every session when its file is missing.
+    if !sys.exists(PAM_ENV_FILE) {
+        sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
+        changed.push(format!("created {PAM_ENV_FILE}"));
+    }
+    let js: JoinState = State::load(sys)?.cse_get(OWNER);
+    changed.extend(pam_setup::refresh(sys, &js.pam)?);
+    Ok(changed)
+}
+
 /// True when the lgp .deb or .rpm is installed: it ships the units.
 fn packaged(sys: &Sys) -> bool {
     units::UNITS.iter().all(|(name, _)| sys.exists(format!("{}/{name}", units::PACKAGE_UNIT_DIR)))
@@ -536,6 +555,22 @@ mod tests {
         let st = State::load(&sys).unwrap();
         assert!(st.files.is_empty() && st.cse.is_empty());
         assert!(!sys.exists("/etc/lgp"), "an empty /etc/lgp survived leave");
+    }
+
+    #[test]
+    fn refresh_join_files_upgrades_an_older_join() {
+        let (_d, sys, fake) = testing::sys();
+        assert!(refresh_join_files(&sys).unwrap().is_empty(), "not joined: nothing to do");
+        joined(&sys, &JoinState { pam: "debian".into(), ..Default::default() });
+        // An alpha.2 join: no pam_env file, a profile without pam_env.
+        let _ = std::fs::remove_file(sys.path(PAM_ENV_FILE));
+        sys.write_file(units::DEBIAN_PAM_PROFILE_PATH, b"Name: Linux Group Policy\nSession:\n\toptional pam_exec.so quiet /usr/sbin/lgp pam\n", 0o644).unwrap();
+        let changed = refresh_join_files(&sys).unwrap();
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert!(sys.exists(PAM_ENV_FILE));
+        assert_eq!(std::fs::read_to_string(sys.path(units::DEBIAN_PAM_PROFILE_PATH)).unwrap(), units::DEBIAN_PAM_PROFILE);
+        assert!(fake.ran("pam-auth-update --package"));
+        assert!(refresh_join_files(&sys).unwrap().is_empty(), "a second start changes nothing");
     }
 
     #[test]

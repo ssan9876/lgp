@@ -155,6 +155,42 @@ pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
     }
 }
 
+/// Brings lgp's PAM lines installed by an earlier version's [`configure`] up to
+/// this version (computers joined before the Environment policy have no
+/// pam_env line). `how` is what [`configure`] returned. Returns what changed;
+/// changes nothing when everything is current or PAM was set up by hand.
+pub fn refresh(sys: &Sys, how: &str) -> Result<Vec<String>> {
+    let mut changed = Vec::new();
+    if how == "debian" {
+        // Only a profile join wrote: a missing one was removed on purpose.
+        let current = sys.read_string_opt(units::DEBIAN_PAM_PROFILE_PATH)?;
+        if current.is_some_and(|t| t != units::DEBIAN_PAM_PROFILE) {
+            sys.write_file(units::DEBIAN_PAM_PROFILE_PATH, units::DEBIAN_PAM_PROFILE.as_bytes(), 0o644)?;
+            // --package: what Debian maintainer scripts run after changing a profile.
+            sys.exec_ok(Cmd::new("pam-auth-update").arg("--package").env("DEBIAN_FRONTEND", "noninteractive"))?;
+            changed.push(format!("updated {} and ran pam-auth-update", units::DEBIAN_PAM_PROFILE_PATH));
+        }
+    } else if how.starts_with("authselect:") {
+        let mut edited = false;
+        for f in ["system-auth", "password-auth"] {
+            let p = format!("{AUTHSELECT_PROFILE_DIR}/{f}");
+            let text = sys.read_string_opt(&p)?.unwrap_or_default();
+            if let Some(new) = with_lgp_session_lines(&text) {
+                sys.write_file(&p, new.as_bytes(), 0o644)?;
+                changed.push(format!("added lgp's session lines to {p}"));
+                edited = true;
+            }
+        }
+        // The edited profile reaches /etc/pam.d only when it is the selected one.
+        let current = sys.query(Cmd::new("authselect").args(["current", "--raw"]))?;
+        if edited && current.ok() && current.stdout.split_whitespace().next() == Some("custom/lgp") {
+            sys.exec_ok(Cmd::new("authselect").arg("apply-changes"))?;
+            changed.push("ran authselect apply-changes".into());
+        }
+    }
+    Ok(changed)
+}
+
 /// Undoes [`configure`]. `before` is None for joins recorded by lgp
 /// 0.1.0-alpha.1, which did not record it; then only lgp's own hook goes.
 pub fn restore(sys: &Sys, how: &str, before: Option<&Before>, warnings: &mut Vec<String>) -> Result<()> {
@@ -280,6 +316,51 @@ mod tests {
         let old = format!("{system_auth}{}\n", units::PAM_LINE);
         assert_eq!(with_lgp_session_lines(&old), Some(format!("{old}{}\n", units::PAM_ENV_LINE)));
         assert_eq!(with_lgp_session_lines(""), None);
+    }
+
+    #[test]
+    fn refresh_updates_an_older_debian_profile_once() {
+        let (_d, sys, fake) = testing::sys();
+        // Nothing written by join: nothing to refresh.
+        assert!(refresh(&sys, "debian").unwrap().is_empty());
+        // The alpha.2 profile: the lgp hook without pam_env.
+        let old = "Name: Linux Group Policy (user policy, logon and logoff scripts)\nDefault: yes\nPriority: 0\nSession-Type: Additional\nSession:\n\toptional\t\t\tpam_exec.so quiet /usr/sbin/lgp pam\n";
+        put(&sys, units::DEBIAN_PAM_PROFILE_PATH, old);
+        let changed = refresh(&sys, "debian").unwrap();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(std::fs::read_to_string(sys.path(units::DEBIAN_PAM_PROFILE_PATH)).unwrap(), units::DEBIAN_PAM_PROFILE);
+        assert_eq!(fake.commands(), ["pam-auth-update --package"]);
+        // Current: nothing runs again.
+        assert!(refresh(&sys, "debian").unwrap().is_empty());
+        assert_eq!(fake.commands().len(), 1);
+        // Set up by hand: left alone.
+        assert!(refresh(&sys, "manual").unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_adds_pam_env_to_an_older_authselect_profile() {
+        let (_d, sys, fake) = testing::sys();
+        let old = format!("session     required      pam_unix.so\n{}\n", units::PAM_LINE);
+        put(&sys, "/etc/authselect/custom/lgp/system-auth", &old);
+        put(&sys, "/etc/authselect/custom/lgp/password-auth", &old);
+        fake.respond("authselect current", 0, "custom/lgp with-mkhomedir\n");
+        let changed = refresh(&sys, "authselect:sssd").unwrap();
+        assert_eq!(changed.len(), 3, "{changed:?}");
+        for f in ["system-auth", "password-auth"] {
+            let text = std::fs::read_to_string(sys.path(format!("/etc/authselect/custom/lgp/{f}"))).unwrap();
+            assert_eq!(text, format!("{old}{}\n", units::PAM_ENV_LINE));
+        }
+        assert!(fake.ran("authselect apply-changes"), "{:?}", fake.commands());
+        assert!(refresh(&sys, "authselect:sssd").unwrap().is_empty());
+        assert_eq!(fake.commands().iter().filter(|c| c.starts_with("authselect apply-changes")).count(), 1);
+
+        // Another profile is selected (the admin changed it): the files are
+        // updated for later, but the selected profile is not touched.
+        let (_d, sys, fake) = testing::sys();
+        put(&sys, "/etc/authselect/custom/lgp/system-auth", &old);
+        fake.respond("authselect current", 0, "sssd\n");
+        refresh(&sys, "authselect:").unwrap();
+        assert!(!fake.ran("authselect apply-changes"));
     }
 
     #[test]
