@@ -195,7 +195,8 @@ it is given a speed. An offline refresh has no link to measure, so it skips noth
   policy in User Configuration sets the threshold for user refreshes. *Always treat WWAN
   connections as a slow link* (computer) makes a mobile broadband device slow whatever
   speed it reports. lgp counts a device as mobile broadband if its name starts with `wwan`
-  or the kernel marks it `DEVTYPE=wwan`.
+  or the kernel marks it `DEVTYPE=wwan`. Only those are recognised: a modem driven by
+  pppd (`ppp0`) is not, and as it reports no speed it counts as fast.
 * **What waits for a fast link.** Software (`packages`) and both Scripts extensions are
   not run at all over a slow link, as Windows does not run Software Installation and
   Scripts. They keep everything they did before: nothing is reverted, and logon scripts

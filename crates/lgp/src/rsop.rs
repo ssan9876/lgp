@@ -240,3 +240,48 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     }
     o
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An RSOP saved by lgp 0.1.0-alpha.5, before slow link detection: no
+    /// `link`, and no slow-link settings in `native`. It still loads, with the
+    /// defaults: no link measured, no WWAN rule, no extension allowed across a
+    /// slow link.
+    #[test]
+    fn an_rsop_from_before_slow_link_detection_loads() {
+        let (_d, sys, _fake) = crate::sys::testing::sys();
+        let old = r#"{
+  "scope": "machine",
+  "principal": "LINUX01$",
+  "principal_dn": "CN=LINUX01,OU=Linux,DC=corp,DC=example,DC=com",
+  "time": "2026-12-10 09:00:00 +00:00",
+  "online": true,
+  "dc": "dc1.corp.example.com",
+  "site": "Default-First-Site-Name",
+  "applied": [],
+  "denied": [],
+  "extensions": [{ "id": "packages", "name": "Software", "status": "ok" }],
+  "settings": [],
+  "native": {
+    "refresh_minutes": null,
+    "refresh_offset_minutes": null,
+    "background_refresh_disabled": false,
+    "loopback_mode": 1
+  },
+  "errors": [],
+  "dry_run": false
+}"#;
+        sys.write_file(format!("{STATE_DIR}/rsop/machine.json"), old.as_bytes(), 0o644).unwrap();
+        let r = load(&sys, "machine").unwrap().unwrap();
+        assert_eq!(r.link, None);
+        assert_eq!(r.native.loopback_mode, Some(1));
+        assert!(!r.native.slow_link_wwan);
+        assert!(r.native.slow_link_allowed.is_empty());
+        assert_eq!(r.extensions[0].status, CseStatus::Ok);
+        // Online but never measured: no link line rather than a wrong one.
+        let shown = render(&r, false);
+        assert!(!shown.contains("Link to DC"), "{shown}");
+    }
+}
