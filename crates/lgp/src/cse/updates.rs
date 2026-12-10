@@ -208,7 +208,7 @@ fn apt_conf(distro: &Distro, w: &Wanted) -> String {
     // Lists add up over the files: lgp's replaces those of 50unattended-upgrades.
     s.push_str("#clear Unattended-Upgrade::Allowed-Origins;\n#clear Unattended-Upgrade::Origins-Pattern;\n");
     let all = w.mode == Mode::All;
-    let (list, origins): (&str, Vec<&str>) = if distro.id == "ubuntu" {
+    let (list, origins): (&str, Vec<&str>) = if distro.id == "ubuntu" || distro.id_like.iter().any(|l| l == "ubuntu") {
         ("Allowed-Origins", UBUNTU_SECURITY.iter().chain(UBUNTU_ALL.iter().filter(|_| all)).copied().collect())
     } else {
         ("Origins-Pattern", DEBIAN_SECURITY.iter().chain(DEBIAN_ALL.iter().filter(|_| all)).copied().collect())
@@ -255,7 +255,8 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     }
     let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
     let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now, dropin_changed) };
-    if timer.is_none() {
+    // Forgotten only once put back: a failed revert tries again next time.
+    if timer.is_none() && result.is_ok() {
         st.timer_was.clear();
     }
     ctx.state.cse_set(ID, &st);

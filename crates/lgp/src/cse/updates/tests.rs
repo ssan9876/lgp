@@ -211,6 +211,36 @@ fn dnf_off_disables_the_timer_and_revert_enables_it() {
     assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC);
 }
 
+/// A revert whose `systemctl enable` failed keeps the record and tries again.
+#[test]
+fn a_failed_timer_revert_is_tried_again() {
+    let mut h = rocky("enabled");
+    enable(&mut h, "off");
+    h.run(&AutomaticUpdates);
+    h.fake.respond(IS_ENABLED, 1, "disabled\n");
+    h.fake.respond("systemctl enable --now dnf-automatic.timer", 1, "");
+    h.clear();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
+    let st: UpdatesState = h.state.cse_get(ID);
+    assert_eq!(st.timer_was, "enabled", "kept until put back");
+    h.fake.respond("systemctl enable --now dnf-automatic.timer", 0, "");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert_eq!(count(&h, "systemctl enable --now dnf-automatic.timer"), 2);
+    assert!(!crate::state::holds_records(&h.state.cse[ID]));
+}
+
+/// Ubuntu's derivatives (ID_LIKE=ubuntu) take Ubuntu's Allowed-Origins.
+#[test]
+fn ubuntu_derivatives_use_ubuntu_origins() {
+    let mut h = ubuntu();
+    h.distro = Distro::from_os_release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"");
+    enable(&mut h, "security");
+    h.run(&AutomaticUpdates);
+    let f = h.file(APT_CONF).unwrap();
+    assert!(f.contains("Unattended-Upgrade::Allowed-Origins {\n") && !f.contains("Origins-Pattern {"), "{f}");
+}
+
 /// AC6: the package missing is a warning naming it, and nothing is written.
 #[test]
 fn a_missing_package_is_a_warning_and_writes_nothing() {
