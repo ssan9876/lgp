@@ -24,7 +24,7 @@ use crate::state::{self, DesiredFile};
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Result};
 use base64::Engine;
-use lgp_core::certblob::{der_certificate, root_thumbprint, BLOB_VALUE};
+use lgp_core::certblob::{self, root_thumbprint, unsupported_property, CertBlob, BLOB_VALUE};
 use lgp_core::gpo::Scope;
 use lgp_core::inifile::Ini;
 use lgp_core::registry::PolicyRegistry;
@@ -48,6 +48,8 @@ pub const AD_SOURCE: &str = "AD enterprise root";
 
 const SSSD_CONF: &str = "/etc/sssd/sssd.conf";
 const SSSD_CONF_D: &str = "/etc/sssd/conf.d";
+/// SSSD's own smart-card CA database, used when `pam_cert_db_path` is not set.
+const SSSD_DEFAULT_CA_DB: &str = "/etc/sssd/pki/sssd_auth_ca_db.pem";
 
 /// A certificate that passed every check of [`accept`]. Only `accept` makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +85,18 @@ impl Accepted {
 /// The rule for "untrusted input becomes trusted state": `der` is trusted only if
 /// OpenSSL parses it as a DER certificate, its SHA-1 (`sha1sum`) is
 /// `expected_thumbprint` when one is given (the registry key a GPO stores it
-/// under), it is a CA (basicConstraints CA:TRUE) and it has not expired. A tool
-/// that is missing or fails refuses the certificate.
-pub fn accept(sys: &Sys, der: &[u8], expected_thumbprint: Option<&str>) -> Result<Accepted> {
+/// under), it is a CA (basicConstraints CA:TRUE) and it is valid now (not before
+/// its notBefore, not after its notAfter). `properties` are the ids stored with it
+/// in a GPO's blob (none for a certificate from AD): one that restricts how Windows
+/// trusts it ([`unsupported_property`]) refuses it, because the system trust store
+/// would trust it for everything. A tool that is missing or fails refuses the
+/// certificate.
+pub fn accept(sys: &Sys, der: &[u8], expected_thumbprint: Option<&str>, properties: &[u32]) -> Result<Accepted> {
     if der.is_empty() {
         bail!("the certificate is empty");
+    }
+    if let Some((id, why)) = unsupported_property(properties) {
+        bail!("its blob carries property {id}: {why}");
     }
     let tool = |program: &str, args: &[&str]| Cmd::new(program).args(args.iter().copied()).stdin(der.to_vec()).clean_env().timeout_secs(30);
     let out = sys.query(tool("sha1sum", &[]))?;
@@ -106,13 +115,23 @@ pub fn accept(sys: &Sys, der: &[u8], expected_thumbprint: Option<&str>) -> Resul
     if der[0] != 0x30 || der_element_len(der) != Some(der.len()) {
         bail!("certificate {thumbprint} does not parse as a DER certificate: it is not exactly one DER SEQUENCE");
     }
-    let out = sys.query(tool("openssl", &["x509", "-inform", "DER", "-noout", "-subject", "-nameopt", "RFC2253", "-ext", "basicConstraints"]))?;
+    let out = sys.query(tool("openssl", &["x509", "-inform", "DER", "-noout", "-subject", "-nameopt", "RFC2253", "-ext", "basicConstraints", "-startdate"]))?;
     let subject = out.stdout.lines().find_map(|l| l.strip_prefix("subject=")).map(|s| s.trim().to_owned());
     let Some(subject) = subject.filter(|_| out.ok()) else {
         bail!("certificate {thumbprint} does not parse as a DER certificate: {}", out.error_text());
     };
     if !is_ca(&out.stdout) {
         bail!("certificate {thumbprint} ({subject}) is not a CA (basicConstraints CA:TRUE)");
+    }
+    match out.stdout.lines().find_map(|l| l.strip_prefix("notBefore=")).and_then(openssl_time) {
+        None => bail!("certificate {thumbprint} ({subject}): cannot read its notBefore date"),
+        Some(t) if t > chrono::Utc::now() => {
+            bail!(
+                "certificate {thumbprint} ({subject}) is not valid yet (from {}): it is trusted at the first refresh after that",
+                t.format("%Y-%m-%d %H:%M UTC")
+            )
+        }
+        Some(_) => {}
     }
     let out = sys.query(tool("openssl", &["x509", "-inform", "DER", "-noout", "-checkend", "0"]))?;
     if !out.ok() {
@@ -122,7 +141,8 @@ pub fn accept(sys: &Sys, der: &[u8], expected_thumbprint: Option<&str>) -> Resul
 }
 
 /// The length of the DER element `der` starts with (tag, length, contents), if its
-/// length field is well-formed (definite, at most four length bytes).
+/// length field is DER: definite, minimal (the short form below 128, no leading
+/// zero byte in the long form) and at most four length bytes.
 fn der_element_len(der: &[u8]) -> Option<usize> {
     let first = *der.get(1)?;
     if first < 0x80 {
@@ -132,8 +152,22 @@ fn der_element_len(der: &[u8]) -> Option<usize> {
     if n == 0 || n > 4 {
         return None;
     }
-    let len = der.get(2..2 + n)?.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+    let bytes = der.get(2..2 + n)?;
+    let len = bytes.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+    if bytes[0] == 0 || len < 0x80 {
+        return None;
+    }
     (2 + n).checked_add(len)
+}
+
+/// A time as `openssl x509 -startdate` prints it (`Jan  1 00:00:00 2099 GMT`).
+fn openssl_time(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let (gmt, rest) = words.split_last()?;
+    if *gmt != "GMT" {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(&rest.join(" "), "%b %d %H:%M:%S %Y").ok().map(|t| t.and_utc())
 }
 
 /// Whether `openssl x509 -ext basicConstraints` printed CA:TRUE: the value is the
@@ -188,10 +222,19 @@ struct RootsState {
     /// The NTAuth store last read from AD (DER, base64).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ntauth: Vec<String>,
-    /// The anchors changed but the update tool has not succeeded since. Without it a
-    /// failed update would never be retried, because the files do not change again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    update_pending: bool,
+    /// The update tool's command line, while it has not succeeded since the anchors
+    /// changed. Without it a failed update would never be retried, because the files
+    /// do not change again; and it is a record `lgp leave` waits for, because until
+    /// the tool runs the trust store still trusts the roots lgp removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_pending: Option<String>,
+}
+
+/// What `lgp leave` names when the trust store's update tool has not succeeded
+/// since lgp changed its root CAs (`state` is this CSE's state).
+pub fn pending_update(state: &serde_json::Value) -> Option<String> {
+    let cmd = state.get("update_pending")?.as_str()?;
+    Some(format!("the system trust store may still trust the root CAs lgp removed: `{cmd}` failed; run `sudo {cmd}` once it works"))
 }
 
 /// A trusted root and where it came from.
@@ -201,8 +244,8 @@ struct Root {
     from_ad: bool,
 }
 
-/// The GPO roots in the merged registry: (thumbprint, GPO name, DER or why not).
-fn gpo_roots(reg: &PolicyRegistry) -> Vec<(String, String, Result<Vec<u8>, String>)> {
+/// The GPO roots in the merged registry: (thumbprint, GPO name, blob or why not).
+fn gpo_roots(reg: &PolicyRegistry) -> Vec<(String, String, Result<CertBlob, String>)> {
     let mut out = Vec::new();
     for s in reg.iter() {
         let Some(thumb) = root_thumbprint(&s.key) else { continue };
@@ -210,7 +253,7 @@ fn gpo_roots(reg: &PolicyRegistry) -> Vec<(String, String, Result<Vec<u8>, Strin
             continue;
         }
         let der = match &s.value {
-            RegValue::Binary(blob) => der_certificate(blob).map_err(|e| e.to_string()),
+            RegValue::Binary(blob) => certblob::parse(blob).map_err(|e| e.to_string()),
             other => Err(format!("its Blob is not REG_BINARY ({})", other.display())),
         };
         out.push((thumb, s.source.gpo_name.clone(), der));
@@ -268,7 +311,7 @@ impl Cse for TrustedRoots {
 
         let mut roots: BTreeMap<String, Root> = BTreeMap::new();
         for (thumb, gpo, der) in gpo_roots(ctx.settings.reg) {
-            match der.and_then(|d| accept(ctx.sys, &d, Some(&thumb)).map_err(|e| format!("{e:#}"))) {
+            match der.and_then(|b| accept(ctx.sys, &b.der, Some(&thumb), &b.properties).map_err(|e| format!("{e:#}"))) {
                 Ok(cert) => roots.entry(cert.thumbprint().to_owned()).or_insert(Root { cert, gpos: Vec::new(), from_ad: false }).gpos.push(gpo),
                 Err(e) => ctx.warnings.push(format!("GPO \"{gpo}\": root certificate {thumb} is not trusted: {e}")),
             }
@@ -277,7 +320,7 @@ impl Cse for TrustedRoots {
         let enterprise = !leaving && !ctx.settings.policy("EnterpriseRoots").disabled();
         st.enterprise = if enterprise { read_store(ctx, PkiStore::RootCas, &st.enterprise, "enterprise root CAs") } else { Vec::new() };
         for der in st.enterprise.iter().filter_map(|c| b64.decode(c).ok()) {
-            match accept(ctx.sys, &der, None) {
+            match accept(ctx.sys, &der, None, &[]) {
                 Ok(cert) => roots.entry(cert.thumbprint().to_owned()).or_insert(Root { cert, gpos: Vec::new(), from_ad: false }).from_ad = true,
                 Err(e) => ctx.warnings.push(format!("{AD_SOURCE} is not trusted: {e:#}")),
             }
@@ -287,7 +330,7 @@ impl Cse for TrustedRoots {
         st.ntauth = if ntauth { read_store(ctx, PkiStore::NtAuth, &st.ntauth, "NTAuth store") } else { Vec::new() };
         let mut ntauth_certs: BTreeMap<String, Accepted> = BTreeMap::new();
         for der in st.ntauth.iter().filter_map(|c| b64.decode(c).ok()) {
-            match accept(ctx.sys, &der, None) {
+            match accept(ctx.sys, &der, None, &[]) {
                 Ok(cert) => {
                     ntauth_certs.insert(cert.thumbprint().to_owned(), cert);
                 }
@@ -308,15 +351,19 @@ impl Cse for TrustedRoots {
         };
         let mut failure = None;
         match ctx.sync_files(&anchors) {
-            Ok(changed) => st.update_pending |= changed,
+            Ok(true) => st.update_pending = store.map(|s| s.update().display()),
+            Ok(false) => {}
             Err(e) => failure = Some(e),
         }
-        if let (Some(s), true) = (store, st.update_pending) {
+        if store.is_none() {
+            st.update_pending = None;
+        }
+        if let (Some(s), Some(_)) = (store, &st.update_pending) {
             let cmd = s.update();
             let shown = cmd.display();
             match ctx.sys.exec(cmd) {
                 Ok(out) if out.ok() => {
-                    st.update_pending = false;
+                    st.update_pending = None;
                     ctx.changes.push(format!("ran {shown}"));
                 }
                 Ok(out) => failure = failure.or(Some(anyhow::anyhow!("`{shown}` failed: {}; it runs again at the next refresh", out.error_text()))),
@@ -341,6 +388,11 @@ impl Cse for TrustedRoots {
                 None => {
                     let body = format!("{}[pam]\npam_cert_db_path = {NTAUTH_PEM}\n", header("#", "smart-card CAs from the NTAuth store"));
                     smartcard.push(DesiredFile::new(NTAUTH_CONF, body, 0o600));
+                    if ctx.sys.read_opt(SSSD_DEFAULT_CA_DB).ok().flatten().is_some_and(|b| !b.iter().all(u8::is_ascii_whitespace)) {
+                        ctx.warnings.push(format!(
+                            "{SSSD_DEFAULT_CA_DB} is not empty, but SSSD no longer reads it: pam_cert_db_path points at {NTAUTH_PEM}, the NTAuth store, instead"
+                        ));
+                    }
                 }
             }
         }
@@ -355,34 +407,55 @@ impl Cse for TrustedRoots {
         }
 
         ctx.state.cse_set(self.id(), &st);
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        if store.is_some() {
-            for r in roots.values() {
-                let mut detail = format!("thumbprint {}", r.cert.thumbprint());
-                if r.from_ad {
-                    detail = format!("{AD_SOURCE}, {detail}");
-                }
-                ctx.items.push(ItemResult {
-                    gpo: r.gpos.join(", "),
-                    kind: "Trusted root".into(),
-                    name: r.cert.subject().to_owned(),
-                    outcome: ItemOutcome::Applied,
-                    detail: Some(detail),
-                });
+
+        // What is in the trust store now, also when this refresh failed: `lgp result`
+        // never hides a trusted root.
+        let problem = failure.as_ref().map(|e| format!("{e:#}").lines().next().unwrap_or_default().to_owned());
+        let outcome = if problem.is_some() { ItemOutcome::Failed } else { ItemOutcome::Applied };
+        let not_settled = |detail: String| match &problem {
+            Some(p) => format!("{detail}; not settled: {p}"),
+            None => detail,
+        };
+        if let Some(s) = store {
+            for path in ctx.state.owned_by(&ctx.owner) {
+                let item = match roots.values().find(|r| s.path(r.cert.thumbprint()) == path) {
+                    Some(r) => {
+                        let mut detail = format!("thumbprint {}", r.cert.thumbprint());
+                        if r.from_ad {
+                            detail = format!("{AD_SOURCE}, {detail}");
+                        }
+                        ItemResult {
+                            gpo: r.gpos.join(", "),
+                            kind: "Trusted root".into(),
+                            name: r.cert.subject().to_owned(),
+                            outcome,
+                            detail: Some(not_settled(detail)),
+                        }
+                    }
+                    None => ItemResult {
+                        gpo: String::new(),
+                        kind: "Trusted root".into(),
+                        name: path.clone(),
+                        outcome,
+                        detail: Some(not_settled("no longer wanted, still in the trust store".into())),
+                    },
+                };
+                ctx.items.push(item);
             }
         }
-        if smartcard.iter().any(|f| f.path == NTAUTH_PEM) {
+        if ctx.state.files.get(NTAUTH_PEM).is_some_and(|m| m.owner == NTAUTH_OWNER) {
             for c in ntauth_certs.values() {
                 ctx.items.push(ItemResult {
                     gpo: String::new(),
                     kind: "NTAuth CA".into(),
                     name: c.subject().to_owned(),
-                    outcome: ItemOutcome::Applied,
-                    detail: Some(format!("smart-card logon (SSSD), thumbprint {}", c.thumbprint())),
+                    outcome,
+                    detail: Some(not_settled(format!("smart-card logon (SSSD), thumbprint {}", c.thumbprint()))),
                 });
             }
+        }
+        if let Some(e) = failure {
+            return Err(e);
         }
         if store.is_none() && !roots.is_empty() {
             return Ok(Outcome::NotApplicable(format!("no supported system trust store on {:?}", ctx.distro.id)));

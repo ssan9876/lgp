@@ -397,6 +397,10 @@ fn leftovers(st: &State) -> Vec<String> {
         if k.as_str() == OWNER || crate::cse::gpp::is_runonce_key(k) || !state::holds_records(v) {
             continue;
         }
+        if let Some(why) = crate::cse::certs::pending_update(v).filter(|_| k == "trusted-roots") {
+            out.push(format!("{k}: {why}"));
+            continue;
+        }
         match crate::cse::gpp::pending_removals(v) {
             Some(items) if !items.is_empty() => out.extend(items.into_iter().map(|i| format!("{k}: {i}"))),
             _ => out.push(format!("{k} (records left to revert)")),
@@ -913,6 +917,34 @@ mod tests {
         let w = leftovers_warning(&left);
         assert!(w.contains("last member of the administrators group sudo"), "{w}");
         assert!(w.contains("in GPMC, or on this computer") && w.contains("run `lgp leave` again") && w.contains("lgp leave --keep-policy"), "{w}");
+    }
+
+    /// parity-trusted-roots AC7: when the trust store's update tool fails during leave,
+    /// the roots lgp removed may still be trusted: leave keeps the state and lgp.toml and
+    /// names the command to run; the next leave runs it again and finishes.
+    #[test]
+    fn leave_keeps_the_state_when_the_trust_store_update_fails() {
+        let (_d, sys, fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/os-release"), "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n").unwrap();
+        let anchor = format!("{}/d2e812a002271d93eacdc530272f3d46bac11c96.crt", crate::cse::certs::DEBIAN_DIR);
+        let mut st = State::load(&sys).unwrap();
+        state::sync_files(&sys, &mut st, "trusted-roots", &[DesiredFile::new(&anchor, "PEM\n", 0o644)], &mut Vec::new(), None).unwrap();
+        st.save(&sys).unwrap();
+
+        fake.respond("update-ca-certificates", 1, "cannot write /etc/ssl/certs/ca-certificates.crt");
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists(&anchor));
+        assert!(sys.exists(state::STATE_FILE), "state.json was deleted while the bundle may still trust the root");
+        assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
+        let left = leftovers(&State::load(&sys).unwrap());
+        assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
+
+        fake.respond("update-ca-certificates", 0, "");
+        leave(&sys, &REVERT).unwrap();
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(!sys.exists(STATE_DIR));
     }
 
     #[test]

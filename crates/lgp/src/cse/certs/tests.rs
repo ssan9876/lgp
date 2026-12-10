@@ -3,6 +3,7 @@
 //! other command goes to the fake runner.
 
 use super::*;
+use crate::cse::gpp::ItemOutcome;
 use crate::cse::testing::Harness;
 use crate::cse::CseStatus;
 use crate::rsop::{self, Rsop};
@@ -18,12 +19,16 @@ const ENTERPRISE: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/ce
 const LEAF: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/leaf.der");
 const EXPIRED: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/expired-ca.der");
 const NO_EXTENSIONS: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/no-extensions.der");
+const FUTURE: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/future-ca.der");
+const ROOT_EKU_BLOB: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/root-ca-eku.blob");
+const ROOT_DISALLOWED_BLOB: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/root-ca-disallowed.blob");
 const ROOT_POL: &[u8] = include_bytes!("../../../../lgp-core/tests/fixtures/certs/Registry.pol");
 
 const ROOT_SHA1: &str = "d2e812a002271d93eacdc530272f3d46bac11c96";
 const ENTERPRISE_SHA1: &str = "df7a5e2287ad2bee0cfec3b2cfc6b0380a9a69c5";
 const LEAF_SHA1: &str = "92e567adeafd3965f8412075141c964cea1dc0fb";
 const EXPIRED_SHA1: &str = "4298442caab82428e16f8dd7c777cb971d82927e";
+const FUTURE_SHA1: &str = "75470f33297010b13e020d31f970d738eb61e0a2";
 const NO_EXTENSIONS_SHA1: &str = "05679515472f51acf00e7fa794806a67cbbf670e";
 /// SHA-1 of `not a certificate`.
 const GARBAGE_SHA1: &str = "34491fe877745149646ce28c6b98961e9124390b";
@@ -130,20 +135,27 @@ fn no_ad_roots() -> Ad {
 #[test]
 fn accept_takes_a_ca_and_refuses_the_rest() {
     let h = harness(Fam::Debian);
-    let a = accept(&h.sys, ROOT, Some(&ROOT_SHA1.to_ascii_uppercase())).unwrap();
+    let a = accept(&h.sys, ROOT, Some(&ROOT_SHA1.to_ascii_uppercase()), &[]).unwrap();
     assert_eq!(a.thumbprint(), ROOT_SHA1);
     assert_eq!(a.subject(), "CN=lgp test root CA,O=example");
     assert!(a.pem().starts_with("-----BEGIN CERTIFICATE-----\n") && a.pem().ends_with("\n-----END CERTIFICATE-----\n"));
     assert!(a.pem().lines().all(|l| l.len() <= 64));
-    assert_eq!(accept(&h.sys, ENTERPRISE, None).unwrap().thumbprint(), ENTERPRISE_SHA1);
+    assert_eq!(accept(&h.sys, ENTERPRISE, None, &[]).unwrap().thumbprint(), ENTERPRISE_SHA1);
     // Bytes after the certificate would go into the trust store unchecked.
     let trailing = [ROOT, b"\x00"].concat();
     let two = [ROOT, ENTERPRISE].concat();
+    // The root with a non-minimal length (three length bytes, a leading zero).
+    assert_eq!(&ROOT[..4], b"\x30\x82\x03\x2c", "the fixture's own length field");
+    let padded = [&b"\x30\x83\x00\x03\x2c"[..], &ROOT[4..]].concat();
     for (der, why) in [
         (&trailing[..], "not exactly one DER SEQUENCE"),
         (&two[..], "not exactly one DER SEQUENCE"),
         (&b"\x30\x80\x00\x00"[..], "not exactly one DER SEQUENCE"),
         (&b"\x30\x89\xff\xff\xff\xff\xff\xff\xff\xff\xff"[..], "not exactly one DER SEQUENCE"),
+        (&padded[..], "not exactly one DER SEQUENCE"),
+        (&b"\x30\x81\x03\x02\x01\x01"[..], "not exactly one DER SEQUENCE"),
+        (&b"\x30\x84\x00\x00\x00\x03\x02\x01\x01"[..], "not exactly one DER SEQUENCE"),
+        (FUTURE, "not valid yet (from 2099-01-01 00:00 UTC)"),
         (LEAF, "not a CA"),
         (NO_EXTENSIONS, "not a CA"),
         (EXPIRED, "expired"),
@@ -151,22 +163,31 @@ fn accept_takes_a_ca_and_refuses_the_rest() {
         (&ROOT[..ROOT.len() - 1], "does not parse"),
         (&[][..], "empty"),
     ] {
-        let e = format!("{:#}", accept(&h.sys, der, None).unwrap_err());
+        let e = format!("{:#}", accept(&h.sys, der, None, &[]).unwrap_err());
         assert!(e.contains(why), "{e}");
     }
+    // A well-formed SEQUENCE that is not a certificate: the real openssl refuses it.
+    let e = format!("{:#}", accept(&h.sys, b"\x30\x03\x02\x01\x01", None, &[]).unwrap_err());
+    assert!(e.contains("does not parse as a DER certificate") && !e.contains("not exactly one"), "{e}");
+    // A blob property that restricts the root's purposes, or an unknown one.
+    for (props, why) in [(&[3, 9, 32][..], "property 9"), (&[122, 32][..], "property 122"), (&[32, 83][..], "property 83")] {
+        let e = format!("{:#}", accept(&h.sys, ROOT, Some(ROOT_SHA1), props).unwrap_err());
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(accept(&h.sys, ROOT, Some(ROOT_SHA1), &[3, 4, 20, 15, 32]).is_ok());
 }
 
 #[test]
 fn accept_refuses_when_a_tool_is_missing_or_fails() {
     // Plain fake runner: sha1sum prints nothing, then openssl fails.
     let (_d, sys, fake) = crate::sys::testing::sys();
-    assert!(accept(&sys, ROOT, None).is_err());
+    assert!(accept(&sys, ROOT, None, &[]).is_err());
     fake.respond("sha1sum", 0, &format!("{ROOT_SHA1}  -\n"));
     fake.respond("openssl", 127, "");
-    assert!(format!("{:#}", accept(&sys, ROOT, None).unwrap_err()).contains("does not parse"));
+    assert!(format!("{:#}", accept(&sys, ROOT, None, &[]).unwrap_err()).contains("does not parse"));
     // A subject line alone is not CA:TRUE.
     fake.respond("openssl x509 -inform DER -noout -subject", 0, "subject=CN=CA:TRUE\n");
-    assert!(format!("{:#}", accept(&sys, ROOT, None).unwrap_err()).contains("not a CA"));
+    assert!(format!("{:#}", accept(&sys, ROOT, None, &[]).unwrap_err()).contains("not a CA"));
 }
 
 /// AC2: a GPO root CA (from the GPMC-style Registry.pol) is written to the distro's
@@ -210,7 +231,17 @@ fn ac2_a_failed_update_is_retried() {
         let mut h = harness(f);
         gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob(ROOT));
         h.fake.respond(update_tool(f), 1, "cannot write the bundle");
-        assert_eq!(h.run_with(&TrustedRoots, Some(&no_ad_roots()), None).status, CseStatus::Error, "{f:?}");
+        let r = h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+        assert_eq!(r.status, CseStatus::Error, "{f:?}");
+        // lgp result still lists the root on disk, marked with the failure.
+        assert_eq!(r.items.len(), 1, "{f:?}: {:?}", r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed);
+        assert_eq!(r.items[0].name, "CN=lgp test root CA,O=example");
+        assert!(
+            r.items[0].detail.as_deref().unwrap().contains("not settled") && r.items[0].detail.as_deref().unwrap().contains("cannot write the bundle"),
+            "{:?}",
+            r.items
+        );
         h.fake.respond(update_tool(f), 0, "");
         assert_eq!(h.run_with(&TrustedRoots, Some(&no_ad_roots()), None).status, CseStatus::Ok);
         assert_eq!(updates(&h, f), 2, "{f:?}");
@@ -329,9 +360,11 @@ fn ac5_ntauth_writes_the_pem_and_sets_pam_cert_db_path_when_free() {
         install(&h.sys, "sssd");
         h.put(SSSD_CONF, JOIN_SSSD_CONF);
         h.put("/etc/sssd/conf.d/90-lgp-logon.conf", "[domain/corp.example.com]\nad_access_filter = (cn=x)\n");
+        h.put("/etc/sssd/pki/sssd_auth_ca_db.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
         h.enable("SmartcardNtAuth", &[]);
         let ad = Ad { roots: Some(Vec::new()), ntauth: Some(vec![ENTERPRISE, ROOT, LEAF]) };
         let r = h.run_with(&TrustedRoots, Some(&ad), None);
+        assert!(r.warnings.iter().any(|w| w.contains("/etc/sssd/pki/sssd_auth_ca_db.pem is not empty")), "{:?}", r.warnings);
         assert_eq!(r.status, CseStatus::Ok, "{f:?}: {:?}", r.detail);
         let pem = h.file(NTAUTH_PEM).unwrap();
         assert_eq!(pem.matches("-----BEGIN CERTIFICATE-----").count(), 2, "the leaf is refused");
@@ -492,4 +525,61 @@ fn enterprise_roots_policy_is_on_unless_disabled() {
     let ad = Ad { roots: Some(vec![ENTERPRISE]), ntauth: None };
     h.run_with(&TrustedRoots, Some(&ad), None);
     assert!(h.file(&anchor(Fam::Debian, ENTERPRISE_SHA1)).is_some());
+}
+
+/// AC3: a GPO root whose "Certificate purposes" restrict it (property 9, "Enable
+/// only the following purposes"; property 122, purposes disabled) is refused with a
+/// warning naming the GPO and thumbprint: the system trust store would trust it for
+/// every purpose.
+#[test]
+fn ac3_purpose_restricted_gpo_roots_are_refused() {
+    for f in FAMILIES {
+        for (blob, prop) in [(ROOT_EKU_BLOB, "property 9"), (ROOT_DISALLOWED_BLOB, "property 122")] {
+            let mut h = harness(f);
+            gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob.to_vec());
+            let r = h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+            assert_eq!(r.status, CseStatus::Ok);
+            assert!(r.warnings.iter().any(|w| w.contains("GPO \"PKI Roots\"") && w.contains(ROOT_SHA1) && w.contains(prop)), "{f:?} {prop}: {:?}", r.warnings);
+            assert!(h.file(&anchor(f, ROOT_SHA1)).is_none(), "{f:?} {prop}");
+            assert_eq!(updates(&h, f), 0);
+        }
+    }
+}
+
+/// AC3: a CA that is not valid yet is refused with a warning that says from when;
+/// every refresh checks it again, so it is trusted once it is valid.
+#[test]
+fn ac3_a_ca_not_valid_yet_is_skipped_with_a_warning() {
+    let mut h = harness(Fam::Debian);
+    gpo_root(&mut h, "PKI Roots", FUTURE_SHA1, blob(FUTURE));
+    let r = h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+    assert!(r.warnings.iter().any(|w| w.contains("PKI Roots") && w.contains(FUTURE_SHA1) && w.contains("not valid yet")), "{:?}", r.warnings);
+    assert!(h.state.files.is_empty());
+}
+
+/// AC7: when the update tool fails during `lgp leave`, the roots may still be in the
+/// bundle: the state keeps a record leave waits for, naming what to run, and the
+/// next leave runs the tool again and finishes.
+#[test]
+fn ac7_a_failed_update_during_leave_is_a_leftover() {
+    for f in FAMILIES {
+        let mut h = harness(f);
+        gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob(ROOT));
+        h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+        h.clear();
+        h.target.leaving = true;
+        h.fake.respond(update_tool(f), 1, "update failed");
+        let r = h.run_with(&TrustedRoots, None, None);
+        assert_eq!(r.status, CseStatus::Error, "{f:?}");
+        assert!(h.file(&anchor(f, ROOT_SHA1)).is_none());
+        let st = h.state.cse.get("trusted-roots").cloned().unwrap_or_default();
+        assert!(state::holds_records(&st), "{f:?}: leave must not delete the state: {st}");
+        let why = pending_update(&st).unwrap();
+        assert!(why.contains(&format!("run `sudo {}`", update_tool(f))), "{why}");
+
+        h.fake.respond(update_tool(f), 0, "");
+        let r = h.run_with(&TrustedRoots, None, None);
+        assert_eq!(r.status, CseStatus::Ok);
+        assert!(!state::holds_records(h.state.cse.get("trusted-roots").unwrap_or(&serde_json::Value::Null)));
+    }
 }
