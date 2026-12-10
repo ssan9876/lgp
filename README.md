@@ -25,7 +25,8 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp join corp.example.com`** — all-in-one domain join: installs what is needed,
   creates the computer account (adcli), configures Kerberos, SSSD, NSS and PAM
   (home directories, logon rights), installs the lgp service and applies policy.
-  `lgp leave` undoes all of it, including every setting GPOs applied.
+  `lgp leave` undoes all of it, including every setting GPOs applied (preference
+  items stay unless they are set to be removed, as on Windows: see below).
 * **Windows-identical GPO processing** — Local → Site → Domain → OUs; link order;
   Enforced; Block Inheritance; disabled links; computer/user halves disabled;
   security filtering on the *Apply Group Policy* right; WMI filters (with a Linux
@@ -44,10 +45,13 @@ Security filtering, WMI filters                                         sshd, su
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
   "Deny log on through Remote Desktop Services" → SSH) via SSSD, and the Group
   Policy refresh / loopback settings.
+* **Group Policy Preferences** — Local Users and Groups (computer), with
+  item-level targeting: add a domain group to Administrators and its members get
+  `sudo` on Linux. See [Preferences](#group-policy-preferences).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
-  state too.
+  state too. (Preference items follow Windows instead: see below.)
 
 ## Quick start
 
@@ -68,6 +72,53 @@ sudo lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=exampl
 Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
 Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
+
+## Group Policy Preferences
+
+lgp reads the preferences GPMC writes (Computer Configuration > Preferences, stored in
+`<GPO>\Machine\Preferences\<Type>\<Type>.xml`) and applies them like Windows: GPO by
+GPO in link order, items in the order GPMC lists them, so for the same account or group
+the item processed last wins. Supported so far: **Local Users and Groups**
+(Control Panel Settings > Local Users and Groups), computer scope. User Configuration
+preferences are read and listed as "not supported yet".
+
+| GPMC | Linux |
+|---|---|
+| New Local Group: Administrators (built-in) | the admin group: `sudo` (Debian, Ubuntu), `wheel` (RHEL family and others) |
+| New Local Group: Users (built-in) | `users`; other built-in groups are skipped with a warning |
+| Group members (users, local or domain) | added to / removed from the group as NSS spells them (`gpasswd`) |
+| Group members that are groups | Linux groups cannot contain groups: a group added to Administrators gets the admins' sudo rights in `/etc/sudoers.d/lgp-admins` (checked with `visudo`); for other groups it is skipped with a warning |
+| Delete all member users / groups, Replace | the member list becomes exactly the listed members |
+| New Local User | `useradd`, password locked (a password in the GPO is ignored with a warning: MS14-025) |
+| Full name, Description | GECOS `Full name,,,,Description` |
+| Account is disabled / Account expires / Password never expires | `chage -E 1` / `chage -E <date>` / `chage -M -1` |
+| Rename to, Delete | `usermod -l` / `groupmod -n`, `userdel` (home kept) / `groupdel` |
+
+**Item-level targeting** (Common tab > Item-level targeting) works with: Computer
+name (NetBIOS or DNS, wildcards), Security Group (by SID, from the computer's or
+user's AD token), User, Organizational Unit, Site, IP address range, File/Folder
+exists (Linux paths), Environment variable, and the AND/OR, "Item is not" and
+collection logic. "Apply once and do not reapply" is remembered. An Operating System
+target is always false (no Windows version matches Linux). An item that uses any
+other targeting item (WMI query, language, battery...) is **not applied**, with a
+warning in `lgp result`.
+
+**Removing preferences works as on Windows.** An item with "Remove this item when it is
+no longer applied" (Common tab) is undone when it stops applying: GPO unlinked or
+filtered out, item deleted or disabled, targeting now false. lgp records what each such
+item changed and reverts exactly that (deletes the group or user it created, takes back
+the members it added, puts back the ones it removed, restores names and account
+settings). Items **without** that option stay as they are ("tattooed"), exactly like
+Windows. `lgp leave` therefore reverts only the items with that option.
+
+**Safety rails**: lgp never changes, locks or deletes root or a system account (uid
+outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`), never removes root from a group,
+never deletes a group that is some user's primary group, a system group or the admin
+group, and never removes the last member of the admin group. When a refresh both
+removes and adds administrators (Delete all member users + new members), members that
+stay are never touched and additions are written before removals, so there is no
+moment without administrators. Each refused action is a warning in `lgp result`,
+which lists every preference item as applied, skipped (and why), failed or removed.
 
 ## Supported distributions
 

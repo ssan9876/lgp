@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Group Policy Preferences, first type: **Local Users and Groups** (Computer
+  Configuration > Preferences > Control Panel Settings), read from each applied GPO's
+  `Machine/Preferences/Groups/Groups.xml` (UTF-8 with or without BOM, or UTF-16).
+  Users: create (password locked; GPO passwords are ignored with a warning, MS14-025),
+  full name and description, disabled, account expiry, password never expires, rename,
+  delete. Groups: create, rename, delete, add and remove members (local or domain users,
+  written as NSS spells them), delete all member users/groups. Administrators
+  (S-1-5-32-544) is `sudo` or `wheel`, Users (S-1-5-32-545) is `users`; a group added
+  to Administrators gets the administrators' sudo rights in `/etc/sudoers.d/lgp-admins`,
+  since Linux groups cannot contain groups. Safety rails: root and system accounts are
+  never changed or deleted, root is never removed from a group, primary groups, system
+  groups and the admin group are never deleted, the admin group is never emptied, and
+  members are added before any are removed.
+- Item-level targeting for preferences: computer name, security group (AD token SIDs),
+  user, OU, site, IP range, file/folder exists, environment variable, "Apply once and
+  do not reapply", AND/OR/NOT and collections. Operating System targets are false; any
+  other targeting item keeps the item from applying, with a warning.
+- Preference items processed like Windows: GPO link order, then file order (the last
+  item wins); "Remove this item when it is no longer applied" reverts exactly what the
+  item changed when it stops applying; items without it stay (tattooed), and
+  `lgp leave` reverts only the former.
+- `lgp result` lists each preference item: applied, skipped (with the reason), failed
+  or removed. User-scope Local Users and Groups items are listed as not supported yet.
+
+### Changed
+
+- The RSoP keeps the computer's and user's token SIDs, so an offline refresh can still
+  evaluate item-level targeting.
+
 ## [0.1.0-alpha.3] - 2026-12-08
 
 ### Added

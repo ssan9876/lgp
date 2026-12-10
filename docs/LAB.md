@@ -211,8 +211,21 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 15 | *Environment > System environment variables*: `LGP_TEST` = `hello world`; *Proxy server*: `http://proxy.corp.example.com:3128` | `ssh jdoe@ubu01 'echo $LGP_TEST'`; `sudo systemd-run --wait -P sh -c 'echo $LGP_TEST $http_proxy'` | `hello world` both times (the second with the proxy); a service already running sees it only after a restart |
 | 16 | `sudo lgp leave -U Administrator` | **DC** `Get-ADComputer ubu01`; `id jdoe`; `/etc/sudoers.d/lgp` | computer account gone, domain users unknown, lgp files gone |
 | 17 | `sudo apt remove lgp` / `sudo dnf remove lgp` (join again first to see the warning) | output; `ssh admin@localhost`, `ssh jdoe@localhost` | warns that the computer is still joined, removal succeeds at once without running computer shutdown scripts (nor at the next reboot), both logins still work; installing the package again prints how to re-enable the service |
+| 18 | Computer Configuration > Preferences > Control Panel Settings > Local Users and Groups > New > Local Group: *Administrators (built-in)*, Update, Add `Linux Admins` (a group) and `jdoe`; Remove `asmith` | `getent group sudo` (Rocky: `wheel`); `cat /etc/sudoers.d/lgp-admins`; as a member of Linux Admins who is not jdoe: `sudo -l`; `sudo lgp result` | jdoe in the group as `getent passwd jdoe` spells it, asmith not; `%linux\ admins ALL=(ALL:ALL) ALL` (the name as `getent group "Linux Admins"` spells it); the Linux Admins member may run ALL; each item listed as applied |
+| 19 | In 18, tick *Delete all member users*, keep your local admin out of the list | `getent group sudo`; `sudo lgp result` | local admin removed, jdoe kept (no `gpasswd -d jdoe` in `journalctl -u lgp`); **keep a root console open** |
+| 20 | New > Local Group `lgptest`, Create, Common: *Remove this item when it is no longer applied*, member `jdoe`; and a Local User `svc-test`, Create, Full name `Test`, *Account is disabled*, without that option | `getent group lgptest`; `getent passwd svc-test`; `sudo chage -l svc-test` | group with jdoe; user with GECOS `Test`, account expired |
+| 21 | Unlink the GPO of 20 | `sudo lgp update`; `getent group lgptest`; `getent passwd svc-test`; `sudo lgp result` | group gone (listed as removed), user still there (tattooed, as on Windows) |
+| 22 | Item-level targeting on the 20 group: Security Group *Linux Servers* (computer), AND a collection (Computer name `LINUX01` OR DNS `*.lab.corp.example.com`), AND NOT Site `Branch`; then add a WMI Query target | `sudo lgp result` | applied only on the matching client; with the WMI target: skipped with a warning naming FilterWmi, and the group removed |
+| 23 | New > Local User *Administrator (built-in)*; a Local Group *Remote Desktop Users (built-in)*; Delete action on group `sudo` and user `root` | `sudo lgp result` | all skipped with a warning, nothing changed |
+| 24 | `sudo lgp leave` after 18-22 | `getent group sudo`; `getent passwd svc-test`; `ls /etc/sudoers.d/` | removePolicy items reverted, the rest kept (jdoe stays in sudo, `lgp-admins` stays) |
 
 Things worth watching closely because they are guesses until tested:
+* **Preferences** (rows 18-24): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
+  are hand-written to GPMC's format; save the real `Groups.xml` from SYSVOL and compare.
+  Check how SSSD spells domain users and groups in `/etc/group` and sudoers (`jdoe` or
+  `jdoe@corp.example.com`, lower case), that `getent passwd 'CORP\jdoe'` resolves (lgp
+  tries `DOMAIN\name`, then `name@domain`, then `name`), that `gpasswd -a/-d` accepts the
+  SSSD names on both Debian and Rocky, and what `bypassErrors` GPMC writes.
 * **Group name case** (row 1, 8): SSSD reports AD names in lower case (`linux admins`)
   while GPMC entries are typed as `Linux Admins`. If sudo or SSH ignores the group,
   that is the cause — report it.
