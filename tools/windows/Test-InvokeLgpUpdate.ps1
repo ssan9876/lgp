@@ -48,6 +48,8 @@ function Get-ADComputer {
     [pscustomobject]@{ Name = 'NOOS'; dNSHostName = 'noos.corp.example.com'; operatingSystem = $null }
     [pscustomobject]@{ Name = 'BADOPT'; dNSHostName = '-oProxyCommand=calc.exe'; operatingSystem = 'Ubuntu' }
     [pscustomobject]@{ Name = 'BADAT'; dNSHostName = 'jdoe@linux02.corp.example.com'; operatingSystem = 'Ubuntu' }
+    [pscustomobject]@{ Name = 'BADNL'; dNSHostName = "linux03.corp.example.com`n"; operatingSystem = 'Ubuntu' }
+    [pscustomobject]@{ Name = 'BADK'; dNSHostName = ([string][char]0x212A + 'linux04.corp.example.com'); operatingSystem = 'Ubuntu' }
 }
 '@
     Set-Content -Path (Join-Path $stubs 'GroupPolicy\GroupPolicy.psm1') -Value @'
@@ -75,8 +77,10 @@ function Set-GPRegistryValue {
     ) $out
     Test-That '-OU -WhatIf leaves out Windows computers and ones without an operating system' ($out -notmatch 'win11|noos') $out
     Test-That '-OU -WhatIf runs nothing (no result rows)' ($out -notmatch 'Succeeded|Failed') $out
-    Test-That 'a host name that is an ssh option or has a user@ is skipped, never given to ssh' (
+    Test-That 'a host name that is an ssh option, has a user@, ends in a newline or has a Kelvin sign is skipped, never given to ssh' (
         $out -match 'BADOPT\s+Skipped \(invalid host name\)' -and $out -match 'BADAT\s+Skipped \(invalid host name\)' -and
+        $out -match 'BADNL\s+Skipped \(invalid host name\)' -and $out -match 'BADK\s+Skipped \(invalid host name\)' -and
+        $out -notmatch 'ssh .*linux0[34]' -and
         $out -notmatch 'ssh .*ProxyCommand' -and $out -notmatch 'ssh .*jdoe@'
     ) $out
 
@@ -123,14 +127,20 @@ class FakeSsh {
     function Invoke-ChildRow([hashtable]$Params) {
         & $exe -NoProfile -ExecutionPolicy Bypass -Command { param($s, $p) & $s @p } -args $script, $Params
     }
+    # ssh.exe that cannot start: each job fails; each is a row, and the run goes on.
+    $rows = @(Invoke-ChildRow @{ OU = $ou; SshPath = (Join-Path $stubs 'no-such-ssh.exe') })
+    Test-That 'a job that fails gives a failed row, and the others still report' (
+        ($rows.Computer -join ',') -eq 'BADAT,BADK,BADNL,BADOPT,LINUX01,ROCKY01' -and
+        @($rows | Where-Object { $_.Status -eq 'Failed' -and $_.Detail -match '^the job running ssh failed: ' -and $_.Detail -notmatch 'no result' }).Count -eq 2
+    ) ($rows | Format-List | Out-String -Width 400)
     if (Test-Path $fake) {
         $env:LGP_FAKE_SSH = 'ok'
         $rows = @(Invoke-ChildRow @{ OU = $ou; User = 'jdoe'; SshPath = $fake })
         $shown = $rows | Format-List | Out-String -Width 400
         $linux = $rows | Where-Object Computer -eq 'LINUX01'
         Test-That 'a run gives one row per computer, invalid host names skipped' (
-            ($rows.Computer -join ',') -eq 'BADAT,BADOPT,LINUX01,ROCKY01' -and
-            @($rows | Where-Object Status -eq 'Skipped (invalid host name)').Count -eq 2 -and
+            ($rows.Computer -join ',') -eq 'BADAT,BADK,BADNL,BADOPT,LINUX01,ROCKY01' -and
+            @($rows | Where-Object Status -eq 'Skipped (invalid host name)').Count -eq 4 -and
             @($rows | Where-Object Status -eq 'Succeeded').Count -eq 2
         ) $shown
         Test-That 'success: Succeeded' ($linux -and $linux.ExitCode -eq 0 -and $linux.Detail -eq 'Group Policy refreshed') $shown
@@ -153,7 +163,7 @@ class FakeSsh {
         $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake; TimeoutSeconds = 10 })
         $took = ((Get-Date) - $started).TotalSeconds
         Test-That 'a computer that does not answer in time: reported, and its ssh stopped' (
-            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (timeout; ssh stopped)' -and $rows[0].Detail -eq 'no answer within 10 seconds' -and $took -lt 18
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (timeout; ssh stopped)' -and $rows[0].Detail -eq 'no answer within 10 seconds; lgp update may still finish there' -and $took -lt 18
         ) ("took $took s`n" + ($rows | Format-List | Out-String -Width 400))
         # The stand-in would write its marker 20 seconds after it started had it not been stopped.
         Start-Sleep -Seconds ([math]::Max(0, [int](23 - ((Get-Date) - $started).TotalSeconds)))

@@ -26,7 +26,8 @@
     sudo rule that lets you run lgp (for example the Linux policy for sudo
     rights). A computer whose DNS host name is not a plain host name is
     skipped. A computer that does not answer within -TimeoutSeconds is
-    reported, and its ssh stopped.
+    reported, and the ssh.exe on this computer stopped; lgp update on the Linux
+    computer may still finish.
     Needs the ActiveDirectory module (RSAT) and ssh.exe (OpenSSH client).
 
     -WhatIf lists what would be done (the GPO, or each computer and the
@@ -57,7 +58,8 @@
     How many computers refresh at the same time. Default: 10.
 
 .PARAMETER TimeoutSeconds
-    How long to wait for one computer. Default: 300.
+    How long to wait for one computer. Default: 300. Then its ssh.exe here is
+    stopped; lgp update on that computer may still finish.
 
 .EXAMPLE
     .\Invoke-LgpUpdate.ps1 -Gpo "Linux Baseline"
@@ -141,7 +143,9 @@ function Get-LgpComputer {
 
 # A DNS host name, nothing else: a value from the directory that started with
 # "-" (an ssh option) or held "@" or spaces would change what ssh does.
-$HostPattern = '^[A-Za-z0-9][A-Za-z0-9.-]*$'
+# Case-sensitive (-cnotmatch: with -notmatch the Kelvin sign matches "k") and
+# anchored at the very end (\z: "$" also matches before a final newline).
+$HostPattern = '\A[A-Za-z0-9][A-Za-z0-9.-]*\z'
 
 # The ssh.exe arguments for one computer: Kerberos (GSSAPI) without handing
 # the ticket to the computer, never a password prompt (BatchMode), "--" so
@@ -170,7 +174,7 @@ function Invoke-LgpOverSsh {
     $results = @()
     $planned = foreach ($c in $Targets) {
         $hostName = if ($c.dNSHostName) { $c.dNSHostName } else { $c.Name }
-        if ($hostName -notmatch $HostPattern) {
+        if ($hostName -cnotmatch $HostPattern) {
             $results += [pscustomobject]@{ Computer = $c.Name; Status = 'Skipped (invalid host name)'; ExitCode = $null; Detail = "not a host name: '$hostName'" }
             continue
         }
@@ -226,13 +230,24 @@ function Invoke-LgpSshJob {
         $jobs += [pscustomobject]@{ Plan = $p; Job = Start-Job -ScriptBlock $work -ArgumentList $jobArgs }
     }
     foreach ($j in $jobs) {
-        $r = Receive-Job -Job $j.Job -Wait
-        Remove-Job -Job $j.Job -Force
+        # One job that failed (ssh.exe could not start, say) is one failed row:
+        # the others still report, and every job is removed.
+        $r = $null
+        $why = 'no result'
+        try {
+            $r = Receive-Job -Job $j.Job -Wait -ErrorAction Stop
+        }
+        catch {
+            $why = $_.Exception.Message
+        }
+        finally {
+            Remove-Job -Job $j.Job -Force -ErrorAction SilentlyContinue
+        }
         if (-not $r) {
-            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @('the job running ssh failed')
+            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @("the job running ssh failed: $why")
         }
         elseif ($r.TimedOut) {
-            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @("no answer within $Timeout seconds") -TimedOut
+            ConvertTo-LgpResult -Plan $j.Plan -ExitCode $null -Output @("no answer within $Timeout seconds; lgp update may still finish there") -TimedOut
         }
         else {
             ConvertTo-LgpResult -Plan $j.Plan -ExitCode $r.ExitCode -Output $r.Output
