@@ -7,7 +7,7 @@ pub mod ldif;
 pub mod sysvol;
 
 use crate::config::{Config, STATE_DIR};
-use crate::source::{Directory, PolicySource, Principal, Snapshot};
+use crate::source::{Directory, PkiStore, PolicySource, Principal, Snapshot};
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use ldap::{Ldap, Scope as LScope};
@@ -231,6 +231,16 @@ impl<'a> Directory for AdSource<'a> {
         let filter = format!("(objectSid={sid})");
         Ok(self.ldap(None).search(&self.default_nc, LScope::Sub, &filter, &["sAMAccountName"])?.into_iter().find_map(|e| e.str("sAMAccountName")))
     }
+
+    fn pki_certificates(&self, store: PkiStore) -> Result<Vec<Vec<u8>>> {
+        let services = format!("CN=Public Key Services,CN=Services,{}", self.config_nc);
+        let (base, scope, filter) = match store {
+            PkiStore::RootCas => (format!("CN=Certification Authorities,{services}"), LScope::One, "(objectClass=certificationAuthority)"),
+            PkiStore::NtAuth => (format!("CN=NTAuthCertificates,{services}"), LScope::Base, "(objectClass=*)"),
+        };
+        let found = self.ldap(None).search(&base, scope, filter, &["cACertificate"])?;
+        Ok(found.iter().flat_map(|e| e.all("cACertificate").iter().cloned()).collect())
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +319,50 @@ mod tests {
         }
         let searches = fake.cmds_of("ldapsearch");
         assert!(searches.len() >= 6, "{:?}", fake.commands());
+        assert!(searches.iter().all(|c| c.env.iter().any(|(k, v)| k == "KRB5CCNAME" && v == "FILE:/var/lib/lgp/machine.ccache")));
+    }
+
+    /// AC4/AC5 (parity-trusted-roots): the enterprise roots and the NTAuth store come
+    /// from Public Key Services in the configuration partition, read as the computer;
+    /// every value of a multi-valued cACertificate counts, and a missing container is empty.
+    #[test]
+    fn pki_certificates_come_from_public_key_services() {
+        use base64::Engine;
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let cfg = Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "UBU01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        };
+        let src = AdSource {
+            sys: &sys,
+            cfg: &cfg,
+            dc: "dc1.corp.example.com".into(),
+            site: None,
+            default_nc: "DC=corp,DC=example,DC=com".into(),
+            config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
+            machine_ccache: "FILE:/var/lib/lgp/machine.ccache".into(),
+            force_download: false,
+        };
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        const P: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
+        const PKS: &str = "CN=Public Key Services,CN=Services,CN=Configuration,DC=corp,DC=example,DC=com";
+        fake.respond(
+            &format!("{P}CN=Certification Authorities,{PKS} -s one (objectClass=certificationAuthority) cACertificate"),
+            0,
+            &format!("dn: CN=Corp Root,CN=Certification Authorities,{PKS}\ncACertificate:: {}\ncACertificate:: {}\n\ndn: CN=Old Root,CN=Certification Authorities,{PKS}\ncACertificate:: {}\n", b64(b"one"), b64(b"two"), b64(b"three")),
+        );
+        assert_eq!(src.pki_certificates(PkiStore::RootCas).unwrap(), [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+        fake.respond(&format!("{P}CN=NTAuthCertificates,{PKS} -s base (objectClass=*) cACertificate"), 32, "");
+        assert!(src.pki_certificates(PkiStore::NtAuth).unwrap().is_empty());
+        fake.respond(&format!("{P}CN=NTAuthCertificates,{PKS} -s base"), 255, "Can't contact LDAP server");
+        assert!(src.pki_certificates(PkiStore::NtAuth).is_err(), "unreachable is an error, not an empty store");
+        let searches = fake.cmds_of("ldapsearch");
         assert!(searches.iter().all(|c| c.env.iter().any(|(k, v)| k == "KRB5CCNAME" && v == "FILE:/var/lib/lgp/machine.ccache")));
     }
 }
