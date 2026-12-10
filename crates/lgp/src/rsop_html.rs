@@ -59,7 +59,7 @@ pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Vec<Rso
     }
     if all_users {
         let mut users: Vec<Rsop> = rsop::load_all(sys)?.into_iter().filter(|r| r.scope == Scope::User).collect();
-        users.sort_by(|a, b| a.principal.to_lowercase().cmp(&b.principal.to_lowercase()));
+        users.sort_by_key(|r| r.principal.to_lowercase());
         out.extend(users);
     }
     Ok(out)
