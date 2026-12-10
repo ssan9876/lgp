@@ -3,7 +3,7 @@
 
 use crate::ad::sysvol::{find_case_insensitive, gpo_cache_dir};
 use crate::config::{Config, CACHE_DIR, LOCAL_POLICY_DIR};
-use crate::cse::{self, CseCtx, CseResult, GpoDir, Identity, Target, UserInfo};
+use crate::cse::{self, CseCtx, CseResult, GpoDir, Identity, Logon, Target, UserInfo};
 use crate::distro::Distro;
 use crate::rsop::{self, NativeSettings, Rsop};
 use crate::source::{PolicySource, Principal};
@@ -42,6 +42,8 @@ pub struct Engine<'a> {
     pub cfg: Option<&'a Config>,
     pub distro: Distro,
     pub defs: &'a Definitions,
+    /// A user refresh at the user's logon (the PAM session hook).
+    pub logon: Option<Logon>,
 }
 
 /// Serializes refreshes (daemon, `lgp update`, PAM) with an exclusive flock.
@@ -132,7 +134,7 @@ fn native_settings(reg: &PolicyRegistry) -> NativeSettings {
 
 impl<'a> Engine<'a> {
     pub fn new(sys: &'a Sys, cfg: Option<&'a Config>) -> Self {
-        Engine { sys, cfg, distro: Distro::detect(sys), defs: Definitions::builtin() }
+        Engine { sys, cfg, distro: Distro::detect(sys), defs: Definitions::builtin(), logon: None }
     }
 
     /// One complete policy refresh for `principal`. `source` is `None` when
@@ -216,7 +218,7 @@ impl<'a> Engine<'a> {
         let me = |name: String| Identity { name, dn: g.dn.clone(), sid: g.sid.clone(), sids: g.sids.clone() };
         let computer_account = self.cfg.map(|c| c.computer_account.clone()).unwrap_or_default();
         match principal {
-            Principal::Machine => Target { computer: me(computer_account), user: None, site: g.site.clone(), offline: !g.online },
+            Principal::Machine => Target { computer: me(computer_account), user: None, site: g.site.clone(), offline: !g.online, logon: None },
             Principal::User { name, .. } => {
                 let machine = rsop::load(self.sys, "machine").ok().flatten();
                 let computer = Identity {
@@ -225,7 +227,13 @@ impl<'a> Engine<'a> {
                     sid: machine.as_ref().and_then(|m| m.principal_sid.as_deref()?.parse().ok()),
                     sids: machine.as_ref().filter(|m| !m.sids.is_empty()).map(|m| m.sids.iter().filter_map(|s| s.parse().ok()).collect()),
                 };
-                Target { computer, user: Some(me(Principal::sam_account_name(name).to_owned())), site: g.site.clone(), offline: !g.online }
+                Target {
+                    computer,
+                    user: Some(me(Principal::sam_account_name(name).to_owned())),
+                    site: g.site.clone(),
+                    offline: !g.online,
+                    logon: self.logon.clone(),
+                }
             }
         }
     }

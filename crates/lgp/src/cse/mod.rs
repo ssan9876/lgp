@@ -72,6 +72,16 @@ pub struct Target {
     /// The domain was not reached: the GPO list comes from the last refresh and
     /// the cache, so a GPO missing from `gpo_dirs` may still apply.
     pub offline: bool,
+    /// The user refresh runs at the user's logon (the PAM session hook).
+    pub logon: Option<Logon>,
+}
+
+/// A user's logon, as the PAM session hook sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Logon {
+    /// The user's Kerberos credential cache (`KRB5CCNAME`); `None` when the logon
+    /// left none in the PAM environment (an SSH logon with a key, for example).
+    pub ccache: Option<String>,
 }
 
 pub struct CseCtx<'a> {
@@ -152,6 +162,7 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(packages::Packages),
         Box::new(gpp::local_users_groups::LocalUsersGroups),
         Box::new(gpp::local_users_groups::LocalUsersGroupsUser),
+        Box::new(gpp::drives::DriveMaps),
         Box::new(services::Services),
         Box::new(ssh::Ssh),
         Box::new(sudo::Sudo),
@@ -163,6 +174,8 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(pwquality::PasswordQuality),
         Box::new(gnome::Gnome),
         Box::new(firewall::Firewall),
+        Box::new(gpp::scheduled_tasks::ScheduledTasks),
+        Box::new(gpp::scheduled_tasks::ScheduledTasksUser),
         Box::new(scripts::MachineScripts),
         Box::new(scripts::UserScripts),
     ]
@@ -252,6 +265,7 @@ pub mod testing {
                     user: None,
                     site: Some("Default-First-Site-Name".into()),
                     offline: false,
+                    logon: None,
                 },
             }
         }

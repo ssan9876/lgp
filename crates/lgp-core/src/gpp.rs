@@ -17,6 +17,7 @@
 //! reads its own.
 
 pub mod targeting;
+pub mod vars;
 pub mod xml;
 
 pub use targeting::{evaluate, run_once_ids, Facts, Targeting};

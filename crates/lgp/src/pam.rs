@@ -1,9 +1,12 @@
 //! `lgp pam`: called by pam_exec at session open/close. Applies user policy
-//! and starts logon scripts at open, runs logoff scripts at close. It must
-//! never get in the way of a login: it always exits 0, and when the domain or
-//! the refresh lock is slow it falls back to the last cached user policy.
+//! (mapping the user's drives) and starts logon scripts at open, runs logoff
+//! scripts at close and disconnects the drives lgp mapped when the user's last
+//! session closes. It must never get in the way of a login: it always exits 0,
+//! and when the domain or the refresh lock is slow it falls back to the last
+//! cached user policy.
 
-use crate::cse::{scripts, UserInfo};
+use crate::cse::gpp::drives;
+use crate::cse::{scripts, Logon, UserInfo};
 use crate::sys::{Cmd, Sys};
 use anyhow::Result;
 use std::os::unix::process::CommandExt;
@@ -46,7 +49,7 @@ pub fn run(sys: &Sys) -> Result<()> {
     match kind.as_str() {
         "open_session" => {
             let ccache = std::env::var("KRB5CCNAME").ok().filter(|c| !c.is_empty());
-            match crate::update_user(sys, &info, ccache, 15) {
+            match crate::update_user(sys, &info, Some(Logon { ccache }), 15) {
                 Ok(r) => log::info!("user policy for {user}: {} GPO(s)", r.applied.len()),
                 Err(e) => log::warn!("user policy for {user} not refreshed: {e:#}"),
             }
@@ -63,7 +66,11 @@ pub fn run(sys: &Sys) -> Result<()> {
             }
         }
         "close_session" => {
-            scripts::run_phase(sys, &scripts::user_dir(&user), "Logoff", Some(&user), 60)?;
+            // Logoff scripts first: they may still use the mapped drives.
+            let scripts = scripts::run_phase(sys, &scripts::user_dir(&user), "Logoff", Some(&user), 60);
+            let session = std::env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty());
+            drives::logoff(sys, &info, session.as_deref());
+            scripts?;
         }
         _ => {}
     }

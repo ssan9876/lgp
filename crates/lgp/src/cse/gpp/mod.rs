@@ -28,7 +28,9 @@
 //! Every item's outcome (applied, skipped, failed, removed) goes to
 //! `lgp result` as an [`ItemResult`].
 
+pub mod drives;
 pub mod local_users_groups;
+pub mod scheduled_tasks;
 
 use super::{CseCtx, Outcome, Target};
 use crate::ad::sysvol::find_case_insensitive;
@@ -491,6 +493,34 @@ pub fn pending_removals(state: &serde_json::Value) -> Option<Vec<String>> {
             .map(|r| format!("{} {:?} (GPO {}): {}", r.kind, r.name, r.gpo_name, r.pending.as_deref().unwrap_or("not removed yet")))
             .collect(),
     )
+}
+
+/// The preference variables lgp knows ([`gpp::vars`]): the computer's, and in a
+/// user refresh the user's. `%SystemDrive%` and `%HomeDrive%` are empty, so the
+/// Windows paths built on them map to Linux paths ([`gpp::vars::linux_path`]).
+pub fn variables(ctx: &CseCtx) -> gpp::vars::Vars {
+    let mut v = gpp::vars::Vars::new();
+    let none = BTreeSet::new();
+    if let Some(name) = SysFacts::new(ctx, &none).computer_name(true) {
+        v.set("ComputerName", name);
+    }
+    if let Some(cfg) = ctx.cfg {
+        v.set("DomainName", cfg.domain.clone());
+    }
+    for (name, value) in [("SystemDrive", ""), ("TempDir", "/tmp"), ("Temp", "/tmp"), ("Tmp", "/tmp")] {
+        v.set(name, value);
+    }
+    if let Some(u) = ctx.user {
+        let sam = crate::source::Principal::sam_account_name(&u.name);
+        for name in ["LogonUser", "UserName"] {
+            v.set(name, sam);
+        }
+        for name in ["UserProfile", "HomePath"] {
+            v.set(name, u.home.clone());
+        }
+        v.set("HomeDrive", "");
+    }
+    v
 }
 
 fn failure(err: &str, bypass: bool) -> String {

@@ -77,12 +77,22 @@ fn step(msg: &str) {
 
 pub fn required_packages(family: Family) -> Vec<&'static str> {
     match family {
-        Family::Debian => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "libnss-sss", "libpam-sss", "krb5-user", "ldap-utils", "smbclient"],
-        Family::RedHat => {
-            vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-workstation", "openldap-clients", "samba-client", "oddjob", "oddjob-mkhomedir", "authselect"]
-        }
-        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client"],
-        Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient"],
+        Family::Debian => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "libnss-sss", "libpam-sss", "krb5-user", "ldap-utils", "smbclient", "cifs-utils"],
+        Family::RedHat => vec![
+            "adcli",
+            "sssd",
+            "sssd-ad",
+            "sssd-tools",
+            "krb5-workstation",
+            "openldap-clients",
+            "samba-client",
+            "oddjob",
+            "oddjob-mkhomedir",
+            "authselect",
+            "cifs-utils",
+        ],
+        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client", "cifs-utils"],
+        Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient", "cifs-utils"],
         Family::Unknown => vec![],
     }
 }
@@ -369,8 +379,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let mut results = engine.revert_all(Scope::Machine, None)?;
         // User policy too (logon scripts): every user the state still holds something for.
         for name in users_with_state(&State::load(sys)?) {
-            // Name-only fallback is enough because the only user-scope CSE (logon scripts)
-            // reverts by name; uid, gid and home are unset for users SSSD cannot resolve.
+            // Name-only fallback is enough because the user-scope CSEs revert by name (logon
+            // scripts) or by the paths they recorded (drive maps); uid, gid and home are unset
+            // for users SSSD cannot resolve.
             let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
             results.extend(engine.revert_all(Scope::User, Some(&user))?);
         }
