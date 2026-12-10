@@ -109,10 +109,7 @@ pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
 
 pub fn render(r: &Rsop, verbose: bool) -> String {
     let mut o = String::new();
-    let who = match r.scope {
-        Scope::Machine => "COMPUTER",
-        Scope::User => "USER",
-    };
+    let who = scope_label(r.scope);
     let _ = writeln!(o, "Linux Group Policy results for {who} {}", r.principal);
     if r.dry_run {
         let _ = writeln!(o, "(dry run: nothing was changed)");
@@ -120,22 +117,15 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
     if let Some(dn) = &r.principal_dn {
         let _ = writeln!(o, "  Distinguished name:  {dn}");
     }
-    let from = match (&r.dc, r.online) {
-        (Some(dc), true) => format!("from {dc}"),
-        (_, false) if r.applied.iter().any(|a| a.guid != "Local") => "OFFLINE: using cached GPOs".into(),
-        _ => "OFFLINE: local policy only".into(),
-    };
-    let _ = writeln!(o, "  Last refresh:        {}  ({from})", r.time);
+    let _ = writeln!(o, "  Last refresh:        {}  ({})", r.time, refresh_source(r));
     if let Some(site) = &r.site {
         let _ = writeln!(o, "  Site:                {site}");
     }
     if let Some(m) = r.native.loopback_mode {
-        let _ = writeln!(o, "  Loopback processing: {}", if m == 2 { "Replace" } else { "Merge" });
+        let _ = writeln!(o, "  Loopback processing: {}", loopback_label(m));
     }
-    if r.native.user_refresh_disabled {
-        let _ = writeln!(o, "  User policy refresh: at logon only");
-    } else if let Some(m) = r.native.user_refresh_minutes {
-        let _ = writeln!(o, "  User policy refresh: at logon, then every {m} minutes (plus up to {})", r.native.user_refresh_offset_minutes.unwrap_or(0));
+    if let Some(when) = user_refresh_label(&r.native) {
+        let _ = writeln!(o, "  User policy refresh: {when}");
     }
 
     let _ = writeln!(o, "\nApplied Group Policy Objects (in order of application; later ones win)");
@@ -157,19 +147,7 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
 
     let _ = writeln!(o, "\nClient-side extensions");
     for x in &r.extensions {
-        let status = match x.status {
-            CseStatus::Ok if !x.warnings.is_empty() => "WARN",
-            CseStatus::Ok => "OK",
-            CseStatus::NotApplicable => "N/A",
-            CseStatus::Error => "ERROR",
-        };
-        let summary = match (&x.detail, x.changes.len()) {
-            (Some(d), _) => d.lines().next().unwrap_or_default().to_owned(),
-            (None, 0) => String::new(),
-            (None, 1) => x.changes[0].clone(),
-            (None, n) => format!("{n} changes"),
-        };
-        let _ = writeln!(o, "  {status:5}  {:28}  {summary}", x.name);
+        let _ = writeln!(o, "  {:5}  {:28}  {}", status_label(x), x.name, cse_summary(x));
         if verbose || x.status == CseStatus::Error {
             for c in x.changes.iter().skip(if x.changes.len() == 1 && x.detail.is_none() { 1 } else { 0 }) {
                 let _ = writeln!(o, "         - {c}");
@@ -190,12 +168,7 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
             let _ = writeln!(o, "  (no Linux policies configured)");
         }
         for s in &r.settings {
-            let state = match s.state {
-                PolicyState::Enabled => "Enabled",
-                PolicyState::Disabled => "Disabled",
-                PolicyState::NotConfigured => "Not Configured",
-            };
-            let _ = writeln!(o, "  {} > {}: {state}    [Winning GPO: {}]", s.category, s.name, s.winning_gpo);
+            let _ = writeln!(o, "  {} > {}: {}    [{WINNING_GPO}: {}]", s.category, s.name, state_label(s.state), s.winning_gpo);
             for (label, value) in &s.values {
                 let _ = writeln!(o, "      {label}: {value}");
             }
@@ -208,4 +181,72 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
         }
     }
     o
+}
+
+// Labels shared by the text report above and the HTML report (rsop_html.rs), so
+// the two cannot drift apart.
+
+/// What `lgp result` says when no refresh has saved a result yet.
+pub const NOTHING_APPLIED: &str = "No policy has been applied yet. Run `sudo lgp update`.";
+pub const WINNING_GPO: &str = "Winning GPO";
+
+pub fn scope_label(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Machine => "COMPUTER",
+        Scope::User => "USER",
+    }
+}
+
+/// Where the refresh got its GPOs: the DC, or why it ran offline.
+pub fn refresh_source(r: &Rsop) -> String {
+    match (&r.dc, r.online) {
+        (Some(dc), true) => format!("from {dc}"),
+        (_, false) if r.applied.iter().any(|a| a.guid != "Local") => "OFFLINE: using cached GPOs".into(),
+        _ => "OFFLINE: local policy only".into(),
+    }
+}
+
+pub fn loopback_label(mode: u32) -> &'static str {
+    if mode == 2 {
+        "Replace"
+    } else {
+        "Merge"
+    }
+}
+
+/// When user policy is refreshed, if a policy says so.
+pub fn user_refresh_label(n: &NativeSettings) -> Option<String> {
+    if n.user_refresh_disabled {
+        Some("at logon only".into())
+    } else {
+        n.user_refresh_minutes.map(|m| format!("at logon, then every {m} minutes (plus up to {})", n.user_refresh_offset_minutes.unwrap_or(0)))
+    }
+}
+
+/// An extension's status word; an extension that applied with warnings is "WARN".
+pub fn status_label(x: &CseResult) -> &'static str {
+    match x.status {
+        CseStatus::Ok if !x.warnings.is_empty() => "WARN",
+        CseStatus::Ok => "OK",
+        CseStatus::NotApplicable => "N/A",
+        CseStatus::Error => "ERROR",
+    }
+}
+
+/// One line about an extension: its detail's first line, its only change, or a count.
+pub fn cse_summary(x: &CseResult) -> String {
+    match (&x.detail, x.changes.len()) {
+        (Some(d), _) => d.lines().next().unwrap_or_default().to_owned(),
+        (None, 0) => String::new(),
+        (None, 1) => x.changes[0].clone(),
+        (None, n) => format!("{n} changes"),
+    }
+}
+
+pub fn state_label(s: PolicyState) -> &'static str {
+    match s {
+        PolicyState::Enabled => "Enabled",
+        PolicyState::Disabled => "Disabled",
+        PolicyState::NotConfigured => "Not Configured",
+    }
 }
