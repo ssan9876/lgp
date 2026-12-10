@@ -362,7 +362,10 @@ Things worth watching closely because they are guesses until tested:
 * **Trusted root certificates** (rows 80-86): `crates/lgp-core/tests/fixtures/certs/Registry.pol`
   is built to the layout GPMC is documented to save (properties of u32 id, u32 reserved,
   u32 length, the certificate as property 32): row 81 captures the real one; check the
-  value is named `Blob` and the key's thumbprint is upper case. That
+  value is named `Blob` and the key's thumbprint is upper case, which property ids GPMC
+  writes besides 32 (lgp refuses any outside its harmless list, naming the id: a warning
+  "carries property N" on row 81's root means the list needs that id), and that setting
+  the root's *Certificate purposes* in GPMC writes property 9 (or 122), which lgp refuses. That
   `update-ca-certificates` picks up `*.crt` in the `lgp/` subfolder and drops the
   bundle's copy when the file goes; that `openssl x509 -ext` exists on every client
   (OpenSSL 1.1.1 and later); that `certutil -dspublish ... RootCA` lands in

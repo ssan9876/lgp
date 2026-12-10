@@ -492,8 +492,8 @@ policies:
 
       If you enable or do not configure this policy, each of them is added to the system trust store
       (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL and
-      its rebuilds), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it has not
-      expired. When the domain cannot be reached, the roots read last stay.
+      its rebuilds), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid
+      now. When the domain cannot be reached, the roots read last stay. Other distributions are not supported.
 
       If you disable this policy, they are not trusted, and those lgp added are removed.
 
@@ -515,6 +515,10 @@ policies:
       (in /etc/sssd/conf.d/90-lgp-ntauth.conf). If the computer already sets pam_cert_db_path, lgp leaves that
       setting alone and says so in `lgp result`. Smart-card logon itself is turned on in SSSD
       (pam_cert_auth = True), which this policy does not set.
+
+      Unlike Windows, where NTAuth is an extra condition on top of the trusted roots, SSSD has one list: the
+      NTAuth CAs become the only CAs SSSD trusts for smart-card logon, and SSSD's default database
+      (/etc/sssd/pki/sssd_auth_ca_db.pem) is no longer read. lgp warns when that file is not empty.
 
       If you disable or do not configure this policy, lgp removes both files, and SSSD's own setting applies.
 

@@ -720,9 +720,20 @@ on RHEL), curl, package managers and most programs read.
   `pam_cert_db_path`, which lgp then leaves alone (with a warning). Turning smart-card
   logon on in SSSD (`pam_cert_auth`) is up to you.
 
+  This is not quite what Windows does. On Windows, NTAuth is an extra filter: a
+  smart-card logon certificate must chain to a trusted root *and* its issuing CA must
+  be in NTAuth. SSSD has one list, so on Linux the NTAuth CAs *are* the trust anchors
+  for smart-card logon, and the system trust store plays no part in it. SSSD then no
+  longer reads its default database, `/etc/sssd/pki/sssd_auth_ca_db.pem`; lgp warns
+  when that file is not empty.
+
 Before a certificate is trusted, OpenSSL must parse it, it must be a CA
-(`basicConstraints CA:TRUE`) that has not expired, and a GPO's certificate must have the
-SHA-1 its registry key names (`sha1sum`). One that fails is skipped with a warning naming
+(`basicConstraints CA:TRUE`) that is valid now (a CA not valid yet is trusted at the first
+refresh after its start date), and a GPO's certificate must have the SHA-1 its registry
+key names (`sha1sum`). A GPO's certificate with *Certificate purposes* set in GPMC
+("Enable only the following purposes", or purposes disabled) is refused too: Windows
+trusts it only for those purposes, and the Linux trust store cannot limit a root that
+way, so it would trust it for everything. One that fails is skipped with a warning naming
 the GPO and thumbprint. Intermediate CAs, Enterprise Trust, Trusted Publishers,
 Untrusted Certificates, per-user stores and certificate autoenrollment are not handled.
 
@@ -730,9 +741,11 @@ Untrusted Certificates, per-user stores and certificate autoenrollment are not h
 |---|---|---|
 | Debian, Ubuntu | `/usr/local/share/ca-certificates/lgp/<sha1>.crt` | `update-ca-certificates` |
 | RHEL, Rocky, Alma, Fedora | `/etc/pki/ca-trust/source/anchors/lgp-<sha1>.pem` | `update-ca-trust extract` |
+| SUSE, Arch, others | nothing: "Trusted Root Certificates" is Not applicable there, with a warning naming the roots it did not add | |
 
 The update tool runs only when the set changed (and again at the next refresh if it
-failed). lgp only ever removes its own files: CA files an admin put in those folders stay.
+failed; `lgp leave` then keeps its state and says what to run, because until it runs the
+bundle may still trust the roots lgp removed). lgp only ever removes its own files: CA files an admin put in those folders stay.
 `lgp result` lists each root with its subject, thumbprint and where it came from (the GPO,
 or "AD enterprise root"); `lgp leave` removes them all.
 

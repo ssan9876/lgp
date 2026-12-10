@@ -20,8 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `update-ca-certificates` (Debian, Ubuntu) or `/etc/pki/ca-trust/source/anchors/lgp-*.pem`
   with `update-ca-trust extract` (RHEL family), the tool run only when the set changed.
   Each certificate must parse (`openssl x509`), be a CA (`basicConstraints CA:TRUE`) that
-  has not expired, and for a GPO match the SHA-1 thumbprint it is stored under
-  (`sha1sum`); one that fails is skipped with a warning naming the GPO and thumbprint.
+  is valid now, and for a GPO match the SHA-1 thumbprint it is stored under (`sha1sum`)
+  and carry no *Certificate purposes* (the Linux trust store cannot limit a root to some
+  purposes); one that fails is skipped with a warning naming the GPO and thumbprint. A
+  failed `update-ca-certificates`/`update-ca-trust` is retried, and `lgp leave` keeps its
+  state until it succeeds. Not applicable on SUSE and Arch.
   The new policy *Trust the NTAuth store for smart-card logon (SSSD)* writes the NTAuth
   store to `/etc/sssd/pki/lgp-ntauth.pem` and points SSSD's `pam_cert_db_path` at it
   (`/etc/sssd/conf.d/90-lgp-ntauth.conf`) unless the computer already sets it. `lgp
