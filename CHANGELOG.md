@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Refreshing from Windows**, in place of GPMC's *Group Policy Update...*, which Linux
+  computers do not answer. The daemon's **change watch** checks Active Directory every
+  5 minutes, with the computer's ticket and read only, for a change to the GPOs of the
+  computer and of each logged-on domain user (a GPO's version or flags, its WMI filter
+  link, a link added, removed, enforced or disabled, Block Inheritance, a move to
+  another OU): it compares a fingerprint of the SOM chain and the linked GPOs with the
+  one the last refresh saved in the RSOP (`watch_fingerprint`), and on a difference
+  refreshes that computer or user after a random wait of 0 to 120 seconds. A user's
+  refresh goes through the background user refresh and gives way to a logon; a check
+  that fails triggers nothing. New policy *Linux > Group Policy > Refresh when Group
+  Policy changes* (Enabled: 1 to 1440 minutes; Disabled: off; Not Configured: 5
+  minutes); *Turn off background refresh of Group Policy* turns it off too. `lgp
+  result` shows `Change watch: every N minutes` or `off`. Security filtering and group
+  membership are not watched.
+- `tools/windows/Invoke-LgpUpdate.ps1`, shipped in the release tarball: `-Gpo <name>`
+  touches a GPO (the value `RefreshRequest` under
+  `HKLM\Software\Policies\LinuxGP\GroupPolicy`, which no setting reads) so that every
+  lgp computer it applies to refreshes at its next check; `-OU <dn> [-Computer <name>]`
+  runs `sudo -n lgp update` (`-Force`: `--force`) over SSH with Kerberos (`ssh -K`) on
+  the OU's Linux computers, several at a time, and shows one result row per computer
+  (an unknown host key fails unless `-AcceptNewHostKey`); `-WhatIf` lists what it
+  would do. `tools/windows/Test-InvokeLgpUpdate.ps1` checks it
+  without a domain.
+
+### Changed
+
+- After an upgrade, the computer and each logged-on domain user may refresh once at
+  the first check: an RSOP saved by an older lgp has no fingerprint to compare with.
+
 ## [0.1.0-alpha.5] - 2026-12-10
 
 ### Added
