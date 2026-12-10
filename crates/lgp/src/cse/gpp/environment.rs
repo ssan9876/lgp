@@ -41,11 +41,12 @@ use crate::cse::environment::valid_var;
 use crate::cse::{header, Cse, CseCtx, Outcome};
 use crate::state::{DesiredFile, State};
 use crate::sys::{sh_quote, Sys};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use lgp_core::gpo::Scope;
 use lgp_core::gpp::{Action, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 
 pub const FILE: &str = "EnvironmentVariables/EnvironmentVariables.xml";
 /// State key of the variables preferences set (`gpp-environment-vars`, or
@@ -146,7 +147,63 @@ pub fn effective(value: &Value, base: &[String]) -> Option<String> {
 /// Environment CSE writes before the policy's own variables.
 pub fn system_variables(sys: &Sys, state: &State) -> Vec<(String, String)> {
     let map: VarMap = state.cse_get(VARS_KEY);
-    map.iter().filter_map(|(k, v)| effective(v, &base_elements(sys, Scope::Machine, k)).map(|v| (k.clone(), v))).collect()
+    map.iter()
+        .filter(|(k, _)| unsafe_system_variable(k).is_none())
+        .filter_map(|(k, v)| effective(v, &base_elements(sys, Scope::Machine, k)).map(|v| (k.clone(), v)))
+        .collect()
+}
+
+/// Variables that change how programs load libraries or how shells and
+/// interpreters start: as system variables they would reach root's PAM
+/// sessions and every service (`DefaultEnvironment`). Windows has no
+/// counterpart, so a system variable item for one is refused.
+pub const UNSAFE_SYSTEM_VARIABLES: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "PROMPT_COMMAND",
+    "IFS",
+    "GLOBIGNORE",
+    "CDPATH",
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "MALLOC_TRACE",
+    "NIS_PATH",
+    "NLSPATH",
+    "RESOLV_HOST_CONF",
+    "RES_OPTIONS",
+    "TZDIR",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PERLLIB",
+    "RUBYLIB",
+    "RUBYOPT",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "KRB5_CONFIG",
+    "KRB5CCNAME",
+    "KRB5_KTNAME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// Why `name` may not be a system variable (see [`UNSAFE_SYSTEM_VARIABLES`]; also `LD_*`, `BASH_FUNC_*`).
+pub fn unsafe_system_variable(name: &str) -> Option<String> {
+    let n = name.to_ascii_uppercase();
+    (n.starts_with("LD_") || n.starts_with("BASH_FUNC_") || UNSAFE_SYSTEM_VARIABLES.contains(&n.as_str())).then(|| {
+        format!(
+            "refused: {name} changes how programs load libraries or start; as a system variable it would reach root's sessions and services, so lgp does not set it"
+        )
+    })
 }
 
 fn add_element(map: &mut VarMap, name: &str, e: &str, base: &[String]) -> bool {
@@ -266,6 +323,11 @@ impl Handler for Env {
         let name = item.prop("name").trim().to_owned();
         if !valid_var(&name) {
             return Ok(Some(format!("{name:?} is not a valid variable name; skipped")));
+        }
+        if self.scope == Scope::Machine {
+            if let Some(why) = unsafe_system_variable(&name) {
+                return Ok(Some(why));
+            }
         }
         let user_var = item.prop_bool("user");
         match (self.scope, user_var) {
@@ -418,6 +480,11 @@ impl Cse for EnvironmentPrefsUser {
         let Some(user) = ctx.user else {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
+        // uid 0: root, or (lgp leave) a user that cannot be resolved; leave
+        // still removes the user's file, which the state names.
+        if (user.uid == 0 || user.name.chars().any(char::is_control)) && !ctx.target.leaving {
+            return Ok(Outcome::NotApplicable("no user environment variables for root".into()));
+        }
         let mut h = Env::new(ctx, Scope::User);
         let outcome = process(ctx, Scope::User, FILE, &mut h);
         if ctx.target.leaving {
@@ -429,8 +496,25 @@ impl Cse for EnvironmentPrefsUser {
         map.retain(|_, v| effective(v, &[]).is_some());
         save(ctx, &h.key, &map);
         let vars: Vec<(String, String)> = map.iter().filter_map(|(k, v)| effective(v, &[]).map(|v| (k.clone(), v))).collect();
-        let desired = if vars.is_empty() { Vec::new() } else { vec![DesiredFile::new(user_file(user.uid), user_script(&user.name, &vars), 0o644)] };
+        let path = user_file(user.uid);
+        let desired = if vars.is_empty() || user.uid == 0 { Vec::new() } else { vec![DesiredFile::new(&path, user_script(&user.name, &vars), 0o600)] };
+        // The user owns their file (so the hooks, running as the user, can read
+        // it): never read one that is not a small regular file, nor keep one
+        // lgp does not manage (a uid used before).
+        let mut check: Vec<String> = ctx.state.owned_by(&ctx.owner);
+        check.extend(desired.iter().map(|d| d.path.clone()));
+        for p in check.iter().filter(|p| p.starts_with(USER_DIR)) {
+            let managed = ctx.state.files.get(p.as_str()).is_some_and(|m| m.owner == ctx.owner);
+            if let Ok(m) = std::fs::symlink_metadata(ctx.sys.path(p)) {
+                if !m.is_file() || m.len() > MAX_USER_FILE || !managed {
+                    ctx.sys.remove_file(p)?;
+                }
+            }
+        }
         let written = ctx.sync_files(&desired);
+        if written.is_ok() && !desired.is_empty() {
+            give_to(ctx.sys, &path, user.uid, user.gid)?;
+        }
         hooks(ctx)?;
         written?;
         outcome
@@ -441,10 +525,31 @@ pub fn user_file(uid: u32) -> String {
     format!("{USER_DIR}/{uid}.sh")
 }
 
+/// The most a user's variable file may hold before lgp reads it.
+pub const MAX_USER_FILE: u64 = 64 * 1024;
+
+/// Makes the user own their file (mode 0600, set by the writer): only they
+/// read it. In lgp's own folder, so the name cannot be swapped; `lchown` does
+/// not follow a link. Only as root on the real system.
+fn give_to(sys: &Sys, path: &str, uid: u32, gid: u32) -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if sys.dry_run || !sys.is_real_root() || unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let real = sys.path(path);
+    let m = std::fs::symlink_metadata(&real)?;
+    if m.is_file() && (m.uid(), m.gid()) != (uid, gid) {
+        std::os::unix::fs::lchown(&real, Some(uid), Some(gid)).with_context(|| format!("cannot give {path} to uid {uid}"))?;
+    }
+    Ok(())
+}
+
 /// The user's variables as sh: sourced by the profile hook and the generator.
 /// `_lgp_vars` lists them for the generator.
 fn user_script(user: &str, vars: &[(String, String)]) -> String {
     let mut s = header("#", &format!("environment variables of user {user} (User Configuration > Preferences)"));
+    // The hooks read the file only for this user (a uid used again by someone else is not).
+    s.push_str(&format!("{USER_MARK}{user}\n"));
     let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
     s.push_str(&format!("_lgp_vars={}\n", sh_quote(&names.join(" "))));
     for (k, v) in vars {
@@ -458,17 +563,32 @@ fn user_script(user: &str, vars: &[(String, String)]) -> String {
     s
 }
 
+/// The line naming the user in their file.
+const USER_MARK: &str = "# lgp-user: ";
+
+/// sh: true when `$var` is the running user's file: theirs (`-O`) and naming them.
+fn file_check(var: &str) -> String {
+    format!("[ -r \"${var}\" ] && [ -O \"${var}\" ] && grep -Fqx \"{USER_MARK}$(id -un)\" \"${var}\"")
+}
+
 fn profile_hook() -> String {
     format!(
-        "{}_lgp_env=\"{USER_DIR}/$(id -u).sh\"\nif [ -r \"$_lgp_env\" ]; then . \"$_lgp_env\"; fi\nunset _lgp_env _lgp_vars\n",
-        header("#", "user environment variables from User Configuration > Preferences")
+        "{}_lgp_env=\"{USER_DIR}/$(id -u).sh\"\nif {}; then . \"$_lgp_env\"; fi\nunset _lgp_env _lgp_vars\n",
+        header("#", "user environment variables from User Configuration > Preferences"),
+        file_check("_lgp_env")
     )
 }
 
+/// The user environment generator: prints `NAME="value"` lines. systemd reads
+/// a generator's output as an environment file without expanding variables
+/// (`load_env_file_pairs`; only `environment.d` files are expanded, which is
+/// why the Environment policy writes `$$` there): inside double quotes `\`,
+/// `"`, `` ` `` and `$` are escaped with a backslash and read back literally.
 fn generator_hook() -> String {
     format!(
-        "#!/bin/sh\n{}f=\"{USER_DIR}/$(id -u).sh\"\n[ -r \"$f\" ] || exit 0\n. \"$f\"\nfor v in $_lgp_vars; do\n  eval \"x=\\${{$v}}\"\n  printf '%s=\"%s\"\\n' \"$v\" \"$(printf '%s' \"$x\" | sed 's/[\\\\\"`$]/\\\\&/g')\"\ndone\nexit 0\n",
-        header("#", "user environment variables from User Configuration > Preferences, for the user's systemd manager")
+        "#!/bin/sh\n{}f=\"{USER_DIR}/$(id -u).sh\"\n{} || exit 0\n. \"$f\"\nfor v in $_lgp_vars; do\n  eval \"x=\\${{$v}}\"\n  printf '%s=\"%s\"\\n' \"$v\" \"$(printf '%s' \"$x\" | sed 's/[\\\\\"`$]/\\\\&/g')\"\ndone\nexit 0\n",
+        header("#", "user environment variables from User Configuration > Preferences, for the user's systemd manager"),
+        file_check("f")
     )
 }
 
@@ -617,21 +737,21 @@ mod tests {
                 var("1", "PATH", "/opt/tool/bin", "U", RP, PARTIAL),
                 var("2", "PATH", "/usr/games", "D", RP, PARTIAL),
                 var("3", "PATH", "/usr/bin", "U", RP, PARTIAL), // there already: nothing to undo later
-                var("4", "PYTHONPATH", "/opt/py;/opt/py2", "U", "", PARTIAL),
+                var("4", "MANPATH", "/opt/man;/opt/man2", "U", "", PARTIAL),
             ]),
         );
         run(&mut h);
-        assert_eq!(pam_vars(&h), vec!["PATH=\"/usr/local/bin:/usr/bin:/bin:/opt/tool/bin\"", "PYTHONPATH=\"/opt/py:/opt/py2\""]);
+        assert_eq!(pam_vars(&h), vec!["MANPATH=\"/opt/man:/opt/man2\"", "PATH=\"/usr/local/bin:/usr/bin:/bin:/opt/tool/bin\""]);
         // Idempotent.
         run(&mut h);
-        assert_eq!(pam_vars(&h)[0], "PATH=\"/usr/local/bin:/usr/bin:/bin:/opt/tool/bin\"");
+        assert_eq!(pam_vars(&h)[1], "PATH=\"/usr/local/bin:/usr/bin:/bin:/opt/tool/bin\"");
 
         // The removePolicy items go: exactly their changes are undone.
         h.gpo_dirs.clear();
-        gpo(&mut h, "G", "Machine", FILE, &vars_xml(&[var("4", "PYTHONPATH", "/opt/py;/opt/py2", "U", "", PARTIAL)]));
+        gpo(&mut h, "G", "Machine", FILE, &vars_xml(&[var("4", "MANPATH", "/opt/man;/opt/man2", "U", "", PARTIAL)]));
         let r = run(&mut h);
         assert_eq!(r[0].items.iter().filter(|i| i.outcome == ItemOutcome::Removed).count(), 3);
-        assert_eq!(pam_vars(&h), vec!["PYTHONPATH=\"/opt/py:/opt/py2\""], "PATH is back to its base, which lgp does not write");
+        assert_eq!(pam_vars(&h), vec!["MANPATH=\"/opt/man:/opt/man2\""], "PATH is back to its base, which lgp does not write");
     }
 
     #[test]
@@ -690,6 +810,34 @@ mod tests {
     }
 
     #[test]
+    fn loader_and_shell_variables_are_refused_as_system_variables() {
+        let mut h = Harness::new();
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &vars_xml(&[
+                var("1", "LD_PRELOAD", "/tmp/evil.so", "U", "", SYS),
+                var("2", "BASH_ENV", "/tmp/x", "U", "", SYS),
+                var("3", "ld_library_path", "/tmp", "U", "", SYS),
+                var("4", "PYTHONPATH", "/tmp", "U", "", SYS),
+                var("5", "FINE", "ok", "U", "", SYS),
+            ]),
+        );
+        let r = run(&mut h);
+        let o: Vec<_> = r[0].items.iter().map(|i| i.outcome).collect();
+        assert_eq!(o, vec![ItemOutcome::Skipped, ItemOutcome::Skipped, ItemOutcome::Skipped, ItemOutcome::Skipped, ItemOutcome::Applied]);
+        assert!(r[0].items[0].detail.as_deref().unwrap().contains("LD_PRELOAD changes how programs load libraries"), "{:?}", r[0].items);
+        assert_eq!(pam_vars(&h), vec!["FINE=\"ok\"".to_string()]);
+        // One already in the state (an older lgp) is not written either.
+        let mut map: VarMap = h.state.cse_get(VARS_KEY);
+        map.insert("LD_PRELOAD".into(), Value::Set("/tmp/evil.so".into()));
+        h.state.cse_set(VARS_KEY, &map);
+        assert_eq!(system_variables(&h.sys, &h.state), vec![("FINE".to_string(), "ok".to_string())]);
+    }
+
+    #[test]
     fn leave_removes_tattooed_variables_too() {
         let mut h = Harness::new();
         gpo(&mut h, "G", "Machine", FILE, &vars_xml(&[var("1", "KEEP", "x", "U", "", SYS)]));
@@ -722,6 +870,10 @@ mod tests {
         let o: Vec<_> = r.items.iter().map(|i| i.outcome).collect();
         assert_eq!(o, vec![ItemOutcome::Applied, ItemOutcome::Applied, ItemOutcome::Skipped]);
         let f = h.file("/etc/lgp/user-environment/1500.sh").unwrap();
+        assert!(f.contains("\n# lgp-user: jdoe\n"), "{f}");
+        let file_mode =
+            std::fs::metadata(h.sys.path("/etc/lgp/user-environment/1500.sh")).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777);
+        assert_eq!(file_mode.unwrap(), 0o600, "only the user (who owns it on a real system) reads it");
         assert!(f.contains("_lgp_vars='EDITOR PATH'\n"), "{f}");
         assert!(f.contains("export EDITOR='vim'\n"), "{f}");
         assert!(f.contains("export PATH=\"${PATH:+$PATH:}\"'/home/jdoe/bin'\n"), "{f}");
@@ -730,6 +882,17 @@ mod tests {
         assert!(generator.starts_with("#!/bin/sh\n") && generator.contains("for v in $_lgp_vars; do"), "{generator}");
         assert_eq!(std::fs::metadata(h.sys.path(GENERATOR_HOOK)).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777).unwrap(), 0o755);
         assert!(h.state.files.contains_key("/etc/lgp/user-environment/1500.sh"));
+
+        // A file the user made huge is not read: it is replaced.
+        let big = "#".repeat(MAX_USER_FILE as usize + 1);
+        h.put("/etc/lgp/user-environment/1500.sh", &big);
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        assert!(h.file("/etc/lgp/user-environment/1500.sh").unwrap().contains("export EDITOR='vim'"));
+
+        // Root (or an unresolved user outside leave) gets no file.
+        let root = crate::cse::UserInfo { name: "root".into(), uid: 0, gid: 0, home: "/root".into() };
+        assert_eq!(h.run_with(&EnvironmentPrefsUser, None, Some(&root)).status, CseStatus::NotApplicable);
+        assert!(!h.sys.path("/etc/lgp/user-environment/0.sh").exists());
 
         // The items go: the file and the hooks too.
         h.gpo_dirs.clear();
@@ -741,24 +904,78 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_uid_does_not_inherit_a_file() {
+        let mut h = Harness::new();
+        let u = jdoe();
+        h.put("/etc/lgp/user-environment/1500.sh", "# lgp-user: olduser\nexport SECRET='x'\n");
+        gpo(&mut h, "G", "User", FILE, &vars_xml(&[var("1", "EDITOR", "vim", "U", RP, r#"user="1" partial="0""#)]));
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        let f = h.file("/etc/lgp/user-environment/1500.sh").unwrap();
+        assert!(f.contains("# lgp-user: jdoe") && !f.contains("SECRET"), "{f}");
+        // ... and when the items go, it is not restored either.
+        h.gpo_dirs.clear();
+        h.run_with(&EnvironmentPrefsUser, None, Some(&u));
+        assert!(h.file("/etc/lgp/user-environment/1500.sh").is_none());
+        assert!(h.state.files.is_empty() && h.state.cse.keys().all(|k| !k.starts_with(VARS_KEY)), "{:?}", h.state.cse.keys());
+    }
+
+    /// systemd's reading of a generator's output (`load_env_file_pairs`, double
+    /// quotes): a backslash before `"`, `\`, `` ` `` or `$` gives that character,
+    /// before anything else it stays; no variable is expanded.
+    fn systemd_env_pairs(out: &str) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        for line in out.lines() {
+            let (k, v) = line.split_once('=').unwrap();
+            let inner = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).expect("double-quoted");
+            let (mut val, mut chars) = (String::new(), inner.chars());
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => match chars.next().unwrap() {
+                        e @ ('"' | '\\' | '`' | '$') => val.push(e),
+                        e => {
+                            val.push('\\');
+                            val.push(e);
+                        }
+                    },
+                    '"' => panic!("an unescaped quote ends the value early: {line}"),
+                    c => val.push(c),
+                }
+            }
+            pairs.push((k.to_owned(), val));
+        }
+        pairs
+    }
+
+    #[test]
     fn generated_shell_runs() {
         // The user file and both hooks, run by a real sh when there is one.
         if !std::path::Path::new("/bin/sh").exists() || !std::path::Path::new("/usr/bin/sed").exists() && !std::path::Path::new("/bin/sed").exists() {
             return;
         }
+        let me = std::process::Command::new("id").arg("-un").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
+        if me.is_empty() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("u.sh");
-        std::fs::write(&file, user_script("jdoe", &[("A".into(), "it's \"q\" $x `y` \\z".into()), ("PATH".into(), "/opt/b".into())])).unwrap();
+        let tricky = "it's \"q\" $x ${HOME} $$ `y` \\z \\$w \\\\";
+        let sh = |script: &str| {
+            let out = std::process::Command::new("/bin/sh").args(["-c", script]).env("PATH", "/usr/bin:/bin").output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
         let gen = generator_hook().replace(&format!("{USER_DIR}/$(id -u).sh"), &file.to_string_lossy());
-        let out = std::process::Command::new("/bin/sh").args(["-c", &gen]).env("PATH", "/usr/bin:/bin").output().unwrap();
-        let out = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out, "A=\"it's \\\"q\\\" \\$x \\`y\\` \\\\z\"\nPATH=\"/usr/bin:/bin:/opt/b\"\n");
-        let prof = profile_hook().replace(&format!("{USER_DIR}/$(id -u).sh"), &file.to_string_lossy());
-        let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("{prof}printf '%s|%s|%s' \"$A\" \"$PATH\" \"$_lgp_vars\"")])
-            .env("PATH", "/usr/bin:/bin")
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), "it's \"q\" $x `y` \\z|/usr/bin:/bin:/opt/b|");
+        let prof = |tail: &str| format!("{}{tail}", profile_hook().replace(&format!("{USER_DIR}/$(id -u).sh"), &file.to_string_lossy()));
+
+        std::fs::write(&file, user_script(&me, &[("A".into(), tricky.into()), ("PATH".into(), "/opt/b".into())])).unwrap();
+        let out = sh(&gen);
+        assert_eq!(out, "A=\"it's \\\"q\\\" \\$x \\${HOME} \\$\\$ \\`y\\` \\\\z \\\\\\$w \\\\\\\\\"\nPATH=\"/usr/bin:/bin:/opt/b\"\n");
+        // What systemd makes of it: the values, literally.
+        assert_eq!(systemd_env_pairs(&out), vec![("A".to_string(), tricky.to_string()), ("PATH".into(), "/usr/bin:/bin:/opt/b".into())]);
+        assert_eq!(sh(&prof("printf '%s|%s|%s' \"$A\" \"$PATH\" \"$_lgp_vars\"")), format!("{tricky}|/usr/bin:/bin:/opt/b|"));
+
+        // A file naming someone else (a uid used again) is ignored by both hooks.
+        std::fs::write(&file, user_script("someone-else", &[("A".into(), "x".into())])).unwrap();
+        assert_eq!(sh(&gen), "");
+        assert_eq!(sh(&prof("printf '%s' \"${A-unset}\"")), "unset");
     }
 }
