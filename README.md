@@ -718,7 +718,9 @@ record does it use the mode the line names. It removes the force-complain symlin
 created, told apart from others by device, inode and change time, not just by name.
 It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
 symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone
-changed after lgp set it. If
+changed after lgp set it. When lgp's own symlink was changed since (for example by
+`chown -h`), lgp can no longer tell it from someone else's: it stays, and the refresh
+and `lgp leave` warn by name that it keeps that profile in complain mode. If
 `setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only
 towards enforcing, keeps its record and tries again at the next refresh. Where
 `apparmor_parser` is missing, profiles stay in complain mode, with a warning, until a

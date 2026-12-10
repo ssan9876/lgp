@@ -302,17 +302,25 @@ pub fn restore_selinux_line(text: &str, rec: Option<&SelinuxRecord>) -> (String,
                     return (put_back(s, original), true);
                 }
             }
-            (None, Some(rec)) if body == rec.written => return (put_back(r.start, rec.line.clone()), true),
+            // The mark may have been moved away from the line rather than stripped.
+            (None, Some(rec)) if body == rec.written => {
+                let restored = put_back(r.start, rec.line.clone());
+                return (drop_mark(&restored).unwrap_or(restored), true);
+            }
             (None, _) => {}
         }
     }
-    match lines(text).find(|(_, l)| l.starts_with(SELINUX_MARK)) {
-        Some((at, l)) => {
-            let end = (at + l.len() + 1).min(text.len());
-            (format!("{}{}", &text[..at], &text[end..]), false)
-        }
+    match drop_mark(text) {
+        Some(t) => (t, false),
         None => (text.to_owned(), true),
     }
+}
+
+/// `text` without its first lgp mark line, or None when it has none.
+fn drop_mark(text: &str) -> Option<String> {
+    let (at, l) = lines(text).find(|(_, l)| l.starts_with(SELINUX_MARK))?;
+    let end = (at + l.len() + 1).min(text.len());
+    Some(format!("{}{}", &text[..at], &text[end..]))
 }
 
 fn setenforce(sys: &Sys, enforcing: bool) -> Result<()> {
@@ -510,7 +518,11 @@ fn is_our_link(sys: &Sys, rec: &ComplainLink) -> bool {
         Some(id) => id == LinkId::of(&m),
         None => true,
     };
-    m.file_type().is_symlink() && same && std::fs::read_link(&p).is_ok_and(|t| t.as_os_str() == profile_file(&rec.name).as_str())
+    m.file_type().is_symlink() && same && links_to_profile(sys, &rec.name)
+}
+
+fn links_to_profile(sys: &Sys, name: &str) -> bool {
+    std::fs::read_link(sys.path(complain_link(name))).is_ok_and(|t| t.as_os_str() == profile_file(name).as_str())
 }
 
 fn make_link(sys: &Sys, name: &str) -> Result<()> {
@@ -625,6 +637,13 @@ fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: R
         let name = rec.name.as_str();
         let present = std::fs::symlink_metadata(ctx.sys.path(complain_link(name))).is_ok();
         if (present && !is_our_link(ctx.sys, &rec)) || (!present && !rec.reload) {
+            // Still lgp's target, but no longer lgp's file: it may be an admin's now, so
+            // it stays, and whoever reads the log learns what it keeps in complain mode.
+            if present && links_to_profile(ctx.sys, name) {
+                ctx.warnings.push(format!(
+                    "{FORCE_COMPLAIN_DIR}/{name} is no longer recognisably lgp's (it changed since lgp made it): it stays, and keeps {name} in complain mode until you remove it"
+                ));
+            }
             forget(st, name);
             continue;
         }

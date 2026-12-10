@@ -745,12 +745,62 @@ fn pretend_inode_reused(h: &mut Harness) {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(h.sys.path(format!("{FORCE_COMPLAIN_DIR}/{CUPSD}"))).unwrap();
     let id = &mut h.state.cse.get_mut(ID).unwrap()["complain"][0]["id"];
-    if id.is_array() {
-        *id = serde_json::json!([m.dev(), m.ino()]);
-    } else {
-        id["dev"] = m.dev().into();
-        id["ino"] = m.ino().into();
+    id["dev"] = m.dev().into();
+    id["ino"] = m.ino().into();
+    // lgp's link was made earlier: an older change time, also where the clock is coarse.
+    id["ctime"] = (m.ctime() - 1).into();
+}
+
+/// The record of lgp's link made to name another change time, as lchown, setxattr,
+/// `touch -h` or a backup restore of the link leaves it.
+fn pretend_link_changed(h: &mut Harness) {
+    let id = &mut h.state.cse.get_mut(ID).unwrap()["complain"][0]["id"];
+    let t = id["ctime"].as_i64().unwrap();
+    id["ctime"] = (t - 1).into();
+}
+
+/// AC4/AC6: a link lgp cannot prove is its own may be an admin's, so it stays; the admin
+/// must still learn by name that it holds the profile in complain mode, from leave too.
+#[test]
+fn ac4_a_changed_link_is_named_at_unlink_and_leave() {
+    for leave in [false, true] {
+        let mut h = ubuntu();
+        h.enable("AppArmorComplainProfiles", &[("Profiles", Val::List(&[CUPSD]))]);
+        h.run(&MacMode);
+        pretend_link_changed(&mut h);
+        let said = if leave {
+            h.state.save(&h.sys).unwrap();
+            crate::join::revert_report(crate::engine::Engine::new(&h.sys, Some(&h.cfg)).revert_all(Scope::Machine, None).unwrap())
+        } else {
+            h.clear();
+            h.run(&MacMode).warnings
+        };
+        let want = "force-complain/usr.sbin.cupsd is no longer recognisably lgp's";
+        assert!(said.iter().any(|w| w.contains(want) && w.contains("keeps usr.sbin.cupsd in complain mode")), "leave {leave}: {said:?}");
+        assert!(link(&h, CUPSD).is_some());
+        assert!(!h.fake.ran("apparmor_parser -r /etc"), "{:?}", h.fake.commands());
     }
+}
+
+/// AC1: a mark a tool moved away from lgp's line is still lgp's; left behind, it would
+/// stay in the file for good and a second one would join it at the next apply.
+#[test]
+fn ac1_a_separated_mark_goes_with_lgps_line() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let applied = h.file(SELINUX_CONFIG).unwrap();
+    let mark = applied.split_inclusive('\n').find(|l| l.starts_with("# Set by Linux Group Policy")).unwrap().to_owned();
+    let moved = format!("{mark}{}", applied.replacen(&mark, "", 1));
+    h.put(SELINUX_CONFIG, &moved);
+    let r = h.run(&MacMode);
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), applied);
+    h.put(SELINUX_CONFIG, &moved);
+    h.clear();
+    let r = h.run(&MacMode);
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
 }
 
 /// AC4: the admin removes lgp's link and makes their own to the same target, and the
