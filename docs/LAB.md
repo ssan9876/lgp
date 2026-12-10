@@ -225,10 +225,13 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 29 | Unlink the GPO of 28 | `sudo lgp update`; `ls /var/lib/Acme` | the removePolicy file and its folder gone; the second item's files stay (tattooed) |
 | 30 | Folders > New: `%ProgramData%\Acme\cache`, Update; and `/srv/acme-old`, Delete with every option ticked (create it with files and a subfolder first, with sudo); `/tmp/jdoe-old` likewise, created by jdoe; and `/etc`, Delete | `ls -ld /var/lib/Acme/cache /srv/acme-old /tmp/jdoe-old`; `sudo lgp result` | created; `/srv/acme-old` deleted; `/tmp/jdoe-old` kept (another user's folder) and `/etc` refused, each with a warning |
 | 31 | Shortcuts > New (computer): URL `https://intranet.corp.example.com`, location *Start Menu*, name Intranet; File System Object `/usr/bin/gnome-terminal`, *Programs*; a Control Panel shell object. User Configuration: `/usr/bin/firefox` on the *Desktop* | `cat /usr/local/share/applications/Intranet.desktop`; log in to a desktop as jdoe; `ls -l ~/Desktop` | launchers in the application menu and on jdoe's desktop (executable, owned by jdoe; GNOME may need "Allow Launching"); the shell object skipped |
-| 32 | Path rules: Files items with destination `/etc/passwd`, `/etc/sudoers.d/x`, and `/opt/link/x` where `sudo ln -s /etc /opt/link` | `sudo lgp result`; `ls /etc/sudoers.d` | all skipped with "refused"; nothing written |
+| 32 | Path rules: Files items with destination `/etc/passwd`, `/etc/sudoers.d/x`, and `/opt/link/passwd` where `sudo ln -s /etc /opt/link` (a link root owns is followed; the rules apply to where it leads) | `sudo lgp result`; `ls -l /etc/passwd /etc/sudoers.d` | all skipped with "refused"; nothing written |
+| 33 | A user's link: as jdoe, `mkdir -p /tmp/victim && echo keep > /tmp/victim/a.log && ln -s /tmp/victim /tmp/build`; a computer Files item Delete `/tmp/build/*.log` | `sudo lgp result`; `cat /tmp/victim/a.log` | skipped, naming the link `/tmp/build` and its owner; `keep` |
+| 34 | A File item (*Remove this item...*) writes `/opt/dir/x`; then `sudo rm -r /opt/dir && sudo ln -s /etc /opt/dir`; unlink the GPO | `sudo lgp update`, twice; `sudo lgp result` | the item removed with one warning (its folder was replaced), nothing deleted in `/etc`; the second refresh says nothing |
+| 35 | First logon with row 27's GPO (no `user@` manager running before) | as jdoe: `systemctl --user show-environment \| grep -E 'EDITOR\|PATH'` | `EDITOR` set and the user PATH element once, without restarting the manager |
 
 Things worth watching closely because they are guesses until tested:
-* **Preference files and folders** (rows 28-32): that `smbclient` reaches
+* **Preference files and folders** (rows 28-34): that `smbclient` reaches
   `\\corp.example.com\NETLOGON` through the domain controller lgp uses and a file
   server by its own name with the computer's ticket (the computer account needs read
   access to the share); that user-scope items create files owned by the user (the file
@@ -240,11 +243,16 @@ Things worth watching closely because they are guesses until tested:
 * **User-scope file operations** (rows 28-31 in User Configuration): created files
   belong to the user; while one runs, `kill -STOP <lgp pid>` as the user fails; a
   computer-scope item into `/tmp/<user's link>` or a home folder is refused.
+* **The user manager refresh** (row 35): after writing a user's variable file lgp runs
+  `systemctl --user -M <uid>@ daemon-reload` (after `unset-environment` for variables
+  that went). On systemd 259 that re-runs the environment generators and drops what
+  they no longer print; check 252 (Rocky 9) and 255 (Ubuntu 24.04), and SELinux on
+  Rocky (the hook runs from pam_exec).
 * **User environment variables** (row 27): that the systemd user generator in
   `/etc/systemd/user-environment-generators/` runs (check `systemctl --user
   show-environment` after a fresh login with no lingering user manager), and whether
   GNOME on Wayland and Xorg sessions pick the values up.
-* **Preferences** (rows 18-32): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
+* **Preferences** (rows 18-35): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
   are hand-written to GPMC's format; save the real `Groups.xml`,
   `EnvironmentVariables.xml`, `Files.xml`, `Folders.xml` and `Shortcuts.xml` from
   SYSVOL and compare (attribute names, the `image` numbers, what GPMC writes for the

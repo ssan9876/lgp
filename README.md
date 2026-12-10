@@ -115,16 +115,19 @@ directory, like Windows keeps the profile: on Rocky and other distributions wher
 
 Computer Configuration items with "System variable" (`user="0"`) are written where the
 Environment policy writes its variables, so every new session and service sees them:
-`/etc/lgp/environment` (pam_env: ssh, su, cron), `/etc/environment.d` (systemd user
-managers), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironment`. A
+`/etc/lgp/environment` (pam_env: ssh, su, cron), `/etc/environment.d/99-lgp.conf`
+(systemd user managers; after Ubuntu's `99-environment.conf`, whose `PATH` would
+otherwise win), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironment`. A
 variable set both by a preference and by the Environment policy takes the **policy's
 value** (on Windows, policy is applied after preferences), with a warning. User
 Configuration items with "User variable" (`user="1"`) are written at logon (the `lgp
 pam` session hook) to `/etc/lgp/user-environment/<uid>.sh`, which login shells read
 through `/etc/profile.d/lgp-user-environment.sh` and the user's systemd manager
 (graphical sessions, user services) through a user environment generator, when it
-starts. They override system variables; a user `PATH` is appended to the system
-`PATH`, as on Windows. Non-login sessions (`ssh host command`) do not see user
+starts; at the first logon the manager is already running, so lgp has it re-run its
+generators (`systemctl --user -M <uid>@ daemon-reload`, best effort). They override
+system variables; a user `PATH` is appended to the system `PATH`, as on Windows, each
+element only when `PATH` does not have it yet. Non-login sessions (`ssh host command`) do not see user
 variables. The file is owned by the user, mode 0600, and names them: the hooks read it
 only when the running user owns it and is the one named (a uid used again by someone
 else gets nothing), and lgp removes it with the user's last variable. The generator
@@ -134,7 +137,8 @@ generator's output literally (it expands variables only in `environment.d` files
 * Create sets a variable that is not set yet (by preferences or `/etc/environment`);
   Update and Replace set it; Delete removes it.
 * **Partial** (for lists such as `PATH`) adds or removes one element (several when
-  separated by `;` or `:`), joined with `:`. A system variable starts from its value
+  separated by `;` or `:`), joined with `:`; an element already in the list is not
+  added again. A system variable starts from its value
   in `/etc/environment`, and `PATH` without one from systemd's default
   (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`).
 * `%NAME%` in a value expands: the GPP variables in the table below, then the
@@ -248,7 +252,9 @@ Specification says. Window style and shortcut key are ignored. Launchers outside
 **Removing** a File, Folder or Shortcut item ("Remove this item when it is no longer
 applied") deletes the files and empty folders it created, restores a file it replaced
 from lgp's backup (content, mode, owner) and restores a mode it changed. What Delete
-and Replace deleted is not brought back.
+and Replace deleted is not brought back. If the folder lgp wrote a file in was removed
+or replaced since (by another folder, or a link), the file went with it: the removal
+ends with a warning, and nothing is deleted or restored through the new path.
 
 ### Targeting and removal
 

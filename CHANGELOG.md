@@ -71,9 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   users cannot signal lgp; reads are bounded and operations time out after 30 s. User
   environment files are owned by the user (0600) and read only by them. `LD_*`,
   `BASH_ENV` and similar variables are refused as system variables.
+- User environment variables reach the user's already running systemd manager at the
+  first logon (`daemon-reload` re-runs its environment generators). A partial element
+  is never added twice. A preference removal whose folder was replaced since ends with
+  a warning instead of being retried forever.
 
 ### Changed
 
+- The Environment policy's systemd user-manager file is now
+  `/etc/environment.d/99-lgp.conf` (was `90-lgp.conf`, removed on upgrade): on Ubuntu,
+  `99-environment.conf` (`/etc/environment`) sorted after it and its `PATH` replaced
+  lgp's.
 - The RSoP keeps the computer's and user's token SIDs, so an offline refresh can still
   evaluate item-level targeting.
 - smbclient downloads (SYSVOL and preference Files) require Kerberos and SMB signing;
