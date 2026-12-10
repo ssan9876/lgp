@@ -265,8 +265,42 @@ pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
         f.write_all(content)?;
         f.sync_all()?;
     }
+    let replaced = copy_selinux_label(path, &tmp);
     std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    if !replaced {
+        restore_selinux_label(path);
+    }
     Ok(())
+}
+
+const SELINUX_XATTR: &[u8] = b"security.selinux\0";
+
+/// Gives `tmp` the SELinux label of the file it is about to replace: a file
+/// written next to its target gets the directory's default type (etc_t for
+/// /etc/krb5.conf instead of krb5_conf_t, which SSSD is then denied). True if
+/// `path` existed and had a label; a no-op without SELinux.
+fn copy_selinux_label(path: &Path, tmp: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(src), Ok(dst)) = (std::ffi::CString::new(path.as_os_str().as_bytes()), std::ffi::CString::new(tmp.as_os_str().as_bytes())) else {
+        return false;
+    };
+    let mut buf = [0u8; 256];
+    let name = SELINUX_XATTR.as_ptr().cast();
+    // SAFETY: NUL-terminated strings and a buffer of the length passed.
+    let n = unsafe { libc::lgetxattr(src.as_ptr(), name, buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        return false;
+    }
+    // SAFETY: as above; n bytes of buf were written by lgetxattr.
+    unsafe { libc::lsetxattr(dst.as_ptr(), name, buf.as_ptr().cast(), n as usize, 0) == 0 }
+}
+
+/// A new file gets the type the policy names for its path (restorecon), as
+/// a package would. Best effort: only when SELinux is on and restorecon exists.
+fn restore_selinux_label(path: &Path) {
+    if Path::new("/sys/fs/selinux/enforce").exists() && Path::new("/usr/sbin/restorecon").exists() {
+        let _ = std::process::Command::new("/usr/sbin/restorecon").arg(path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
 }
 
 /// Quotes a string for POSIX sh.

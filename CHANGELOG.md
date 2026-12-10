@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setup. Join now keeps the record from before the first attempt until a join succeeds.
 - `lgp join -U DOMAIN\user` (and `lgp leave -U`) failed with "not found in Kerberos
   database": the `DOMAIN\` prefix is now dropped, like Windows does.
+- On SELinux systems (RHEL, Rocky), files lgp writes keep their SELinux label: a replaced
+  file keeps the label it had, and a new one gets the label the policy names for its path.
+  `/etc/krb5.conf` used to become `etc_t` instead of `krb5_conf_t`, and SSSD was denied on it.
 
 ## [0.1.0-alpha.3] - 2026-12-08
 
