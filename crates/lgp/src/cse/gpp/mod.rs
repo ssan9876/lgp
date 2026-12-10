@@ -28,7 +28,13 @@
 //! Every item's outcome (applied, skipped, failed, removed) goes to
 //! `lgp result` as an [`ItemResult`].
 
+pub mod environment;
+pub mod files;
+pub mod folders;
+pub mod fsops;
 pub mod local_users_groups;
+pub mod shortcuts;
+pub mod vars;
 
 use super::{CseCtx, Outcome, Target};
 use crate::ad::sysvol::find_case_insensitive;

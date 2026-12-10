@@ -7,6 +7,10 @@
 //! - `/etc/systemd/system.conf.d/90-lgp.conf`: system services started after the
 //!   refresh (`DefaultEnvironment=`; running services keep their environment until
 //!   restarted, as on Windows).
+//!
+//! The system variables of Environment preferences ([`super::gpp::environment`])
+//! are written here too, before the policy's: a variable both set takes the
+//! policy's value, as on Windows, where policy is applied after preferences.
 
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
@@ -23,7 +27,7 @@ pub const SYSTEMD_CONF: &str = "/etc/systemd/system.conf.d/90-lgp.conf";
 
 pub struct Environment;
 
-fn valid_var(n: &str) -> bool {
+pub fn valid_var(n: &str) -> bool {
     n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -117,6 +121,19 @@ impl Cse for Environment {
                 vars.push((name.to_ascii_uppercase(), v.to_owned()));
             }
         }
+        // Preferences first; the policy wins for a variable both set.
+        let mut prefs = Vec::new();
+        for (k, v) in super::gpp::environment::system_variables(ctx.sys, ctx.state) {
+            if vars.iter().any(|(p, _)| *p == k) {
+                ctx.warnings.push(format!("{k} is set by an Environment preference item and by policy: the policy's value is used"));
+            } else if !valid_var(&k) || !printable(&v) {
+                ctx.warnings.push(format!("ignored invalid preference variable {k:?}"));
+            } else {
+                prefs.push((k, v));
+            }
+        }
+        prefs.append(&mut vars);
+        let vars = prefs;
         let desired = if vars.is_empty() {
             Vec::new()
         } else {

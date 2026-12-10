@@ -1,0 +1,805 @@
+//! Files preferences (Preferences > Windows Settings > Files):
+//! `<Machine|User>/Preferences/Files/Files.xml`. CSE
+//! `{7150F9BF-48AD-4DA4-A49C-29EF4A8369BA}`, GPMC tool extension
+//! `{3BAE7E51-E3F4-41D0-853D-9BB9FD47605F}`.
+//!
+//! **Source** (`fromPath`): a network path, `\\server\share\dir\file` or with a
+//! wildcard in the file name (`\\server\share\dir\*.conf`, the target is then a
+//! folder). It is fetched with `smbclient` and the computer's Kerberos ticket,
+//! like SYSVOL; a path on the domain's name (`\\corp.example.com\NETLOGON`) is
+//! read from the domain controller lgp uses. Local sources are refused (root
+//! would copy any local file to wherever the GPO says).
+//!
+//! **Target** (`targetPath`): accepted only when, after variable expansion
+//! ([`super::vars`]), it is an absolute Linux path; otherwise the item is
+//! skipped with a warning. The path rules of [`super::fsops`] apply.
+//!
+//! **Actions**: Create copies a file that is not there yet; Replace copies it
+//! (the file's owner and mode are kept); Update copies it when it is not there
+//! and otherwise only sets the attributes; Delete deletes the target (a
+//! wildcard in its name deletes every matching file, not folders). Missing
+//! folders are created. "Read-only" removes every write bit (new files are
+//! 0644, 0444 read-only); "Archive" and "Hidden" have no Linux counterpart and
+//! are ignored; "Suppress errors on individual file actions" turns errors on
+//! single files of a wildcard set into warnings.
+//!
+//! **Removing the item** ("Remove this item when it is no longer applied")
+//! deletes the files it created and the folders it created for them (if
+//! empty), restores a file it replaced from lgp's backup (content, mode and
+//! owner) and restores a mode it changed. In User Configuration every file
+//! operation runs as the user.
+
+use super::fsops::{has_wildcard, refused, split, wildcard_match, Fs, Kind};
+use super::vars::Vars;
+use super::{process, Handler, PrefItem};
+use crate::config::Config;
+use crate::cse::{Cse, CseCtx, Outcome};
+use crate::sys::{write_atomic, Cmd, Sys};
+use anyhow::{bail, Context, Result};
+use lgp_core::gpo::Scope;
+use lgp_core::gpp::{Action, Item};
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::PermissionsExt;
+
+pub const FILE: &str = "Files/Files.xml";
+/// Where a source is downloaded to (emptied before and after each item).
+pub const DOWNLOAD_DIR: &str = "/var/cache/lgp/gpp-files";
+/// Copies of the files removePolicy items replaced.
+pub const BACKUP_DIR: &str = "/var/lib/lgp/backup/gpp";
+
+/// A file a removePolicy item wrote, and what was there before.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub path: String,
+    /// The file was not there: removing the item deletes it.
+    #[serde(default)]
+    pub created: bool,
+    /// lgp's copy of the file the item replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    /// The mode before (replaced, or only its mode changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<(u32, u32)>,
+}
+
+/// What a File or Shortcut item changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRecord {
+    /// The item's target, expanded, when it applied.
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub files: Vec<Written>,
+    /// Folders created for them, outermost first.
+    #[serde(default)]
+    pub dirs: Vec<String>,
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// The file system of a scope: as the user in User Configuration.
+pub(crate) fn scope_fs<'a>(ctx: &CseCtx<'a>, scope: Scope) -> Fs<'a> {
+    Fs::new(ctx.sys, if scope == Scope::User { ctx.user.map(|u| (u.uid, u.gid)) } else { None })
+}
+
+fn save_backup(sys: &Sys, path: &str, content: &[u8]) -> Result<String> {
+    let mut base: String = path.trim_start_matches('/').replace('/', "%");
+    if base.len() > 180 {
+        let cut = (0..=180).rev().find(|i| base.is_char_boundary(*i)).unwrap_or(0);
+        base.truncate(cut);
+    }
+    let mut name = format!("{BACKUP_DIR}/{base}");
+    let mut i = 1;
+    while sys.exists(&name) {
+        name = format!("{BACKUP_DIR}/{base}~{i}");
+        i += 1;
+    }
+    if !sys.dry_run {
+        write_atomic(&sys.path(&name), content, 0o600)?;
+    }
+    Ok(name)
+}
+
+/// Drops the backups of a record that will never be reverted (the item has no removePolicy).
+pub(crate) fn forget(ctx: &mut CseCtx, record: &mut FileRecord) {
+    for w in record.files.drain(..) {
+        if let Some(b) = w.backup {
+            let _ = ctx.sys.remove_file(b);
+        }
+    }
+    record.dirs.clear();
+}
+
+/// The mode a file gets: without write bits when read-only, with the owner's
+/// write bit back when it no longer is.
+fn mode_for(mode: u32, read_only: bool) -> u32 {
+    if read_only {
+        mode & !0o222
+    } else if mode & 0o222 == 0 {
+        mode | 0o200
+    } else {
+        mode
+    }
+}
+
+/// Makes `path` hold `content` (or, with `None`, only sets its mode), and,
+/// with `track`, records what was there. `new_mode` is for a new file.
+/// `Ok(Some(why))`: refused by a path rule.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_file(
+    ctx: &mut CseCtx,
+    fs: &Fs,
+    path: &str,
+    content: Option<&[u8]>,
+    read_only: bool,
+    new_mode: u32,
+    record: &mut FileRecord,
+    track: bool,
+) -> Result<Option<String>> {
+    let resolved = fs.resolve(path)?;
+    if let Some(why) = refused(&resolved, false) {
+        return Ok(Some(why));
+    }
+    let current = match fs.meta(&resolved)? {
+        None => None,
+        Some(m) if m.kind == Kind::File => fs.read(&resolved)?,
+        Some(_) => return Ok(Some(format!("{resolved} exists and is not a regular file; it is left as it is"))),
+    };
+    let known = record.files.iter().any(|w| w.path == resolved);
+    match (content, current) {
+        (Some(bytes), Some((old, meta))) => {
+            let mode = mode_for(meta.mode, read_only);
+            if old == bytes && meta.mode == mode {
+                return Ok(None);
+            }
+            if track && !known {
+                let backup = save_backup(ctx.sys, &resolved, &old)?;
+                record.files.push(Written {
+                    path: resolved.clone(),
+                    created: false,
+                    backup: Some(backup),
+                    mode: Some(meta.mode),
+                    owner: Some((meta.uid, meta.gid)),
+                });
+            }
+            let owner = if fs.user.is_none() { Some((meta.uid, meta.gid)) } else { None };
+            fs.write(&resolved, bytes, mode, owner)?;
+            ctx.changes.push(format!("replaced {resolved}"));
+        }
+        (Some(bytes), None) => {
+            if track && !known {
+                record.files.push(Written { path: resolved.clone(), created: true, ..Default::default() });
+            }
+            let dirs = fs.write(&resolved, bytes, mode_for(new_mode, read_only), None)?;
+            if track {
+                record.dirs.extend(dirs);
+            }
+            ctx.changes.push(format!("wrote {resolved}"));
+        }
+        (None, Some((_, meta))) => {
+            let mode = mode_for(meta.mode, read_only);
+            if mode != meta.mode {
+                if track && !known {
+                    record.files.push(Written { path: resolved.clone(), created: false, backup: None, mode: Some(meta.mode), owner: None });
+                }
+                fs.chmod(&resolved, mode)?;
+                ctx.changes.push(format!("set the mode of {resolved} to {mode:o}"));
+            }
+        }
+        (None, None) => {}
+    }
+    Ok(None)
+}
+
+/// Undoes what [`put_file`] recorded, newest first.
+pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Result<Option<String>> {
+    for w in record.files.iter().rev() {
+        if let Some(why) = refused(&w.path, true) {
+            return Ok(Some(why));
+        }
+        if w.created {
+            match fs.meta(&w.path)? {
+                Some(m) if m.kind != Kind::Dir => {
+                    fs.unlink(&w.path)?;
+                    ctx.changes.push(format!("removed {}", w.path));
+                }
+                _ => {}
+            }
+        } else if let Some(b) = &w.backup {
+            match ctx.sys.read_opt(b)? {
+                Some(bytes) => {
+                    let owner = w.owner.filter(|_| fs.user.is_none());
+                    fs.write(&w.path, &bytes, w.mode.unwrap_or(0o644), owner)?;
+                    ctx.sys.remove_file(b)?;
+                    ctx.changes.push(format!("restored the original {}", w.path));
+                }
+                None => log::warn!("the backup of {} is missing; the file is left as it is", w.path),
+            }
+        } else if let Some(mode) = w.mode {
+            if fs.meta(&w.path)?.is_some_and(|m| m.kind == Kind::File) {
+                fs.chmod(&w.path, mode)?;
+                ctx.changes.push(format!("set the mode of {} back to {mode:o}", w.path));
+            }
+        }
+    }
+    for d in record.dirs.iter().rev() {
+        if refused(d, true).is_none() && fs.rmdir(d)? {
+            ctx.changes.push(format!("removed {d}"));
+        }
+    }
+    Ok(None)
+}
+
+/// A source: `\\server\share\dir\name-or-mask`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unc {
+    pub server: String,
+    pub share: String,
+    /// Folders below the share, `\`-separated (may be empty).
+    pub dir: String,
+    pub mask: String,
+}
+
+impl Unc {
+    pub fn parse(s: &str) -> Result<Unc, String> {
+        let t = s.trim();
+        if !(t.starts_with("\\\\") || t.starts_with("//")) {
+            return Err(format!("fromPath {} is not a network path (\\\\server\\share\\...): lgp copies files from SMB shares only", super::vars::quote(t)));
+        }
+        let parts: Vec<&str> = t.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+        if parts.len() < 3 {
+            return Err(format!("fromPath {} names no file on a share", super::vars::quote(t)));
+        }
+        for p in &parts {
+            if p.chars().any(|c| c.is_control() || c == '"' || c == ';') || *p == "." || *p == ".." {
+                return Err(format!("fromPath {} has an unusual component {p:?}", super::vars::quote(t)));
+            }
+        }
+        if parts[..parts.len() - 1].iter().any(|p| has_wildcard(p)) {
+            return Err(format!("fromPath {}: only the file name may have a wildcard", super::vars::quote(t)));
+        }
+        Ok(Unc { server: parts[0].to_owned(), share: parts[1].to_owned(), dir: parts[2..parts.len() - 1].join("\\"), mask: parts[parts.len() - 1].to_owned() })
+    }
+}
+
+/// The server to connect to: a domain-based path goes to the domain
+/// controller lgp uses (pinned in lgp.toml, or the one of the last refresh).
+fn server_for(sys: &Sys, cfg: &Config, server: &str) -> String {
+    let netbios_like = !server.contains('.') && cfg.domain.split('.').next().is_some_and(|l| l.eq_ignore_ascii_case(server));
+    if server.eq_ignore_ascii_case(&cfg.domain) || netbios_like {
+        if let Some(dc) = cfg.domain_controller.clone().or_else(|| crate::rsop::load(sys, "machine").ok().flatten().and_then(|r| r.dc)) {
+            return dc;
+        }
+    }
+    server.to_owned()
+}
+
+/// Downloads the files `unc` names: `(name, content)`.
+fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(String, Vec<u8>)>> {
+    let sys = ctx.sys;
+    let cfg = ctx.cfg.context("the computer is not joined to a domain: no credentials to read a network share")?;
+    if ccache.is_none() {
+        *ccache = Some(crate::ad::machine_ccache(sys, cfg)?);
+    }
+    let ccache = ccache.as_deref().unwrap_or_default();
+    let local = sys.path(DOWNLOAD_DIR);
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).with_context(|| format!("cannot create {}", local.display()))?;
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o700))?;
+    let shown = local.display().to_string();
+    if shown.contains(['"', ';']) {
+        bail!("refusing unusual path {shown:?}");
+    }
+    let mut script = format!("prompt OFF; lcd \"{shown}\"; ");
+    if !unc.dir.is_empty() {
+        script.push_str(&format!("cd \"{}\"; ", unc.dir));
+    }
+    script.push_str(&format!("mget \"{}\"", unc.mask));
+    let server = server_for(sys, cfg, &unc.server);
+    let timeout = cfg.network_timeout_secs;
+    let base = |kerberos: &[&str]| {
+        Cmd::new("smbclient")
+            .arg(format!("//{server}/{}", unc.share))
+            .args(kerberos.iter().copied())
+            .args(["-t", &timeout.to_string(), "-c", &script])
+            .env("KRB5CCNAME", ccache)
+            .timeout_secs(timeout * 6 + 30)
+    };
+    let mut out = sys.query(base(&["--use-kerberos=required"]))?;
+    if !out.ok() && out.stderr.contains("use-kerberos") {
+        out = sys.query(base(&["-k"]))?;
+    }
+    let shown_unc = format!("\\\\{}\\{}\\{}{}{}", unc.server, unc.share, unc.dir, if unc.dir.is_empty() { "" } else { "\\" }, unc.mask);
+    let result = (|| {
+        if !out.ok() || out.stdout.contains("NT_STATUS_") || out.stderr.contains("NT_STATUS_") {
+            bail!("cannot copy {shown_unc} from {server}: {}", out.error_text());
+        }
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(&local)?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                files.push((name, std::fs::read(e.path())?));
+            }
+        }
+        files.sort();
+        if files.is_empty() {
+            bail!("{shown_unc}: no such file on {server}");
+        }
+        Ok(files)
+    })();
+    let _ = std::fs::remove_dir_all(&local);
+    result
+}
+
+struct FilesHandler {
+    scope: Scope,
+    vars: Vars,
+    ccache: Option<String>,
+}
+
+impl FilesHandler {
+    fn new(ctx: &CseCtx, scope: Scope) -> Self {
+        FilesHandler { scope, vars: Vars::new(ctx, scope), ccache: None }
+    }
+
+    fn target(&self, item: &Item) -> Result<String, String> {
+        self.vars.path(item.prop("targetPath")).map_err(|why| format!("targetPath: {why}; skipped"))
+    }
+
+    fn delete(&self, ctx: &mut CseCtx, fs: &Fs, target: &str, suppress: bool) -> Result<Option<String>> {
+        if let Some(why) = refused(target, true) {
+            return Ok(Some(why));
+        }
+        let (parent, leaf) = split(target)?;
+        if has_wildcard(leaf) {
+            let parent = fs.resolve(parent)?;
+            if fs.meta(&parent)?.map(|m| m.kind) != Some(Kind::Dir) {
+                return Ok(None);
+            }
+            let (mut refusals, mut errors) = (Vec::new(), Vec::new());
+            for (name, meta) in fs.list(&parent)? {
+                if meta.kind == Kind::Dir || !wildcard_match(leaf, &name) {
+                    continue;
+                }
+                let p = join(&parent, &name);
+                if let Some(why) = refused(&p, true) {
+                    refusals.push(why);
+                    continue;
+                }
+                match fs.unlink(&p) {
+                    Ok(_) => ctx.changes.push(format!("deleted {p}")),
+                    Err(e) => errors.push(format!("{e:#}")),
+                }
+            }
+            if !errors.is_empty() {
+                if !suppress {
+                    bail!("{}", errors.join("; "));
+                }
+                ctx.warnings.extend(errors.into_iter().map(|e| format!("{e} (ignored: errors on individual files are suppressed)")));
+            }
+            return Ok((!refusals.is_empty()).then(|| refusals.join("; ")));
+        }
+        let p = fs.resolve_parent(target)?;
+        if let Some(why) = refused(&p, true) {
+            return Ok(Some(why));
+        }
+        match fs.meta(&p)? {
+            None => Ok(None),
+            Some(m) if m.kind == Kind::Dir => Ok(Some(format!("{p} is a folder: a File item does not delete folders"))),
+            Some(_) => {
+                fs.unlink(&p)?;
+                ctx.changes.push(format!("deleted {p}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Copies one source file to `dest` as the action says.
+    fn copy_one(&mut self, ctx: &mut CseCtx, fs: &Fs, pi: &PrefItem, dest: &str, source: Option<&[u8]>, record: &mut FileRecord) -> Result<Option<String>> {
+        let item = &pi.item;
+        let ro = item.prop_bool("readOnly");
+        let resolved = fs.resolve(dest)?;
+        if let Some(why) = refused(&resolved, false) {
+            return Ok(Some(why));
+        }
+        let exists = fs.meta(&resolved)?.is_some();
+        let content: Option<Vec<u8>> = match (item.action, exists) {
+            (Action::Create, true) => return Ok(None),
+            (Action::Update, true) => None,
+            _ => match source {
+                Some(s) => Some(s.to_vec()),
+                None => {
+                    let unc = Unc::parse(&self.from(item)?).map_err(anyhow::Error::msg)?;
+                    let mut files = fetch(ctx, &mut self.ccache, &unc)?;
+                    let i = files.iter().position(|(n, _)| n.eq_ignore_ascii_case(&unc.mask)).unwrap_or(0);
+                    Some(files.swap_remove(i).1)
+                }
+            },
+        };
+        put_file(ctx, fs, &resolved, content.as_deref(), ro, 0o644, record, item.remove_policy)
+    }
+
+    fn from(&self, item: &Item) -> Result<String> {
+        let e = self.vars.expand(item.prop("fromPath"), &|_| None).map_err(anyhow::Error::msg)?;
+        if let Some(n) = e.unresolved.first() {
+            bail!("fromPath: %{n}% is not a variable lgp knows");
+        }
+        Ok(e.text)
+    }
+}
+
+impl Handler for FilesHandler {
+    type Record = FileRecord;
+
+    fn kind(&self, _item: &Item) -> String {
+        "File".into()
+    }
+
+    fn same_target(&self, _ctx: &CseCtx, pi: &PrefItem, record: &FileRecord) -> bool {
+        record.target.is_empty() || self.target(&pi.item).is_ok_and(|t| t == record.target)
+    }
+
+    fn apply(&mut self, ctx: &mut CseCtx, pi: &PrefItem, record: &mut FileRecord) -> Result<Option<String>> {
+        let item = &pi.item;
+        if !item.remove_policy {
+            forget(ctx, record);
+        }
+        let target = match self.target(item) {
+            Ok(t) => t,
+            Err(why) => return Ok(Some(why)),
+        };
+        record.target = target.clone();
+        let fs = scope_fs(ctx, self.scope);
+        if item.action == Action::Delete {
+            return self.delete(ctx, &fs, &target, item.prop_bool("suppress"));
+        }
+        let from = match self.from(item) {
+            Ok(f) => f,
+            Err(e) => return Ok(Some(format!("{e:#}; skipped"))),
+        };
+        let unc = match Unc::parse(&from) {
+            Ok(u) => u,
+            Err(why) => return Ok(Some(format!("{why}; skipped"))),
+        };
+        if !has_wildcard(&unc.mask) {
+            return self.copy_one(ctx, &fs, pi, &target, None, record);
+        }
+        // A set of files into the target folder.
+        let files = fetch(ctx, &mut self.ccache, &unc)?;
+        let suppress = item.prop_bool("suppress");
+        let (mut refusals, mut errors) = (Vec::new(), Vec::new());
+        for (name, bytes) in files {
+            match self.copy_one(ctx, &fs, pi, &join(&target, &name), Some(&bytes), record) {
+                Ok(None) => {}
+                Ok(Some(why)) => refusals.push(why),
+                Err(e) => errors.push(format!("{name}: {e:#}")),
+            }
+        }
+        if !errors.is_empty() {
+            if !suppress {
+                bail!("{}", errors.join("; "));
+            }
+            ctx.warnings.extend(errors.into_iter().map(|e| format!("{e} (ignored: errors on individual files are suppressed)")));
+        }
+        Ok((!refusals.is_empty()).then(|| refusals.join("; ")))
+    }
+
+    fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &FileRecord) -> Result<Option<String>> {
+        let fs = scope_fs(ctx, self.scope);
+        revert_files(ctx, &fs, record)
+    }
+}
+
+/// Computer Configuration > Preferences > Windows Settings > Files.
+pub struct Files;
+
+impl Cse for Files {
+    fn id(&self) -> &'static str {
+        "gpp-files"
+    }
+    fn name(&self) -> &'static str {
+        "Files"
+    }
+    fn scope(&self) -> Scope {
+        Scope::Machine
+    }
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        let mut h = FilesHandler::new(ctx, Scope::Machine);
+        process(ctx, Scope::Machine, FILE, &mut h)
+    }
+}
+
+/// User Configuration > Preferences > Windows Settings > Files: as the user.
+pub struct FilesUser;
+
+impl Cse for FilesUser {
+    fn id(&self) -> &'static str {
+        "gpp-files-user"
+    }
+    fn name(&self) -> &'static str {
+        "Files (user)"
+    }
+    fn scope(&self) -> Scope {
+        Scope::User
+    }
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        if ctx.user.is_none() {
+            return Ok(Outcome::NotApplicable("no user".into()));
+        }
+        let mut h = FilesHandler::new(ctx, Scope::User);
+        process(ctx, Scope::User, FILE, &mut h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cse::gpp::vars::testing::{gpo, jdoe};
+    use crate::cse::gpp::{ItemOutcome, Records};
+    use crate::cse::testing::Harness;
+    use crate::cse::CseStatus;
+
+    fn file(uid: &str, from: &str, to: &str, action: &str, extra: &str, props: &str) -> String {
+        let name = to.rsplit(['\\', '/']).next().unwrap_or(to);
+        format!(
+            r#"<File clsid="{{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}}" name="{name}" status="{name}" image="2" changed="2026-12-01 10:00:00" uid="{{{uid}}}" {extra}><Properties action="{action}" fromPath="{from}" targetPath="{to}" readOnly="0" archive="1" hidden="0" suppress="0" {props}/></File>"#
+        )
+    }
+
+    fn files_xml(items: &[String]) -> String {
+        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<Files clsid=\"{{215B2E53-57CE-475c-80FE-9EEC14635851}}\">{}</Files>", items.concat())
+    }
+
+    const SRC: &str = r"\\corp.example.com\NETLOGON\apps\app.conf";
+    const RP: &str = r#"removePolicy="1""#;
+
+    /// smbclient "downloads" `files` into the download folder.
+    fn serve(h: &Harness, files: &[(&str, &str)]) {
+        let dl = h.sys.path(DOWNLOAD_DIR);
+        let files: Vec<(String, String)> = files.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        h.fake.on_run("smbclient", move || {
+            for (n, c) in &files {
+                std::fs::write(dl.join(n), c).unwrap();
+            }
+        });
+    }
+
+    fn mode(h: &Harness, p: &str) -> u32 {
+        std::fs::metadata(h.sys.path(p)).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn copies_from_the_share_with_the_computer_ticket() {
+        let mut h = Harness::new();
+        h.cfg.domain_controller = Some("dc01.corp.example.com".into());
+        serve(&h, &[("app.conf", "setting=1\n")]);
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "%ProgramData%\\acme\\app.conf", "U", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(h.file("/var/lib/acme/app.conf").as_deref(), Some("setting=1\n"));
+        assert_eq!(mode(&h, "/var/lib/acme/app.conf"), 0o644);
+        let cmds = h.fake.commands();
+        assert!(cmds.iter().any(|c| c.starts_with("kinit -k -t /etc/krb5.keytab")), "{cmds:?}");
+        let smb = cmds.iter().find(|c| c.starts_with("smbclient")).unwrap();
+        assert!(smb.starts_with("smbclient //dc01.corp.example.com/NETLOGON --use-kerberos=required -t 5 -c prompt OFF; lcd "), "{smb}");
+        assert!(smb.ends_with("; cd \"apps\"; mget \"app.conf\""), "{smb}");
+        assert!(!h.sys.path(DOWNLOAD_DIR).exists(), "download folder cleaned up");
+
+        // Removing the item deletes the file and the folder it created.
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed);
+        assert!(h.file("/var/lib/acme/app.conf").is_none());
+        assert!(!h.sys.path("/var/lib/acme").exists());
+        assert!(h.sys.path("/var/lib").exists());
+    }
+
+    #[test]
+    fn replace_keeps_a_backup_and_removal_restores_it() {
+        let mut h = Harness::new();
+        h.put("/etc/app.conf", "original\n");
+        std::fs::set_permissions(h.sys.path("/etc/app.conf"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        serve(&h, &[("app.conf", "from gpo\n")]);
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &files_xml(&[format!(
+                r#"<File clsid="{{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}}" name="app.conf" image="1" uid="{{1}}" {RP}><Properties action="R" fromPath="{SRC}" targetPath="/etc/app.conf" readOnly="1" archive="0" hidden="1" suppress="0"/></File>"#
+            )]),
+        );
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(h.file("/etc/app.conf").as_deref(), Some("from gpo\n"));
+        assert_eq!(mode(&h, "/etc/app.conf"), 0o440, "mode kept, write bits removed");
+        let st: Records<FileRecord> = h.state.cse_get("gpp-files");
+        let w = &st.items.values().next().unwrap().record.files[0];
+        assert_eq!((w.created, w.mode), (false, Some(0o640)));
+        let backup = w.backup.clone().unwrap();
+        assert_eq!(h.file(&backup).as_deref(), Some("original\n"));
+
+        // Unchanged on the next refresh (no rewrite, the backup stays the original).
+        let r = h.run(&Files);
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+
+        h.gpo_dirs.clear();
+        h.run(&Files);
+        assert_eq!(h.file("/etc/app.conf").as_deref(), Some("original\n"));
+        assert_eq!(mode(&h, "/etc/app.conf"), 0o640);
+        assert!(h.file(&backup).is_none());
+    }
+
+    #[test]
+    fn create_and_update_leave_existing_content() {
+        let mut h = Harness::new();
+        h.put("/srv/a.conf", "local a\n");
+        h.put("/srv/b.conf", "local b\n");
+        serve(&h, &[("app.conf", "gpo\n")]);
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &files_xml(&[
+                file("1", SRC, "/srv/a.conf", "C", RP, ""),
+                format!(
+                    r#"<File clsid="{{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}}" name="b.conf" image="2" uid="{{2}}" {RP}><Properties action="U" fromPath="{SRC}" targetPath="/srv/b.conf" readOnly="1" archive="0" hidden="0" suppress="0"/></File>"#
+                ),
+                file("3", SRC, "/srv/c.conf", "U", "", ""),
+            ]),
+        );
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(h.file("/srv/a.conf").as_deref(), Some("local a\n"));
+        assert_eq!(h.file("/srv/b.conf").as_deref(), Some("local b\n"));
+        assert_eq!(mode(&h, "/srv/b.conf"), 0o444, "Update sets the attributes only");
+        assert_eq!(h.file("/srv/c.conf").as_deref(), Some("gpo\n"));
+        assert_eq!(h.fake.commands().iter().filter(|c| c.starts_with("smbclient")).count(), 1, "only the missing file is downloaded");
+
+        h.gpo_dirs.clear();
+        h.run(&Files);
+        assert_eq!(mode(&h, "/srv/b.conf"), 0o644, "the mode it changed is restored");
+        assert_eq!(h.file("/srv/c.conf").as_deref(), Some("gpo\n"), "tattooed");
+    }
+
+    #[test]
+    fn wildcard_sources_copy_a_set_into_a_folder() {
+        let mut h = Harness::new();
+        serve(&h, &[("a.conf", "A"), ("b.conf", "B")]);
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", r"\\fs01\share\conf\*.conf", "/etc/acme", "R", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(h.file("/etc/acme/a.conf").as_deref(), Some("A"));
+        assert_eq!(h.file("/etc/acme/b.conf").as_deref(), Some("B"));
+        assert!(h.fake.commands().iter().any(|c| c.starts_with("smbclient //fs01/share ") && c.ends_with("cd \"conf\"; mget \"*.conf\"")));
+        h.gpo_dirs.clear();
+        h.run(&Files);
+        assert!(!h.sys.path("/etc/acme").exists());
+    }
+
+    #[test]
+    fn delete_removes_files_and_matching_sets() {
+        let mut h = Harness::new();
+        h.put("/tmp/old/a.tmp", "a");
+        h.put("/tmp/old/b.tmp", "b");
+        h.put("/tmp/old/keep.txt", "k");
+        h.put("/srv/one.txt", "1");
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", "", "/tmp/old/*.tmp", "D", "", ""), file("2", "", "/srv/one.txt", "D", "", "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert!(h.file("/tmp/old/a.tmp").is_none() && h.file("/tmp/old/b.tmp").is_none());
+        assert!(h.file("/tmp/old/keep.txt").is_some());
+        assert!(h.file("/srv/one.txt").is_none());
+        assert!(!h.fake.ran("smbclient"));
+    }
+
+    #[test]
+    fn path_rules_and_bad_paths_skip_the_item() {
+        let mut h = Harness::new();
+        h.put("/etc/passwd", "root:x:0:0::/root:/bin/sh\n");
+        std::fs::create_dir_all(h.sys.path("/opt")).unwrap();
+        std::os::unix::fs::symlink("../etc", h.sys.path("/opt/etc-link")).unwrap();
+        serve(&h, &[("app.conf", "x")]);
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &files_xml(&[
+                file("1", SRC, "C:\\ProgramData\\app.conf", "R", "", ""),
+                file("2", SRC, "%WinDir%\\app.conf", "R", "", ""),
+                file("3", SRC, "/etc/passwd", "R", "", ""),
+                file("4", SRC, "/opt/etc-link/shadow", "R", "", ""),
+                file("5", SRC, "/etc/sudoers.d/evil", "R", "", ""),
+                file("6", "C:\\local\\app.conf", "/srv/x", "R", "", ""),
+                file("7", "", "/etc/passwd", "D", "", ""),
+                file("8", "", "/proc/sys/kernel/x", "D", "", ""),
+                file("9", SRC, "/run/x", "R", "", ""),
+            ]),
+        );
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Skipped), "{:?}", r.items);
+        assert_eq!(r.warnings.len(), 9, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("\"app.conf\"") && r.warnings[0].contains("not an absolute Linux path"), "{}", r.warnings[0]);
+        assert!(r.warnings[1].contains("%WinDir%"));
+        assert!(r.warnings[3].contains("/etc/shadow"), "the link is resolved before the check: {}", r.warnings[3]);
+        assert!(r.warnings[5].contains("SMB shares only"));
+        assert_eq!(h.file("/etc/passwd").as_deref(), Some("root:x:0:0::/root:/bin/sh\n"));
+        assert!(!h.sys.path("/etc/shadow").exists() && !h.sys.path("/etc/sudoers.d").exists());
+        assert!(!h.fake.ran("smbclient"), "nothing is downloaded for a refused item");
+    }
+
+    #[test]
+    fn download_errors_fail_the_item() {
+        let mut h = Harness::new();
+        h.fake.respond("smbclient", 1, "NT_STATUS_OBJECT_NAME_NOT_FOUND listing \\apps\\app.conf");
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/app.conf", "R", "", "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Error);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed);
+        assert!(r.items[0].detail.as_deref().unwrap().contains("NT_STATUS_OBJECT_NAME_NOT_FOUND"), "{:?}", r.items[0].detail);
+        assert!(!h.sys.path("/srv/app.conf").exists());
+    }
+
+    #[test]
+    fn user_scope_paths_use_the_users_home() {
+        let mut h = Harness::new();
+        let u = jdoe();
+        serve(&h, &[("app.conf", "mine")]);
+        gpo(&mut h, "G", "User", FILE, &files_xml(&[file("1", SRC, "%UserProfile%\\.config\\app.conf", "U", RP, "")]));
+        let r = h.run_with(&FilesUser, None, Some(&u));
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(h.file("/home/jdoe/.config/app.conf").as_deref(), Some("mine"));
+        h.gpo_dirs.clear();
+        h.run_with(&FilesUser, None, Some(&u));
+        assert!(h.file("/home/jdoe/.config/app.conf").is_none());
+        assert!(!h.sys.path("/home/jdoe").exists(), "the folders it created went too");
+        // Without a user (computer refresh) the user CSE does nothing.
+        assert_eq!(h.run(&FilesUser).status, CseStatus::NotApplicable);
+    }
+
+    #[test]
+    fn gpmc_fixture() {
+        let mut h = Harness::new();
+        h.cfg.domain_controller = Some("dc01.corp.example.com".into());
+        h.put("/var/tmp/acme/x.tmp", "x");
+        h.put("/var/tmp/acme/keep.log", "k");
+        serve(&h, &[("acme.conf", "conf\n"), ("b.conf", "b\n")]);
+        let xml = include_str!("../../../../lgp-core/tests/fixtures/gpp/Files.xml");
+        gpo(&mut h, "Linux Base", "Machine", FILE, xml);
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        let o: Vec<_> = r.items.iter().map(|i| i.outcome).collect();
+        assert_eq!(o, vec![ItemOutcome::Applied, ItemOutcome::Applied, ItemOutcome::Applied, ItemOutcome::Skipped]);
+        assert_eq!(h.file("/etc/acme/acme.conf").as_deref(), Some("conf\n"));
+        assert_eq!(mode(&h, "/etc/acme/acme.conf"), 0o444);
+        assert_eq!(h.file("/var/lib/Acme/conf.d/b.conf").as_deref(), Some("b\n"));
+        assert!(h.file("/var/tmp/acme/x.tmp").is_none() && h.file("/var/tmp/acme/keep.log").is_some());
+        assert!(r.items[3].detail.as_deref().unwrap().contains("C:\\ProgramData"), "{:?}", r.items[3]);
+        let smb: Vec<_> = h.fake.commands().into_iter().filter(|c| c.starts_with("smbclient")).collect();
+        assert!(
+            smb[0].starts_with("smbclient //dc01.corp.example.com/NETLOGON ") && smb[1].starts_with("smbclient //fs01.corp.example.com/deploy "),
+            "{smb:?}"
+        );
+    }
+
+    #[test]
+    fn unc_paths() {
+        let u = Unc::parse(r"\\srv\share\a\b\file.txt").unwrap();
+        assert_eq!((u.server.as_str(), u.share.as_str(), u.dir.as_str(), u.mask.as_str()), ("srv", "share", "a\\b", "file.txt"));
+        assert_eq!(Unc::parse("//srv/share/f").unwrap().dir, "");
+        for bad in [r"C:\x", r"\\srv\share", r"\\srv\share\a;b", r"\\srv\share\..\x", r"\\srv\sh*re\x", "/srv/x"] {
+            assert!(Unc::parse(bad).is_err(), "{bad}");
+        }
+    }
+}
