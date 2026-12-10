@@ -1,6 +1,8 @@
 //! Background refresh, honoring the native Windows settings
 //! "Set Group Policy refresh interval for computers" (default 90 minutes,
 //! random offset up to 30) and "Turn off background refresh of Group Policy".
+//! Beside it, the daemon watches logon sessions for the logoff work the PAM
+//! close hook cannot do ([`crate::sessions`]).
 
 use crate::rsop;
 use crate::sys::Sys;
@@ -27,6 +29,13 @@ fn random() -> u64 {
 
 pub fn run(sys: &Sys) -> Result<()> {
     log::info!("lgp daemon started");
+    std::thread::scope(|scope| {
+        scope.spawn(|| crate::sessions::watch(sys));
+        refresh_loop(sys)
+    })
+}
+
+fn refresh_loop(sys: &Sys) -> Result<()> {
     loop {
         let native = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
         let delay = next_delay(native.refresh_minutes, native.refresh_offset_minutes, random());

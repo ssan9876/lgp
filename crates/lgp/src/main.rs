@@ -13,6 +13,7 @@ mod join;
 mod pam;
 mod pam_setup;
 mod rsop;
+mod sessions;
 mod source;
 mod state;
 mod sys;

@@ -105,48 +105,51 @@ fn golden_units_from_task_scheduler_xml() {
     );
 
     assert_eq!(
-        unit(&h, "lgp-task-nightly-backup-3f2b8a1c.service").unwrap(),
+        unit(&h, "lgp-task-nightly-backup-5804d938.service").unwrap(),
         format!(
             "{HEADER}# Task: Nightly backup\n\n[Unit]\nDescription=Nightly backup\n\n[Service]\nType=exec\nExecStart=/usr/local/bin/backup.sh \"--full\" \"/srv/data dir\" \"100%%\" \"$$HOME\"\nWorkingDirectory=/srv\nRuntimeMaxSec=7200\n"
         )
     );
     assert_eq!(
-        unit(&h, "lgp-task-nightly-backup-3f2b8a1c.timer").unwrap(),
+        unit(&h, "lgp-task-nightly-backup-5804d938.timer").unwrap(),
         format!(
             "{HEADER}# Task: Nightly backup\n\n[Unit]\nDescription=Nightly backup (schedule)\n\n[Timer]\nOnCalendar=*-*-* 02:00:00\nRandomizedDelaySec=1800\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
         )
     );
     assert_eq!(
-        unit(&h, "lgp-task-weekly-report-7a6b5c4d.service").unwrap(),
+        unit(&h, "lgp-task-weekly-report-7cd44910.service").unwrap(),
         format!(
             "{HEADER}# Task: Weekly report\n\n[Unit]\nDescription=Weekly report\n\n[Service]\nType=exec\nExecStart=/opt/reports/run.sh \"--to\" \"sales team\"\nUser=jdoe\nRuntimeMaxSec=259200\n"
         )
     );
-    assert!(unit(&h, "lgp-task-weekly-report-7a6b5c4d.timer").unwrap().contains("\nOnCalendar=Mon,Fri *-*-* 07:30:00\n\n[Install]"));
+    assert!(unit(&h, "lgp-task-weekly-report-7cd44910.timer").unwrap().contains("\nOnCalendar=Mon,Fri *-*-* 07:30:00\n\n[Install]"));
     assert_eq!(
-        unit(&h, "lgp-task-refresh-certificates-1c2d3e4f.service").unwrap(),
+        unit(&h, "lgp-task-refresh-certificates-29399db0.service").unwrap(),
         format!(
             "{HEADER}# Task: Refresh certificates\n\n[Unit]\nDescription=Refresh certificates\n\n[Service]\nType=exec\nExecStart=/usr/sbin/update-ca-certificates\nRuntimeMaxSec=3600\n"
         )
     );
-    assert!(unit(&h, "lgp-task-refresh-certificates-1c2d3e4f.timer").is_none(), "an immediate task has no timer");
-    assert!(unit(&h, "lgp-task-legacy-cleanup-0a1b2c3d.service").unwrap().contains("\nExecStart=/usr/bin/find \"/tmp\" \"-mtime\" \"+7\" \"-delete\"\n"));
-    assert!(unit(&h, "lgp-task-legacy-cleanup-0a1b2c3d.timer").unwrap().contains("\nOnCalendar=Mon *-*-* 03:15:00\n"));
+    assert!(unit(&h, "lgp-task-refresh-certificates-29399db0.timer").is_none(), "an immediate task has no timer");
+    assert!(unit(&h, "lgp-task-legacy-cleanup-90050c02.service").unwrap().contains("\nExecStart=/usr/bin/find \"/tmp\" \"-mtime\" \"+7\" \"-delete\"\n"));
+    assert!(unit(&h, "lgp-task-legacy-cleanup-90050c02.timer").unwrap().contains("\nOnCalendar=Mon *-*-* 03:15:00\n"));
     assert!(std::fs::read_dir(h.sys.path(UNIT_DIR)).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("disk-cleanup")));
 
     for w in [
         "LogonTrigger (at log on) is not supported",
         "the ShowMessage action is not supported",
         "without CORP\\jdoe's password",
-        "C:\\\\Windows\\\\System32\\\\cleanmgr.exe",
+        "the program \"C:\\Windows\\System32\\cleanmgr.exe\" is not a Linux program",
     ] {
         assert!(r.warnings.iter().any(|x| x.contains(w)), "{w}: {:?}", r.warnings);
     }
     assert!(r.items[3].detail.as_deref().unwrap().contains("not a Linux program"));
+    // The task whose only action lgp cannot run: one warning, not one per action and one for the task.
+    assert_eq!(r.warnings.iter().filter(|w| w.contains("cleanmgr")).count(), 1, "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains(":?") || w.contains("\\\\")), "Windows paths are shown as written: {:?}", r.warnings);
 
-    assert_eq!(count(&h, "systemctl enable lgp-task-nightly-backup-3f2b8a1c.timer"), 1);
-    assert_eq!(count(&h, "systemctl restart lgp-task-nightly-backup-3f2b8a1c.timer"), 1);
-    assert_eq!(count(&h, "systemctl start --no-block lgp-task-refresh-certificates-1c2d3e4f.service"), 1);
+    assert_eq!(count(&h, "systemctl enable lgp-task-nightly-backup-5804d938.timer"), 1);
+    assert_eq!(count(&h, "systemctl restart lgp-task-nightly-backup-5804d938.timer"), 1);
+    assert_eq!(count(&h, "systemctl start --no-block lgp-task-refresh-certificates-29399db0.service"), 1);
     assert_eq!(count(&h, "systemctl daemon-reload"), 4);
 
     // Nothing changed: no rewrite, reload, restart or second immediate run.
@@ -160,7 +163,7 @@ fn golden_units_from_task_scheduler_xml() {
     // The immediate task edited in GPMC runs again.
     gpo(&mut h, &FIXTURE.replace("changed=\"2026-12-02 14:20:05\"", "changed=\"2026-12-09 08:00:00\""));
     run(&mut h);
-    assert_eq!(count(&h, "systemctl start --no-block lgp-task-refresh-certificates-1c2d3e4f.service"), 2);
+    assert_eq!(count(&h, "systemctl start --no-block lgp-task-refresh-certificates-29399db0.service"), 2);
 }
 
 #[test]
@@ -267,6 +270,8 @@ fn unit_values_are_escaped_and_injection_is_refused() {
         account: Account::Named("jdoe".into()),
         time_limit: None,
         refuse_manual_start: true,
+        not_before: None,
+        not_after: None,
     };
     let s = unit::service(&spec("/opt/my tools/run.sh", "100% done")).unwrap();
     assert!(s.contains("\nDescription=100%% done\n"), "{s}");
@@ -291,7 +296,7 @@ fn unit_values_are_escaped_and_injection_is_refused() {
     // A semicolon or quotes stay one argument each.
     gpo(&mut h, &item("a ; \"b c\" ;"));
     run(&mut h);
-    assert!(unit(&h, "lgp-task-evil-ee000000.service").unwrap().contains("\nExecStart=/bin/echo \"a\" \";\" \"b c\" \";\"\n"));
+    assert!(unit(&h, "lgp-task-evil-08e748c7.service").unwrap().contains("\nExecStart=/bin/echo \"a\" \";\" \"b c\" \";\"\n"));
 }
 
 #[test]
@@ -301,15 +306,15 @@ fn remove_policy_reverts_and_tattoo_stays() {
     run(&mut h);
     let st: Records<Record> = h.state.cse_get("gpp-tasks");
     assert_eq!(st.items.values().filter(|r| !r.tattoo).count(), 1);
-    h.fake.respond("systemctl is-enabled lgp-task-nightly-backup-3f2b8a1c.timer", 0, "enabled\n");
+    h.fake.respond("systemctl is-enabled lgp-task-nightly-backup-5804d938.timer", 0, "enabled\n");
 
     h.gpo_dirs.clear();
     let r = run(&mut h);
     assert_eq!(r.items.iter().map(|i| (i.name.as_str(), i.outcome)).collect::<Vec<_>>(), vec![("Nightly backup", ItemOutcome::Removed)]);
-    assert!(unit(&h, "lgp-task-nightly-backup-3f2b8a1c.service").is_none());
-    assert!(unit(&h, "lgp-task-nightly-backup-3f2b8a1c.timer").is_none());
-    assert_eq!(count(&h, "systemctl disable --now lgp-task-nightly-backup-3f2b8a1c.timer"), 1);
-    assert!(unit(&h, "lgp-task-weekly-report-7a6b5c4d.service").is_some(), "no removePolicy: tattooed, as on Windows");
+    assert!(unit(&h, "lgp-task-nightly-backup-5804d938.service").is_none());
+    assert!(unit(&h, "lgp-task-nightly-backup-5804d938.timer").is_none());
+    assert_eq!(count(&h, "systemctl disable --now lgp-task-nightly-backup-5804d938.timer"), 1);
+    assert!(unit(&h, "lgp-task-weekly-report-7cd44910.service").is_some(), "no removePolicy: tattooed, as on Windows");
     assert!(!h.state.cse.contains_key("gpp-tasks"));
 }
 
@@ -322,8 +327,8 @@ fn delete_by_name_disable_boot_and_registration() {
     let delete = "<ScheduledTasks clsid=\"{CC63F200-7309-4ba0-B154-A71CD118DBCC}\"><TaskV2 clsid=\"{D8896631-B747-47a7-84A6-C155337F3BC8}\" name=\"weekly REPORT\" image=\"3\" uid=\"{DD000000-0000-0000-0000-000000000000}\"><Properties action=\"D\" name=\"weekly REPORT\"><Task version=\"1.2\"><Actions/></Task></Properties></TaskV2></ScheduledTasks>";
     gpo(&mut h, delete);
     let r = run(&mut h);
-    assert!(unit(&h, "lgp-task-weekly-report-7a6b5c4d.service").is_none() && unit(&h, "lgp-task-weekly-report-7a6b5c4d.timer").is_none(), "{:?}", r.changes);
-    assert!(unit(&h, "lgp-task-legacy-cleanup-0a1b2c3d.service").is_some(), "other tasks stay");
+    assert!(unit(&h, "lgp-task-weekly-report-7cd44910.service").is_none() && unit(&h, "lgp-task-weekly-report-7cd44910.timer").is_none(), "{:?}", r.changes);
+    assert!(unit(&h, "lgp-task-legacy-cleanup-90050c02.service").is_some(), "other tasks stay");
 
     // Disabled task with a boot and a registration trigger.
     let task = |enabled: &str, triggers: &str| {
@@ -334,7 +339,7 @@ fn delete_by_name_disable_boot_and_registration() {
     let mut h = harness();
     gpo(&mut h, &task("true", "<BootTrigger><Delay>PT2M</Delay></BootTrigger><RegistrationTrigger/>"));
     run(&mut h);
-    let base = "lgp-task-boot-job-b0000000";
+    let base = "lgp-task-boot-job-247200b6";
     let svc = unit(&h, &format!("{base}.service")).unwrap();
     assert!(svc.contains("\nType=oneshot\nExecStart=/usr/local/bin/a\nExecStart=/usr/local/bin/b\nDynamicUser=yes\n"), "{svc}");
     assert!(!svc.contains("RefuseManualStart") && !svc.contains("Timeout"), "lgp starts it itself (registration); no time limit: {svc}");
@@ -382,9 +387,9 @@ fn expired_tasks_are_deleted() {
     let mut h = harness();
     gpo(&mut h, &task("2026-12-08T18:00:00"));
     run(&mut h);
-    assert!(unit(&h, "lgp-task-once-0e000000.timer").unwrap().contains("OnCalendar=2026-12-08 18:00:00"), "ended less than a day ago");
+    assert!(unit(&h, "lgp-task-once-9188b0c4.timer").unwrap().contains("OnCalendar=2026-12-08 18:00:00"), "ended less than a day ago");
     h.run(&At(now() + chrono::TimeDelta::try_days(1).unwrap()));
-    assert!(unit(&h, "lgp-task-once-0e000000.service").is_none() && unit(&h, "lgp-task-once-0e000000.timer").is_none());
+    assert!(unit(&h, "lgp-task-once-9188b0c4.service").is_none() && unit(&h, "lgp-task-once-9188b0c4.timer").is_none());
 }
 
 #[test]
@@ -395,7 +400,7 @@ fn systemd_analyze_verify() {
     h.fake.rules.lock().unwrap().last_mut().unwrap().1.stderr = "lgp-task-x.service:9: Unknown key name 'Bogus' in section 'Service'".into();
     gpo(&mut h, FIXTURE);
     let r = run(&mut h);
-    assert!(r.items.iter().filter(|i| i.outcome == ItemOutcome::Failed).count() >= 3, "{:?}", r.items);
+    assert!(r.items.iter().filter(|i| i.outcome == ItemOutcome::Skipped).count() >= 4, "{:?}", r.items);
     assert!(r.items[0].detail.as_deref().unwrap().contains("Unknown key name"));
     assert!(!h.sys.path(UNIT_DIR).exists(), "nothing is written");
     assert!(!h.sys.path("/run/lgp/verify").read_dir().is_ok_and(|mut d| d.next().is_some()), "the scratch folder is cleaned up");
@@ -418,19 +423,34 @@ fn accounts() {
     h.put("/etc/passwd", "root:x:0:0::/root:/bin/bash\njdoe:x:1000:1000::/home/jdoe:/bin/bash\n");
     gpo(&mut h, FIXTURE);
     let r = run(&mut h);
-    assert_eq!(r.items[1].outcome, ItemOutcome::Failed);
+    assert_eq!(r.items[1].outcome, ItemOutcome::Skipped);
     assert!(r.items[1].detail.as_deref().unwrap().contains("local account"), "{:?}", r.items[1]);
 
-    // An unknown user fails; a local one (COMPUTER\name) resolves by its name.
+    // An unknown user is not applied.
     let mut h = harness();
     h.fake.respond("getent passwd CORP\\jdoe", 2, "");
     gpo(&mut h, FIXTURE);
     let r = run(&mut h);
     assert!(r.items[1].detail.as_deref().unwrap().contains("not found by NSS"));
-    gpo(&mut h, &FIXTURE.replace("<UserId>CORP\\jdoe</UserId>", "<UserId>LINUX01\\svc</UserId>"));
-    h.fake.respond("getent passwd svc", 0, "svc:x:990:990::/var/lib/svc:/sbin/nologin\n");
-    run(&mut h);
-    assert!(unit(&h, "lgp-task-weekly-report-7a6b5c4d.service").unwrap().contains("\nUser=svc\n"));
+
+    // A local account (.\name, COMPUTER\name, %ComputerName%\name) comes from /etc/passwd
+    // only, never from NSS, where SSSD's short names would find a domain account.
+    let mut h = harness();
+    h.fake.respond("getent passwd", 0, "jdoe:*:1668601103:1668600513:John Doe:/home/jdoe:/bin/bash\n");
+    h.put("/etc/passwd", "root:x:0:0::/root:/bin/bash\nsvc:x:990:990::/var/lib/svc:/sbin/nologin\n");
+    for who in [".\\svc", "LINUX01\\svc", "%ComputerName%\\svc", ".\\SVC"] {
+        gpo(&mut h, &FIXTURE.replace("<UserId>CORP\\jdoe</UserId>", &format!("<UserId>{who}</UserId>")));
+        let r = run(&mut h);
+        assert_eq!(r.items[1].outcome, ItemOutcome::Applied, "{who}: {:?}", r.items[1]);
+        assert!(unit(&h, "lgp-task-weekly-report-7cd44910.service").unwrap().contains("\nUser=svc\n"), "{who}");
+    }
+    for who in [".\\jdoe", ".\\Administrator", "LINUX01\\jdoe"] {
+        gpo(&mut h, &FIXTURE.replace("<UserId>CORP\\jdoe</UserId>", &format!("<UserId>{who}</UserId>")));
+        let r = run(&mut h);
+        assert_eq!(r.items[1].outcome, ItemOutcome::Skipped, "{who}: {:?}", r.items[1]);
+        assert!(r.items[1].detail.as_deref().unwrap().contains("no local account"), "{who}: {:?}", r.items[1]);
+    }
+    assert!(!h.fake.ran("getent passwd jdoe") && !h.fake.ran("getent passwd svc"), "{:?}", h.fake.commands());
 
     for (who, want) in [
         ("S-1-5-18", RunAs::System),
@@ -460,9 +480,283 @@ fn user_scope_is_reported_not_applied() {
 
 #[test]
 fn unit_names() {
-    assert_eq!(unit_base("Nightly backup!", "{3F2B8A1C-5D4E-4F6A-8B9C-0D1E2F3A4B5C}", "k"), "lgp-task-nightly-backup-3f2b8a1c");
-    assert_eq!(unit_base("../../etc/passwd", "{1}", "{G}/Task:x"), unit_base("../../etc/passwd", "{1}", "{G}/Task:x"));
-    assert!(unit_base("../../etc/passwd", "{1}", "{G}/Task:x").starts_with("lgp-task-etc-passwd-"));
-    assert_eq!(unit_base("日本語", "", "k").len(), "lgp-task-task-".len() + 8);
-    assert_eq!(unit_base(&"x".repeat(100), "{ABCDEF01-0000}", "k"), format!("lgp-task-{}-abcdef01", "x".repeat(40)));
+    assert_eq!(unit_base("Nightly backup!"), unit_base("NIGHTLY BACKUP!"), "Task Scheduler names have no case");
+    assert!(unit_base("Nightly backup!").starts_with("lgp-task-nightly-backup-"));
+    assert_ne!(unit_base("Nightly backup!"), unit_base("Nightly backup?"), "names that read the same are different units");
+    assert!(unit_base("../../etc/passwd").starts_with("lgp-task-etc-passwd-"));
+    assert_eq!(unit_base("日本語").len(), "lgp-task-task-".len() + 8);
+    assert_eq!(unit_base(&"x".repeat(100)).len(), "lgp-task--".len() + 40 + 8);
+}
+
+/// A GPO with one Task Scheduler 2.0 item per `(name, uid, principal, settings, triggers, actions)`.
+fn tasks_xml(items: &[(&str, &str, &str, &str, &str, &str)]) -> String {
+    let mut s = String::from("<ScheduledTasks clsid=\"{CC63F200-7309-4ba0-B154-A71CD118DBCC}\">");
+    for (name, uid, principal, settings, triggers, actions) in items {
+        s.push_str(&format!(
+            "<TaskV2 clsid=\"{{D8896631-B747-47a7-84A6-C155337F3BC8}}\" name=\"{name}\" uid=\"{{{uid}}}\"><Properties action=\"U\" name=\"{name}\"><Task version=\"1.2\"><Principals><Principal id=\"Author\">{principal}</Principal></Principals><Settings>{settings}</Settings><Triggers>{triggers}</Triggers><Actions Context=\"Author\">{actions}</Actions></Task></Properties></TaskV2>"
+        ));
+    }
+    s.push_str("</ScheduledTasks>");
+    s
+}
+
+fn add_gpo(h: &mut Harness, name: &str, xml: &str) {
+    let dir = h.dir.path().join(format!("gpo-{name}"));
+    std::fs::create_dir_all(dir.join("Machine/Preferences/ScheduledTasks")).unwrap();
+    std::fs::write(dir.join("Machine/Preferences/ScheduledTasks/ScheduledTasks.xml"), xml).unwrap();
+    h.gpo_dirs.push(GpoDir { applied: AppliedGpo { guid: format!("{{{name}}}"), name: name.into(), som: "dom".into(), enforced: false, version: 1 }, dir });
+}
+
+const DAILY: &str =
+    "<CalendarTrigger><StartBoundary>2026-12-01T02:00:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>";
+
+#[test]
+fn an_edit_lgp_cannot_apply_stops_the_earlier_schedule() {
+    let base = unit_base("Nightly backup");
+    let timer = format!("systemctl disable --now {base}.timer");
+    let system = "<UserId>NT AUTHORITY\\System</UserId><LogonType>S4U</LogonType>";
+    for (what, edited) in [
+        ("an account lgp does not find", FIXTURE.replacen(system, "<UserId>.\\nobody</UserId>", 1)),
+        ("a Windows program", FIXTURE.replacen("/usr/local/bin/backup.sh", "C:\\Tools\\backup.exe", 1)),
+        (
+            "only a logon trigger",
+            FIXTURE.replacen(
+                "<CalendarTrigger><StartBoundary>2026-12-03T02:00:00",
+                "<CalendarTrigger><Enabled>false</Enabled><StartBoundary>2026-12-03T02:00:00",
+                1,
+            ),
+        ),
+        (
+            "not a task at all",
+            FIXTURE.replacen("<Task version=\"1.2\" xmlns", "<NotTask version=\"1.2\" xmlns", 1).replacen(
+                "</Task></Properties></TaskV2>",
+                "</NotTask></Properties></TaskV2>",
+                1,
+            ),
+        ),
+        (
+            "disabled, with an action lgp cannot run",
+            FIXTURE.replacen("<Enabled>true</Enabled><Hidden>", "<Enabled>false</Enabled><Hidden>", 1).replacen("/usr/local/bin/backup.sh", "backup.exe", 1),
+        ),
+    ] {
+        let mut h = harness();
+        gpo(&mut h, FIXTURE);
+        run(&mut h);
+        assert!(unit(&h, &format!("{base}.timer")).is_some());
+        h.fake.respond(&format!("systemctl is-enabled {base}.timer"), 0, "enabled\n");
+        gpo(&mut h, &edited);
+        let r = run(&mut h);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{what}: {:?}", r.items[0]);
+        assert!(r.items[0].detail.as_deref().unwrap().ends_with("the task's earlier schedule is stopped"), "{what}: {:?}", r.items[0]);
+        assert_eq!(count(&h, &timer), 1, "{what}: the old root timer keeps firing");
+        let st: Records<Record> = h.state.cse_get("gpp-tasks");
+        assert_eq!(st.items.values().next().unwrap().record.files.len(), 2, "{what}: still recorded, so removing the item removes them");
+
+        // Fixed in GPMC: enabled and started again.
+        h.fake.respond(&format!("systemctl is-enabled {base}.timer"), 0, "disabled\n");
+        gpo(&mut h, FIXTURE);
+        let r = run(&mut h);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{what}");
+        assert_eq!(count(&h, &format!("systemctl enable {base}.timer")), 2, "{what}");
+    }
+}
+
+#[test]
+fn start_and_end_dates_hold_runs_back() {
+    let at = |y, m, d, hh| {
+        chrono::Local.from_local_datetime(&NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(hh, 0, 0).unwrap()).earliest().unwrap().timestamp()
+    };
+    let service = |triggers: &str| {
+        let mut h = harness();
+        gpo(&mut h, &tasks_xml(&[("Dated", "DA000000-0000-0000-0000-000000000000", SYSTEM, "", triggers, EXEC)]));
+        let r = run(&mut h);
+        (unit(&h, &format!("{}.service", unit_base("Dated"))), r)
+    };
+    // Daily at 02:00 from 1 March 2027 (it is December 2026): not tonight.
+    let (s, _) = service("<CalendarTrigger><StartBoundary>2027-03-01T02:00:00</StartBoundary><EndBoundary>2027-06-01T00:00:00</EndBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>");
+    let want = format!("\nExecCondition=/bin/sh -c 'now=$$(date +%%s); [ \"$$now\" -ge {} ] && [ \"$$now\" -le {} ]'\n", at(2027, 3, 1, 2), at(2027, 6, 1, 0));
+    assert!(s.as_deref().unwrap().contains(&want), "{s:?}");
+    // Started already, no end: no condition.
+    let (s, _) = service(DAILY);
+    assert!(!s.unwrap().contains("ExecCondition"));
+    // Two triggers, one started: the other's start cannot be kept; said so.
+    let (s, r) = service(&format!(
+        "{DAILY}<CalendarTrigger><StartBoundary>2027-03-01T05:00:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>"
+    ));
+    assert!(!s.unwrap().contains("ExecCondition"));
+    assert!(r.warnings.iter().any(|w| w.contains("the start date of CalendarTrigger (2027-03-01 05:00) is not kept")), "{:?}", r.warnings);
+
+    // Windows XP: the begin date.
+    let mut h = harness();
+    let xml = "<ScheduledTasks><Task clsid=\"{2DEECB1C-261F-4e13-9B21-16FB83BC03BD}\" name=\"Old\" uid=\"{1}\"><Properties action=\"U\" name=\"Old\" appName=\"/bin/true\" runAs=\"NT AUTHORITY\\System\"><Triggers><Trigger type=\"DAILY\" startHour=\"3\" startMinutes=\"0\" beginYear=\"2027\" beginMonth=\"2\" beginDay=\"1\" interval=\"1\"/></Triggers></Properties></Task></ScheduledTasks>";
+    gpo(&mut h, xml);
+    run(&mut h);
+    assert!(unit(&h, &format!("{}.service", unit_base("Old"))).unwrap().contains(&format!("-ge {} ]'\n", at(2027, 2, 1, 3))));
+}
+
+#[test]
+fn synchronized_triggers_keep_their_time_zone() {
+    let daily = |start: &str| {
+        format!("<CalendarTrigger><StartBoundary>{start}</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>")
+    };
+    let weekly = |start: &str| {
+        format!("<CalendarTrigger><StartBoundary>{start}</StartBoundary><ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Monday/></DaysOfWeek></ScheduleByWeek></CalendarTrigger>")
+    };
+    let mut specs = Vec::new();
+    for (trigger, want) in [
+        (daily("2026-12-01T02:00:00-05:00"), "*-*-* 02:00:00 Etc/GMT+5"),
+        (weekly("2026-12-01T07:30:00+01:00"), "Mon *-*-* 07:30:00 Etc/GMT-1"),
+        (daily("2026-12-01T02:00:00Z"), "*-*-* 02:00:00 UTC"),
+        (weekly("2026-12-01T09:00:00+05:30"), "Mon *-*-* 09:00:00 Asia/Kolkata"),
+        // Newfoundland has summer time: no fixed zone; UTC when the day stays the same.
+        (daily("2026-12-01T22:00:00-03:30"), "*-*-* 01:30:00 UTC"),
+        (weekly("2026-12-01T10:00:00-03:30"), "Mon *-*-* 13:30:00 UTC"),
+        (daily("2026-12-01T02:00:00"), "*-*-* 02:00:00"),
+    ] {
+        let (w, warnings) = triggers_of(&trigger);
+        assert_eq!(w, vec![cal(&[want])], "{trigger}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        specs.push(want.to_owned());
+    }
+    // Monday 22:00 at -03:30 is Tuesday in UTC: kept in local time, with a warning.
+    let (w, warnings) = triggers_of(&weekly("2026-12-01T22:00:00-03:30"));
+    assert_eq!(w, vec![cal(&["Mon *-*-* 22:00:00"])]);
+    assert!(warnings.iter().any(|x| x.contains("UTC-03:30") && x.contains("cannot be kept")), "{warnings:?}");
+
+    // systemd accepts every form (where it is installed, as in WSL and CI).
+    if std::path::Path::new("/usr/bin/systemd-analyze").exists() {
+        for spec in specs.iter().chain(["Fri *-*~07/1 02:00:00 Etc/GMT+5".to_owned(), "*-01,07~01 06:45:00 UTC".to_owned()].iter()) {
+            let out = std::process::Command::new("/usr/bin/systemd-analyze").args(["calendar", spec]).output().unwrap();
+            assert!(out.status.success(), "{spec}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+#[test]
+fn units_are_recorded_before_they_are_written_and_until_they_are_gone() {
+    let base = unit_base("Dated");
+    let xml = |triggers: &str| tasks_xml(&[("Dated", "DA000000-0000-0000-0000-000000000000", SYSTEM, "", triggers, EXEC)]);
+    let recorded = |h: &Harness| -> Vec<String> {
+        let st: Records<Record> = h.state.cse_get("gpp-tasks");
+        st.items.values().next().map(|r| r.record.files.clone()).unwrap_or_default()
+    };
+    // First apply, and the second unit cannot be written: the first is recorded all the same.
+    let mut h = harness();
+    std::fs::create_dir_all(h.sys.path(format!("{UNIT_DIR}/{base}.timer/x"))).unwrap();
+    gpo(&mut h, &xml(DAILY));
+    let r = run(&mut h);
+    assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+    assert!(unit(&h, &format!("{base}.service")).is_some());
+    assert_eq!(recorded(&h), vec![format!("{UNIT_DIR}/{base}.service"), format!("{UNIT_DIR}/{base}.timer")]);
+
+    // The timer is no longer needed, and disabling it fails: it stays recorded.
+    let mut h = harness();
+    gpo(&mut h, &xml(DAILY));
+    run(&mut h);
+    h.fake.respond(&format!("systemctl is-enabled {base}.timer"), 0, "enabled\n");
+    h.fake.respond(&format!("systemctl disable --now {base}.timer"), 1, "");
+    gpo(&mut h, &xml("<BootTrigger/>"));
+    let r = run(&mut h);
+    assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+    assert!(recorded(&h).contains(&format!("{UNIT_DIR}/{base}.timer")), "{:?}", recorded(&h));
+    // It works the next time: gone from the disk and from the record.
+    h.fake.respond(&format!("systemctl disable --now {base}.timer"), 0, "");
+    run(&mut h);
+    assert!(unit(&h, &format!("{base}.timer")).is_none());
+    assert_eq!(recorded(&h), vec![format!("{UNIT_DIR}/{base}.service"), format!("{UNIT_DIR}/{base}-boot.timer")]);
+}
+
+#[test]
+fn of_same_named_tasks_the_one_with_precedence_wins() {
+    let task = |name: &str, uid: &str, cmd: &str| tasks_xml(&[(name, uid, SYSTEM, "", DAILY, &format!("<Exec><Command>{cmd}</Command></Exec>"))]);
+    let base = unit_base("Backup");
+    let mut h = harness();
+    add_gpo(&mut h, "Domain", &task("Backup", "A0000000-0000-0000-0000-000000000000", "/bin/a"));
+    add_gpo(&mut h, "Servers", &task("BACKUP", "B0000000-0000-0000-0000-000000000000", "/bin/b"));
+    let r = run(&mut h);
+    let o: Vec<_> = r.items.iter().map(|i| (i.gpo.as_str(), i.outcome)).collect();
+    assert_eq!(o, vec![("Domain", ItemOutcome::Skipped), ("Servers", ItemOutcome::Applied)]);
+    assert!(r.items[0].detail.as_deref().unwrap().contains("also defined by the item in GPO Servers, which has precedence"), "{:?}", r.items[0]);
+    assert!(unit(&h, &format!("{base}.service")).unwrap().contains("\nExecStart=/bin/b\n"));
+    let units = std::fs::read_dir(h.sys.path(UNIT_DIR)).unwrap().count();
+    assert_eq!(units, 2, "one task: one service and one timer");
+
+    // Servers is unlinked: Domain's task takes over, under the same unit names.
+    h.gpo_dirs.retain(|g| g.applied.name == "Domain");
+    let r = run(&mut h);
+    assert_eq!(r.items[0].outcome, ItemOutcome::Applied);
+    assert!(unit(&h, &format!("{base}.service")).unwrap().contains("\nExecStart=/bin/a\n"));
+    // And back: Domain's record gives the units up, Servers' item writes them.
+    add_gpo(&mut h, "Servers", &task("BACKUP", "B0000000-0000-0000-0000-000000000000", "/bin/b"));
+    run(&mut h);
+    assert!(unit(&h, &format!("{base}.service")).unwrap().contains("\nExecStart=/bin/b\n"));
+    let st: Records<Record> = h.state.cse_get("gpp-tasks");
+    let files: Vec<usize> = st.items.values().map(|r| r.record.files.len()).collect();
+    assert_eq!(files, vec![0, 2], "only the winner holds the units");
+}
+
+#[test]
+fn root_tasks_run_only_what_root_alone_can_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = harness();
+    h.put("/opt/tools/run.sh", "#!/bin/sh\n");
+    std::fs::set_permissions(h.sys.path("/opt/tools"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    h.put("/usr/local/sbin/safe.sh", "#!/bin/sh\n");
+    std::os::unix::fs::symlink("/opt/tools/run.sh", h.sys.path("/usr/local/sbin/linked.sh")).unwrap();
+    let job = |name: &str, principal: &str, cmd: &str, wd: &str| {
+        (name.to_owned(), principal.to_owned(), format!("<Exec><Command>{cmd}</Command><WorkingDirectory>{wd}</WorkingDirectory></Exec>"))
+    };
+    let jobs = [
+        job("planted", SYSTEM, "/opt/tools/run.sh", ""),
+        job("not yet there", SYSTEM, "/opt/tools/new.sh", ""),
+        job("through a link", SYSTEM, "/usr/local/sbin/linked.sh", ""),
+        job("start folder", SYSTEM, "/usr/local/sbin/safe.sh", "/opt/tools"),
+        job("temp", SYSTEM, "%TEMP%\\job.sh", ""),
+        job("safe", SYSTEM, "/usr/local/sbin/safe.sh", "/usr/local/sbin"),
+        job("as a service account", "<UserId>NT AUTHORITY\\LocalService</UserId>", "/opt/tools/run.sh", ""),
+    ];
+    let items: Vec<(String, String, String, String)> =
+        jobs.iter().enumerate().map(|(i, (n, p, a))| (n.clone(), format!("{i:08X}-0000-0000-0000-000000000000"), p.clone(), a.clone())).collect();
+    let refs: Vec<(&str, &str, &str, &str, &str, &str)> =
+        items.iter().map(|(n, u, p, a)| (n.as_str(), u.as_str(), p.as_str(), "", DAILY, a.as_str())).collect();
+    gpo(&mut h, &tasks_xml(&refs));
+    let r = run(&mut h);
+    let o: Vec<_> = r.items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+    assert_eq!(
+        o,
+        vec![
+            ("planted", ItemOutcome::Skipped),
+            ("not yet there", ItemOutcome::Skipped),
+            ("through a link", ItemOutcome::Skipped),
+            ("start folder", ItemOutcome::Skipped),
+            ("temp", ItemOutcome::Skipped),
+            ("safe", ItemOutcome::Applied),
+            ("as a service account", ItemOutcome::Applied),
+        ],
+        "{:?}",
+        r.items
+    );
+    for item in r.items.iter().take(4) {
+        assert!(item.detail.as_deref().unwrap().contains("/opt/tools is writable by users other than root"), "{item:?}");
+    }
+    assert!(r.items[4].detail.as_deref().unwrap().contains("uses %TEMP%"), "{:?}", r.items[4]);
+}
+
+#[test]
+fn leave_removes_every_task_unit() {
+    let mut h = harness();
+    gpo(&mut h, FIXTURE);
+    run(&mut h);
+    let lgp_units = |h: &Harness| {
+        std::fs::read_dir(h.sys.path(UNIT_DIR)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("lgp-task-")).count()
+    };
+    assert_eq!(lgp_units(&h), 7);
+    h.put(&format!("{UNIT_DIR}/sshd.service"), "[Service]\n");
+    h.fake.respond("systemctl is-enabled", 0, "enabled\n");
+    let done = remove_all(&h.sys).unwrap();
+    assert_eq!(lgp_units(&h), 0, "tattooed tasks too: {done:?}");
+    assert!(unit(&h, "sshd.service").is_some());
+    assert_eq!(count(&h, &format!("systemctl disable --now {}.timer", unit_base("Weekly report"))), 1);
+    assert!(h.fake.ran("systemctl stop lgp-task-*-registered.timer"));
+    assert!(h.fake.ran("systemctl daemon-reload"));
 }

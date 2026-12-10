@@ -173,6 +173,10 @@ pub trait Handler {
         true
     }
 
+    /// Sees the items that will be applied, in order (lowest precedence first),
+    /// before any is: for types whose items override each other by name.
+    fn prepare(&mut self, _ctx: &CseCtx, _items: &[&PrefItem]) {}
+
     /// Applies one item, updating `record` with every change it makes (also
     /// when it then fails, so a partial change can still be reverted).
     /// `Ok(Some(why))`: deliberately not applied (a safety rail, an
@@ -331,6 +335,8 @@ pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &
         ctx.items.push(result);
     }
 
+    let applying: Vec<&PrefItem> = items.iter().zip(&decisions).filter(|(_, d)| matches!(d, Decision::Apply)).map(|(pi, _)| pi).collect();
+    handler.prepare(ctx, &applying);
     let mut once_pending: Vec<(String, Vec<String>)> = Vec::new();
     for (pi, decision) in items.iter().zip(decisions) {
         let kind = handler.kind(&pi.item);
@@ -496,7 +502,7 @@ pub fn pending_removals(state: &serde_json::Value) -> Option<Vec<String>> {
 }
 
 /// The preference variables lgp knows ([`gpp::vars`]): the computer's, and in a
-/// user refresh the user's. `%SystemDrive%` and `%HomeDrive%` are empty, so the
+/// user refresh the user's (`%Temp%` too: it is not known in computer scope). `%SystemDrive%` and `%HomeDrive%` are empty, so the
 /// Windows paths built on them map to Linux paths ([`gpp::vars::linux_path`]).
 pub fn variables(ctx: &CseCtx) -> gpp::vars::Vars {
     let mut v = gpp::vars::Vars::new();
@@ -507,10 +513,13 @@ pub fn variables(ctx: &CseCtx) -> gpp::vars::Vars {
     if let Some(cfg) = ctx.cfg {
         v.set("DomainName", cfg.domain.clone());
     }
-    for (name, value) in [("SystemDrive", ""), ("TempDir", "/tmp"), ("Temp", "/tmp"), ("Tmp", "/tmp")] {
-        v.set(name, value);
-    }
+    v.set("SystemDrive", "");
     if let Some(u) = ctx.user {
+        // Not for the computer: /tmp is anyone's, so a path in it would let a user
+        // plant what a root task or a computer setting uses.
+        for name in ["TempDir", "Temp", "Tmp"] {
+            v.set(name, "/tmp");
+        }
         let sam = crate::source::Principal::sam_account_name(&u.name);
         for name in ["LogonUser", "UserName"] {
             v.set(name, sam);

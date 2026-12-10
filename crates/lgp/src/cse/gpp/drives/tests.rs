@@ -26,31 +26,45 @@ fn gpo(h: &mut Harness, xml: &str) {
     h.gpo_dirs = vec![GpoDir { applied: AppliedGpo { guid: "{D1}".into(), name: "Drives".into(), som: "dom".into(), enforced: false, version: 1 }, dir }];
 }
 
-/// A harness at jdoe's logon with a ticket, where mount.cifs and umount update
-/// a fake mountinfo.
+/// A harness at jdoe's logon (logind session 3) with a ticket, where mount.cifs
+/// and umount update a fake mountinfo: umount takes the topmost mount off its
+/// mount point, unless `/busy` exists (then only `umount -l` does).
 fn logon() -> Harness {
     let mut h = Harness::new();
     h.target.user = Some(Identity { name: "jdoe".into(), ..Default::default() });
-    h.target.logon = Some(Logon { ccache: Some("FILE:/tmp/krb5cc_1500_XyZ".into()) });
+    h.target.logon = Some(Logon { ccache: Some("FILE:/tmp/krb5cc_1500_XyZ".into()), session: Some("3".into()) });
     std::fs::create_dir_all(h.sys.path("/home/jdoe")).unwrap();
-    for p in ["mount.cifs", "klist", "setpriv", "loginctl"] {
+    for p in ["mount.cifs", "klist", "setpriv"] {
         install(&h.sys, p);
     }
     h.put("/proc/self/mountinfo", "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n");
     let info = h.sys.path("/proc/self/mountinfo");
+    let busy = h.sys.path("/busy");
+    let root = h.sys.path("/").display().to_string();
+    let root = root.trim_end_matches('/').to_owned();
     for (device, point) in [(HOME_DEVICE, "/media/jdoe/H"), ("//fs01.corp.example.com/Shared/Sales\\040Team", "/media/jdoe/Sales\\040Share")] {
-        let info = info.clone();
+        let i = info.clone();
         h.fake.on_run(&format!("mount.cifs {}", device.replace("\\040", " ")), move || {
-            let mut t = std::fs::read_to_string(&info).unwrap();
+            let mut t = std::fs::read_to_string(&i).unwrap();
             t.push_str(&format!("40 22 0:50 / {point} rw,nosuid,nodev,relatime shared:9 - cifs {device} rw,vers=3.1.1,sec=krb5\n"));
-            std::fs::write(&info, t).unwrap();
+            std::fs::write(&i, t).unwrap();
         });
+        for lazy in [false, true] {
+            let (i, busy) = (info.clone(), busy.clone());
+            let cmd = format!("umount {}{root}{}", if lazy { "-l " } else { "" }, point.replace("\\040", " "));
+            h.fake.on_run(&cmd, move || {
+                if busy.exists() && !lazy {
+                    return;
+                }
+                let t = std::fs::read_to_string(&i).unwrap();
+                let mut lines: Vec<&str> = t.lines().collect();
+                if let Some(top) = lines.iter().rposition(|l| l.split(' ').nth(4) == Some(point)) {
+                    lines.remove(top);
+                }
+                std::fs::write(&i, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+            });
+        }
     }
-    let i2 = info.clone();
-    h.fake.on_run("umount", move || {
-        let t = std::fs::read_to_string(&i2).unwrap();
-        std::fs::write(&i2, t.lines().filter(|l| !l.contains(" - cifs ")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
-    });
     h
 }
 
@@ -88,7 +102,8 @@ fn connects_at_logon_with_the_users_ticket() {
     assert_eq!(link_target(&h, "/home/jdoe/H").as_deref(), Some(HOME_MOUNT));
     assert_eq!(link_target(&h, "/home/jdoe/Sales Share").as_deref(), Some(SALES_MOUNT));
     let runtime = load_runtime(&h.sys, "jdoe");
-    assert_eq!(runtime.get(HOME_MOUNT), Some(&Mounted { device: HOME_DEVICE.into(), letter: "H".into() }));
+    assert_eq!(runtime.get(HOME_MOUNT), Some(&Mounted { device: HOME_DEVICE.into(), letter: "H".into(), session: Some("3".into()) }));
+    assert_eq!(session_users(&h.sys), vec![("jdoe".to_string(), 1500)]);
     assert!(r.changes.iter().any(|c| c == r"connected \\fs01.corp.example.com\home\jdoe at /media/jdoe/H"), "{:?}", r.changes);
 
     // The next refresh in the session: both are mounted (mountinfo), nothing is mounted again.
@@ -103,9 +118,27 @@ fn the_mount_gets_the_logon_ccache_and_fixed_options() {
     let unc = Unc::parse(r"\\fs01\home\jdoe").unwrap();
     let cmd = mount_cmd(&h.sys, &user(), &unc, HOME_MOUNT, Some("KCM:1500"));
     assert_eq!(cmd.env, vec![("KRB5CCNAME".to_string(), "KCM:1500".to_string())]);
+    assert!(cmd.clean_env, "mount.cifs as root reads USER, PASSWD and PASSWD_FILE from its environment");
     assert_eq!(cmd.args[0], "//fs01/home/jdoe");
     assert_eq!(cmd.args[2], "-o");
     assert!(mount_cmd(&h.sys, &user(), &unc, HOME_MOUNT, None).env.is_empty());
+    assert!(mount_cmd(&h.sys, &user(), &unc, HOME_MOUNT, Some("FILE:/tmp/x\nPASSWD=y")).env.is_empty());
+}
+
+#[test]
+fn mount_umount_and_klist_run_with_a_clean_environment() {
+    let mut h = logon();
+    gpo(&mut h, DRIVES_XML);
+    run(&mut h);
+    h.gpo_dirs.clear();
+    run(&mut h);
+    for prefix in ["mount.cifs", "setpriv", "umount"] {
+        let cmds = h.fake.cmds_of(prefix);
+        assert!(!cmds.is_empty() && cmds.iter().all(|c| c.clean_env), "{prefix}");
+    }
+    for c in h.fake.cmds_of("mount.cifs").iter().chain(&h.fake.cmds_of("setpriv")) {
+        assert_eq!(c.env, vec![("KRB5CCNAME".to_string(), "FILE:/tmp/krb5cc_1500_XyZ".to_string())]);
+    }
 }
 
 #[test]
@@ -248,33 +281,76 @@ fn remove_policy_and_delete_disconnect_and_remove_the_link() {
 }
 
 #[test]
-fn logoff_disconnects_only_after_the_last_session() {
+fn session_drives_are_disconnected_busy_ones_detached() {
     let mut h = logon();
     gpo(&mut h, DRIVES_XML);
     run(&mut h);
-    let umounts = |h: &Harness| h.fake.commands().iter().filter(|c| c.starts_with("umount")).count();
-    h.fake.respond("loginctl show-user jdoe", 0, "3 5\n");
-    h.fake.respond("loginctl show-session 3", 0, "Class=user\nState=active\n");
-    h.fake.respond("loginctl show-session 5", 0, "Class=manager\nState=active\n");
-    logoff(&h.sys, &user(), Some("4"));
-    assert_eq!(umounts(&h), 0, "session 3 is still open");
-
-    logoff(&h.sys, &user(), Some("3"));
-    assert_eq!(umounts(&h), 1, "the user manager's session does not count");
-    assert!(mounted(&h.sys, HOME_MOUNT).is_none());
-    assert!(load_runtime(&h.sys, "jdoe").is_empty());
-    assert_eq!(link_target(&h, "/home/jdoe/H").as_deref(), Some(HOME_MOUNT), "the link stays, like a disconnected drive letter");
-
-    // A busy mount is detached.
-    let mut h = logon();
-    gpo(&mut h, DRIVES_XML);
-    run(&mut h);
-    h.fake.respond("loginctl show-user jdoe", 1, "");
+    h.put("/busy", "");
     h.fake.respond("umount /", 32, "");
-    h.fake.respond("umount -l", 0, "");
-    logoff(&h.sys, &user(), None);
+    assert_eq!(disconnect_session_drives(&h.sys, "jdoe"), 2);
     assert!(h.fake.ran("umount -l "));
     assert!(load_runtime(&h.sys, "jdoe").is_empty());
+    assert!(session_users(&h.sys).is_empty());
+    assert_eq!(link_target(&h, "/home/jdoe/H").as_deref(), Some(HOME_MOUNT), "the link stays, like a disconnected drive letter");
+
+    // A drive mapped outside a logind session stays (until reboot).
+    let mut h = logon();
+    h.target.logon = Some(Logon { ccache: None, session: None });
+    gpo(&mut h, DRIVES_XML);
+    run(&mut h);
+    assert!(session_users(&h.sys).is_empty());
+    assert_eq!(disconnect_session_drives(&h.sys, "jdoe"), 0);
+    assert_eq!(load_runtime(&h.sys, "jdoe").len(), 2);
+}
+
+#[test]
+fn a_mount_stacked_on_the_share_is_unmounted_first() {
+    let mut h = logon();
+    gpo(&mut h, DRIVES_XML);
+    run(&mut h);
+    // The user mounts something (FUSE) on top of the share.
+    let mut t = h.file("/proc/self/mountinfo").unwrap();
+    t.push_str("60 40 0:60 / /media/jdoe/H rw,nosuid,nodev - fuse.sshfs me@host:/ rw\n");
+    h.put("/proc/self/mountinfo", &t);
+    assert_eq!(mounted(&h.sys, HOME_MOUNT).unwrap().fstype, "fuse.sshfs");
+    // The next refresh still sees lgp's share under it: nothing is mounted again, nothing refused.
+    let r = run(&mut h);
+    assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Applied), "{:?}", r.items);
+    assert_eq!(mounts_of(&h).len(), 2);
+
+    // Logoff: the FUSE mount, then the share.
+    assert_eq!(disconnect_session_drives(&h.sys, "jdoe"), 2);
+    let root = h.sys.path("/").display().to_string();
+    let home = format!("umount {}/media/jdoe/H", root.trim_end_matches('/'));
+    assert_eq!(h.fake.commands().iter().filter(|c| **c == home).count(), 2);
+    assert!(mounts_at(&h.sys, HOME_MOUNT).is_empty());
+
+    // An umount that does not take lgp's mount off keeps the record.
+    let mut h = logon();
+    gpo(&mut h, DRIVES_XML);
+    run(&mut h);
+    h.put("/busy", "");
+    h.fake.respond("umount /", 32, "");
+    h.gpo_dirs.clear();
+    let r = run(&mut h);
+    assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+    assert!(load_runtime(&h.sys, "jdoe").contains_key(HOME_MOUNT), "lgp's mount is still there: so is its record");
+}
+
+#[test]
+fn leave_disconnects_everything_and_removes_the_links() {
+    let mut h = logon();
+    gpo(&mut h, DRIVES_XML);
+    run(&mut h);
+    let st: Records<Record> = h.state.cse_get("gpp-drives");
+    let records: Vec<Record> = st.items.into_values().map(|r| r.record).collect();
+    let (done, failed) = leave(&h.sys, &user(), &records);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(done.len(), 4, "{done:?}");
+    assert!(load_runtime(&h.sys, "jdoe").is_empty());
+    assert_eq!(link_target(&h, "/home/jdoe/H"), None);
+    assert_eq!(link_target(&h, "/home/jdoe/Sales Share"), None, "tattooed too");
+    assert_eq!(runtime_users(&h.sys), Vec::<String>::new());
 }
 
 #[test]

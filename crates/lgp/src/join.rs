@@ -365,6 +365,31 @@ fn leftovers_warning(unfinished: &[String]) -> String {
     )
 }
 
+/// For `lgp leave`, before the revert: disconnects every drive lgp mapped and
+/// removes its home links, and removes every lgp scheduled task unit,
+/// preference items without removePolicy included (a plain refresh never
+/// removes those). Returns what it did and what it could not do.
+fn leave_preferences(sys: &Sys) -> Result<Vec<String>> {
+    use crate::cse::gpp::{drives, scheduled_tasks, Records};
+    let st = State::load(sys)?;
+    let mut lines = Vec::new();
+    let mut users: BTreeSet<String> = st.users_of("gpp-drives");
+    users.extend(drives::runtime_users(sys));
+    for name in users {
+        let records: Records<drives::Record> = st.cse_get(&format!("gpp-drives:{name}"));
+        let records: Vec<drives::Record> = records.items.into_values().map(|r| r.record).collect();
+        let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
+        let (done, failed) = drives::leave(sys, &user, &records);
+        lines.extend(done.into_iter().map(|d| format!("Drive Maps: {d}")));
+        lines.extend(failed.into_iter().map(|f| format!("Drive Maps: FAILED: {f}")));
+    }
+    match scheduled_tasks::remove_all(sys) {
+        Ok(done) => lines.extend(done.into_iter().map(|d| format!("Scheduled Tasks: {d}"))),
+        Err(e) => lines.push(format!("Scheduled Tasks: FAILED: {e:#}")),
+    }
+    Ok(lines)
+}
+
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
@@ -375,6 +400,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     if !args.keep_policy {
         step("Reverting Group Policy settings");
         let _lock = crate::engine::lock(sys)?;
+        // Leaving the domain leaves no domain-defined task running and no share
+        // mounted, also those of preference items without removePolicy.
+        let mut lines = leave_preferences(sys)?;
         let engine = Engine::new(sys, Some(&cfg));
         let mut results = engine.revert_all(Scope::Machine, None)?;
         // User policy too (logon scripts): every user the state still holds something for.
@@ -384,6 +412,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
             // for users SSSD cannot resolve.
             let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
             results.extend(engine.revert_all(Scope::User, Some(&user))?);
+        }
+        for line in lines.drain(..) {
+            println!("    {line}");
         }
         for r in results {
             if r.status == CseStatus::Error {
@@ -561,10 +592,22 @@ mod tests {
 
     #[test]
     fn leave_removes_all_of_lgps_state_including_user_scope() {
-        let (_d, sys, _fake) = testing::sys();
+        let (_d, sys, fake) = testing::sys();
         joined_with_policy_state(&sys);
         assert_eq!(users_with_state(&State::load(&sys).unwrap()), BTreeSet::from(["jdoe".to_owned()]));
+        // A scheduled task and a mapped drive of preference items without removePolicy.
+        for f in ["lgp-task-backup-0123abcd.service", "lgp-task-backup-0123abcd.timer"] {
+            sys.write_file(format!("/etc/systemd/system/{f}"), b"[Unit]\n", 0o644).unwrap();
+        }
+        let drives = r#"{"user":"jdoe","uid":1500,"mounts":{"/media/jdoe/H":{"device":"//fs01/home/jdoe","session":"3"}}}"#;
+        sys.write_file("/run/lgp/drives/jdoe.json", drives.as_bytes(), 0o600).unwrap();
+        sys.write_file("/proc/self/mountinfo", b"40 22 0:50 / /media/jdoe/H rw - cifs //fs01/home/jdoe rw\n", 0o644).unwrap();
+        let info = sys.path("/proc/self/mountinfo");
+        fake.on_run("umount", move || std::fs::write(&info, "").unwrap());
         leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists("/etc/systemd/system/lgp-task-backup-0123abcd.timer") && !sys.exists("/etc/systemd/system/lgp-task-backup-0123abcd.service"));
+        assert!(fake.ran(&format!("umount {}/media/jdoe/H", sys.path("/").display().to_string().trim_end_matches('/'))), "{:?}", fake.commands());
+        assert!(!sys.exists("/run/lgp/drives/jdoe.json"));
         assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
         assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived leave");
         assert!(!sys.exists(PAM_ENV_FILE), "the pam_env file survived leave");

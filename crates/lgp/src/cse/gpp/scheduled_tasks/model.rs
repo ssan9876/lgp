@@ -51,6 +51,11 @@ pub struct Trigger {
     pub once: bool,
     /// What the trigger is, for messages.
     pub label: String,
+    /// StartBoundary (legacy: the begin date and start time), Unix seconds: the
+    /// trigger does not fire before it.
+    pub start: Option<i64>,
+    /// EndBoundary (legacy: the end date), Unix seconds; a one-time trigger's moment.
+    pub end_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +75,10 @@ pub struct TaskDef {
     pub delete_expired_after: Option<u64>,
     pub start_when_available: bool,
     pub allow_start_on_demand: bool,
-    /// Unsupported triggers, actions and settings: one warning each.
+    /// Unsupported triggers and settings: one warning each.
     pub warnings: Vec<String>,
+    /// Actions that are not "Start a program", one line each.
+    pub unsupported_actions: Vec<String>,
     /// Settings with no Linux meaning, ignored (debug log).
     pub ignored: Vec<String>,
 }
@@ -146,7 +153,7 @@ fn v2(item: &Item, task: &Element, immediate: bool) -> Result<TaskDef, String> {
     let user = principal.and_then(|p| text(p, "UserId")).filter(|u| !u.is_empty()).unwrap_or(item.prop("runAs").trim());
     if let Some(group) = principal.and_then(|p| text(p, "GroupId")).filter(|g| !g.is_empty()) {
         if user.is_empty() {
-            return Err(format!("the task runs for the members of group {group:?}, which lgp does not support"));
+            return Err(format!("the task runs for the members of group \"{group}\", which lgp does not support"));
         }
     }
     let logon_type = principal.and_then(|p| text(p, "LogonType")).filter(|l| !l.is_empty()).unwrap_or(item.prop("logonType").trim()).to_owned();
@@ -180,10 +187,11 @@ fn v2(item: &Item, task: &Element, immediate: bool) -> Result<TaskDef, String> {
                 continue;
             }
             match v2_trigger(t) {
-                Ok(Some(tr)) => {
+                Ok(Some((tr, note))) => {
                     if t.child("Repetition").is_some_and(|r| text(r, "Interval").is_some_and(|i| !i.is_empty())) {
                         warnings.push(format!("the repetition of {} is not supported: it runs once each time it fires", tr.label));
                     }
+                    warnings.extend(note);
                     triggers.push(tr);
                 }
                 Ok(None) => {}
@@ -193,6 +201,7 @@ fn v2(item: &Item, task: &Element, immediate: bool) -> Result<TaskDef, String> {
     }
 
     let mut actions = Vec::new();
+    let mut unsupported_actions = Vec::new();
     for a in task.child("Actions").map(|a| a.children.as_slice()).unwrap_or_default() {
         match a.name.as_str() {
             "Exec" => actions.push(Exec {
@@ -200,7 +209,7 @@ fn v2(item: &Item, task: &Element, immediate: bool) -> Result<TaskDef, String> {
                 arguments: text(a, "Arguments").unwrap_or("").to_owned(),
                 working_dir: text(a, "WorkingDirectory").unwrap_or("").to_owned(),
             }),
-            other => warnings.push(format!("the {other} action is not supported (only Start a program)")),
+            other => unsupported_actions.push(format!("the {other} action is not supported (only Start a program)")),
         }
     }
 
@@ -217,25 +226,41 @@ fn v2(item: &Item, task: &Element, immediate: bool) -> Result<TaskDef, String> {
         start_when_available: bool_text(settings, "StartWhenAvailable", false),
         allow_start_on_demand: bool_text(settings, "AllowStartOnDemand", true),
         warnings,
+        unsupported_actions,
         ignored,
     })
 }
 
-/// `Ok(None)`: nothing to do (a disabled trigger); `Err`: a warning.
-fn v2_trigger(t: &Element) -> Result<Option<Trigger>, String> {
+/// `Ok(None)`: nothing to do (a disabled trigger); `Err`: a warning. The
+/// trigger comes with a warning of its own, if any.
+fn v2_trigger(t: &Element) -> Result<Option<(Trigger, Option<String>)>, String> {
     let delay = |name: &str| text(t, name).and_then(parse_duration).unwrap_or(0);
-    let end = text(t, "EndBoundary").and_then(Boundary::parse).map(|b| b.local_end());
+    let end_b = text(t, "EndBoundary").and_then(Boundary::parse);
+    let end = end_b.map(|b| b.local_end());
+    let end_at = end_b.and_then(|b| b.epoch());
+    let start_b = text(t, "StartBoundary").and_then(Boundary::parse);
     let random_delay = delay("RandomDelay");
-    let start = || text(t, "StartBoundary").and_then(Boundary::parse).ok_or_else(|| format!("{} has no valid StartBoundary", t.name));
-    let trigger = |when, label: &str, end| Trigger { when, delay: 0, random_delay, end, once: false, label: label.into() };
-    Ok(Some(match t.name.as_str() {
+    let start = || start_b.ok_or_else(|| format!("{} has no valid StartBoundary", t.name));
+    let trigger = |when, label: &str, end| Trigger {
+        when,
+        delay: 0,
+        random_delay,
+        end,
+        once: false,
+        label: label.into(),
+        start: start_b.and_then(|b| b.epoch()),
+        end_at,
+    };
+    let mut note = None;
+    let tr = match t.name.as_str() {
         "TimeTrigger" => {
             let s = start()?;
-            Trigger { once: true, end: Some(s.local_end()), ..trigger(When::Calendar(vec![s.once()]), "TimeTrigger (one time)", None) }
+            Trigger { once: true, end: Some(s.local_end()), end_at: s.epoch(), ..trigger(When::Calendar(vec![s.once()]), "TimeTrigger (one time)", None) }
         }
         "CalendarTrigger" => {
             let s = start()?;
-            let time = s.time();
+            let (time, warning) = s.recurring_time(t.child("ScheduleByDay").is_some());
+            note = warning.map(|w| format!("CalendarTrigger: {w}"));
             let specs = if let Some(d) = t.child("ScheduleByDay") {
                 let n = text(d, "DaysInterval").unwrap_or("1");
                 if n != "1" {
@@ -286,7 +311,8 @@ fn v2_trigger(t: &Element) -> Result<Option<Trigger>, String> {
         "RegistrationTrigger" => Trigger { delay: delay("Delay"), random_delay: 0, ..trigger(When::Registration, "RegistrationTrigger", None) },
         "LogonTrigger" => return Err("LogonTrigger (at log on) is not supported for computer tasks; use a logon script".into()),
         other => return Err(format!("{other} is not supported")),
-    }))
+    };
+    Ok(Some((tr, note)))
 }
 
 /// Day-of-week-in-month events: weeks `1`..`4` are days 1-7, 8-14, ...; `Last`
@@ -341,6 +367,19 @@ fn month_list(picked: &[usize]) -> String {
     }
 }
 
+/// Time zones with a fixed offset that is not whole hours (no daylight saving
+/// time), for "synchronized across time zones" triggers.
+const FIXED_ZONES: &[(i64, &str)] = &[
+    (12600, "Asia/Tehran"),
+    (16200, "Asia/Kabul"),
+    (19800, "Asia/Kolkata"),
+    (20700, "Asia/Kathmandu"),
+    (23400, "Asia/Yangon"),
+    (31500, "Australia/Eucla"),
+    (34200, "Australia/Darwin"),
+    (-34200, "Pacific/Marquesas"),
+];
+
 /// A StartBoundary or EndBoundary: local time, or with a time zone when the
 /// task is "synchronized across time zones".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,9 +407,51 @@ impl Boundary {
         }
     }
 
-    /// The time of day of a recurring trigger (wall clock, as written).
-    pub fn time(&self) -> String {
-        self.local.format("%H:%M:%S").to_string()
+    /// The time of day of a recurring trigger, as the end of an `OnCalendar=`
+    /// event: the wall clock as written, with the time zone it was written in
+    /// when the task is "synchronized across time zones" (`UTC`, `Etc/GMT+5`
+    /// for UTC-05:00: a fixed offset, as Task Scheduler keeps it). `daily`: the
+    /// schedule names no day, so a conversion to UTC may cross midnight. With a
+    /// warning when the zone cannot be kept.
+    pub fn recurring_time(&self, daily: bool) -> (String, Option<String>) {
+        let t = self.local.format("%H:%M:%S").to_string();
+        let (Some(u), Some(off)) = (self.utc, self.offset()) else { return (t, None) };
+        if off == 0 {
+            return (format!("{t} UTC"), None);
+        }
+        if off % 3600 == 0 && off.abs() <= 14 * 3600 {
+            // POSIX zone names count the other way: UTC-05:00 is Etc/GMT+5.
+            let h = off / 3600;
+            return (format!("{t} Etc/GMT{}{}", if h > 0 { '-' } else { '+' }, h.abs()), None);
+        }
+        if let Some((_, zone)) = FIXED_ZONES.iter().find(|(o, _)| *o == off) {
+            return (format!("{t} {zone}"), None);
+        }
+        if daily || u.date() == self.local.date() {
+            return (format!("{} UTC", u.format("%H:%M:%S")), None);
+        }
+        (
+            t.clone(),
+            Some(format!("the time zone of its start ({}) cannot be kept for this schedule; it runs at {t} in this computer's time zone", self.offset_text())),
+        )
+    }
+
+    /// The offset from UTC in seconds, when the boundary has one.
+    fn offset(&self) -> Option<i64> {
+        self.utc.map(|u| (self.local - u).num_seconds())
+    }
+
+    fn offset_text(&self) -> String {
+        let off = self.offset().unwrap_or(0);
+        format!("UTC{}{:02}:{:02}", if off < 0 { '-' } else { '+' }, off.abs() / 3600, off.abs() % 3600 / 60)
+    }
+
+    /// The moment, in Unix seconds (a local time in this computer's time zone).
+    pub fn epoch(&self) -> Option<i64> {
+        match self.utc {
+            Some(u) => Some(u.and_utc().timestamp()),
+            None => Local.from_local_datetime(&self.local).earliest().map(|d| d.timestamp()),
+        }
     }
 
     /// The moment in this computer's local time.
@@ -467,6 +548,7 @@ fn legacy(item: &Item, immediate: bool) -> Result<TaskDef, String> {
         start_when_available: false,
         allow_start_on_demand: true,
         warnings,
+        unsupported_actions: Vec::new(),
         ignored,
     })
 }
@@ -483,13 +565,26 @@ fn legacy_trigger(t: &Element) -> Result<Trigger, String> {
     }
     let time = format!("{hour:02}:{minute:02}:00");
     let end = if is_true(a("hasEndDate")) { date("endYear", "endMonth", "endDay").and_then(|d| d.and_hms_opt(23, 59, 59)) } else { None };
-    let calendar = |specs: Vec<String>, label: &str| Trigger { when: When::Calendar(specs), delay: 0, random_delay: 0, end, once: false, label: label.into() };
+    let epoch = |t: NaiveDateTime| Local.from_local_datetime(&t).earliest().map(|d| d.timestamp());
+    // The begin date (at the start time): the trigger does not fire before it.
+    let start = date("beginYear", "beginMonth", "beginDay").and_then(|d| d.and_hms_opt(hour, minute, 0)).and_then(epoch);
+    let end_at = end.and_then(epoch);
+    let calendar = |specs: Vec<String>, label: &str| Trigger {
+        when: When::Calendar(specs),
+        delay: 0,
+        random_delay: 0,
+        end,
+        once: false,
+        label: label.into(),
+        start,
+        end_at,
+    };
     let interval = a("interval");
     match kind.as_str() {
         "ONCE" => {
             let d = date("beginYear", "beginMonth", "beginDay").ok_or("legacy ONCE trigger without a valid start date")?;
             let at = d.and_hms_opt(hour, minute, 0).ok_or("legacy ONCE trigger without a valid time")?;
-            Ok(Trigger { once: true, end: Some(at), ..calendar(vec![at.format("%Y-%m-%d %H:%M:%S").to_string()], "ONCE trigger") })
+            Ok(Trigger { once: true, end: Some(at), end_at: epoch(at), ..calendar(vec![at.format("%Y-%m-%d %H:%M:%S").to_string()], "ONCE trigger") })
         }
         "DAILY" if interval.is_empty() || interval == "1" => Ok(calendar(vec![format!("*-*-* {time}")], "DAILY trigger")),
         "DAILY" => Err(format!("legacy DAILY trigger every {interval} days is not supported (only every day)")),
@@ -521,7 +616,7 @@ fn legacy_trigger(t: &Element) -> Result<Trigger, String> {
             }
             Ok(calendar(vec![format!("*-{months}-{} {time}", numbers.join(","))], "MONTHLY trigger"))
         }
-        "STARTUP" => Ok(Trigger { when: When::Boot, delay: 0, random_delay: 0, end: None, once: false, label: "STARTUP trigger".into() }),
+        "STARTUP" => Ok(Trigger { when: When::Boot, delay: 0, random_delay: 0, once: false, label: "STARTUP trigger".into(), ..calendar(Vec::new(), "") }),
         "LOGON" => Err("legacy LOGON trigger (at log on) is not supported for computer tasks; use a logon script".into()),
         "IDLE" => Err("legacy IDLE trigger is not supported".into()),
         other => Err(format!("legacy trigger type {other:?} is not supported")),

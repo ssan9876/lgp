@@ -21,12 +21,18 @@
 //! refresh that is not a logon (`lgp update --user`) does not connect drives
 //! either; a drive already connected stays.
 //!
-//! **Disconnecting.** lgp writes what it mounted to `/run/lgp/drives/<user>.json`;
-//! when the user's last session closes (logind, the PAM hook again) it unmounts
-//! those and removes the empty mount points. The link stays, like a disconnected
-//! drive letter on Windows, and points to the share again at the next logon.
-//! Removing the item (removePolicy) or a Delete item unmounts the drive and
-//! removes the link.
+//! **Disconnecting.** lgp writes what it mounted to `/run/lgp/drives/<user>.json`,
+//! with the logind session that mounted it; when the user has no session left
+//! ([`crate::sessions`]: the PAM hook at close, or the lgp daemon once logind
+//! says the session is over) it unmounts those and removes the empty mount
+//! points. A drive mapped in a session logind does not know stays until reboot.
+//! The link stays, like a disconnected drive letter on Windows, and points to
+//! the share again at the next logon. Removing the item (removePolicy) or a
+//! Delete item unmounts the drive and removes the link; `lgp leave` unmounts
+//! every drive lgp mapped and removes the links, tattooed items' included.
+//! lgp finds its own CIFS mount in the mount table by mount point and share,
+//! also under a mount stacked on top of it (unmounted first), and keeps its
+//! record until that mount is really gone.
 //!
 //! **Actions.** Create leaves a connected drive as it is; Update and Replace
 //! reconnect it when its share changed. Delete disconnects the drive of that
@@ -145,14 +151,14 @@ impl Handler for Drives {
             *record = Record::default();
             return Ok(None);
         }
-        let label = format!("Drive map {:?} (GPO {})", item.name, pi.gpo_name);
+        let label = format!("Drive map \"{}\" (GPO {})", item.name, pi.gpo_name);
         if !item.prop("cpassword").is_empty() {
             ctx.warnings.push(format!(
                 "{label}: the password in the GPO is ignored (MS14-025: anyone can read it); the share is connected with the user's own Kerberos ticket"
             ));
         } else if !item.prop("userName").trim().is_empty() {
             ctx.warnings.push(format!(
-                "{label}: \"Connect as\" {:?} has no password; the share is connected with the user's own Kerberos ticket",
+                "{label}: \"Connect as\" \"{}\" has no password; the share is connected with the user's own Kerberos ticket",
                 item.prop("userName").trim()
             ));
         }
@@ -162,20 +168,29 @@ impl Handler for Drives {
         };
         let unc = match Unc::parse(&path) {
             Ok(u) => u,
-            Err(e) => return Ok(Some(format!("{path:?} is not a share lgp can connect: {e}"))),
+            Err(e) => return Ok(Some(format!("\"{path}\" is not a share lgp can connect: {e}"))),
         };
         record.mountpoint = mountpoint.clone();
         let sys = ctx.sys;
-        let ours = load_runtime(sys, &self.user.name).contains_key(&mountpoint);
-        let remount = match mounted(sys, &mountpoint) {
-            None => false,
-            Some(_) if !ours => return Ok(Some(format!("{mountpoint} is a mount point lgp did not make; left as it is"))),
-            Some(m) if m.fstype == "cifs" && (same_share(&m.source, &unc.device()) || item.action == Action::Create) => {
-                // Connected already (this session).
-                self.ensure_link(ctx, &name, &mountpoint, item, record, &label)?;
-                return Ok(None);
+        let ours = load_runtime(sys, &self.user.name).get(&mountpoint).cloned();
+        let stack = mounts_at(sys, &mountpoint);
+        let remount = match ours {
+            None if stack.is_empty() => false,
+            None => return Ok(Some(format!("{mountpoint} is a mount point lgp did not make; left as it is"))),
+            Some(m) if our_mount(&stack, &m.device) => {
+                if same_share(&m.device, &unc.device()) || item.action == Action::Create {
+                    // Connected already (this session).
+                    self.ensure_link(ctx, &name, &mountpoint, item, record, &label)?;
+                    return Ok(None);
+                }
+                true
             }
-            Some(_) => true,
+            // lgp's mount is gone (unmounted by hand), something else is mounted there.
+            Some(_) if !stack.is_empty() => return Ok(Some(format!("{mountpoint} is a mount point lgp did not make; left as it is"))),
+            Some(_) => {
+                forget(sys, &self.user.name, &mountpoint)?;
+                false
+            }
         };
         let Some(logon) = ctx.target.logon.clone() else {
             return Ok(Some("not connected: lgp connects drives when the user logs on".into()));
@@ -193,7 +208,8 @@ impl Handler for Drives {
         if let Err(why) = prepare_mountpoint(sys, &self.user, &mountpoint)? {
             return Ok(Some(why));
         }
-        mount(sys, &self.user, &unc, &mountpoint, logon.ccache.as_deref(), drive_letter(item))?;
+        let mounted = Mounted { device: unc.device(), letter: drive_letter(item).unwrap_or_default(), session: logon.session.clone() };
+        mount(sys, &self.user, &unc, &mountpoint, logon.ccache.as_deref(), mounted)?;
         ctx.changes.push(format!("connected {} at {mountpoint}", unc.display()));
         self.ensure_link(ctx, &name, &mountpoint, item, record, &label)?;
         Ok(None)
@@ -290,15 +306,15 @@ impl Unc {
             && !server.starts_with(['.', '-'])
             && !server.contains("..");
         if !host_ok {
-            return Err(format!("{server:?} is not a host name"));
+            return Err(format!("\"{server}\" is not a host name"));
         }
         let bad = |c: char| "\"/\\[]:|<>+=;,?*".contains(c);
         if share.is_empty() || share.len() > 80 || share == "." || share == ".." || share.chars().any(bad) {
-            return Err(format!("{share:?} is not a share name"));
+            return Err(format!("\"{share}\" is not a share name"));
         }
         for f in &folders {
             if f.is_empty() || f == "." || f == ".." || f.chars().any(|c| "/<>:\"|?*".contains(c)) {
-                return Err(format!("{f:?} is not a folder name"));
+                return Err(format!("\"{f}\" is not a folder name"));
             }
         }
         Ok(Unc { server: server.to_owned(), share: share.to_owned(), folders })
@@ -330,15 +346,25 @@ pub fn mount_options(user: &UserInfo) -> String {
     format!("sec=krb5,cruid={uid},uid={uid},gid={gid},file_mode=0600,dir_mode=0700,vers=3,nosuid,nodev", uid = user.uid, gid = user.gid)
 }
 
+/// The mount command. It runs with a clean environment (mount.cifs as root reads
+/// `USER`, `PASSWD` and `PASSWD_FILE` from it, and the PAM hook's environment is
+/// partly the user's): `PATH`, `LANG` and the session's ticket cache only.
 pub fn mount_cmd(sys: &Sys, user: &UserInfo, unc: &Unc, mountpoint: &str, ccache: Option<&str>) -> Cmd {
-    let mut cmd = Cmd::new("mount.cifs").args([unc.device(), sys.path(mountpoint).display().to_string(), "-o".into(), mount_options(user)]).timeout_secs(30);
-    if let Some(cc) = ccache {
+    let mut cmd =
+        Cmd::new("mount.cifs").args([unc.device(), sys.path(mountpoint).display().to_string(), "-o".into(), mount_options(user)]).clean_env().timeout_secs(30);
+    if let Some(cc) = ccache.filter(|c| usable_ccache(c)) {
         cmd = cmd.env("KRB5CCNAME", cc);
     }
     cmd
 }
 
-fn mount(sys: &Sys, user: &UserInfo, unc: &Unc, mountpoint: &str, ccache: Option<&str>, letter: Option<String>) -> Result<()> {
+/// A `KRB5CCNAME` value lgp passes on: no control characters, not absurdly long.
+/// (Whatever it names is read with the user's own ids: `cruid`, `setpriv`.)
+fn usable_ccache(cc: &str) -> bool {
+    !cc.is_empty() && cc.len() <= 1024 && !cc.chars().any(char::is_control)
+}
+
+fn mount(sys: &Sys, user: &UserInfo, unc: &Unc, mountpoint: &str, ccache: Option<&str>, entry: Mounted) -> Result<()> {
     if !sys.have("mount.cifs") {
         bail!("mount.cifs is not installed (package cifs-utils)");
     }
@@ -349,13 +375,19 @@ fn mount(sys: &Sys, user: &UserInfo, unc: &Unc, mountpoint: &str, ccache: Option
         }
         bail!("cannot connect {}: {}", unc.display(), out.error_text());
     }
-    let mut runtime = load_runtime(sys, &user.name);
-    runtime.insert(mountpoint.to_owned(), Mounted { device: unc.device(), letter: letter.unwrap_or_default() });
-    save_runtime(sys, &user.name, &runtime)
+    if entry.session.is_none() {
+        log::info!("{}: {mountpoint} was mapped outside a logind session; it stays connected until reboot", user.name);
+    }
+    let mut runtime = load_full(sys, &user.name);
+    runtime.user = user.name.clone();
+    runtime.uid = user.uid;
+    runtime.mounts.insert(mountpoint.to_owned(), entry);
+    save_full(sys, &user.name, &runtime)
 }
 
 /// Whether the user has a Kerberos ticket (in `ccache`, or their default cache).
-/// `klist` runs with the user's ids through setpriv, which opens no PAM session.
+/// `klist` runs with the user's ids through setpriv, which opens no PAM session,
+/// in a clean environment.
 fn has_ticket(sys: &Sys, user: &UserInfo, ccache: Option<&str>) -> bool {
     if !sys.have("klist") || !sys.have("setpriv") {
         // Let the mount tell.
@@ -363,8 +395,9 @@ fn has_ticket(sys: &Sys, user: &UserInfo, ccache: Option<&str>) -> bool {
     }
     let mut cmd = Cmd::new("setpriv")
         .args([format!("--reuid={}", user.uid), format!("--regid={}", user.gid), "--clear-groups".into(), "klist".into(), "-s".into()])
+        .clean_env()
         .timeout_secs(15);
-    if let Some(cc) = ccache {
+    if let Some(cc) = ccache.filter(|c| usable_ccache(c)) {
         cmd = cmd.env("KRB5CCNAME", cc);
     }
     sys.query(cmd).is_ok_and(|o| o.ok())
@@ -419,24 +452,46 @@ fn prepare_mountpoint(sys: &Sys, user: &UserInfo, mountpoint: &str) -> Result<st
     Ok(Ok(()))
 }
 
-/// Unmounts a drive lgp mounted and removes its empty mount point. `lazy`:
-/// detach it if it is busy (at logoff, processes left from the session).
+/// Unmounts the drive lgp mounted at `mountpoint` and removes the empty mount
+/// point. What is stacked on top of lgp's mount (a user's FUSE mount) is
+/// unmounted first, from the top. `lazy`: detach what is busy (at logoff,
+/// processes left from the session). The record goes only once lgp's CIFS mount
+/// is gone.
 fn unmount(sys: &Sys, user: &str, mountpoint: &str, lazy: bool) -> Result<()> {
+    let Some(entry) = load_runtime(sys, user).get(mountpoint).cloned() else { return Ok(()) };
     let real = sys.path(mountpoint).display().to_string();
-    let out = sys.exec(Cmd::new("umount").arg(&real).timeout_secs(30))?;
-    if !out.ok() {
-        let detached = lazy && sys.exec(Cmd::new("umount").args(["-l", &real]).timeout_secs(30)).is_ok_and(|o| o.ok());
-        if !detached {
-            bail!("cannot disconnect {mountpoint}: {}", out.error_text());
+    // Each umount takes the topmost mount off; a stack deeper than this is not a drive's.
+    for _ in 0..8 {
+        let stack = mounts_at(sys, mountpoint);
+        if !our_mount(&stack, &entry.device) {
+            return forget(sys, user, mountpoint);
+        }
+        if sys.dry_run {
+            sys.exec(umount_cmd(&real, false))?;
+            return Ok(());
+        }
+        let out = sys.exec(umount_cmd(&real, false))?;
+        if !out.ok() {
+            let detached = lazy && sys.exec(umount_cmd(&real, true)).is_ok_and(|o| o.ok());
+            if !detached {
+                bail!("cannot disconnect {mountpoint}: {}", out.error_text());
+            }
         }
     }
-    forget(sys, user, mountpoint)
+    bail!("cannot disconnect {mountpoint}: it is still mounted after unmounting what is on top of it")
+}
+
+/// `umount` (`-l`: detach) in a clean environment.
+fn umount_cmd(real: &str, lazy: bool) -> Cmd {
+    let cmd = Cmd::new("umount");
+    let cmd = if lazy { cmd.arg("-l") } else { cmd };
+    cmd.arg(real).clean_env().timeout_secs(30)
 }
 
 fn forget(sys: &Sys, user: &str, mountpoint: &str) -> Result<()> {
-    let mut runtime = load_runtime(sys, user);
-    if runtime.remove(mountpoint).is_some() {
-        save_runtime(sys, user, &runtime)?;
+    let mut runtime = load_full(sys, user);
+    if runtime.mounts.remove(mountpoint).is_some() {
+        save_full(sys, user, &runtime)?;
     }
     if !sys.dry_run {
         // Only an empty folder goes.
@@ -449,12 +504,12 @@ fn forget(sys: &Sys, user: &str, mountpoint: &str) -> Result<()> {
 /// if it is lgp's link to it.
 fn disconnect(ctx: &mut CseCtx, user: &str, mountpoint: &str, link: Option<&str>) -> Result<()> {
     let sys = ctx.sys;
-    let ours = load_runtime(sys, user).contains_key(mountpoint);
-    if ours && mounted(sys, mountpoint).is_some_and(|m| m.fstype == "cifs") {
+    if let Some(entry) = load_runtime(sys, user).get(mountpoint) {
+        let was_mounted = our_mount(&mounts_at(sys, mountpoint), &entry.device);
         unmount(sys, user, mountpoint, false)?;
-        ctx.changes.push(format!("disconnected {mountpoint}"));
-    } else if ours {
-        forget(sys, user, mountpoint)?;
+        if was_mounted {
+            ctx.changes.push(format!("disconnected {mountpoint}"));
+        }
     }
     if let Some(link) = link {
         if remove_link(sys, link, mountpoint)? {
@@ -464,54 +519,83 @@ fn disconnect(ctx: &mut CseCtx, user: &str, mountpoint: &str, link: Option<&str>
     Ok(())
 }
 
-/// At logoff (PAM close_session): when this was the user's last session,
-/// disconnects every drive lgp connected for them. Errors are logged; a logoff
-/// is never held up.
-pub fn logoff(sys: &Sys, user: &UserInfo, closing_session: Option<&str>) {
-    let mounts = load_runtime(sys, &user.name);
-    if mounts.is_empty() {
-        return;
-    }
-    let others = other_sessions(sys, &user.name, closing_session);
-    if others > 0 {
-        log::info!("{}: {others} other session(s) still open; mapped drives stay connected", user.name);
-        return;
-    }
-    for (mountpoint, Mounted { device, .. }) in mounts {
-        let result = if mounted(sys, &mountpoint).is_some_and(|m| m.fstype == "cifs") {
-            unmount(sys, &user.name, &mountpoint, true)
-        } else {
-            forget(sys, &user.name, &mountpoint)
-        };
-        match result {
-            Ok(()) => log::info!("{}: disconnected {device} from {mountpoint}", user.name),
-            Err(e) => log::warn!("{}: {e:#}", user.name),
-        }
-    }
+/// The users with drives lgp mapped in a logind session (name, uid): the ones
+/// to disconnect when the user has no session left.
+pub fn session_users(sys: &Sys) -> Vec<(String, u32)> {
+    let Ok(entries) = std::fs::read_dir(sys.path(RUNTIME_DIR)) else { return Vec::new() };
+    let mut users: Vec<(String, u32)> = entries
+        .flatten()
+        .filter_map(|e| sys.read_opt(format!("{RUNTIME_DIR}/{}", e.file_name().to_string_lossy())).ok().flatten())
+        .filter_map(|b| serde_json::from_slice::<Runtime>(&b).ok())
+        .filter(|r| !r.user.is_empty() && r.mounts.values().any(|m| m.session.is_some()))
+        .map(|r| (r.user, r.uid))
+        .collect();
+    users.sort();
+    users
 }
 
-/// The user's other open logon sessions (logind), not counting `closing`, the
-/// user manager's own session, background sessions or sessions closing.
-fn other_sessions(sys: &Sys, user: &str, closing: Option<&str>) -> usize {
-    if !sys.have("loginctl") {
-        return 0;
+/// When the user has no session left: disconnects every drive lgp mapped for
+/// them in a logind session (busy ones are detached). Errors are logged.
+/// Returns how many were disconnected.
+pub fn disconnect_session_drives(sys: &Sys, user: &str) -> usize {
+    let mut n = 0;
+    for (mountpoint, Mounted { device, .. }) in load_runtime(sys, user).into_iter().filter(|(_, m)| m.session.is_some()) {
+        match unmount(sys, user, &mountpoint, true) {
+            Ok(()) => {
+                n += 1;
+                log::info!("{user}: disconnected {device} from {mountpoint}");
+            }
+            Err(e) => log::warn!("{user}: {e:#}"),
+        }
     }
-    let Ok(out) = sys.query(Cmd::new("loginctl").args(["show-user", user, "--property=Sessions", "--value"]).timeout_secs(10)) else { return 0 };
-    if !out.ok() {
-        // logind knows no session of the user.
-        return 0;
+    n
+}
+
+/// `lgp leave`: disconnects every drive lgp mapped for `user` (in a session or
+/// not), and removes the home links lgp made to them, tattooed items' included
+/// (`records`: what the state remembers of the user's drive items). Returns
+/// what it did, and what it could not do.
+pub fn leave(sys: &Sys, user: &UserInfo, records: &[Record]) -> (Vec<String>, Vec<String>) {
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    let runtime = load_runtime(sys, &user.name);
+    let mut points: Vec<String> = runtime.keys().cloned().chain(records.iter().map(|r| r.mountpoint.clone())).filter(|p| !p.is_empty()).collect();
+    points.sort();
+    points.dedup();
+    for p in &points {
+        if runtime.contains_key(p) {
+            match unmount(sys, &user.name, p, true) {
+                Ok(()) => done.push(format!("disconnected {p}")),
+                Err(e) => failed.push(format!("{e:#}")),
+            }
+        }
+        let mut links: Vec<String> = records.iter().filter(|r| &r.mountpoint == p).filter_map(|r| r.link.clone()).collect();
+        if !user.home.is_empty() {
+            links.extend(links_to(sys, &user.home, p));
+        }
+        links.sort();
+        links.dedup();
+        for link in links {
+            match remove_link(sys, &link, p) {
+                Ok(true) => done.push(format!("removed {link}")),
+                Ok(false) => {}
+                Err(e) => failed.push(format!("{e:#}")),
+            }
+        }
     }
-    out.stdout
-        .split_whitespace()
-        .filter(|id| Some(*id) != closing)
-        .filter(|id| {
-            let Ok(o) = sys.query(Cmd::new("loginctl").args(["show-session", id, "--property=Class", "--property=State"]).timeout_secs(10)) else {
-                return false;
-            };
-            let prop = |k: &str| o.stdout.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("").trim().to_owned();
-            o.ok() && prop("Class").starts_with("user") && prop("State") != "closing"
-        })
-        .count()
+    (done, failed)
+}
+
+/// The users lgp has mapped drives for since boot (the names in the runtime
+/// files), for `lgp leave`.
+pub fn runtime_users(sys: &Sys) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(sys.path(RUNTIME_DIR)) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| sys.read_opt(format!("{RUNTIME_DIR}/{}", e.file_name().to_string_lossy())).ok().flatten())
+        .filter_map(|b| serde_json::from_slice::<Runtime>(&b).ok())
+        .map(|r| r.user)
+        .filter(|u| !u.is_empty())
+        .collect()
 }
 
 /// A mount from `/proc/self/mountinfo`.
@@ -521,9 +605,10 @@ pub struct Mount {
     pub source: String,
 }
 
-/// What is mounted at `mountpoint` (the topmost mount), if anything.
-pub fn mounted(sys: &Sys, mountpoint: &str) -> Option<Mount> {
-    let text = sys.read_string_opt("/proc/self/mountinfo").ok().flatten()?;
+/// Everything mounted at `mountpoint`, bottom first (the mount table lists a
+/// mount stacked on another after it).
+pub fn mounts_at(sys: &Sys, mountpoint: &str) -> Vec<Mount> {
+    let Some(text) = sys.read_string_opt("/proc/self/mountinfo").ok().flatten() else { return Vec::new() };
     let want = mountpoint.trim_end_matches('/');
     text.lines()
         .filter_map(|line| {
@@ -534,7 +619,18 @@ pub fn mounted(sys: &Sys, mountpoint: &str) -> Option<Mount> {
             let source = unescape_mount(r.next().unwrap_or(""));
             (point == want).then_some(Mount { fstype, source })
         })
-        .next_back()
+        .collect()
+}
+
+/// What is mounted at `mountpoint` on top, if anything.
+#[cfg(test)]
+pub fn mounted(sys: &Sys, mountpoint: &str) -> Option<Mount> {
+    mounts_at(sys, mountpoint).pop()
+}
+
+/// Whether lgp's CIFS mount of `device` is in the stack.
+fn our_mount(stack: &[Mount], device: &str) -> bool {
+    stack.iter().any(|m| m.fstype == "cifs" && same_share(&m.source, device))
 }
 
 /// `\040` and friends in mountinfo.
@@ -567,18 +663,38 @@ pub struct Mounted {
     /// The item's drive letter, for Delete items.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub letter: String,
+    /// The logind session it was connected in; `None`: outside one (it stays
+    /// until reboot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// `/run/lgp/drives/<user>.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Runtime {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub uid: u32,
+    /// Mount point -> drive.
+    #[serde(default)]
+    pub mounts: BTreeMap<String, Mounted>,
 }
 
 /// Mount point -> drive, for what lgp mounted for `user` since boot.
 pub fn load_runtime(sys: &Sys, user: &str) -> BTreeMap<String, Mounted> {
+    load_full(sys, user).mounts
+}
+
+fn load_full(sys: &Sys, user: &str) -> Runtime {
     sys.read_opt(runtime_file(user)).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save_runtime(sys: &Sys, user: &str, mounts: &BTreeMap<String, Mounted>) -> Result<()> {
-    if mounts.is_empty() {
+fn save_full(sys: &Sys, user: &str, runtime: &Runtime) -> Result<()> {
+    if runtime.mounts.is_empty() {
         return sys.remove_file(runtime_file(user));
     }
-    sys.write_file(runtime_file(user), &serde_json::to_vec_pretty(mounts)?, 0o600)
+    sys.write_file(runtime_file(user), &serde_json::to_vec_pretty(runtime)?, 0o600)
 }
 
 enum Link {

@@ -82,6 +82,9 @@ pub struct Logon {
     /// The user's Kerberos credential cache (`KRB5CCNAME`); `None` when the logon
     /// left none in the PAM environment (an SSH logon with a key, for example).
     pub ccache: Option<String>,
+    /// The logind session lgp recorded for this logon ([`crate::sessions`]);
+    /// `None` outside logind: what the logon sets up then stays until reboot.
+    pub session: Option<String>,
 }
 
 pub struct CseCtx<'a> {

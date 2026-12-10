@@ -1,12 +1,14 @@
 //! `lgp pam`: called by pam_exec at session open/close. Applies user policy
 //! (mapping the user's drives) and starts logon scripts at open, runs logoff
 //! scripts at close and disconnects the drives lgp mapped when the user's last
-//! session closes. It must never get in the way of a login: it always exits 0,
-//! and when the domain or the refresh lock is slow it falls back to the last
-//! cached user policy.
+//! session closes ([`crate::sessions`]; where the close hook may not read lgp's
+//! files, under SELinux, the lgp daemon does that right after the session).
+//! It must never get in the way of a login: it always exits 0, and when the
+//! domain or the refresh lock is slow it falls back to the last cached user
+//! policy.
 
-use crate::cse::gpp::drives;
-use crate::cse::{scripts, Logon, UserInfo};
+use crate::cse::{Logon, UserInfo};
+use crate::sessions;
 use crate::sys::{Cmd, Sys};
 use anyhow::Result;
 use std::os::unix::process::CommandExt;
@@ -35,6 +37,11 @@ fn is_local(sys: &Sys, name: &str) -> bool {
     sys.read_string_opt("/etc/passwd").ok().flatten().is_some_and(|t| t.lines().any(|l| l.split(':').next() == Some(name)))
 }
 
+/// `XDG_SESSION_ID` (pam_systemd), when it is a logind session id.
+fn session_id() -> Option<String> {
+    std::env::var("XDG_SESSION_ID").ok().filter(|s| sessions::valid_id(s))
+}
+
 pub fn run(sys: &Sys) -> Result<()> {
     let user = std::env::var("PAM_USER").unwrap_or_default();
     let kind = std::env::var("PAM_TYPE").unwrap_or_default();
@@ -49,7 +56,9 @@ pub fn run(sys: &Sys) -> Result<()> {
     match kind.as_str() {
         "open_session" => {
             let ccache = std::env::var("KRB5CCNAME").ok().filter(|c| !c.is_empty());
-            match crate::update_user(sys, &info, Some(Logon { ccache }), 15) {
+            // Recorded before the refresh maps drives: see `sessions` on the lock.
+            let session = sessions::open(sys, &info, session_id().as_deref());
+            match crate::update_user(sys, &info, Some(Logon { ccache, session }), 15) {
                 Ok(r) => log::info!("user policy for {user}: {} GPO(s)", r.applied.len()),
                 Err(e) => log::warn!("user policy for {user} not refreshed: {e:#}"),
             }
@@ -65,13 +74,7 @@ pub fn run(sys: &Sys) -> Result<()> {
                     .spawn();
             }
         }
-        "close_session" => {
-            // Logoff scripts first: they may still use the mapped drives.
-            let scripts = scripts::run_phase(sys, &scripts::user_dir(&user), "Logoff", Some(&user), 60);
-            let session = std::env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty());
-            drives::logoff(sys, &info, session.as_deref());
-            scripts?;
-        }
+        "close_session" => sessions::close(sys, &info, session_id().as_deref())?,
         _ => {}
     }
     Ok(())

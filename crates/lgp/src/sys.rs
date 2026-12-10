@@ -15,7 +15,13 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
+    /// Run with only [`CLEAN_PATH`], `LANG=C` and [`Cmd::env`], not lgp's own
+    /// environment (which, in the PAM hook, the user can influence).
+    pub clean_env: bool,
 }
+
+/// `PATH` of a command run with [`Cmd::clean_env`].
+pub const CLEAN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 impl Cmd {
     pub fn new(program: impl Into<String>) -> Self {
@@ -39,6 +45,12 @@ impl Cmd {
     }
     pub fn stdin(mut self, data: impl Into<Vec<u8>>) -> Self {
         self.stdin = Some(data.into());
+        self
+    }
+    /// Runs the command with a cleared environment: `PATH`, `LANG` and what
+    /// [`Cmd::env`] sets.
+    pub fn clean_env(mut self) -> Self {
+        self.clean_env = true;
         self
     }
     pub fn timeout_secs(mut self, secs: u64) -> Self {
@@ -91,6 +103,9 @@ impl Runner for RealRunner {
         let mut c = Command::new(&cmd.program);
         c.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        if cmd.clean_env {
+            c.env_clear().env("PATH", CLEAN_PATH).env("LANG", "C");
+        }
         for (k, v) in &cmd.env {
             c.env(k, v);
         }
@@ -289,6 +304,8 @@ pub mod testing {
         pub rules: Arc<Mutex<Vec<(String, CmdOut)>>>,
         /// Side effects of commands (prefix, effect), e.g. editing a fake `/etc/group`.
         pub hooks: Arc<Mutex<Vec<(String, Hook)>>>,
+        /// Every command, with its environment.
+        pub cmds: Arc<Mutex<Vec<Cmd>>>,
     }
 
     impl FakeRunner {
@@ -297,6 +314,10 @@ pub mod testing {
         }
         pub fn commands(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
+        }
+        /// The commands that started with `prefix`, with their environment.
+        pub fn cmds_of(&self, prefix: &str) -> Vec<Cmd> {
+            self.cmds.lock().unwrap().iter().filter(|c| c.display().starts_with(prefix)).cloned().collect()
         }
         pub fn ran(&self, prefix: &str) -> bool {
             self.commands().iter().any(|c| c.starts_with(prefix))
@@ -311,6 +332,7 @@ pub mod testing {
         fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
             let line = cmd.display();
             self.log.lock().unwrap().push(line.clone());
+            self.cmds.lock().unwrap().push(cmd.clone());
             let hooks: Vec<Hook> = self.hooks.lock().unwrap().iter().filter(|(p, _)| line.starts_with(p.as_str())).map(|(_, h)| h.clone()).collect();
             for hook in hooks {
                 hook();

@@ -27,6 +27,10 @@ pub struct ServiceSpec {
     pub time_limit: Option<u64>,
     /// AllowStartOnDemand false: `RefuseManualStart=yes`.
     pub refuse_manual_start: bool,
+    /// Runs only from then on (StartBoundary), Unix seconds.
+    pub not_before: Option<i64>,
+    /// Runs only until then (EndBoundary), Unix seconds.
+    pub not_after: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +41,11 @@ pub struct TimerSpec {
     pub persistent: bool,
 }
 
-/// `lgp-task-<name>-<short uid>`: the task name in lower case with every run of
-/// other characters a `-` (at most 40), and the first 8 hex digits of the item's
-/// uid (of a hash of its key when it has none).
-pub fn unit_base(name: &str, uid: &str, key: &str) -> String {
+/// `lgp-task-<name>-<hash>`: the task name in lower case with every run of
+/// other characters a `-` (at most 40), and 8 hex digits of a hash of the name
+/// in lower case. Task Scheduler keys tasks by name (case-insensitive), so the
+/// units of a task stay the same whichever GPO's item wins.
+pub fn unit_base(name: &str) -> String {
     let mut s = String::new();
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
@@ -56,15 +61,9 @@ pub fn unit_base(name: &str, uid: &str, key: &str) -> String {
     if s.is_empty() {
         s = "task".into();
     }
-    let hex: String = uid.chars().filter(char::is_ascii_hexdigit).take(8).collect::<String>().to_ascii_lowercase();
-    let short = if hex.len() == 8 {
-        hex
-    } else {
-        // FNV-1a: stable across versions, unlike std's hasher.
-        let h = key.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-        format!("{h:08x}")
-    };
-    format!("lgp-task-{s}-{short}")
+    // FNV-1a: stable across versions, unlike std's hasher.
+    let h = name.trim().to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("lgp-task-{s}-{h:08x}")
 }
 
 fn check(s: &str, what: &str) -> Result<(), String> {
@@ -79,7 +78,7 @@ fn check(s: &str, what: &str) -> Result<(), String> {
 pub fn value(s: &str, what: &str) -> Result<String, String> {
     check(s, what)?;
     if s.ends_with('\\') {
-        return Err(format!("{what} {s:?} ends with a backslash"));
+        return Err(format!("{what} \"{s}\" ends with a backslash"));
     }
     Ok(s.replace('%', "%%"))
 }
@@ -107,10 +106,10 @@ pub fn quote_arg(s: &str) -> Result<String, String> {
 fn program(path: &str) -> Result<String, String> {
     check(path, "the command")?;
     if !path.starts_with('/') {
-        return Err(format!("the command {path:?} is not an absolute path"));
+        return Err(format!("the command \"{path}\" is not an absolute path"));
     }
     if path.contains('$') {
-        return Err(format!("the command {path:?} contains a $, which systemd cannot run"));
+        return Err(format!("the command \"{path}\" contains a $, which systemd cannot run"));
     }
     if path.chars().all(|c| c.is_ascii_alphanumeric() || "/._+-@,=:".contains(c)) {
         Ok(path.to_owned())
@@ -149,7 +148,7 @@ pub fn service(spec: &ServiceSpec) -> Result<String, String> {
     }
     if let Some(wd) = &spec.working_dir {
         if !wd.starts_with('/') {
-            return Err(format!("the start folder {wd:?} is not an absolute path"));
+            return Err(format!("the start folder \"{wd}\" is not an absolute path"));
         }
         s.push_str(&format!("WorkingDirectory={}\n", value(wd, "the start folder")?));
     }
@@ -164,7 +163,23 @@ pub fn service(spec: &ServiceSpec) -> Result<String, String> {
     if spec.refuse_manual_start {
         s.push_str("RefuseManualStart=yes\n");
     }
+    if let Some(line) = condition(spec.not_before, spec.not_after) {
+        s.push_str(&line);
+    }
     Ok(s)
+}
+
+/// `ExecCondition=` for the task's start and end dates: systemd timers have no
+/// such bounds, so the service skips a run outside them (numbers only).
+fn condition(not_before: Option<i64>, not_after: Option<i64>) -> Option<String> {
+    let mut tests = Vec::new();
+    if let Some(t) = not_before {
+        tests.push(format!("[ \"$$now\" -ge {t} ]"));
+    }
+    if let Some(t) = not_after {
+        tests.push(format!("[ \"$$now\" -le {t} ]"));
+    }
+    (!tests.is_empty()).then(|| format!("ExecCondition=/bin/sh -c 'now=$$(date +%%s); {}'\n", tests.join(" && ")))
 }
 
 /// The `.timer` for calendar and one-time triggers.
