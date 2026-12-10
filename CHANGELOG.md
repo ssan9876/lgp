@@ -87,6 +87,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would do. `tools/windows/Test-InvokeLgpUpdate.ps1` checks it
   without a domain.
 
+- **AppArmor and SELinux mode** (Linux > Local Account Security), two policies that
+  weaken security for a limited time and are undone exactly. *SELinux mode* (Enforcing
+  or Permissive) runs `setenforce` and sets the `SELINUX=` line of
+  `/etc/selinux/config`, marked by a comment. *AppArmor profiles in complain mode* puts
+  each listed profile in complain mode with a symlink in
+  `/etc/apparmor.d/force-complain` and `apparmor_parser -r -C`. When a policy goes, and
+  on `lgp leave`, lgp puts the original line back byte for byte and returns SELinux to
+  the mode it ran in before. It also removes only the symlinks it created and reloads
+  those profiles with `apparmor_parser -r`. Each record is saved before its change. lgp never enables or disables SELinux or AppArmor and never
+  writes `SELINUX=disabled`. Profile names with `/` or `..` are refused.
+
 ### Changed
 
 - After an upgrade, the computer and each logged-on domain user may refresh once at

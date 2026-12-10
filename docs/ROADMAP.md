@@ -14,7 +14,7 @@
 | Background refresh 90 ± 30 min, refresh-interval and turn-off policies | `lgp daemon`, for the computer and each logged-on domain user |
 | Cached processing when offline | re-applies the last GPO list from the SYSVOL cache |
 | `gpupdate` / `gpupdate /force` / `gpresult /v` | `lgp update [--force]` / `lgp result` |
-| Administrative Templates | `policies/linux.yaml` → ADMX/ADML, 42 policies (computer and user) |
+| Administrative Templates | `policies/linux.yaml` → ADMX/ADML, 44 policies (computer and user) |
 | Scripts: Startup, Shutdown, Logon, Logoff | native GPMC Scripts extension, `.sh`/shebang entries |
 | Logon rights (Allow/Deny log on locally / via RDS) | SSSD `ad_gpo_access_control` + *Restrict logons* policy |
 | Settings removed when a GPO no longer applies | managed files with backups; services/sysctl/packages restored |

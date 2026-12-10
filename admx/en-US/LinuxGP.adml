@@ -144,6 +144,26 @@ If you enable this policy, they also apply to existing local accounts with a pas
 If you disable or do not configure this policy, existing accounts keep their password ages, and values lgp set before are put back (unless that would expire a password).
 
 Unlike Windows, which applies the domain password policy to every local account at once, lgp changes existing accounts only with this policy, so a Default Domain Policy cannot make the passwords of existing local accounts expire.</string>
+      <string id="SelinuxMode">SELinux mode</string>
+      <string id="SelinuxMode_Help">Sets SELinux&apos;s mode on computers that run SELinux (RHEL, Rocky, Alma, Fedora): Enforcing or Permissive. It has no effect on computers without SELinux.
+
+Security impact: in Permissive mode SELinux logs what it would deny but does not enforce it, so SELinux no longer confines any service. This weakens the computer&apos;s security. Use Permissive only for a limited time, for example while you fix an application, and then remove this policy.
+
+If you enable this policy, lgp runs setenforce and sets the SELINUX= line of /etc/selinux/config so that the mode survives a restart. lgp records the original line and the mode SELinux ran in first.
+
+If you disable or do not configure this policy, lgp puts the original line back exactly as it was and returns SELinux to the mode it ran in before. `lgp leave` does the same.
+
+lgp never enables or disables SELinux: on a computer where SELinux is disabled the policy is not applied and `lgp result` shows a warning, because enabling SELinux needs a relabel and a restart.</string>
+      <string id="SelinuxMode_Mode_0">Enforcing</string>
+      <string id="SelinuxMode_Mode_1">Permissive (logs denials, does not enforce them)</string>
+      <string id="AppArmorComplainProfiles">AppArmor profiles in complain mode</string>
+      <string id="AppArmorComplainProfiles_Help">Runs the listed AppArmor profiles in complain mode instead of enforce mode, on computers that run AppArmor (Ubuntu, Debian). It has no effect on computers without AppArmor. Each entry is the file name of a profile in /etc/apparmor.d, for example usr.sbin.cupsd.
+
+Security impact: a profile in complain mode logs what it would deny but does not enforce it, so the program it confines is no longer confined. This weakens the computer&apos;s security. Use it only for a limited time, for example while you fix an application, and then remove the profile from the list.
+
+If you enable this policy, lgp creates a symlink for each profile in /etc/apparmor.d/force-complain (which AppArmor reads when it loads profiles at startup) and reloads the profile in complain mode (apparmor_parser -r -C).
+
+When a profile leaves the list, or you disable or do not configure this policy, lgp removes the symlinks it created and reloads each profile as its file says (apparmor_parser -r). `lgp leave` does the same. A force-complain symlink that existed before lgp is never removed. Unknown profile names are reported as warnings; names with / or .. are refused.</string>
       <string id="GnomeScreenLock">Screen lock</string>
       <string id="GnomeScreenLock_Help">If you enable this policy, GNOME locks the screen after the user is idle, and users cannot change these settings. This is the counterpart of the Windows screen saver timeout and &quot;Password protect the screen saver&quot; policies. Applied with dconf system databases; ignored on computers without dconf.</string>
       <string id="GnomeSettings">GNOME settings (dconf)</string>
@@ -367,6 +387,12 @@ If you do not configure this policy, lgp checks every 5 minutes. &quot;Turn off 
         <decimalTextBox refId="MaxRepeat" defaultValue="3">Maximum identical consecutive characters (0 = no limit):</decimalTextBox>
         <checkBox refId="DictionaryCheck" defaultChecked="true">Reject dictionary words</checkBox>
         <checkBox refId="EnforceForRoot" defaultChecked="false">Also enforce when root sets a password</checkBox>
+      </presentation>
+      <presentation id="SelinuxMode">
+        <dropdownList refId="Mode" noSort="true" defaultItem="0">SELinux mode:</dropdownList>
+      </presentation>
+      <presentation id="AppArmorComplainProfiles">
+        <listBox refId="Profiles">Profiles to run in complain mode:</listBox>
       </presentation>
       <presentation id="GnomeScreenLock">
         <decimalTextBox refId="IdleDelaySeconds" defaultValue="900">Idle time before the screen blanks (seconds, 0 = never):</decimalTextBox>

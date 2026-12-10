@@ -37,10 +37,11 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it; `lgp result --html` writes it as one HTML file, like `gpresult /h`.
-* **42 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
+* **44 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
-  quality and password ages of existing local accounts, GNOME settings and screen
+  quality and password ages of existing local accounts, SELinux mode and AppArmor
+  complain mode, GNOME settings and screen
   lock, Group Policy (the user refresh interval and the change watch), and System:
   time servers (chrony or systemd-timesyncd: the site's domain
   controllers or a list), automatic updates (unattended-upgrades or dnf-automatic:
@@ -842,6 +843,46 @@ account of that name is still the one recorded (else a warning). A member a pref
 item had removed is not lgp's addition. `lgp result` lists each group with the GPO that
 set it, the members it was given, what was added and removed, and who was kept by a
 rail.
+
+## AppArmor and SELinux mode
+
+**Both settings weaken the computer's security.** SELinux in Permissive mode, and an
+AppArmor profile in complain mode, log what they would deny but do not enforce it: the
+services they confine are no longer confined. They are meant for a limited time, while
+an application is being fixed, across many computers at once, and for being undone
+everywhere when the GPO goes.
+
+Computer Configuration > Policies > Administrative Templates > Linux > Local Account
+Security:
+
+| Policy | Linux |
+|---|---|
+| *SELinux mode*: Enforcing or Permissive (SELinux systems: RHEL, Rocky, Alma, Fedora) | `setenforce 1` or `0`, and the `SELINUX=` line of `/etc/selinux/config` (the line libselinux reads at boot), with a comment above it saying lgp set it |
+| *AppArmor profiles in complain mode*: profile file names in `/etc/apparmor.d`, such as `usr.sbin.cupsd` (AppArmor systems: Ubuntu, Debian) | a symlink per profile in `/etc/apparmor.d/force-complain`, which `apparmor_parser` honours whenever it loads the profile (also at boot); then `apparmor_parser -r -C <profile>` |
+
+The revert is exact, unlike Windows, which leaves (tattoos) such settings. lgp saves
+its record of each change before making it, so a crash in between still leaves it
+what to put back. When the policy is disabled, unlinked or no longer applies, and on
+`lgp leave`, lgp puts the original `SELINUX=` line back byte for byte. It also runs
+`setenforce` to the mode SELinux ran in before lgp first changed it, even when that
+differs from what the line names (an earlier `setenforce` by hand). Only without that
+record does it use the mode the line names. It removes the force-complain symlinks it
+created, told apart from others by device, inode and change time, not just by name.
+It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
+symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone
+changed after lgp set it. When lgp's own symlink was changed since (for example by
+`chown -h`), lgp can no longer tell it from someone else's: it stays, and the refresh
+and `lgp leave` warn by name that it keeps that profile in complain mode. If
+`setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only
+towards enforcing, keeps its record and tries again at the next refresh. Where
+`apparmor_parser` is missing, profiles stay in complain mode, with a warning, until a
+refresh can reload them.
+
+lgp never enables or disables SELinux or AppArmor and never writes `SELINUX=disabled`.
+Where SELinux is disabled (enabling it needs a relabel and a reboot) or AppArmor is not
+enabled, the policy changes nothing and `lgp result` shows a warning. Profile names with
+`/` or `..` are refused, and unknown names give a warning. `lgp result` shows the mode
+before and after under "AppArmor and SELinux Mode".
 
 ## Supported distributions
 

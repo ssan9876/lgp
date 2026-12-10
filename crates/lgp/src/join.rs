@@ -5,7 +5,7 @@
 use crate::ad::discover;
 use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY, STATE_DIR};
 use crate::cse::environment::{self, PAM_ENV_FILE};
-use crate::cse::{CseStatus, UserInfo};
+use crate::cse::{CseResult, CseStatus, UserInfo};
 use crate::distro::{Distro, Family};
 use crate::engine::Engine;
 use crate::pam_setup::{self, Before};
@@ -440,6 +440,20 @@ fn leave_preferences(sys: &Sys) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// What `lgp leave` prints for the revert, one line each: every extension's error,
+/// changes and warnings (a warning names what the revert had to leave in place).
+pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in results {
+        if r.status == CseStatus::Error {
+            out.push(format!("{}: {}", r.name, r.detail.unwrap_or_default()));
+        }
+        out.extend(r.changes.into_iter().map(|c| format!("{}: {c}", r.name)));
+        out.extend(r.warnings.into_iter().map(|w| format!("{}: warning: {w}", r.name)));
+    }
+    out
+}
+
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
     let password = match &args.user {
@@ -474,13 +488,8 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         for line in lines.drain(..) {
             println!("    {line}");
         }
-        for r in results {
-            if r.status == CseStatus::Error {
-                println!("    {}: {}", r.name, r.detail.unwrap_or_default());
-            }
-            for c in r.changes {
-                println!("    {}: {c}", r.name);
-            }
+        for line in revert_report(results) {
+            println!("    {line}");
         }
     }
     let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
@@ -587,6 +596,27 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::sys::testing::{self, install};
+
+    /// Leave's output, per extension: the error first, then the changes, then the
+    /// warnings, so what the revert left in place is named after what it did.
+    #[test]
+    fn revert_report_lists_errors_changes_then_warnings() {
+        let result = |name: &str, status, changes: &[&str], warnings: &[&str], detail: Option<&str>| CseResult {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            status,
+            changes: changes.iter().map(|s| s.to_string()).collect(),
+            warnings: warnings.iter().map(|s| s.to_string()).collect(),
+            detail: detail.map(str::to_owned),
+            items: Vec::new(),
+        };
+        let report = revert_report(vec![
+            result("First", CseStatus::Error, &["undid a"], &["left b"], Some("failed c")),
+            result("Second", CseStatus::Ok, &[], &["left d"], Some("ignored, not an error")),
+            result("Third", CseStatus::NotApplicable, &[], &[], None),
+        ]);
+        assert_eq!(report, ["First: failed c", "First: undid a", "First: warning: left b", "Second: warning: left d"]);
+    }
 
     #[test]
     fn names_and_configs() {

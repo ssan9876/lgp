@@ -479,6 +479,61 @@ policies:
       changes existing accounts only with this policy, so a Default Domain Policy cannot make the
       passwords of existing local accounts expire.
 
+  - id: SelinuxMode
+    category: Linux_Security
+    class: Machine
+    key: Security
+    name: SELinux mode
+    explain: |
+      Sets SELinux's mode on computers that run SELinux (RHEL, Rocky, Alma, Fedora): Enforcing or
+      Permissive. It has no effect on computers without SELinux.
+
+      Security impact: in Permissive mode SELinux logs what it would deny but does not enforce it, so
+      SELinux no longer confines any service. This weakens the computer's security. Use Permissive only
+      for a limited time, for example while you fix an application, and then remove this policy.
+
+      If you enable this policy, lgp runs setenforce and sets the SELINUX= line of /etc/selinux/config so
+      that the mode survives a restart. lgp records the original line and the mode SELinux ran in first.
+
+      If you disable or do not configure this policy, lgp puts the original line back exactly as it was
+      and returns SELinux to the mode it ran in before. `lgp leave` does the same.
+
+      lgp never enables or disables SELinux: on a computer where SELinux is disabled the policy is not
+      applied and `lgp result` shows a warning, because enabling SELinux needs a relabel and a restart.
+    elements:
+      - type: enum
+        id: Mode
+        label: "SELinux mode:"
+        default: 0
+        items:
+          - { name: "Enforcing", value: "enforcing" }
+          - { name: "Permissive (logs denials, does not enforce them)", value: "permissive" }
+
+  - id: AppArmorComplainProfiles
+    category: Linux_Security
+    class: Machine
+    key: Security
+    name: AppArmor profiles in complain mode
+    explain: |
+      Runs the listed AppArmor profiles in complain mode instead of enforce mode, on computers that run
+      AppArmor (Ubuntu, Debian). It has no effect on computers without AppArmor. Each entry is the file
+      name of a profile in /etc/apparmor.d, for example usr.sbin.cupsd.
+
+      Security impact: a profile in complain mode logs what it would deny but does not enforce it, so the
+      program it confines is no longer confined. This weakens the computer's security. Use it only for a
+      limited time, for example while you fix an application, and then remove the profile from the list.
+
+      If you enable this policy, lgp creates a symlink for each profile in /etc/apparmor.d/force-complain
+      (which AppArmor reads when it loads profiles at startup) and reloads the profile in complain mode
+      (apparmor_parser -r -C).
+
+      When a profile leaves the list, or you disable or do not configure this policy, lgp removes the
+      symlinks it created and reloads each profile as its file says (apparmor_parser -r). `lgp leave` does
+      the same. A force-complain symlink that existed before lgp is never removed. Unknown profile names
+      are reported as warnings; names with / or .. are refused.
+    elements:
+      - { type: list, id: Profiles, label: "Profiles to run in complain mode:" }
+
   # ---------------------------------------------------------------- Desktop (GNOME)
   - id: GnomeScreenLock
     category: Linux_Desktop

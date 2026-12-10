@@ -13,6 +13,7 @@ pub mod groups;
 pub mod journald;
 pub mod kernel;
 pub mod logon;
+pub mod mac;
 pub mod messages;
 pub mod packages;
 pub mod pwquality;
@@ -237,6 +238,7 @@ pub fn all() -> Vec<Box<dyn Cse>> {
         Box::new(gpp::shortcuts::ShortcutsUser),
         Box::new(pwquality::PasswordQuality),
         Box::new(security::SecuritySettings),
+        Box::new(mac::MacMode),
         Box::new(gnome::Gnome),
         Box::new(gnome::GnomeUser),
         Box::new(time::TimeSync),
