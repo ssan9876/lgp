@@ -13,6 +13,7 @@ mod join;
 mod pam;
 mod pam_setup;
 mod rsop;
+mod rsop_html;
 mod sessions;
 mod source;
 mod state;
@@ -72,6 +73,13 @@ enum Command {
         /// Output JSON
         #[arg(long)]
         json: bool,
+        /// Write a self-contained HTML report to FILE (`-` for stdout), like gpresult /h:
+        /// the computer's result, plus --user's or --all-users'
+        #[arg(long, value_name = "FILE", conflicts_with = "json")]
+        html: Option<PathBuf>,
+        /// With --html: add every user's saved result
+        #[arg(long, requires = "html", conflicts_with = "user")]
+        all_users: bool,
     },
     /// Background refresh loop (run by lgp.service)
     #[command(hide = true)]
@@ -204,13 +212,23 @@ fn run(cli: Cli) -> Result<i32> {
             let failed = !r.errors.is_empty() || r.extensions.iter().any(|x| x.status == cse::CseStatus::Error);
             return Ok(if failed { 1 } else { 0 });
         }
-        Command::Result { user, json } => {
+        Command::Result { user, html: Some(out), all_users, .. } => {
+            let rsops = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
+            let report = rsop_html::render_html(&rsops, &rsop_html::HostInfo::read(&sys)?);
+            if out.as_os_str() == "-" {
+                print!("{report}");
+            } else {
+                std::fs::write(out, report).with_context(|| format!("cannot write {}", out.display()))?;
+                println!("Wrote {}", out.display());
+            }
+        }
+        Command::Result { user, json, .. } => {
             let key = match user {
                 None => "machine".to_owned(),
                 Some(u) => rsop::key_for(&Principal::User { name: u.clone(), ccache: None }),
             };
             match rsop::load(&sys, &key)? {
-                None => println!("No policy has been applied yet. Run `sudo lgp update`."),
+                None => println!("{}", rsop::NOTHING_APPLIED),
                 Some(r) if *json => println!("{}", serde_json::to_string_pretty(&r)?),
                 Some(r) => print_rsop(&r, true),
             }
@@ -332,5 +350,46 @@ mod tests {
         assert_eq!(system_path(Some(OsStr::new("/opt/bin:/usr/bin:/bin"))).unwrap(), "/opt/bin:/usr/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin");
         assert_eq!(system_path(Some(OsStr::new(ALL))), None);
         assert_eq!(system_path(Some(OsStr::new("/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:/opt/x"))), None);
+    }
+
+    #[test]
+    fn result_html_writes_the_report_from_saved_results() {
+        let (dir, sys, _fake) = sys::testing::sys();
+        let out = dir.path().join("report.html");
+        let cli = |args: &[&str]| {
+            let mut argv = vec!["lgp".to_owned(), "--root".into(), dir.path().display().to_string(), "result".into()];
+            argv.extend(args.iter().map(|a| a.to_string()));
+            Cli::try_parse_from(argv)
+        };
+        let html = ["--html", out.to_str().unwrap()];
+
+        // Never refreshed: fails with `lgp result`'s message, and writes nothing.
+        assert_eq!(run(cli(&html).unwrap()).unwrap_err().to_string(), rsop::NOTHING_APPLIED);
+        assert!(!out.exists());
+
+        let saved = |principal: &str, scope: &str| -> Rsop {
+            serde_json::from_value(serde_json::json!({
+                "scope": scope, "principal": principal, "principal_dn": null, "time": "2026-12-10 09:00:00 +01:00",
+                "online": true, "dc": "dc1.corp.example.com", "site": null, "applied": [], "denied": [], "extensions": [], "settings": [],
+            }))
+            .unwrap()
+        };
+        rsop::save(&sys, "machine", &saved("LINUX01$", "machine")).unwrap();
+        rsop::save(&sys, "user-jdoe", &saved("jdoe", "user")).unwrap();
+        assert_eq!(run(cli(&html).unwrap()).unwrap(), 0);
+        let report = std::fs::read_to_string(&out).unwrap();
+        assert!(report.starts_with("<!DOCTYPE html>") && report.contains("LINUX01$") && !report.contains("jdoe"));
+
+        assert_eq!(run(cli(&[&html[..], &["--user", "jdoe"]].concat()).unwrap()).unwrap(), 0);
+        assert!(std::fs::read_to_string(&out).unwrap().contains("<span class=\"scope\">USER</span> jdoe"));
+        assert_eq!(run(cli(&[&html[..], &["--all-users"]].concat()).unwrap()).unwrap(), 0);
+        assert!(std::fs::read_to_string(&out).unwrap().contains("<span class=\"scope\">USER</span> jdoe"));
+
+        let err = format!("{:#}", run(cli(&[&html[..], &["--user", "asmith"]].concat()).unwrap()).unwrap_err());
+        assert!(err.contains("user asmith"), "{err}");
+
+        // --json with --html, and --all-users without --html, are usage errors.
+        assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
+        assert!(cli(&["--all-users"]).is_err());
     }
 }
