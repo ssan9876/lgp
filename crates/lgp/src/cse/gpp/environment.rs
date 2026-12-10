@@ -520,15 +520,23 @@ pub fn write_user_file(ctx: &mut CseCtx, user: &UserInfo, policy: &[(String, Str
         }
     }
     vars.extend(policy.iter().cloned());
-    // lgp 0.1.0-alpha.4 wrote the file from the preferences' CSE: it is this CSE's now.
+    // lgp 0.1.0-alpha.4 wrote the file from the preferences' CSE: it is this CSE's
+    // now. So is the uid's file when another name holds it (a renamed account, a
+    // uid given to someone else): it is rewritten or removed below.
     let old_owner = format!("{}:{}", EnvironmentPrefsUser.id(), user.name);
+    let path = user_file(user.uid);
+    let writers = [EnvironmentPrefsUser.id(), "environment-user"];
+    let of_uid = |p: &str, o: &str| p == path && writers.iter().any(|w| o.strip_prefix(w).is_some_and(|r| r.is_empty() || r.starts_with(':')));
     for (p, m) in ctx.state.files.iter_mut() {
-        if m.owner == old_owner && p.starts_with(USER_DIR) {
+        if m.owner != ctx.owner && ((m.owner == old_owner && p.starts_with(USER_DIR)) || (user.uid != 0 && of_uid(p, &m.owner))) {
             m.owner = ctx.owner.clone();
         }
     }
-    let before: Vec<String> = ctx.state.cse_get(&ctx.owner);
-    let path = user_file(user.uid);
+    let mut before: Vec<String> = ctx.state.cse_get(&ctx.owner);
+    if before.is_empty() && ctx.state.files.get(&path).is_some_and(|m| m.owner == ctx.owner) {
+        // A file taken over: the names it lists, which the user's manager may have.
+        before = listed_vars(ctx.sys, &path);
+    }
     let desired = if vars.is_empty() || user.uid == 0 { Vec::new() } else { vec![DesiredFile::new(&path, user_script(&user.name, &vars), 0o600)] };
     // The user owns their file (so the hooks, running as the user, can read
     // it): never read one that is not a small regular file, nor keep one
@@ -586,6 +594,15 @@ fn refresh_manager(ctx: &mut CseCtx, uid: u32, removed: &[String]) {
     if let Err(e) = result {
         ctx.warnings.push(format!("the user's systemd manager (graphical session, user services) gets the new variables at the next logon: {e:#}"));
     }
+}
+
+/// The variables a user's file lists (`_lgp_vars='A B'`), read only when it
+/// is a small regular file.
+fn listed_vars(sys: &Sys, path: &str) -> Vec<String> {
+    let small = std::fs::symlink_metadata(sys.path(path)).is_ok_and(|m| m.is_file() && m.len() <= MAX_USER_FILE);
+    let text = if small { sys.read_string_opt(path).ok().flatten().unwrap_or_default() } else { String::new() };
+    let list = text.lines().find_map(|l| l.strip_prefix("_lgp_vars=")).unwrap_or_default().trim_matches('\'');
+    list.split_whitespace().filter(|n| crate::cse::environment::valid_var(n)).map(str::to_owned).collect()
 }
 
 pub fn user_file(uid: u32) -> String {
@@ -780,14 +797,38 @@ mod tests {
     #[test]
     fn a_file_written_by_the_preferences_cse_is_taken_over() {
         let mut h = Harness::new();
+        install(&h.sys, "systemctl");
+        std::fs::create_dir_all(h.sys.path("/run/user/1500/systemd")).unwrap();
         let u = jdoe();
-        h.put("/etc/lgp/user-environment/1500.sh", "# lgp-user: jdoe\nexport EDITOR='vim'\n");
+        h.put("/etc/lgp/user-environment/1500.sh", "# lgp-user: jdoe\n_lgp_vars='EDITOR PAGER'\nexport EDITOR='vim'\nexport PAGER='less'\n");
         h.state.files.insert("/etc/lgp/user-environment/1500.sh".into(), crate::state::ManagedFile { owner: "gpp-environment-user:jdoe".into(), backup: None });
         h.enable("UserEnvironmentVariables", &[("Variables", Val::Pairs(&[("EDITOR", "nano")]))]);
         let [_, policy] = run_user(&mut h, &u);
         assert_eq!(policy.status, CseStatus::Ok, "{:?}", policy.detail);
         assert_eq!(user_vars(&h), ["export EDITOR='nano'"]);
         assert_eq!(h.state.files["/etc/lgp/user-environment/1500.sh"].owner, "environment-user");
+        // The names the old file listed (no state for them after the upgrade):
+        // the one that is gone is taken out of the user's manager.
+        assert!(h.fake.ran("systemctl --user -M 1500@ unset-environment PAGER"), "{:?}", h.fake.commands());
+    }
+
+    /// A uid that belonged to another name (a renamed account, a reused uid):
+    /// the new name takes the uid's file over instead of failing.
+    #[test]
+    fn a_uid_held_by_another_name_is_taken_over() {
+        let mut h = Harness::new();
+        let alice = UserInfo { name: "alice".into(), ..jdoe() };
+        h.enable("UserEnvironmentVariables", &[("Variables", Val::Pairs(&[("EDITOR", "vim")]))]);
+        let env = crate::cse::environment::EnvironmentUser;
+        assert_eq!(h.run_owned(&env, Some(&alice), "environment-user:alice").status, CseStatus::Ok);
+        let r = h.run_owned(&env, Some(&jdoe()), "environment-user:jdoe");
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(h.file("/etc/lgp/user-environment/1500.sh").unwrap().contains("# lgp-user: jdoe\n"));
+        assert_eq!(h.state.files["/etc/lgp/user-environment/1500.sh"].owner, "environment-user:jdoe");
+        // jdoe without user policy: the file alice left goes.
+        h.clear();
+        h.run_owned(&env, Some(&jdoe()), "environment-user:jdoe");
+        assert!(h.file("/etc/lgp/user-environment/1500.sh").is_none() && !h.state.files.contains_key("/etc/lgp/user-environment/1500.sh"));
     }
 
     fn pam_vars(h: &Harness) -> Vec<String> {
