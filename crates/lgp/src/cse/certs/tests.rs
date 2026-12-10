@@ -478,6 +478,7 @@ fn ac7_leave_removes_every_root_and_result_lists_them() {
                 online: true,
                 dc: Some("dc1.corp.example.com".into()),
                 site: None,
+                link: None,
                 applied: Vec::new(),
                 denied: Vec::new(),
                 extensions: vec![r],
@@ -485,6 +486,8 @@ fn ac7_leave_removes_every_root_and_result_lists_them() {
                 native: Default::default(),
                 errors: Vec::new(),
                 dry_run: false,
+                watch_fingerprint: None,
+                watch_user_ticket: false,
             },
             false,
         );
