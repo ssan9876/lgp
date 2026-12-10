@@ -189,13 +189,24 @@ version number goes up), linked, unlinked, enforced, its link or one of its halv
 disabled, its WMI filter changed, *Block Inheritance* turned on or off, the computer
 or user moved to another OU. It reads only the `gPLink` and `gPOptions` of the site,
 the domain and each OU above the account, and the version, flags and WMI filter link
-of each GPO linked there (about 5 to 10 small LDAP reads, and a `kinit`, per check),
-and compares a fingerprint of them with the one the last refresh saved. When they
-differ, the computer, or that user, refreshes after a random wait of up to two
-minutes, so that a whole OU does not ask the domain controller in the same second;
-a user's refresh runs like the background user refresh ([above](#user-policy)) and
-gives way to a logon. A check that fails (the domain controller is away) triggers
-nothing and is tried again at the next one. So an edit in GPMC reaches the Linux
+of each GPO linked there, and compares a fingerprint of them with the one the last
+refresh saved. Per check that is one search for each account (the computer and each
+logged-on user) and one read for each OU, the domain, the site and each GPO, read once
+even when several of them share it: typically 5 to 10 small LDAP reads for the
+computer and 1 to 3 more per user in other OUs. It reuses the computer's Kerberos
+ticket (`kinit` only when it has less than 10 minutes left) and the domain controller
+it found (`adcli info` and the rootDSE again only after a check failed), and reads
+the site the last refresh used. It holds the refresh lock while it reads: when a
+refresh is running, that check is skipped. When the fingerprints differ, the computer,
+or that user, refreshes after a random wait of up to two minutes, so that a whole OU
+does not ask the domain controller in the same second; a user's refresh runs like the
+background user refresh ([above](#user-policy)) and gives way to a logon. It
+refreshes once per change: when that refresh cannot reach the domain (it applies the
+cached GPOs), the regular refresh tries again, not every check. A logon reads the
+user's GPOs with the user's own ticket, which may not see what the computer's sees (a
+GPO the user may not read): the first check after it takes what it reads as the
+starting point instead of refreshing. A check that fails (the domain controller is
+away) triggers nothing and is tried again at the next one. So an edit in GPMC reaches the Linux
 computers within about 7 minutes; the journal (`journalctl -u lgp`) says `change watch:
 Group Policy for this computer changed in the domain; refreshing it in N seconds`.
 Changes the check does not see, such as a GPO's security filtering or a group
@@ -204,7 +215,8 @@ with `-OU` below.
 
 Computer Configuration > Policies > Administrative Templates > Linux > Group Policy >
 *Refresh when Group Policy changes*: Enabled sets how often to check (1 to 1440
-minutes); Disabled turns the check off; Not Configured checks every 5 minutes.
+minutes); Disabled turns the check off; Not Configured checks every 5 minutes. A
+new interval or Disabled takes effect within a minute of the refresh that applies it.
 *Turn off background refresh of Group Policy* (Windows) turns it off too. `lgp result`
 shows it as `Change watch: every 5 minutes` (or `off`). The check writes nothing to
 Active Directory.
@@ -230,10 +242,15 @@ release tarball), run on a Windows computer with RSAT:
 * `-OU` finds the Linux computers in the OU and below by `operatingSystem` (`lgp join`
   writes the distribution's name there, such as `Ubuntu` or `Rocky Linux`; every
   computer whose `operatingSystem` is set and does not start with `Windows` is taken),
-  narrowed with `-Computer`, and runs `ssh -K <host> sudo -n lgp update` on them, 10 at
-  a time (`-ThrottleLimit`). It shows one row per computer: `Computer`, `Status`
-  (`Succeeded`, `Failed`, `Failed (ssh)`, `Failed (timeout)`), `ExitCode` and a
-  `Detail` line. `-Force` runs `lgp update --force` (every GPO downloaded again);
+  narrowed with `-Computer`, and runs `ssh -- <host> sudo -n lgp update` on them, 10 at
+  a time (`-ThrottleLimit`). It signs in with your Kerberos ticket and does not hand
+  the ticket to the computer (`GSSAPIDelegateCredentials=no`: lgp update needs no
+  credentials of yours). A computer whose `dNSHostName` is not a plain host name
+  (letters, digits, dots and hyphens) is skipped, never passed to ssh. It shows one
+  row per computer: `Computer`, `Status` (`Succeeded`, `Failed`, `Failed (ssh)`,
+  `Failed (timeout; ssh stopped)` after `-TimeoutSeconds`, 300 by default, `Skipped
+  (invalid host name)`), `ExitCode` and a `Detail` line. `-Force` runs `lgp update
+  --force` (every GPO downloaded again);
   `-User` signs in as another account; `-WhatIf` lists the computers and the commands
   without running them. ssh runs in batch mode, so a host key it does not know yet
   fails (`unknown host key`): connect once with `ssh <host>`, or pass
@@ -249,7 +266,8 @@ release tarball), run on a Windows computer with RSAT:
 
 To check the script without a domain: `powershell -NoProfile -File
 tools\windows\Test-InvokeLgpUpdate.ps1` (it parses the script, runs PSScriptAnalyzer
-when it is installed, and runs `-WhatIf` against stub modules).
+when it is installed, runs `-WhatIf` against stub modules, and runs the script with a
+stand-in for `ssh.exe`; about half a minute).
 
 ## Group Policy Preferences
 

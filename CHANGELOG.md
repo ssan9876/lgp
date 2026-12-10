@@ -18,7 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the last refresh saved in the RSOP (`watch_fingerprint`), and on a difference
   refreshes that computer or user after a random wait of 0 to 120 seconds. A user's
   refresh goes through the background user refresh and gives way to a logon; a check
-  that fails triggers nothing. New policy *Linux > Group Policy > Refresh when Group
+  that fails triggers nothing, and a change triggers one refresh even when that
+  refresh cannot reach the domain. A check runs under the refresh lock (skipped while
+  a refresh runs) and reuses the computer's ticket and the domain controller it
+  found; after a logon, which reads with the user's own ticket, the first check sets
+  the user's starting point (`watch_user_ticket` in the RSOP). New policy *Linux > Group Policy > Refresh when Group
   Policy changes* (Enabled: 1 to 1440 minutes; Disabled: off; Not Configured: 5
   minutes); *Turn off background refresh of Group Policy* turns it off too. `lgp
   result` shows `Change watch: every N minutes` or `off`. Security filtering and group
@@ -27,9 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   touches a GPO (the value `RefreshRequest` under
   `HKLM\Software\Policies\LinuxGP\GroupPolicy`, which no setting reads) so that every
   lgp computer it applies to refreshes at its next check; `-OU <dn> [-Computer <name>]`
-  runs `sudo -n lgp update` (`-Force`: `--force`) over SSH with Kerberos (`ssh -K`) on
-  the OU's Linux computers, several at a time, and shows one result row per computer
-  (an unknown host key fails unless `-AcceptNewHostKey`); `-WhatIf` lists what it
+  runs `sudo -n lgp update` (`-Force`: `--force`) over SSH with Kerberos (without
+  delegating your ticket) on the OU's Linux computers, several at a time, and shows
+  one result row per computer (an unknown host key fails unless `-AcceptNewHostKey`;
+  a host name that is not plain is skipped; ssh is stopped after `-TimeoutSeconds`); `-WhatIf` lists what it
   would do. `tools/windows/Test-InvokeLgpUpdate.ps1` checks it
   without a domain.
 

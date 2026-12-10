@@ -69,7 +69,11 @@ admx/                 generated LinuxGP.admx + en-US/LinuxGP.adml
 8. **RSoP** is saved to `/var/lib/lgp/rsop/*.json` for `lgp result`, with the
    fingerprint of step 3's SOMs and GPO versions (`watch_fingerprint`), which the
    daemon's change watch compares with a cheaper poll of the same objects
-   (`PolicySource::fingerprint`: no token groups, no DACLs).
+   (`PolicySource::fingerprint`: no token groups, no DACLs), and whether it was read
+   with the user's own ticket (`watch_user_ticket`: the watch then takes its own
+   first read as the baseline). The poll holds the refresh lock, reuses the
+   computer's ticket and the domain controller (`ad::Connection`) across polls,
+   and starts at most one refresh per polled fingerprint (`daemon::Watched`).
 
 If the domain cannot be reached, steps 1–5 are skipped and the GPO list of the last
 successful refresh is re-applied from the cache (so drift is still corrected).
