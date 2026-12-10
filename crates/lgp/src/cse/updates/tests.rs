@@ -1,0 +1,251 @@
+use super::*;
+use crate::cse::testing::{Harness, Val};
+use crate::cse::CseStatus;
+
+const DPKG: &str = "dpkg-query -W -f=${Status} unattended-upgrades";
+const IS_ENABLED: &str = "systemctl is-enabled dnf-automatic.timer";
+
+/// Rocky 9's /etc/dnf/automatic.conf (trimmed).
+const ROCKY_AUTOMATIC: &str = "[commands]\n\
+#  What kind of upgrade to perform:\n\
+# default                            = all available upgrades\n\
+# security                           = only the security upgrades\n\
+upgrade_type = default\n\
+random_sleep = 0\n\
+network_online_timeout = 60\n\
+download_updates = yes\n\
+apply_updates = no\n\
+reboot = never\n\
+reboot_command = \"shutdown -r +5 'Rebooting after applying package updates'\"\n\
+\n\
+[emitters]\n\
+emit_via = stdio\n\
+\n\
+[email]\n\
+email_from = root@example.com\n";
+
+fn ubuntu() -> Harness {
+    let h = Harness::new();
+    h.fake.respond(DPKG, 0, "install ok installed");
+    h
+}
+
+fn rocky(timer: &str) -> Harness {
+    let mut h = Harness::new();
+    h.distro = Distro::from_os_release("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"");
+    h.put(DNF_AUTOMATIC_CONF, ROCKY_AUTOMATIC);
+    h.fake.respond(IS_ENABLED, if timer == "enabled" { 0 } else { 1 }, &format!("{timer}\n"));
+    h
+}
+
+fn enable(h: &mut Harness, mode: &'static str) {
+    h.enable(
+        "AutomaticUpdates",
+        &[("Mode", Val::Str(mode)), ("Time", Val::Str("02:30")), ("Reboot", Val::Str("when-needed")), ("RebootTime", Val::Str("4:15"))],
+    );
+}
+
+fn count(h: &Harness, cmd: &str) -> usize {
+    h.fake.commands().iter().filter(|c| *c == cmd).count()
+}
+
+/// AC4: each mode's apt.conf.d keys; "Off" sets Unattended-Upgrade "0"; revert removes the files.
+#[test]
+fn apt_keys_per_mode_and_revert() {
+    for (mode, flags) in [("off", ["0", "0", "0"]), ("download", ["1", "1", "0"]), ("security", ["1", "1", "1"]), ("all", ["1", "1", "1"])] {
+        let mut h = ubuntu();
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{mode}: {:?}", r.detail);
+        assert!(r.warnings.is_empty(), "{mode}: {:?}", r.warnings);
+        let f = h.file(APT_CONF).unwrap();
+        assert!(f.starts_with("// Managed by Linux Group Policy (lgp)"), "{f}");
+        let [lists, download, install] = flags;
+        assert!(f.contains(&format!("APT::Periodic::Update-Package-Lists \"{lists}\";\n")), "{mode}: {f}");
+        assert!(f.contains(&format!("APT::Periodic::Download-Upgradeable-Packages \"{download}\";\n")), "{mode}: {f}");
+        assert!(f.contains(&format!("APT::Periodic::Unattended-Upgrade \"{install}\";\n")), "{mode}: {f}");
+        let installs = install == "1";
+        assert_eq!(
+            f.contains("Unattended-Upgrade::Automatic-Reboot \"true\";\nUnattended-Upgrade::Automatic-Reboot-Time \"04:15\";\n"),
+            installs,
+            "{mode}: {f}"
+        );
+        assert_eq!(f.contains("#clear Unattended-Upgrade::Allowed-Origins;\n"), installs, "{mode}");
+        assert_eq!(f.contains("\t\"${distro_id}:${distro_codename}-security\";\n"), installs, "{mode}");
+        assert_eq!(f.contains("\t\"${distro_id}:${distro_codename}-updates\";\n"), mode == "all", "{mode}");
+
+        let (download_timer, upgrade_timer) = (h.file(APT_DOWNLOAD_TIMER_DROPIN), h.file(APT_UPGRADE_TIMER_DROPIN));
+        let timer = match mode {
+            "off" => {
+                assert!(download_timer.is_none() && upgrade_timer.is_none());
+                assert!(!h.fake.ran("systemctl"), "{:?}", h.fake.commands());
+                None
+            }
+            "download" => {
+                assert!(upgrade_timer.is_none());
+                download_timer.map(|t| (t, "apt-daily.timer"))
+            }
+            _ => {
+                assert!(download_timer.is_none());
+                upgrade_timer.map(|t| (t, "apt-daily-upgrade.timer"))
+            }
+        };
+        if let Some((t, unit)) = timer {
+            assert!(t.ends_with("[Timer]\nOnCalendar=\nOnCalendar=*-*-* 02:30:00\nRandomizedDelaySec=0\n"), "{t}");
+            assert!(h.fake.ran("systemctl daemon-reload"));
+            assert!(h.fake.ran(&format!("systemctl try-restart {unit}")));
+        }
+
+        h.clear();
+        h.run(&AutomaticUpdates);
+        assert!(h.file(APT_CONF).is_none() && h.file(APT_DOWNLOAD_TIMER_DROPIN).is_none() && h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "{mode}");
+        assert!(!h.sys.exists("/etc/systemd/system/apt-daily-upgrade.timer.d"), "{mode}");
+        assert!(h.state.files.is_empty(), "{mode}");
+    }
+}
+
+/// Disabled is Off; Debian uses its own origin patterns; a bad time is ignored with a warning.
+#[test]
+fn apt_disabled_debian_origins_and_bad_times() {
+    let mut h = ubuntu();
+    h.disable("AutomaticUpdates");
+    h.run(&AutomaticUpdates);
+    assert!(h.file(APT_CONF).unwrap().contains("APT::Periodic::Unattended-Upgrade \"0\";\n"));
+
+    let mut h = ubuntu();
+    h.distro = Distro::from_os_release("ID=debian\nVERSION_ID=\"13\"");
+    h.enable("AutomaticUpdates", &[("Mode", Val::Str("security")), ("Time", Val::Str("25:00"))]);
+    let r = h.run(&AutomaticUpdates);
+    let f = h.file(APT_CONF).unwrap();
+    assert!(f.contains("Unattended-Upgrade::Origins-Pattern {\n\t\"origin=Debian,codename=${distro_codename},label=Debian-Security\";\n"), "{f}");
+    assert!(f.contains("Unattended-Upgrade::Automatic-Reboot \"false\";\n") && !f.contains("Automatic-Reboot-Time"), "{f}");
+    assert!(!f.contains("label=Debian\";"), "security only");
+    assert_eq!(r.warnings, ["ignored the run time \"25:00\": give it as HH:MM"]);
+    assert!(h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "the distribution's schedule stays");
+}
+
+/// AC5: automatic.conf keys and the timer; revert restores the original file
+/// byte for byte and disables the timer lgp enabled.
+#[test]
+fn dnf_automatic_security_and_revert() {
+    let mut h = rocky("disabled");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    let f = h.file(DNF_AUTOMATIC_CONF).unwrap();
+    assert!(f.starts_with("# Managed by Linux Group Policy (lgp)"), "{f}");
+    for line in [
+        "upgrade_type = security\n",
+        "random_sleep = 0\n",
+        "download_updates = yes\n",
+        "apply_updates = yes\n",
+        "reboot = when-needed\n",
+        "reboot_command = \"shutdown -r 04:15 'Rebooting after applying package updates'\"\n",
+        "\n[emitters]\nemit_via = stdio\n",
+    ] {
+        assert!(f.contains(line), "{line}: {f}");
+    }
+    assert!(!f.contains("+5"), "{f}");
+    assert!(h.file(DNF_TIMER_DROPIN).unwrap().contains("OnCalendar=*-*-* 02:30:00\n"));
+    assert!(h.fake.ran("systemctl daemon-reload"));
+    assert!(h.fake.ran("systemctl enable --now dnf-automatic.timer"));
+
+    // The next refresh changes nothing.
+    h.fake.respond(IS_ENABLED, 0, "enabled\n");
+    let n = h.fake.commands().len();
+    let r = h.run(&AutomaticUpdates);
+    assert!(r.changes.is_empty(), "{:?}", r.changes);
+    assert_eq!(h.fake.commands()[n..], ["rpm -q --quiet dnf-automatic".to_string(), IS_ENABLED.to_string()]);
+
+    // A lost backup: the copy is rebuilt from itself, with one header.
+    let backup = h.state.files[DNF_AUTOMATIC_CONF].backup.clone().unwrap();
+    std::fs::remove_file(h.sys.path(backup)).unwrap();
+    assert!(h.run(&AutomaticUpdates).changes.is_empty());
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap().matches("Managed by Linux Group Policy").count(), 1);
+    std::fs::write(h.sys.path(h.state.files[DNF_AUTOMATIC_CONF].backup.clone().unwrap()), ROCKY_AUTOMATIC).unwrap();
+
+    // "All updates": the default upgrade type; the timer stays as it is.
+    enable(&mut h, "all");
+    h.run(&AutomaticUpdates);
+    assert!(h.file(DNF_AUTOMATIC_CONF).unwrap().contains("upgrade_type = default\n"));
+
+    h.clear();
+    h.run(&AutomaticUpdates);
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC, "byte for byte");
+    assert!(h.file(DNF_TIMER_DROPIN).is_none());
+    assert_eq!(count(&h, "systemctl disable --now dnf-automatic.timer"), 1);
+    assert!(h.state.files.is_empty());
+    assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+}
+
+/// AC5: a timer that was enabled before lgp stays enabled on revert.
+#[test]
+fn dnf_timer_enabled_before_lgp_stays() {
+    let mut h = rocky("enabled");
+    enable(&mut h, "download");
+    h.run(&AutomaticUpdates);
+    let f = h.file(DNF_AUTOMATIC_CONF).unwrap();
+    assert!(f.contains("download_updates = yes\napply_updates = no\nreboot = never\n"), "{f}");
+    assert!(!h.fake.ran("systemctl enable") && !h.fake.ran("systemctl disable"));
+    assert!(h.fake.ran("systemctl try-restart dnf-automatic.timer"), "the new time");
+    h.clear();
+    h.run(&AutomaticUpdates);
+    assert!(!h.fake.ran("systemctl enable") && !h.fake.ran("systemctl disable"), "{:?}", h.fake.commands());
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC);
+}
+
+/// "Off" stops a timer the admin enabled; revert enables it again.
+#[test]
+fn dnf_off_disables_the_timer_and_revert_enables_it() {
+    let mut h = rocky("enabled");
+    enable(&mut h, "off");
+    h.run(&AutomaticUpdates);
+    let f = h.file(DNF_AUTOMATIC_CONF).unwrap();
+    assert!(f.contains("download_updates = no\napply_updates = no\n"), "{f}");
+    assert!(h.file(DNF_TIMER_DROPIN).is_none());
+    assert!(h.fake.ran("systemctl disable --now dnf-automatic.timer"));
+    h.fake.respond(IS_ENABLED, 1, "disabled\n");
+    h.clear();
+    h.run(&AutomaticUpdates);
+    assert!(h.fake.ran("systemctl enable --now dnf-automatic.timer"));
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC);
+}
+
+/// AC6: the package missing is a warning naming it, and nothing is written.
+#[test]
+fn a_missing_package_is_a_warning_and_writes_nothing() {
+    let mut h = Harness::new();
+    h.fake.respond(DPKG, 1, "");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok);
+    assert_eq!(r.warnings.len(), 1);
+    assert!(r.warnings[0].starts_with("unattended-upgrades is not installed") && r.warnings[0].contains("Software > Install packages"), "{:?}", r.warnings);
+    assert!(h.state.files.is_empty() && h.file(APT_CONF).is_none());
+
+    let mut h = rocky("disabled");
+    h.fake.respond("rpm -q --quiet dnf-automatic", 1, "");
+    enable(&mut h, "all");
+    let r = h.run(&AutomaticUpdates);
+    assert!(r.warnings[0].starts_with("dnf-automatic is not installed"), "{:?}", r.warnings);
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC);
+    assert!(h.state.files.is_empty());
+    assert!(!h.fake.ran("systemctl"), "{:?}", h.fake.commands());
+
+    // Off with no package: nothing to stop, and nothing to say.
+    enable(&mut h, "off");
+    assert!(h.run(&AutomaticUpdates).warnings.is_empty());
+}
+
+#[test]
+fn ini_keys_and_times() {
+    let keys = [("a", "1".to_string()), ("b", "2".to_string())];
+    assert_eq!(set_ini_keys("[x]\nb=0\n[commands]\n# a = 9\nb = 0\nb = 5\n\n[y]\n", "commands", &keys), "[x]\nb=0\n[commands]\n# a = 9\nb = 2\n\na = 1\n[y]\n");
+    assert_eq!(set_ini_keys("[x]\nk = v", "commands", &keys), "[x]\nk = v\n\n[commands]\na = 1\nb = 2\n");
+    assert_eq!(set_ini_keys("[commands]\na = 0", "commands", &keys), "[commands]\na = 1\nb = 2\n");
+    assert_eq!(hhmm("3:05").as_deref(), Some("03:05"));
+    assert_eq!(hhmm(" 23:59 ").as_deref(), Some("23:59"));
+    for bad in ["24:00", "12:60", "12:5", "+1:00", "noon", "12", ""] {
+        assert_eq!(hhmm(bad), None, "{bad}");
+    }
+}

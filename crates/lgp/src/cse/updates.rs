@@ -1,0 +1,362 @@
+//! Automatic updates: unattended-upgrades (Debian, Ubuntu) or dnf-automatic
+//! (RHEL family), from the Linux policy "Automatic updates".
+//!
+//! | Policy | Debian, Ubuntu | RHEL, Rocky, Alma |
+//! |---|---|---|
+//! | Off | `APT::Periodic::*` "0" in `52lgp-unattended-upgrades` | `download_updates`/`apply_updates = no`, the timer disabled |
+//! | Download only | `Download-Upgradeable-Packages` "1", `Unattended-Upgrade` "0" | `download_updates = yes`, `apply_updates = no` |
+//! | Install security / all updates | `Unattended-Upgrade` "1", the origins (`#clear`ed first) | `apply_updates = yes`, `upgrade_type = security` / `default` |
+//! | Restart when needed at HH:MM | `Automatic-Reboot`, `Automatic-Reboot-Time` | `reboot = when-needed`, `reboot_command = "shutdown -r HH:MM ..."` |
+//! | Run at HH:MM | `OnCalendar=` drop-in for apt-daily-upgrade.timer (apt-daily.timer for Download only) | `OnCalendar=` drop-in for dnf-automatic.timer, which lgp enables |
+//!
+//! `/etc/dnf/automatic.conf` is a managed copy built from the original, so
+//! releasing it restores the original byte for byte. lgp records the timer's
+//! enablement before it changed it, and puts that back.
+
+#[cfg(test)]
+mod tests;
+
+use super::{header, Cse, CseCtx, Outcome};
+use crate::distro::{Distro, Family};
+use crate::state::DesiredFile;
+use crate::sys::{Cmd, Sys};
+use anyhow::Result;
+use lgp_core::gpo::Scope;
+use serde::{Deserialize, Serialize};
+
+pub const APT_CONF: &str = "/etc/apt/apt.conf.d/52lgp-unattended-upgrades";
+pub const APT_UPGRADE_TIMER_DROPIN: &str = "/etc/systemd/system/apt-daily-upgrade.timer.d/60-lgp.conf";
+pub const APT_DOWNLOAD_TIMER_DROPIN: &str = "/etc/systemd/system/apt-daily.timer.d/60-lgp.conf";
+pub const DNF_AUTOMATIC_CONF: &str = "/etc/dnf/automatic.conf";
+pub const DNF_TIMER_DROPIN: &str = "/etc/systemd/system/dnf-automatic.timer.d/60-lgp.conf";
+const DNF_TIMER: &str = "dnf-automatic.timer";
+const ID: &str = "updates";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Download,
+    Security,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    mode: Mode,
+    /// "HH:MM" of the daily run; `None`: the distribution's schedule.
+    time: Option<String>,
+    /// "HH:MM" of the restart after an update that needs one; `None`: never.
+    reboot: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct UpdatesState {
+    /// dnf-automatic.timer's enablement before lgp changed it ("enabled",
+    /// "disabled"...); empty while lgp has not changed it.
+    #[serde(default)]
+    timer_was: String,
+}
+
+pub struct AutomaticUpdates;
+
+impl Cse for AutomaticUpdates {
+    fn id(&self) -> &'static str {
+        ID
+    }
+    fn name(&self) -> &'static str {
+        "Automatic Updates"
+    }
+    fn scope(&self) -> Scope {
+        Scope::Machine
+    }
+
+    fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        let wanted = wanted(ctx);
+        match ctx.distro.family {
+            Family::Debian => apt(ctx, wanted.as_ref()),
+            Family::RedHat => dnf(ctx, wanted.as_ref()),
+            _ if wanted.is_some() => Ok(Outcome::NotApplicable("automatic updates are supported on Debian, Ubuntu and the RHEL family".into())),
+            _ => Ok(Outcome::Applied),
+        }
+    }
+}
+
+/// What the policy asks for; `None` when lgp leaves updates to the distribution.
+fn wanted(ctx: &mut CseCtx) -> Option<Wanted> {
+    let p = ctx.settings.policy("AutomaticUpdates");
+    if p.disabled() {
+        return Some(Wanted { mode: Mode::Off, time: None, reboot: None });
+    }
+    if !p.enabled() {
+        return None;
+    }
+    let choice = p.choice("Mode").unwrap_or_else(|other| format!("{other} (not a mode)"));
+    let mode = match choice.as_str() {
+        "off" => Mode::Off,
+        "download" => Mode::Download,
+        "security" => Mode::Security,
+        "all" => Mode::All,
+        other => {
+            ctx.warnings.push(format!("unknown update mode {other:?}: automatic updates left to the distribution"));
+            return None;
+        }
+    };
+    let mut time_of = |id: &str, what: &str| {
+        let t = p.text(id);
+        let r = hhmm(&t);
+        if r.is_none() {
+            ctx.warnings.push(format!("ignored the {what} {t:?}: give it as HH:MM"));
+        }
+        r
+    };
+    let time = if mode == Mode::Off { None } else { time_of("Time", "run time") };
+    let installs = matches!(mode, Mode::Security | Mode::All);
+    let reboot = if installs && p.choice("Reboot").as_deref() == Ok("when-needed") { time_of("RebootTime", "restart time") } else { None };
+    Some(Wanted { mode, time, reboot })
+}
+
+/// "3:05" -> "03:05"; `None` unless it is a time of day.
+fn hhmm(s: &str) -> Option<String> {
+    let (h, m) = s.trim().split_once(':')?;
+    let digits = |x: &str, max: usize| !x.is_empty() && x.len() <= max && x.bytes().all(|b| b.is_ascii_digit());
+    if !digits(h, 2) || !digits(m, 2) || m.len() != 2 {
+        return None;
+    }
+    let (h, m): (u8, u8) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then(|| format!("{h:02}:{m:02}"))
+}
+
+fn missing(pkg: &str) -> String {
+    format!("{pkg} is not installed: automatic updates not changed (install it with the policy Software > Install packages)")
+}
+
+fn timer_dropin(path: &str, time: &str) -> DesiredFile {
+    let body = format!("[Timer]\nOnCalendar=\nOnCalendar=*-*-* {time}:00\nRandomizedDelaySec=0\n");
+    DesiredFile::new(path, format!("{}{body}", header("#", "automatic updates time")), 0o644)
+}
+
+fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
+    sys.exec_ok(Cmd::new("systemctl").args(args.iter().copied()))?;
+    Ok(())
+}
+
+/// systemd reads a changed drop-in only at `daemon-reload`, and a running timer
+/// keeps the time it computed until it restarts (`try-restart`: only if it runs).
+fn reload_timers(ctx: &mut CseCtx, timers: &[&str]) -> Result<()> {
+    if timers.is_empty() {
+        return Ok(());
+    }
+    systemctl(ctx.sys, &["daemon-reload"])?;
+    for t in timers {
+        systemctl(ctx.sys, &["try-restart", t])?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Debian, Ubuntu
+
+fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
+    let mut desired = Vec::new();
+    if let Some(w) = w {
+        if ctx.distro.package_installed(ctx.sys, "unattended-upgrades")? {
+            desired.push(DesiredFile::new(APT_CONF, apt_conf(ctx.distro, w), 0o644));
+            if let Some(t) = &w.time {
+                desired.push(timer_dropin(if w.mode == Mode::Download { APT_DOWNLOAD_TIMER_DROPIN } else { APT_UPGRADE_TIMER_DROPIN }, t));
+            }
+        } else if w.mode != Mode::Off {
+            ctx.warnings.push(missing("unattended-upgrades"));
+        }
+    }
+    let changed = ctx.sync_files_changed(&desired)?;
+    let timers: Vec<&str> = [(APT_DOWNLOAD_TIMER_DROPIN, "apt-daily.timer"), (APT_UPGRADE_TIMER_DROPIN, "apt-daily-upgrade.timer")]
+        .into_iter()
+        .filter(|(p, _)| changed.iter().any(|c| c == p))
+        .map(|(_, t)| t)
+        .collect();
+    reload_timers(ctx, &timers)?;
+    Ok(Outcome::Applied)
+}
+
+/// Ubuntu's origins in its own format (Allowed-Origins, as its
+/// 50unattended-upgrades): security, then the release and its updates.
+const UBUNTU_SECURITY: [&str; 3] =
+    ["${distro_id}:${distro_codename}-security", "${distro_id}ESMApps:${distro_codename}-apps-security", "${distro_id}ESM:${distro_codename}-infra-security"];
+const UBUNTU_ALL: [&str; 2] = ["${distro_id}:${distro_codename}", "${distro_id}:${distro_codename}-updates"];
+/// Debian's (Origins-Pattern, as its 50unattended-upgrades).
+const DEBIAN_SECURITY: [&str; 2] =
+    ["origin=Debian,codename=${distro_codename},label=Debian-Security", "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"];
+const DEBIAN_ALL: [&str; 2] = ["origin=Debian,codename=${distro_codename},label=Debian", "origin=Debian,codename=${distro_codename}-updates"];
+
+fn apt_conf(distro: &Distro, w: &Wanted) -> String {
+    let (lists, download, install) = match w.mode {
+        Mode::Off => (false, false, false),
+        Mode::Download => (true, true, false),
+        Mode::Security | Mode::All => (true, true, true),
+    };
+    let flag = |b: bool| if b { "1" } else { "0" };
+    let mut s = header("//", "automatic updates");
+    s.push_str(&format!("APT::Periodic::Update-Package-Lists \"{}\";\n", flag(lists)));
+    s.push_str(&format!("APT::Periodic::Download-Upgradeable-Packages \"{}\";\n", flag(download)));
+    s.push_str(&format!("APT::Periodic::Unattended-Upgrade \"{}\";\n", flag(install)));
+    if !install {
+        return s;
+    }
+    s.push_str(&format!("Unattended-Upgrade::Automatic-Reboot \"{}\";\n", w.reboot.is_some()));
+    if let Some(t) = &w.reboot {
+        s.push_str(&format!("Unattended-Upgrade::Automatic-Reboot-Time \"{t}\";\n"));
+    }
+    // Lists add up over the files: lgp's replaces those of 50unattended-upgrades.
+    s.push_str("#clear Unattended-Upgrade::Allowed-Origins;\n#clear Unattended-Upgrade::Origins-Pattern;\n");
+    let all = w.mode == Mode::All;
+    let (list, origins): (&str, Vec<&str>) = if distro.id == "ubuntu" {
+        ("Allowed-Origins", UBUNTU_SECURITY.iter().chain(UBUNTU_ALL.iter().filter(|_| all)).copied().collect())
+    } else {
+        ("Origins-Pattern", DEBIAN_SECURITY.iter().chain(DEBIAN_ALL.iter().filter(|_| all)).copied().collect())
+    };
+    s.push_str(&format!("Unattended-Upgrade::{list} {{\n"));
+    for o in origins {
+        s.push_str(&format!("\t\"{o}\";\n"));
+    }
+    s.push_str("};\n");
+    s
+}
+
+// ------------------------------------------------------------------ RHEL family
+
+fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
+    let mut desired = Vec::new();
+    // Whether the timer must be enabled; `None`: as it was before lgp.
+    let mut timer = None;
+    if let Some(w) = w {
+        if !ctx.distro.package_installed(ctx.sys, "dnf-automatic")? {
+            if w.mode != Mode::Off {
+                ctx.warnings.push(missing("dnf-automatic"));
+            }
+        } else if let Some(original) = ctx.original(DNF_AUTOMATIC_CONF)? {
+            let conf = dnf_conf(&String::from_utf8_lossy(&original), w);
+            desired.push(DesiredFile::new(DNF_AUTOMATIC_CONF, conf, super::time::mode_of(ctx.sys, DNF_AUTOMATIC_CONF)));
+            if let (Some(t), false) = (&w.time, w.mode == Mode::Off) {
+                desired.push(timer_dropin(DNF_TIMER_DROPIN, t));
+            }
+            timer = Some(w.mode != Mode::Off);
+        } else {
+            ctx.warnings.push(format!("{DNF_AUTOMATIC_CONF} does not exist: automatic updates not changed"));
+        }
+    }
+    let changed = ctx.sync_files_changed(&desired)?;
+    let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
+    if dropin_changed {
+        systemctl(ctx.sys, &["daemon-reload"])?;
+    }
+
+    let mut st: UpdatesState = ctx.state.cse_get(ID);
+    if timer.is_none() && st.timer_was.is_empty() {
+        return Ok(Outcome::Applied);
+    }
+    let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
+    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now, dropin_changed) };
+    if timer.is_none() {
+        st.timer_was.clear();
+    }
+    ctx.state.cse_set(ID, &st);
+    result?;
+    Ok(Outcome::Applied)
+}
+
+/// Enables or disables dnf-automatic.timer as `timer` asks, recording the
+/// enablement lgp changed; with `timer` `None`, puts the recorded one back.
+fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str, dropin_changed: bool) -> Result<()> {
+    let on = now == "enabled";
+    let want = match timer {
+        Some(w) => w,
+        None if !st.timer_was.is_empty() => st.timer_was == "enabled",
+        None => on,
+    };
+    if want == on {
+        if on && dropin_changed {
+            systemctl(ctx.sys, &["try-restart", DNF_TIMER])?;
+        }
+        return Ok(());
+    }
+    if timer.is_some() && st.timer_was.is_empty() {
+        st.timer_was = now.to_owned();
+    }
+    if want {
+        systemctl(ctx.sys, &["enable", "--now", DNF_TIMER])?;
+        ctx.changes.push(format!("enabled {DNF_TIMER}"));
+    } else {
+        systemctl(ctx.sys, &["disable", "--now", DNF_TIMER])?;
+        ctx.changes.push(format!("disabled {DNF_TIMER}"));
+    }
+    Ok(())
+}
+
+fn dnf_conf(original: &str, w: &Wanted) -> String {
+    let (upgrade_type, download, apply) = match w.mode {
+        Mode::Off => ("default", "no", "no"),
+        Mode::Download => ("default", "yes", "no"),
+        Mode::Security => ("security", "yes", "yes"),
+        Mode::All => ("default", "yes", "yes"),
+    };
+    let mut keys = vec![
+        ("upgrade_type", upgrade_type.to_owned()),
+        ("download_updates", download.to_owned()),
+        ("apply_updates", apply.to_owned()),
+        ("reboot", if w.reboot.is_some() { "when-needed" } else { "never" }.to_owned()),
+    ];
+    if let Some(t) = &w.reboot {
+        keys.push(("reboot_command", format!("\"shutdown -r {t} 'Rebooting after applying package updates'\"")));
+    }
+    let head = header("#", "automatic updates");
+    // Without lgp's header, should the original be the managed copy (a lost backup).
+    format!("{head}{}", set_ini_keys(original.strip_prefix(head.as_str()).unwrap_or(original), "commands", &keys))
+}
+
+/// `text` with `keys` set in `[section]`: a line that sets one is replaced where
+/// it is (later ones dropped), a missing one is added at the end of the
+/// section, and a missing section at the end of the file.
+fn set_ini_keys(text: &str, section: &str, keys: &[(&str, String)]) -> String {
+    fn add_missing(out: &mut String, keys: &[(&str, String)], done: &mut [bool]) {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for ((k, v), d) in keys.iter().zip(done.iter_mut()) {
+            if !*d {
+                out.push_str(&format!("{k} = {v}\n"));
+                *d = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut done = vec![false; keys.len()];
+    let (mut current, mut seen) = (String::new(), false);
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if current == section {
+                add_missing(&mut out, keys, &mut done);
+            }
+            current = t[1..t.len() - 1].trim().to_owned();
+            seen |= current == section;
+        } else if current == section && !t.starts_with(['#', ';']) {
+            if let Some(i) = t.split_once('=').and_then(|(k, _)| keys.iter().position(|(key, _)| *key == k.trim())) {
+                if !done[i] {
+                    out.push_str(&format!("{} = {}\n", keys[i].0, keys[i].1));
+                    done[i] = true;
+                }
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    if !seen {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("\n[{section}]\n"));
+    }
+    if done.iter().any(|d| !d) {
+        add_missing(&mut out, keys, &mut done);
+    }
+    out
+}
