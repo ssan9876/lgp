@@ -25,7 +25,8 @@ crates/lgp        the agent and CLI
                   (shared), and one module per preference type
   state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
   join.rs         lgp join / lgp leave
-  daemon.rs       background refresh;  pam.rs  user policy at logon
+  daemon.rs       background refresh;  pam.rs  user policy (and drive maps) at
+                  logon, logoff scripts and drive disconnection at logoff
   sys.rs          every path and command goes through Sys (fake root + fake runner in tests)
 
 policies/linux.yaml   the single source of truth for Linux policies

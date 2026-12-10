@@ -41,6 +41,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retried at every refresh, and `lgp leave` names it and why.
 - `lgp result` lists each preference item: applied, skipped (with the reason), failed
   or removed. User-scope Local Users and Groups items are listed as not supported yet.
+- Preferences: **Drive Maps** (User Configuration). At the user's logon the PAM session
+  hook mounts each share with `mount.cifs` and the user's own Kerberos ticket
+  (`sec=krb5,cruid=<uid>`, the user's uid/gid, files 0600, folders 0700, `vers=3`,
+  `nosuid,nodev`) at `/media/<user>/<label, letter or share>`, with a link in the home
+  folder (`~/H`, `~/Home Drive`; none for "Hide this drive"). The drives are unmounted
+  when the user's last session closes, and with the link when the item is removed
+  (removePolicy) or deleted. A logon without a ticket (SSH with a key) skips them with
+  that reason. Passwords in the GPO are ignored with a warning (MS14-025). lgp never
+  mounts over a folder that is not empty or a mount it did not make, never writes
+  through an existing file or link in the home folder, and refuses paths with commas,
+  line breaks or `..`. `lgp join` and the packages now install `cifs-utils`.
+- Preferences: **Scheduled Tasks** (Computer Configuration): Task and Immediate Task
+  (Windows 7 and Windows XP formats) become systemd units
+  `lgp-task-<name>-<uid>.service` with a `.timer` (one time, daily, weekly, monthly,
+  monthly day-of-week, random delay, run when missed) and a `-boot.timer` (at startup),
+  checked with `systemd-analyze verify`. Programs run as root, a DynamicUser (LOCAL
+  SERVICE, NETWORK SERVICE) or the task's user, with their arguments split as on Windows
+  and passed as an argv; the time limit, Enabled, run-on-demand and delete-when-expired
+  settings are honoured. Immediate tasks run once per version of the item. Windows
+  programs, other action types and triggers lgp cannot map (at log on, events, idle,
+  session changes, every N days or weeks) are skipped with a warning. User-scope tasks
+  are listed as not supported yet.
+- Preference variables (`%LogonUser%`, `%ComputerName%`, `%SystemDrive%`, ...) and the
+  mapping of Windows paths without a drive letter to Linux paths, shared by the
+  preference types.
 
 ### Changed
 

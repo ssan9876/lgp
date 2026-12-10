@@ -45,9 +45,11 @@ Security filtering, WMI filters                                         sshd, su
   skipped, so one GPO serves both), Windows logon rights ("Allow log on locally",
   "Deny log on through Remote Desktop Services" → SSH) via SSSD, and the Group
   Policy refresh / loopback settings.
-* **Group Policy Preferences** — Local Users and Groups (computer), with
-  item-level targeting: add a domain group to Administrators and its members get
-  `sudo` on Linux. See [Preferences](#group-policy-preferences).
+* **Group Policy Preferences** — Local Users and Groups (computer), Drive Maps
+  (user: SMB shares mounted at logon with the user's Kerberos ticket) and Scheduled
+  Tasks (computer: systemd timers), with item-level targeting: add a domain group to
+  Administrators and its members get `sudo` on Linux. See
+  [Preferences](#group-policy-preferences).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
@@ -79,8 +81,10 @@ lgp reads the preferences GPMC writes (Computer Configuration > Preferences, sto
 `<GPO>\Machine\Preferences\<Type>\<Type>.xml`) and applies them like Windows: GPO by
 GPO in link order, items in the order GPMC lists them, so for the same account or group
 the item processed last wins. Supported so far: **Local Users and Groups**
-(Control Panel Settings > Local Users and Groups), computer scope. User Configuration
-preferences are read and listed as "not supported yet".
+(Control Panel Settings > Local Users and Groups), computer scope; **Drive Maps**
+(Windows Settings > Drive Maps), user scope; **Scheduled Tasks** (Control Panel
+Settings > Scheduled Tasks), computer scope. User Configuration Local Users and Groups
+and Scheduled Tasks are read and listed as "not supported yet".
 
 | GPMC | Linux |
 |---|---|
@@ -141,6 +145,76 @@ sudoers file is checked with `visudo` before it is moved into place, and not wri
 at all without `visudo`. Each refused action is a warning in `lgp result`, which lists
 every preference item as applied, skipped (and why), failed or removed.
 
+### Drive Maps
+
+User Configuration > Preferences > Windows Settings > Drive Maps. At the user's logon
+the PAM session hook (`lgp pam`, which runs the user refresh as root) mounts each share
+with `mount.cifs` and **the user's own Kerberos ticket**; nothing else is used to
+authenticate.
+
+| GPMC | Linux |
+|---|---|
+| Location `\\server\share\folder` (with `%LogonUser%` and other variables) | `mount.cifs //server/share/folder` with `sec=krb5,cruid=<uid>,uid=<uid>,gid=<gid>,file_mode=0600,dir_mode=0700,vers=3,nosuid,nodev` |
+| Label, drive letter | mount point `/media/<user>/<label>` (else the letter, else the share name), owned by the user, and a link `~/<label>` (e.g. `~/Home Drive`, `~/H`) |
+| Hide this drive | no link in the home folder; Show all / Hide all drives are ignored |
+| Reconnect | ignored: lgp connects the drive at every logon while the item applies |
+| Connect as (user name and password) | ignored with a warning: the password in a GPO is readable by every user (MS14-025); the user's ticket is used |
+| Create / Update, Replace / Delete | connect, leave a connected drive / connect, reconnect if the share changed / disconnect and remove the link |
+
+The drives are unmounted when the user's **last** session closes (logind decides which
+sessions are open), and when an item with "Remove this item when it is no longer
+applied" stops applying; the link stays after logoff, like a disconnected drive letter,
+and goes with the item. A logon without a ticket (SSH with a key) skips the drives with
+that reason in `lgp result --user <name>`; `lgp update --user` connects nothing.
+lgp never mounts over a folder that is not empty or a mount it did not make, never
+writes through an existing `~/<name>` (only its own link is replaced or removed), and
+needs `/media` and `/media/<user>` to be root's. Paths are checked before anything runs:
+a host name or IPv4 address, a share name, folders without `..`; commas and line breaks
+are refused (they would end the mount options). GPMC has no computer Drive Maps.
+
+### Scheduled Tasks
+
+Computer Configuration > Preferences > Control Panel Settings > Scheduled Tasks: Task
+(At least Windows 7), Immediate Task (At least Windows 7), and the Windows XP Task and
+Immediate Task. Each becomes systemd units in `/etc/systemd/system`,
+`lgp-task-<name>-<first 8 hex digits of the item's uid>.service` plus a `.timer` for the
+schedule and a `-boot.timer` for "At startup", checked with `systemd-analyze verify`
+when it is installed.
+
+| Task Scheduler | systemd |
+|---|---|
+| One time | `OnCalendar=2026-12-24 18:00:00` (`UTC` when synchronized across time zones) |
+| Daily (every day), Weekly (every week, days), Monthly (months, days, Last) | `OnCalendar=*-*-* 02:00:00`, `Mon,Fri *-*-* ...`, `*-01,07-01,15 ...` / `*-*~01 ...` |
+| Monthly on (first...fourth, last) (days of the week) | `OnCalendar=Mon *-*-01..07 ...` / `Mon *-*~07/1 ...` |
+| At startup (delay) | `OnBootSec=` in `-boot.timer`, enabled for the next boot (never started at once) |
+| On registration (delay) | the service is started when the units are written or changed |
+| Delay task for up to (random delay) | `RandomizedDelaySec=` |
+| Start a program: Program, Arguments, Start in | `ExecStart=` (arguments split the way Windows splits them, each quoted for systemd), `WorkingDirectory=` |
+| SYSTEM / LOCAL SERVICE, NETWORK SERVICE / a user | root / `DynamicUser=yes` / `User=` (as NSS spells it) |
+| Enabled unticked | the timers are disabled and stopped |
+| Stop the task if it runs longer than | `RuntimeMaxSec=` (`TimeoutStartSec=` with several programs) |
+| Run task as soon as possible after a scheduled start is missed | `Persistent=true` |
+| Allow task to be run on demand unticked | `RefuseManualStart=yes` |
+| If the task is not scheduled to run again, delete it after | the units of an expired task are removed |
+| Do not start a new instance | what systemd does anyway |
+
+An Immediate Task runs once when it applies (`systemctl start --no-block` of its
+service), and again only when the item is edited in GPMC. The program must be an
+absolute Linux path (`/usr/local/bin/backup.sh`), or a Windows path without a drive
+letter to a `.sh` file or a file without an extension, which maps through the
+preference variables (`%SystemDrive%` is empty: `%SystemDrive%\opt\backup.sh` is
+`/opt/backup.sh`). Anything else (`C:\Windows\...\x.exe`), and the Send an e-mail,
+Display a message and COM actions, is skipped with a warning. Triggers lgp cannot map
+(At log on, On an event, On idle, On workstation lock/unlock, every N days or weeks,
+repetition, end dates) are skipped or ignored with a warning naming them; a task with
+no trigger lgp supports is not applied. "Run with highest privileges", power, idle and
+network conditions have no Linux meaning and are ignored. A task for a domain or local
+user runs as that user without their password, so it has **no Kerberos ticket** (a
+warning says so); a domain user is never matched to a local account of the same name.
+Delete removes the lgp units of every task with that name. Removing an item with
+"Remove this item when it is no longer applied" disables the timers and deletes the
+units; a run in progress finishes.
+
 ## Supported distributions
 
 | Family | Tested as | Join | PAM hook (user policy, logon scripts) |
@@ -182,7 +256,7 @@ service restarts on the package's `/usr/sbin/lgp`. The unit files that join wrot
 Elsewhere (SUSE, Arch, others), use the static binary from the release tarball:
 `lgp join` copies itself to `/usr/sbin/lgp`, writes the units to `/etc/systemd/system`
 and installs the dependencies: adcli, sssd (AD provider), MIT Kerberos client (`kinit`),
-OpenLDAP client (`ldapsearch`), Samba client (`smbclient`).
+OpenLDAP client (`ldapsearch`), Samba client (`smbclient`), cifs-utils (Drive Maps).
 
 ```bash
 tar xf lgp-v0.1.0-alpha.3-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/

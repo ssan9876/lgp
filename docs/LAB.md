@@ -218,8 +218,31 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 22 | Item-level targeting on the 20 group: Security Group *Linux Servers* (computer), AND a collection (Computer name `LINUX01` OR DNS `*.lab.corp.example.com`), AND NOT Site `Branch`; then add a WMI Query target | `sudo lgp result` | applied only on the matching client; with the WMI target: skipped with a warning naming FilterWmi, and the group removed |
 | 23 | New > Local User *Administrator (built-in)*; a Local Group *Remote Desktop Users (built-in)*; Delete action on group `sudo` and user `root` | `sudo lgp result` | all skipped with a warning, nothing changed |
 | 24 | `sudo lgp leave` after 18-22 | `getent group sudo`; `getent passwd svc-test`; `ls /etc/sudoers.d/` | removePolicy items reverted, the rest kept (jdoe stays in sudo, `lgp-admins` stays) |
+| 25 | On DC01: share `C:\Shares\Home` as `home` (Change: Domain Users; a folder `jdoe` in it, owned by jdoe). User Configuration > Preferences > Windows Settings > Drive Maps > New > Mapped Drive: Update, Location `\\dc01.corp.example.com\home\%LogonUser%`, Label `Home Drive`, Use `H`; Common: *Remove this item when it is no longer applied*. GPO linked to jdoe's OU | log in as jdoe with a **password** (console or `ssh` with a password); `findmnt -t cifs`; `ls -l ~/`; `touch ~/'Home Drive'/x`; `sudo lgp result --user jdoe` | `/media/jdoe/Home Drive` mounted from `//dc01.corp.example.com/home/jdoe` with `sec=krb5,cruid=<jdoe's uid>`, owned by jdoe (mode 0700); `~/Home Drive` links to it; the file appears on the DC; item applied |
+| 26 | In 25: a second session (`ssh` with a password), then log out of it; then log out of the first | `findmnt -t cifs` after each (as root, from another account) | still mounted after the first logout, gone after the last; `/media/jdoe/Home Drive` removed, the link left dangling |
+| 27 | In 25: `ssh -i key jdoe@ubu01` (no password, no ticket); also a Location with a comma (`\\dc01\home,uid=0`) and a password under "Connect as" | `sudo lgp result --user jdoe` | not connected, "has no Kerberos ticket"; the comma item refused; a MS14-025 warning, the share still connected with jdoe's own ticket |
+| 28 | Unlink the GPO of 25, log in as jdoe | `findmnt -t cifs`; `ls -l ~/` | nothing mounted, the link gone (listed as removed) |
+| 29 | Computer Configuration > Preferences > Control Panel Settings > Scheduled Tasks > New > Scheduled Task (At least Windows 7): name `lgp test`, user `NT AUTHORITY\System`, Daily at a time 5 minutes from now with *Delay task for up to* 1 minute, Action Start a program `/bin/sh`, arguments `-c "date >> /tmp/lgp-task-ran"`; Settings: *Stop the task if it runs longer than* 1 hour, *Run task as soon as possible after a scheduled start is missed*; Common: *Remove this item when it is no longer applied* | `systemctl list-timers 'lgp-task-*'`; `systemctl cat lgp-task-lgp-test-*`; `cat /tmp/lgp-task-ran` after the time; `sudo lgp result` | timer `OnCalendar=*-*-* HH:MM:00`, `RandomizedDelaySec=60`, `Persistent=true`; service `ExecStart=/bin/sh "-c" "date >> /tmp/lgp-task-ran"`, `RuntimeMaxSec=3600`; the file gets a line; item applied |
+| 30 | In 29: a second trigger At startup with a 1-minute delay, and an At log on trigger; untick *Enabled* in a copy of the task | reboot; `systemctl list-timers --all 'lgp-task-*'`; `sudo lgp result` | `-boot.timer` fires one minute after boot (not when it was written); the log on trigger named in a warning; the disabled copy's timer inactive |
+| 31 | New > Immediate Task (At least Windows 7): user SYSTEM, program `/usr/bin/logger`, arguments `lgp immediate task ran` | `journalctl -t root --since -10min \| grep lgp`; `sudo lgp update` twice; then edit the item and update again | logged once; not again on the next refreshes; again after the edit |
+| 32 | A task as `CORP\jdoe` (Run whether user is logged on or not); a task with program `C:\Windows\System32\cleanmgr.exe`; an e-mail action | `systemctl cat` the jdoe task; `sudo lgp result` | `User=` as `getent passwd 'CORP\jdoe'` spells it, a warning that it has no Kerberos ticket; the Windows program and the e-mail action skipped with warnings |
+| 33 | Unlink the GPO of 29-32 (or Delete action on `lgp test`) | `systemctl list-timers --all 'lgp-task-*'`; `ls /etc/systemd/system/lgp-task-*` | removePolicy tasks gone (timers disabled, units removed), the others kept (tattooed, as on Windows); Delete removes the named task |
 
 Things worth watching closely because they are guesses until tested:
+* **Drive Maps** (rows 25-28): that `cifs.upcall` finds the ticket through the
+  `KRB5CCNAME` lgp sets on `mount.cifs` (SSSD's `KCM:` cache on Rocky,
+  `FILE:/tmp/krb5cc_*` on Debian/Ubuntu); that `vers=3` negotiates SMB 3.1.1 with
+  Server 2025 and Samba; that pam_exec passes `XDG_SESSION_ID` at close_session and
+  `loginctl` still lists the closing session as `closing`; and whether GDM's session
+  makes the mount visible in Files. The `Drives.xml` fixture is hand-written to
+  GPMC's format: save the real one from SYSVOL and compare (attribute names, `useLetter`).
+* **Scheduled Tasks** (rows 29-33): the `ScheduledTasks.xml` fixture
+  (`crates/lgp/src/cse/gpp/scheduled_tasks/fixtures/`) is hand-written. Compare the
+  real file, especially the Windows XP task's trigger attributes (`days`, `months`,
+  `week`, `interval`), which lgp reads from [MS-GPPREF] without a GPMC sample, and what
+  GPMC writes for an Immediate Task's trigger. Check `systemd-analyze calendar` accepts
+  every `OnCalendar=` lgp writes (`*-*~07/1`, `01..07`) on Debian 13, Ubuntu 24.04 and
+  Rocky 9.
 * **Preferences** (rows 18-24): the fixtures in `crates/lgp-core/tests/fixtures/gpp/`
   are hand-written to GPMC's format; save the real `Groups.xml` from SYSVOL and compare.
   Check how SSSD spells domain users and groups in `/etc/group` and sudoers (`jdoe` or
