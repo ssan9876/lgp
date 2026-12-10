@@ -34,6 +34,27 @@ pub struct NativeSettings {
     /// ...Disabled: user policy is applied at logon only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_refresh_disabled: bool,
+    /// Linux > Group Policy > "Refresh when Group Policy changes" (computer):
+    /// the poll interval in minutes when Enabled...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_watch_minutes: Option<u32>,
+    /// ...Disabled: no polling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub change_watch_disabled: bool,
+}
+
+/// The change watch's poll interval when the policy is not configured.
+pub const CHANGE_WATCH_DEFAULT_MINUTES: u32 = 5;
+
+impl NativeSettings {
+    /// How often the change watch polls the directory, in minutes; `None` when
+    /// it is off (the Linux policy disabled, or background refresh turned off).
+    pub fn change_watch(&self) -> Option<u32> {
+        if self.background_refresh_disabled || self.change_watch_disabled {
+            return None;
+        }
+        Some(self.change_watch_minutes.unwrap_or(CHANGE_WATCH_DEFAULT_MINUTES).clamp(1, 1440))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +82,11 @@ pub struct Rsop {
     pub errors: Vec<String>,
     #[serde(default)]
     pub dry_run: bool,
+    /// What the change watch compares the directory with: the fingerprint of
+    /// the SOM chain and GPOs this refresh read (the last one read online, when
+    /// it was offline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_fingerprint: Option<String>,
 }
 
 pub fn key_for(principal: &Principal) -> String {
@@ -136,6 +162,14 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
         let _ = writeln!(o, "  User policy refresh: at logon only");
     } else if let Some(m) = r.native.user_refresh_minutes {
         let _ = writeln!(o, "  User policy refresh: at logon, then every {m} minutes (plus up to {})", r.native.user_refresh_offset_minutes.unwrap_or(0));
+    }
+    if r.scope == Scope::Machine {
+        let watch = match r.native.change_watch() {
+            Some(1) => "every minute".to_owned(),
+            Some(m) => format!("every {m} minutes"),
+            None => "off".to_owned(),
+        };
+        let _ = writeln!(o, "  Change watch:        {watch}");
     }
 
     let _ = writeln!(o, "\nApplied Group Policy Objects (in order of application; later ones win)");

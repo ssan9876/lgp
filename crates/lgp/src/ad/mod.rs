@@ -96,8 +96,17 @@ impl<'a> AdSource<'a> {
         }))
     }
 
-    fn read_gpo(&self, ldap: &Ldap, dn: &str) -> Result<Option<Gpo>> {
-        let Some(e) = ldap.search_with_sd(dn, LScope::Base, "(objectClass=groupPolicyContainer)", GPO_ATTRS)?.into_iter().next() else {
+    /// A GPO's container; `sd`: with its security descriptor (security
+    /// filtering), which the change watch does not need.
+    fn read_gpo(&self, ldap: &Ldap, dn: &str, sd: bool) -> Result<Option<Gpo>> {
+        const FILTER: &str = "(objectClass=groupPolicyContainer)";
+        let found = if sd {
+            ldap.search_with_sd(dn, LScope::Base, FILTER, GPO_ATTRS)?
+        } else {
+            let attrs: Vec<&str> = GPO_ATTRS.iter().copied().filter(|a| *a != "nTSecurityDescriptor").collect();
+            ldap.search(dn, LScope::Base, FILTER, &attrs)?
+        };
+        let Some(e) = found.into_iter().next() else {
             return Ok(None);
         };
         Ok(Some(Gpo {
@@ -134,20 +143,59 @@ impl<'a> AdSource<'a> {
         sids.dedup();
         Ok(sids)
     }
+
+    /// The principal's directory entry, with its SID and primary group. The
+    /// outer error is a failed search, the inner one an account not found.
+    fn find(&self, ldap: &Ldap, principal: &Principal) -> Result<Result<ldif::Entry>> {
+        let (sam, class) = match principal {
+            Principal::Machine => (self.cfg.computer_account.clone(), "computer"),
+            Principal::User { name, .. } => (Principal::sam_account_name(name).to_owned(), "user"),
+        };
+        let filter = format!("(&(objectCategory={class})(sAMAccountName={}))", escape_filter(&sam));
+        let found = ldap.search(&self.default_nc, LScope::Sub, &filter, &["objectSid", "primaryGroupID"])?;
+        Ok(found.into_iter().find(|e| !e.dn.is_empty()).with_context(|| format!("{class} {sam} not found in {}", self.default_nc)))
+    }
+
+    /// The SOMs of the object `dn` is in, root-most first: site, domain, OUs top-down.
+    fn chain(&self, ldap: &Ldap, dn: &str) -> Result<Vec<Som>> {
+        let mut soms = Vec::new();
+        if let Some(site) = &self.site {
+            let site_dn = format!("CN={site},CN=Sites,{}", self.config_nc);
+            soms.extend(self.read_som(ldap, &site_dn, SomKind::Site)?);
+        }
+        soms.extend(self.read_som(ldap, &self.default_nc, SomKind::Domain)?);
+        for ou in ou_chain(dn) {
+            soms.extend(self.read_som(ldap, &ou, SomKind::Ou)?);
+        }
+        Ok(soms)
+    }
+
+    /// Every GPO linked to `soms` that can be read, by `{GUID}`.
+    fn linked_gpos(&self, ldap: &Ldap, soms: &[Som], sd: bool) -> Result<HashMap<String, Gpo>> {
+        let mut gpos = HashMap::new();
+        for link in soms.iter().flat_map(|s| s.links.iter()) {
+            if gpos.contains_key(&link.guid) {
+                continue;
+            }
+            if let Some(g) = self.read_gpo(ldap, &link.gpo_dn, sd)? {
+                gpos.insert(link.guid.clone(), g);
+            }
+        }
+        Ok(gpos)
+    }
 }
 
 impl<'a> PolicySource for AdSource<'a> {
     fn snapshot(&self, principal: &Principal) -> Result<Snapshot> {
-        let (sam, class, ccache) = match principal {
-            Principal::Machine => (self.cfg.computer_account.clone(), "computer", None),
-            Principal::User { name, ccache } => (Principal::sam_account_name(name).to_owned(), "user", ccache.as_deref()),
+        let ccache = match principal {
+            Principal::Machine => None,
+            Principal::User { ccache, .. } => ccache.as_deref(),
         };
         // Prefer the user's own ticket (as Windows processes user policy in the
         // user's context); fall back to the machine account.
         let ldap = self.ldap(ccache);
-        let filter = format!("(&(objectCategory={class})(sAMAccountName={}))", escape_filter(&sam));
-        let found = match ldap.search(&self.default_nc, LScope::Sub, &filter, &["objectSid", "primaryGroupID"]) {
-            Ok(v) => v,
+        let entry = match self.find(&ldap, principal) {
+            Ok(found) => found?,
             Err(e) if ccache.is_some() => {
                 log::warn!("LDAP with the user's ticket failed ({e}); retrying with the computer account");
                 return self.snapshot(&match principal {
@@ -157,36 +205,22 @@ impl<'a> PolicySource for AdSource<'a> {
             }
             Err(e) => return Err(e),
         };
-        let entry = found.into_iter().find(|e| !e.dn.is_empty()).with_context(|| format!("{class} {sam} not found in {}", self.default_nc))?;
         let (own, _) = Sid::from_bytes(entry.first("objectSid").context("object has no objectSid")?).map_err(|e| anyhow::anyhow!("{e}"))?;
         let sids = self.token_sids(&ldap, &entry.dn, &own, entry.u32("primaryGroupID"))?;
-
-        let mut soms = Vec::new();
-        if let Some(site) = &self.site {
-            let site_dn = format!("CN={site},CN=Sites,{}", self.config_nc);
-            if let Some(s) = self.read_som(&ldap, &site_dn, SomKind::Site)? {
-                soms.push(s);
-            }
-        }
-        if let Some(s) = self.read_som(&ldap, &self.default_nc, SomKind::Domain)? {
-            soms.push(s);
-        }
-        for ou in ou_chain(&entry.dn) {
-            if let Some(s) = self.read_som(&ldap, &ou, SomKind::Ou)? {
-                soms.push(s);
-            }
-        }
-
-        let mut gpos = HashMap::new();
-        for link in soms.iter().flat_map(|s| s.links.iter()) {
-            if gpos.contains_key(&link.guid) {
-                continue;
-            }
-            if let Some(g) = self.read_gpo(&ldap, &link.gpo_dn)? {
-                gpos.insert(link.guid.clone(), g);
-            }
-        }
+        let soms = self.chain(&ldap, &entry.dn)?;
+        let gpos = self.linked_gpos(&ldap, &soms, true)?;
         Ok(Snapshot { dc: self.dc.clone(), site: self.site.clone(), principal_dn: entry.dn, principal_sid: Some(own), sids, soms, gpos })
+    }
+
+    /// The change watch's poll: with the computer's ticket, the principal's
+    /// entry, its SOMs and their GPOs, without token groups or security
+    /// descriptors (what a refresh reads besides).
+    fn fingerprint(&self, principal: &Principal) -> Result<String> {
+        let ldap = self.ldap(None);
+        let entry = self.find(&ldap, principal)??;
+        let soms = self.chain(&ldap, &entry.dn)?;
+        let gpos = self.linked_gpos(&ldap, &soms, false)?;
+        Ok(crate::source::fingerprint(&soms, &gpos))
     }
 
     fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>> {
@@ -310,5 +344,66 @@ mod tests {
         let searches = fake.cmds_of("ldapsearch");
         assert!(searches.len() >= 6, "{:?}", fake.commands());
         assert!(searches.iter().all(|c| c.env.iter().any(|(k, v)| k == "KRB5CCNAME" && v == "FILE:/var/lib/lgp/machine.ccache")));
+    }
+
+    /// The change watch's poll reads less than a refresh (no token groups, no
+    /// security descriptors) and comes to the fingerprint the refresh saves.
+    #[test]
+    fn the_watch_poll_reads_less_and_matches_the_refresh() {
+        use base64::Engine;
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let cfg = Config {
+            domain: "corp.example.com".into(),
+            realm: "CORP.EXAMPLE.COM".into(),
+            computer_account: "LINUX01$".into(),
+            keytab: "/etc/krb5.keytab".into(),
+            domain_controller: None,
+            site: None,
+            sssd_domain: None,
+            network_timeout_secs: 5,
+        };
+        let src = AdSource {
+            sys: &sys,
+            cfg: &cfg,
+            dc: "dc1.corp.example.com".into(),
+            site: None,
+            default_nc: "DC=corp,DC=example,DC=com".into(),
+            config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
+            machine_ccache: "FILE:/var/lib/lgp/machine.ccache".into(),
+            force_download: false,
+        };
+        const P: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
+        let computer = "CN=LINUX01,OU=Linux,DC=corp,DC=example,DC=com";
+        let sid = base64::engine::general_purpose::STANDARD.encode(Sid::well_known("S-1-5-21-1-2-3-1105").to_bytes());
+        fake.respond(
+            &format!("{P}DC=corp,DC=example,DC=com -s sub (&(objectCategory=computer)(sAMAccountName=LINUX01$))"),
+            0,
+            &format!("dn: {computer}\nobjectSid:: {sid}\nprimaryGroupID: 515\n"),
+        );
+        fake.respond(&format!("{P}{computer} -s base"), 0, &format!("dn: {computer}\n"));
+        let gpo = |guid: &str| format!("cn={{{guid}}},cn=policies,cn=system,DC=corp,DC=example,DC=com");
+        for (som, guid) in [
+            ("DC=corp,DC=example,DC=com", "31B2F340-016D-11D2-945F-00C04FB984F9"),
+            ("OU=Linux,DC=corp,DC=example,DC=com", "B0C1A2D3-0000-4000-8000-000000000001"),
+        ] {
+            fake.respond(&format!("{P}{som} -s base"), 0, &format!("dn: {som}\ngPLink: [LDAP://{};0]\ngPOptions: 0\n", gpo(guid)));
+            fake.respond(
+                &format!("{P}{} -s base", gpo(guid)),
+                0,
+                &format!("dn: {}\ncn: {{{guid}}}\ndisplayName: GPO {guid}\nversionNumber: 7\nflags: 0\n", gpo(guid)),
+            );
+        }
+        let snap = src.snapshot(&Principal::Machine).unwrap();
+        assert_eq!(snap.gpos.len(), 2);
+        let refreshed = crate::source::fingerprint(&snap.soms, &snap.gpos);
+
+        fake.log.lock().unwrap().clear();
+        assert_eq!(src.fingerprint(&Principal::Machine).unwrap(), refreshed);
+        let reads = fake.commands();
+        assert_eq!(reads.len(), 5, "the account, two SOMs, two GPOs: {reads:?}");
+        assert!(
+            reads.iter().all(|c| !c.contains(" -E ") && !c.contains("nTSecurityDescriptor") && !c.contains("tokenGroups") && !c.contains("member:")),
+            "{reads:?}"
+        );
     }
 }
