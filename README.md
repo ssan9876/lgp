@@ -36,7 +36,7 @@ Security filtering, WMI filters                                         sshd, su
   domain is unreachable; version-based SYSVOL caching.
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
-  that won it.
+  that won it; `lgp result --html` writes it as one HTML file, like `gpresult /h`.
 * **38 Linux policies** in 12 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
@@ -86,6 +86,19 @@ sudo lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=exampl
 Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
 Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
+
+`lgp result --html report.html` writes the same result as one self-contained HTML file
+to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). It holds the
+computer's result: name, time, domain controller, site, online or offline, the
+applied GPOs in order with their link and Enforced, the GPOs not applied with the
+reason, each extension with its status, changes, items and warnings, every setting
+with its values and the GPO that won it, and the errors. Add `--user <name>` for one
+user's result, or `--all-users` for every user with a saved result. The report is made
+from the results the last refreshes saved, so it refreshes nothing, reads nothing from
+the domain and also works offline. It needs no network to open either: the style is
+inline, and there is no script and no remote font or image. Errors and warnings
+are marked with a word as well as a colour, so they still show when printed in
+black and white.
 
 ## User policy
 

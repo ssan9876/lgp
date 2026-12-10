@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`lgp result --html <FILE>`**: the result of the last refresh as one self-contained
+  HTML file to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). It has
+  the computer's section (name, time, DC, site, online or offline, applied and
+  not-applied GPOs, each extension's status, changes, items and warnings, every setting
+  with its winning GPO, the native Group Policy settings, the errors), plus one user's
+  with `--user <name>` or every saved user's with `--all-users`. It is made from the
+  saved results only (no refresh, no domain access), states the lgp version and when it
+  was written, uses inline CSS only (no script, no remote resource), and marks errors
+  and warnings with a word, not colour alone. Every text from the results is
+  HTML-escaped. `--json` with `--html` is an error.
+
 ## [0.1.0-alpha.5] - 2026-12-10
 
 ### Added
