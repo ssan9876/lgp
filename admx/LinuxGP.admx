@@ -344,6 +344,18 @@
         <list id="Profiles" key="Software\Policies\LinuxGP\Security\AppArmorComplainProfiles_Profiles" valuePrefix="Item" />
       </elements>
     </policy>
+    <policy name="EnterpriseRoots" class="Machine" displayName="$(string.EnterpriseRoots)" explainText="$(string.EnterpriseRoots_Help)" key="Software\Policies\LinuxGP\Certificates" valueName="EnterpriseRoots">
+      <parentCategory ref="Linux_Security" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="SmartcardNtAuth" class="Machine" displayName="$(string.SmartcardNtAuth)" explainText="$(string.SmartcardNtAuth_Help)" key="Software\Policies\LinuxGP\Certificates" valueName="SmartcardNtAuth">
+      <parentCategory ref="Linux_Security" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
     <policy name="GnomeScreenLock" class="Machine" displayName="$(string.GnomeScreenLock)" explainText="$(string.GnomeScreenLock_Help)" presentation="$(presentation.GnomeScreenLock)" key="Software\Policies\LinuxGP\Desktop\GNOME" valueName="GnomeScreenLock">
       <parentCategory ref="Linux_Desktop" />
       <supportedOn ref="SUPPORTED_LinuxGP" />

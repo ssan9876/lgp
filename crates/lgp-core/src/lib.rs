@@ -6,6 +6,8 @@
 //!
 //! * [`regpol`]   parses and writes `Registry.pol`, where GPMC stores
 //!   Administrative Template settings.
+//! * [`certblob`] takes the certificate out of the blobs GPMC stores there for
+//!   Public Key Policies.
 //! * [`registry`] merges several GPOs' `Registry.pol` files into one virtual
 //!   policy registry, keeping track of which GPO won each value.
 //! * [`resolve`]  decides which GPOs apply, and in what order: Site, Domain,
@@ -18,6 +20,7 @@
 //!   to settings; [`admx`] renders the same definitions as ADMX/ADML.
 
 pub mod admx;
+pub mod certblob;
 pub mod defs;
 pub mod dn;
 pub mod gplink;

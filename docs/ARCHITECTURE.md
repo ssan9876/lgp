@@ -6,6 +6,7 @@
 crates/lgp-core   I/O-free Group Policy logic (unit-tested without a domain)
   regpol.rs       Registry.pol (PReg) reader/writer — MS-GPREG
   registry.rs     merged policy registry with per-value provenance (**del, **delvals, ...)
+  certblob.rs     the certificate in a Public Key Policies blob (Registry.pol, property 32)
   gplink.rs       gPLink / gPOptions parsing
   resolve.rs      which GPOs apply and in what order — MS-GPOL 3.2.5.1
   secdesc.rs      security filtering: "Apply Group Policy" right from nTSecurityDescriptor
@@ -88,6 +89,7 @@ successful refresh is re-applied from the cache (so drift is still corrected).
 | User Group Policy loopback processing mode | `...\Windows\System` `UserPolicyMode` |
 | Scripts (Startup/Shutdown/Logon/Logoff) | `<GPO>\{Machine,User}\Scripts\scripts.ini` |
 | Allow/Deny log on locally, through RDS | evaluated by SSSD (`ad_gpo_access_control = enforcing`) |
+| Public Key Policies > Trusted Root Certification Authorities | `HKLM\Software\Policies\Microsoft\SystemCertificates\Root\Certificates\<SHA-1>` `Blob` (`lgp-core::certblob`); enterprise roots and NTAuth from Public Key Services over LDAP |
 
 ## Adding a policy
 

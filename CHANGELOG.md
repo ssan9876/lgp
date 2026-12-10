@@ -86,7 +86,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a host name that is not plain is skipped; ssh is stopped after `-TimeoutSeconds`); `-WhatIf` lists what it
   would do. `tools/windows/Test-InvokeLgpUpdate.ps1` checks it
   without a domain.
-
 - **AppArmor and SELinux mode** (Linux > Local Account Security), two policies that
   weaken security for a limited time and are undone exactly. *SELinux mode* (Enforcing
   or Permissive) runs `setenforce` and sets the `SELINUX=` line of
@@ -97,6 +96,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the mode it ran in before. It also removes only the symlinks it created and reloads
   those profiles with `apparmor_parser -r`. Each record is saved before its change. lgp never enables or disables SELinux or AppArmor and never
   writes `SELINUX=disabled`. Profile names with `/` or `..` are refused.
+- **Trusted root certificates** (new extension "Trusted Root Certificates", run first so
+  packages can come from a repository behind an internal CA). The roots of a GPO's
+  Computer Configuration > Windows Settings > Security Settings > Public Key Policies >
+  Trusted Root Certification Authorities (read from Registry.pol, merged across GPOs) and
+  the enterprise roots published in Active Directory (`CN=Certification Authorities` in
+  Public Key Services, trusted by default as on Windows; the new Linux policy
+  *Trust the enterprise root CAs published in Active Directory* Disabled turns them off;
+  offline the set read last stays) go to `/usr/local/share/ca-certificates/lgp/` with
+  `update-ca-certificates` (Debian, Ubuntu) or `/etc/pki/ca-trust/source/anchors/lgp-*.pem`
+  with `update-ca-trust extract` (RHEL family), the tool run only when the set changed.
+  Each certificate must parse (`openssl x509`), be a CA (`basicConstraints CA:TRUE`) that
+  is valid now, and for a GPO match the SHA-1 thumbprint it is stored under (`sha1sum`)
+  and carry no *Certificate purposes* (the Linux trust store cannot limit a root to some
+  purposes); one that fails is skipped with a warning naming the GPO and thumbprint. A
+  failed `update-ca-certificates`/`update-ca-trust` is retried, and `lgp leave` keeps its
+  state until it succeeds. Not applicable on SUSE and Arch.
+  The new policy *Trust the NTAuth store for smart-card logon (SSSD)* writes the NTAuth
+  store to `/etc/sssd/pki/lgp-ntauth.pem` and points SSSD's `pam_cert_db_path` at it
+  (`/etc/sssd/conf.d/90-lgp-ntauth.conf`) unless the computer already sets it. `lgp
+  result` lists each root with its subject, thumbprint and source; unlinking, Disabled
+  and `lgp leave` remove them, and CA files lgp did not write are never touched.
 
 ### Changed
 

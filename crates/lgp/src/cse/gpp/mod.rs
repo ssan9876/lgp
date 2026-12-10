@@ -96,7 +96,7 @@ impl ItemOutcome {
 /// One preference item in `lgp result`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemResult {
-    /// GPO display name.
+    /// GPO display name; empty for an item no GPO set (an AD enterprise root).
     pub gpo: String,
     /// "Local user", "Local group", ...
     pub kind: String,

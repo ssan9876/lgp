@@ -203,7 +203,8 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
         }
         for i in &x.items {
             let detail = i.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default();
-            let _ = writeln!(o, "         * {:8} {} \"{}\" [GPO {}]{detail}", i.outcome.label(), i.kind, i.name, i.gpo);
+            let gpo = if i.gpo.is_empty() { String::new() } else { format!(" [GPO {}]", i.gpo) };
+            let _ = writeln!(o, "         * {:8} {} \"{}\"{gpo}{detail}", i.outcome.label(), i.kind, i.name);
         }
         for w in &x.warnings {
             let _ = writeln!(o, "         ! {w}");

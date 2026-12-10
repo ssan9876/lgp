@@ -96,6 +96,23 @@ pub trait Directory {
     /// sAMAccountName of the account or group with this SID (`S-1-5-21-...`), if
     /// the domain has it.
     fn sid_name(&self, sid: &str) -> Result<Option<String>>;
+    /// The certificates (DER `cACertificate` values) Active Directory publishes in
+    /// `store`, read with the computer's credentials. A directory that cannot read
+    /// them fails, so the caller keeps what it had instead of removing it.
+    fn pki_certificates(&self, store: PkiStore) -> Result<Vec<Vec<u8>>> {
+        anyhow::bail!("this directory does not publish {store:?} certificates")
+    }
+}
+
+/// The certificate stores under `CN=Public Key Services,CN=Services` of the
+/// configuration partition that every domain member reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PkiStore {
+    /// `CN=Certification Authorities`: the enterprise root CAs, which Windows
+    /// domain members trust without any policy.
+    RootCas,
+    /// `CN=NTAuthCertificates`: the CAs trusted to issue smart-card logon certificates.
+    NtAuth,
 }
 
 #[cfg(test)]

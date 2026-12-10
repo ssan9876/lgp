@@ -1,1 +1,4 @@
 * text=auto eol=lf
+*.der binary
+*.blob binary
+*.pol binary

@@ -37,11 +37,12 @@ Security filtering, WMI filters                                         sshd, su
 * **`lgp update`** / **`lgp result`** — `gpupdate` and `gpresult`: applied and
   filtered GPOs with reasons, each extension's outcome, every setting and the GPO
   that won it; `lgp result --html` writes it as one HTML file, like `gpresult /h`.
-* **44 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
+* **46 Linux policies** in 13 areas (see `lgp policies`): SSH server, sudo, logon
   restrictions, login banners, sysctl, kernel modules / USB storage, packages,
   systemd services, nftables firewall, environment and proxy, local password
   quality and password ages of existing local accounts, SELinux mode and AppArmor
-  complain mode, GNOME settings and screen
+  complain mode, trust of the domain's enterprise root CAs and NTAuth store, GNOME
+  settings and screen
   lock, Group Policy (the user refresh interval and the change watch), and System:
   time servers (chrony or systemd-timesyncd: the site's domain
   controllers or a list), automatic updates (unattended-upgrades or dnf-automatic:
@@ -68,6 +69,10 @@ Security filtering, WMI filters                                         sshd, su
   local accounts (pwquality, `login.defs`, pam_pwhistory, pam_faillock; `chage` on request),
   and Restricted Groups (the exact members of Administrators, which is `sudo` or
   `wheel`, and other local groups). See [Security Settings](#security-settings).
+* **Trusted root certificates** — the root CAs of a GPO's Public Key Policies and the
+  enterprise roots published in Active Directory go into the system trust store, as
+  on Windows; the NTAuth store can feed SSSD's smart-card logon. See
+  [Trusted root certificates](#trusted-root-certificates).
 * **No tattooing** — every file lgp writes is tracked with a backup of the original;
   when a GPO stops applying, its settings are removed and originals restored.
   Services, sysctl values and lgp-installed packages are returned to their previous
@@ -883,6 +888,59 @@ Where SELinux is disabled (enabling it needs a relabel and a reboot) or AppArmor
 enabled, the policy changes nothing and `lgp result` shows a warning. Profile names with
 `/` or `..` are refused, and unknown names give a warning. `lgp result` shows the mode
 before and after under "AppArmor and SELinux Mode".
+
+## Trusted root certificates
+
+A Windows domain member trusts the domain's root CAs without anyone copying files; lgp
+does the same for the system trust store, which OpenSSL, GnuTLS, NSS (through p11-kit
+on RHEL), curl, package managers and most programs read.
+
+* **Roots in a GPO**: Computer Configuration > Policies > Windows Settings > Security
+  Settings > Public Key Policies > Trusted Root Certification Authorities (right-click,
+  *Import*). GPMC stores each certificate in the GPO's Registry.pol under
+  `Software\Policies\Microsoft\SystemCertificates\Root\Certificates\<SHA-1 thumbprint>`;
+  lgp merges them across GPOs like any registry policy, so unlinking the GPO removes them.
+* **Enterprise roots**: the certificates in `CN=Certification Authorities,CN=Public Key
+  Services,CN=Services` of the configuration partition, where an enterprise CA (AD CS)
+  publishes itself and `certutil -dspublish -f ca.cer RootCA` puts a CA. They are trusted
+  by default; Administrative Templates > Linux > Local Account Security > *Trust the
+  enterprise root CAs published in Active Directory* Disabled turns them off. When the
+  domain cannot be reached, the set read last stays.
+* **NTAuth (opt-in)**: *Trust the NTAuth store for smart-card logon (SSSD)* Enabled writes
+  the CAs of `CN=NTAuthCertificates` (`certutil -dspublish -f ca.cer NTAuthCA`) to
+  `/etc/sssd/pki/lgp-ntauth.pem` and sets SSSD's `pam_cert_db_path` to it in
+  `/etc/sssd/conf.d/90-lgp-ntauth.conf`, unless the computer already sets
+  `pam_cert_db_path`, which lgp then leaves alone (with a warning). Turning smart-card
+  logon on in SSSD (`pam_cert_auth`) is up to you.
+
+  This is not quite what Windows does. On Windows, NTAuth is an extra filter: a
+  smart-card logon certificate must chain to a trusted root *and* its issuing CA must
+  be in NTAuth. SSSD has one list, so on Linux the NTAuth CAs *are* the trust anchors
+  for smart-card logon, and the system trust store plays no part in it. SSSD then no
+  longer reads its default database, `/etc/sssd/pki/sssd_auth_ca_db.pem`; lgp warns
+  when that file is not empty.
+
+Before a certificate is trusted, OpenSSL must parse it, it must be a CA
+(`basicConstraints CA:TRUE`) that is valid now (a CA not valid yet is trusted at the first
+refresh after its start date), and a GPO's certificate must have the SHA-1 its registry
+key names (`sha1sum`). A GPO's certificate with *Certificate purposes* set in GPMC
+("Enable only the following purposes", or purposes disabled) is refused too: Windows
+trusts it only for those purposes, and the Linux trust store cannot limit a root that
+way, so it would trust it for everything. One that fails is skipped with a warning naming
+the GPO and thumbprint. Intermediate CAs, Enterprise Trust, Trusted Publishers,
+Untrusted Certificates, per-user stores and certificate autoenrollment are not handled.
+
+| Distribution | lgp writes | then runs |
+|---|---|---|
+| Debian, Ubuntu | `/usr/local/share/ca-certificates/lgp/<sha1>.crt` | `update-ca-certificates` |
+| RHEL, Rocky, Alma, Fedora | `/etc/pki/ca-trust/source/anchors/lgp-<sha1>.pem` | `update-ca-trust extract` |
+| SUSE, Arch, others | nothing: "Trusted Root Certificates" is Not applicable there, with a warning naming the roots it did not add | |
+
+The update tool runs only when the set changed (and again at the next refresh if it
+failed; `lgp leave` then keeps its state and says what to run, because until it runs the
+bundle may still trust the roots lgp removed). lgp only ever removes its own files: CA files an admin put in those folders stay.
+`lgp result` lists each root with its subject, thumbprint and where it came from (the GPO,
+or "AD enterprise root"); `lgp leave` removes them all.
 
 ## Supported distributions
 
