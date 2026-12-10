@@ -33,32 +33,46 @@
 //! * root is never removed from a group; system accounts (local, uid outside
 //!   `UID_MIN`..`UID_MAX`) are never added or removed; no user is removed from
 //!   their primary group.
-//! * **The administrators group never loses its last local member who can log
-//!   in** (a local account from `UID_MIN` to `UID_MAX` with a login shell, not
-//!   expired): lgp keeps one ("kept <user>: last local administrator"), so a
-//!   domain outage cannot shut every administrator out. Domain users and groups
-//!   do not count. Nor is it ever left with no member and no sudo group.
-//! * A group with a member lgp cannot resolve now (offline, a SID the domain does
-//!   not know, a name NSS does not find) is not changed at all.
-//! * Additions are written first, then the sudo rights, then removals.
+//! * **The administrators group never loses its last local administrator.** A
+//!   local account from `UID_MIN` to `UID_MAX` that can log in with a password
+//!   (a password hash that is not locked, not expired or inactive, a shell
+//!   `/etc/shells` lists that is not nologin, false, true or git-shell): if the
+//!   group has one, it keeps at least one (the lowest uid: "kept <user>: last
+//!   local administrator"). If it has none (a cloud image whose account logs in
+//!   with a key only), every local member who may log in (the same without the
+//!   password and `/etc/shells`) stays. Domain users and groups do not count, so
+//!   a domain outage cannot shut every administrator out. Nor is the group ever
+//!   left with no member and no sudo group. The same holds for Debian's `admin`
+//!   group when `/etc/sudoers` names it.
+//! * An entry lgp cannot resolve now (offline, a name NSS does not find) holds
+//!   back the group's removals (members, and the preference's sudo groups left
+//!   out): what is resolved is added, and what lgp added that no line names any
+//!   more still goes. A SID the domain does not know is skipped with a warning.
+//! * Additions are written first, then the sudo rights, then removals; the state
+//!   is saved around each change, so a crash loses no record.
 //!
-//! **Revert**: every addition and removal is recorded; when a line no longer
-//! applies, and on `lgp leave`, lgp puts back the members it removed and removes
-//! the ones it added (not the ones that were there before), and takes its sudo
-//! part out. Windows leaves Restricted Groups in place (tattooing); lgp does not.
+//! **Revert**: every addition and removal is recorded with the account's uid and
+//! whether it is local or a domain one; when a line no longer applies, and on
+//! `lgp leave`, lgp puts back the members it removed and removes the ones it
+//! added (not the ones that were there before), each only if the account of
+//! that name is still the one recorded, and takes its sudo part out. Windows
+//! leaves Restricted Groups in place (tattooing); lgp does not.
 //!
 //! **With the Local Users and Groups preference**: Security Settings apply after
 //! preferences, as on Windows. A group that a `__Members` line sets is Restricted
-//! Groups' alone: preference items that change it are skipped as overridden
-//! (and their removal waits), and in the administrators group the preference's
-//! sudo groups that the list leaves out are taken out (and put back with the
-//! rest). A member that a `__Memberof` line adds is never removed by a preference
-//! item. So the two never undo each other at every refresh.
+//! Groups' alone: preference items that change its members are skipped as
+//! overridden (and their removal waits). `lgp-admins` is composed from both
+//! parts: the preference's part (what its items ask, kept whole), minus the
+//! groups an administrators `__Members` line leaves out (commented out), plus
+//! Restricted Groups' part; each reverts only its own part. A member that a
+//! `__Memberof` line adds is never removed by a preference item, and one a
+//! preference item adds too stays when Restricted Groups goes. So the two never
+//! undo each other at every refresh.
 
 use super::{SecState, Templates, ID};
 use crate::cse::gpp::local_users_groups::{
-    admin_group, is_expired, local_group, local_user, login_defs, shadow_field, sudoers_reads_dropins, write_admin_sudo, AdminSudo, Member, PwEntry, Resolver,
-    ADMINISTRATORS_SID, ADMIN_SUDOERS, USERS_SID,
+    admin_group, is_expired, local_group, local_user, login_defs, preference_members, shadow_field, sudoers_groups, sudoers_reads_dropins, write_admin_sudo,
+    AdminSudo, Member, PwEntry, Resolver, ADMINISTRATORS_SID, ADMIN_SUDOERS, USERS_SID,
 };
 use crate::cse::gpp::{ItemOutcome, ItemResult};
 use crate::cse::groups::nss_name;
@@ -74,6 +88,56 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const KIND: &str = "Restricted Groups";
 const SECTION: &str = "Group Membership";
 
+/// One member lgp added or removed, and which account it was: only that account
+/// is put back or taken out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Entry {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// A local account (`/etc/passwd`); else a domain one (NSS).
+    pub local: bool,
+    /// The entry of the line that asked for it (an added member).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub line: String,
+}
+
+impl Entry {
+    fn new(sys: &Sys, name: &str, line: Option<&String>) -> Entry {
+        let now = account(sys, name);
+        Entry { name: name.to_owned(), uid: now.map(|a| a.0), local: now.is_some_and(|a| a.1), line: line.cloned().unwrap_or_default() }
+    }
+
+    /// Whether the account called so now is the one recorded.
+    fn matches(&self, now: Option<(u32, bool)>) -> bool {
+        now.is_some_and(|(uid, local)| local == self.local && self.uid.is_none_or(|u| u == uid))
+    }
+}
+
+/// The account `name` is now: its uid, and whether it is local. `None`: none.
+fn account(sys: &Sys, name: &str) -> Option<(u32, bool)> {
+    if let Some(u) = local_user(sys, name) {
+        return Some((u.uid, true));
+    }
+    let out = sys.query(Cmd::new("getent").args(["passwd", name]).timeout_secs(30)).ok()?;
+    if !out.ok() {
+        return None;
+    }
+    let uid = out.stdout.lines().next()?.split(':').nth(2)?.trim().parse().ok()?;
+    Some((uid, false))
+}
+
+fn has(v: &[Entry], name: &str) -> bool {
+    v.iter().any(|e| e.name == name)
+}
+
+fn take(v: &mut Vec<Entry>, name: &str) -> bool {
+    let before = v.len();
+    v.retain(|e| e.name != name);
+    v.len() != before
+}
+
 /// What lgp did to one local group (`SecState::restricted`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -82,10 +146,10 @@ pub struct GroupRecord {
     pub gid: Option<u32>,
     /// Members lgp added that were not members before.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub added: Vec<String>,
+    pub added: Vec<Entry>,
     /// Members lgp removed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub removed: Vec<String>,
+    pub removed: Vec<Entry>,
     /// The GPO whose `__Members` line sets the members (the preference leaves the group alone).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<String>,
@@ -110,15 +174,15 @@ pub struct RgState {
     /// By local group name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, GroupRecord>,
-    /// Groups lgp took out of the preferences' part of `lgp-admins` (the
-    /// administrators group set with `__Members`): put back when that ends.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sudo_removed: Vec<String>,
+    /// The groups of Restricted Groups' part of `lgp-admins`, with the entry of
+    /// the line that asked for each (kept while a line cannot be resolved).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sudo: BTreeMap<String, String>,
 }
 
 impl RgState {
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.sudo_removed.is_empty()
+        self.groups.is_empty() && self.sudo.is_empty()
     }
 }
 
@@ -130,6 +194,8 @@ pub struct Overrides {
     pub exact: BTreeMap<String, String>,
     /// Members `__Memberof` lines add, by group.
     pub keep: BTreeMap<String, BTreeSet<String>>,
+    /// Members Restricted Groups added, by group.
+    pub added: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Overrides {
@@ -141,6 +207,11 @@ impl Overrides {
     /// Whether Restricted Groups adds `member` to `group`.
     pub fn adds(&self, group: &str, member: &str) -> bool {
         self.keep.get(group).is_some_and(|m| m.contains(member))
+    }
+
+    /// Whether Restricted Groups added `member` to `group` (it was not a member before).
+    pub fn added(&self, group: &str, member: &str) -> bool {
+        self.added.get(group).is_some_and(|m| m.contains(member))
     }
 }
 
@@ -156,6 +227,9 @@ pub fn overrides(ctx: &CseCtx) -> Overrides {
     for (g, r) in &st.restricted.groups {
         if !r.memberof.is_empty() {
             o.keep.insert(g.clone(), r.memberof.iter().cloned().collect());
+        }
+        if !r.added.is_empty() {
+            o.added.insert(g.clone(), r.added.iter().map(|e| e.name.clone()).collect());
         }
     }
     let t = super::load(ctx);
@@ -313,7 +387,8 @@ fn principal(ctx: &CseCtx, resolver: &Resolver, raw: &str) -> Who {
         };
         let sam = match dir.sid_name(&sid) {
             Ok(Some(n)) => n,
-            Ok(None) => return Who::Hold(format!("{raw}: the domain has no account with this SID")),
+            // The domain answered: there is no such account to wait for.
+            Ok(None) => return Who::Skip(format!("{raw}: the domain has no account with this SID")),
             Err(e) => return Who::Hold(format!("{raw}: {e:#}")),
         };
         if resolver.domain.is_empty() {
@@ -341,7 +416,11 @@ struct Want {
     adds: BTreeSet<String>,
     sudo: BTreeSet<String>,
     gpos: Vec<String>,
-    /// Why the group is left as it is.
+    /// The entry of the line that asks for each member and sudo group.
+    asked: BTreeMap<String, String>,
+    /// Every entry of the lines, resolved or not ([`norm`]).
+    raw: BTreeSet<String>,
+    /// Why the group cannot be fully applied (an entry not resolved now).
     hold: Vec<String>,
     /// Entries skipped.
     notes: Vec<String>,
@@ -364,6 +443,12 @@ impl Want {
         s
     }
 
+    /// Whether a line may ask for what `line` named: it does, or one cannot be
+    /// resolved now and the entry (or its line) is still there.
+    fn may_ask(&self, name: &str, line: &str) -> bool {
+        self.listed().contains(name) || self.sudo_groups().contains(name) || (!self.hold.is_empty() && (line.is_empty() || self.raw.contains(&norm(line))))
+    }
+
     fn gpo(&self) -> String {
         let mut g: Vec<&str> = self.exact.iter().map(|e| e.0.as_str()).collect();
         for x in &self.gpos {
@@ -373,6 +458,11 @@ impl Want {
         }
         g.join(", ")
     }
+}
+
+/// An entry as written in a line, for comparing lines across refreshes.
+fn norm(entry: &str) -> String {
+    entry.trim().to_uppercase()
 }
 
 /// Reads the lines into what each local group should become; lines that change
@@ -442,11 +532,14 @@ fn wants(ctx: &mut CseCtx, t: &Templates, items: &mut Vec<ItemResult>) -> BTreeM
                     if !w.gpos.contains(&l.gpo) {
                         w.gpos.push(l.gpo.clone());
                     }
+                    w.raw.insert(norm(&l.group));
                     match who {
                         Who::User(u) => {
+                            w.asked.entry(u.clone()).or_insert_with(|| l.group.clone());
                             w.adds.insert(u);
                         }
                         Who::Group(g) if admin => {
+                            w.asked.entry(g.clone()).or_insert_with(|| l.group.clone());
                             w.sudo.insert(g);
                         }
                         Who::Group(g) => {
@@ -472,11 +565,14 @@ fn wants(ctx: &mut CseCtx, t: &Templates, items: &mut Vec<ItemResult>) -> BTreeM
         let w = wants.get_mut(&name).expect("a winner has a want");
         let (mut users, mut groups) = (BTreeSet::new(), BTreeSet::new());
         for e in &l.entries {
+            w.raw.insert(norm(e));
             match principal(ctx, &resolver, e) {
                 Who::User(u) => {
+                    w.asked.insert(u.clone(), e.clone());
                     users.insert(u);
                 }
                 Who::Group(g) if w.admin => {
+                    w.asked.insert(g.clone(), e.clone());
                     groups.insert(g);
                 }
                 Who::Group(g) => {
@@ -500,25 +596,89 @@ fn wants(ctx: &mut CseCtx, t: &Templates, items: &mut Vec<ItemResult>) -> BTreeM
 
 struct Facts {
     admin: Option<String>,
+    /// Debian's `admin` group when `/etc/sudoers` gives it rights too (`%admin`)
+    /// and it is not the administrators group: the administrators' rails apply to it.
+    other_admin: Option<String>,
     uid_min: u32,
     uid_max: u32,
     /// Sudo reads `/etc/sudoers.d`: the groups in `lgp-admins` are administrators.
     sudo_counts: bool,
+    /// The login shells `/etc/shells` lists, if there is one.
+    shells: Option<Vec<String>>,
 }
 
 impl Facts {
+    fn new(ctx: &CseCtx) -> Facts {
+        let sys = ctx.sys;
+        let admin = admin_group(sys, ctx.distro);
+        let sudoers = sys.read_string_opt("/etc/sudoers").ok().flatten().unwrap_or_default();
+        let other_admin = (admin.as_deref() != Some("admin") && local_group(sys, "admin").is_some() && sudoers_groups(&sudoers).iter().any(|g| g == "admin"))
+            .then(|| "admin".to_owned());
+        let shells = sys
+            .read_string_opt("/etc/shells")
+            .ok()
+            .flatten()
+            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_owned).collect());
+        Facts {
+            admin,
+            other_admin,
+            uid_min: login_defs(sys, "UID_MIN", 1000),
+            uid_max: login_defs(sys, "UID_MAX", 60000),
+            sudo_counts: sys.have("sudo") && sudoers_reads_dropins(sys),
+            shells,
+        }
+    }
+
     /// A local account outside UID_MIN..UID_MAX (root included): never added or removed.
     fn system(&self, u: &PwEntry) -> bool {
         u.uid == 0 || u.uid < self.uid_min || u.uid > self.uid_max
     }
 
-    /// A local account that can log in: not a system account, a login shell, not expired.
-    fn can_log_in(&self, sys: &Sys, name: &str) -> Option<u32> {
-        let u = local_user(sys, name)?;
-        // An empty shell is /bin/sh.
-        let no_shell = matches!(u.shell.rsplit('/').next(), Some("nologin" | "false"));
-        (!self.system(&u) && !no_shell && !is_expired(&shadow_field(sys, name, 7))).then_some(u.uid)
+    /// The administrators group, or another group sudoers makes administrators.
+    fn admins(&self, group: &str) -> bool {
+        self.admin.as_deref() == Some(group) || self.other_admin.as_deref() == Some(group)
     }
+
+    /// A local account that may be able to log in: not a system account, a login
+    /// shell, not expired. Its uid.
+    fn loose(&self, sys: &Sys, name: &str) -> Option<u32> {
+        let u = local_user(sys, name)?;
+        (!self.system(&u) && !bad_shell(&u.shell) && !is_expired(&shadow_field(sys, name, 7))).then_some(u.uid)
+    }
+
+    /// A local account that can log in with a password: [`Facts::loose`], a
+    /// password hash that is not locked, not inactive, a shell `/etc/shells` lists.
+    fn strict(&self, sys: &Sys, name: &str) -> Option<u32> {
+        let uid = self.loose(sys, name)?;
+        let shell = local_user(sys, name)?.shell;
+        // An empty shell is /bin/sh.
+        let shell = if shell.trim().is_empty() { "/bin/sh".to_owned() } else { shell.trim().to_owned() };
+        if self.shells.as_ref().is_some_and(|s| !s.contains(&shell)) {
+            return None;
+        }
+        let hash = shadow_field(sys, name, 1);
+        if hash.is_empty() || hash.starts_with('!') || hash.starts_with('*') {
+            return None;
+        }
+        (!inactive(sys, name)).then_some(uid)
+    }
+}
+
+/// A shell nobody logs in with.
+fn bad_shell(shell: &str) -> bool {
+    matches!(shell.trim().rsplit('/').next(), Some("nologin" | "false" | "true" | "git-shell"))
+}
+
+/// Whether the password expired and the inactive days after it are over
+/// (`/etc/shadow`): the account can no longer log in.
+fn inactive(sys: &Sys, name: &str) -> bool {
+    let num = |i| shadow_field(sys, name, i).parse::<i64>().ok();
+    let (Some(last), Some(max), Some(inact)) = (num(2), num(4), num(6)) else { return false };
+    if last <= 0 || !(0..99999).contains(&max) || inact < 0 {
+        return false;
+    }
+    let today = (chrono::Local::now().date_naive() - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date")).num_days();
+    today > last + max + inact
 }
 
 /// What a refresh did to one group, for `lgp result`.
@@ -556,10 +716,14 @@ fn push_once(v: &mut Vec<String>, s: &str) {
     }
 }
 
-fn drop_from(v: &mut Vec<String>, s: &str) -> bool {
-    let before = v.len();
-    v.retain(|x| x != s);
-    v.len() != before
+/// Saves the state with `rec` as it is now: a crash between two changes loses no record.
+fn checkpoint(ctx: &mut CseCtx, st: &SecState, group: &str, rec: &GroupRecord) {
+    let mut snap = st.clone();
+    snap.restricted.groups.insert(group.to_owned(), rec.clone());
+    ctx.state.cse_set(ID, &snap);
+    if let Err(e) = ctx.state.save(ctx.sys) {
+        log::warn!("cannot save the state: {e:#}");
+    }
 }
 
 /// Applies the Restricted Groups lines and reverts what no longer applies. Returns
@@ -567,26 +731,39 @@ fn drop_from(v: &mut Vec<String>, s: &str) -> bool {
 pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec<ItemResult>) -> Vec<String> {
     let sys = ctx.sys;
     let mut wants = wants(ctx, t, items);
-    let facts = Facts {
-        admin: admin_group(sys, ctx.distro),
-        uid_min: login_defs(sys, "UID_MIN", 1000),
-        uid_max: login_defs(sys, "UID_MAX", 60000),
-        sudo_counts: sys.have("sudo") && sudoers_reads_dropins(sys),
-    };
-    let rg = &mut st.restricted;
-    let mut names: BTreeSet<String> = wants.keys().chain(rg.groups.keys()).cloned().collect();
-    if let Some(admin) = &facts.admin {
-        if !AdminSudo::read(sys).restricted.is_empty() || !rg.sudo_removed.is_empty() {
-            names.insert(admin.clone());
-        }
-    }
+    let facts = Facts::new(ctx);
+    let file = AdminSudo::read(sys);
+    let mut names: BTreeSet<String> = wants.keys().chain(st.restricted.groups.keys()).cloned().collect();
     let mut errors = Vec::new();
+    match &facts.admin {
+        Some(admin) => {
+            if !file.restricted.is_empty() || file.exclusive || !st.restricted.sudo.is_empty() {
+                names.insert(admin.clone());
+            }
+        }
+        // No administrators group any more: Restricted Groups' sudo part goes all the same.
+        None if !file.restricted.is_empty() || file.exclusive => {
+            let sudo = AdminSudo { restricted: Vec::new(), exclusive: false, ..file.clone() };
+            match write_admin_sudo(ctx, &sudo) {
+                Ok(None) => {
+                    let now = sudo.effective();
+                    for s in file.effective().into_iter().filter(|s| !now.contains(s)) {
+                        ctx.changes.push(format!("took administrator rights (sudo) from group {s} (Restricted Groups)"));
+                    }
+                    st.restricted.sudo.clear();
+                }
+                Ok(Some(why)) => errors.push(why),
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        None => st.restricted.sudo.clear(),
+    }
     for name in names {
         let want = wants.remove(&name).unwrap_or_default();
-        let mut rec = rg.groups.remove(&name).unwrap_or_default();
+        let mut rec = st.restricted.groups.remove(&name).unwrap_or_default();
         let was = rec.clone();
         let mut done = Done::default();
-        let result = converge(ctx, &facts, &name, &want, &mut rec, &mut rg.sudo_removed, &mut done);
+        let result = converge(ctx, &facts, &name, &want, &mut rec, st, &mut done);
         let applies = want.exact.is_some() || !want.gpos.is_empty();
         let shown = if want.shown.is_empty() || want.shown == name { name.clone() } else { format!("{} ({name})", want.shown) };
         let mut detail = Vec::new();
@@ -610,7 +787,7 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
                 Some(ItemOutcome::Failed)
             }
             Ok(()) if !want.hold.is_empty() => {
-                let why = format!("left as it is: {}", want.hold.join("; "));
+                let why = format!("not fully applied: {}; no member is removed until every entry is resolved", want.hold.join("; "));
                 ctx.warnings.push(format!("{KIND}: group {name}: {why}"));
                 detail.push(why);
                 Some(ItemOutcome::Skipped)
@@ -633,7 +810,7 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
             rec.gpo = want.gpo();
         }
         if !rec.is_empty() {
-            rg.groups.insert(name, rec);
+            st.restricted.groups.insert(name, rec);
         }
     }
     errors
@@ -641,10 +818,11 @@ pub fn apply(ctx: &mut CseCtx, t: &Templates, st: &mut SecState, items: &mut Vec
 
 /// Makes one group what `want` asks (nothing asked: what it was before lgp),
 /// within the rails, recording every addition and removal in `rec`.
-fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut GroupRecord, sudo_removed: &mut Vec<String>, done: &mut Done) -> Result<()> {
+fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut GroupRecord, st: &mut SecState, done: &mut Done) -> Result<()> {
     let sys = ctx.sys;
     rec.exact = want.exact.as_ref().map(|e| e.0.clone());
     rec.memberof = want.adds.iter().cloned().collect();
+    let is_admin = f.admin.as_deref() == Some(group);
     let Some(g) = local_group(sys, group) else {
         // Gone: nothing to put back.
         rec.added.clear();
@@ -658,41 +836,59 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
         rec.removed.clear();
     }
     rec.gid = Some(g.gid);
-    if !want.hold.is_empty() {
-        return Ok(());
-    }
-    let is_admin = f.admin.as_deref() == Some(group);
+    let held = !want.hold.is_empty();
     let exact = want.exact.is_some();
     let live = g.members;
     let listed = want.listed();
+    let (pref_added, pref_removed) = preference_members(ctx.state, group);
 
-    // Members lgp added that nothing asks for any more go; those it removed come
-    // back unless the list still leaves them out; the list is added; with
-    // `__Members` every other member goes.
+    // Members lgp added that no line asks for any more go (that account only;
+    // while an entry is not resolved, only those its line no longer names); those
+    // it removed come back (that account only) unless the list still leaves them
+    // out; the list is added; with `__Members` every other member goes, once
+    // every entry is resolved.
     let mut add: Vec<String> = Vec::new();
     let mut remove: Vec<String> = Vec::new();
-    for m in rec.added.clone() {
-        if !listed.contains(&m) && live.contains(&m) {
-            push_once(&mut remove, &m);
-        } else if !live.contains(&m) && !listed.contains(&m) {
-            drop_from(&mut rec.added, &m);
+    for e in rec.added.clone() {
+        if want.may_ask(&e.name, &e.line) {
+            continue;
+        }
+        if !live.contains(&e.name) {
+            take(&mut rec.added, &e.name);
+            continue;
+        }
+        if pref_added.contains(&e.name) {
+            // A preference item added it too: it stays, as the item's.
+            take(&mut rec.added, &e.name);
+            continue;
+        }
+        let now = account(sys, &e.name);
+        if now.is_none() || e.matches(now) {
+            push_once(&mut remove, &e.name);
+        } else {
+            ctx.warnings.push(format!("{} stays in group {group}: it is not the account lgp added (another uid, or local instead of domain)", e.name));
+            take(&mut rec.added, &e.name);
         }
     }
-    for m in rec.removed.clone() {
-        if live.contains(&m) {
-            if !(exact && !listed.contains(&m)) {
-                drop_from(&mut rec.removed, &m); // back already
+    for e in rec.removed.clone() {
+        let left_out = exact && !listed.contains(&e.name);
+        if live.contains(&e.name) {
+            if !left_out {
+                take(&mut rec.removed, &e.name); // back already
             }
             continue;
         }
-        if exact && !listed.contains(&m) {
+        if left_out {
             continue;
         }
-        if nss_name(sys, "passwd", &m).is_some() {
-            push_once(&mut add, &m);
+        let now = account(sys, &e.name);
+        if e.matches(now) {
+            push_once(&mut add, &e.name);
         } else {
-            ctx.warnings.push(format!("{m} was not added back to group {group}: the account no longer exists"));
-            drop_from(&mut rec.removed, &m);
+            let why =
+                if now.is_none() { "the account no longer exists" } else { "it is not the account lgp removed (another uid, or local instead of domain)" };
+            ctx.warnings.push(format!("{} was not added back to group {group}: {why}", e.name));
+            take(&mut rec.removed, &e.name);
         }
     }
     for m in &listed {
@@ -700,7 +896,7 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
             push_once(&mut add, m);
         }
     }
-    if exact {
+    if exact && !held {
         for m in &live {
             if !listed.contains(m) {
                 push_once(&mut remove, m);
@@ -738,93 +934,118 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
     });
 
     // The sudo rights (administrators only): Restricted Groups' part is the groups
-    // asked for; with `__Members` the preferences' groups it leaves out are taken out.
+    // asked for; with `__Members` it also leaves out the preferences' groups it
+    // does not list (they stay in the preferences' part, commented out).
     let before = AdminSudo::read(sys);
     let mut sudo = before.clone();
-    let mut new_removed = sudo_removed.clone();
     if is_admin {
-        let groups = want.sudo_groups();
-        sudo.restricted = groups.iter().cloned().collect();
-        if exact {
-            for s in before.prefs.iter().filter(|s| !groups.contains(*s)) {
-                drop_from(&mut sudo.prefs, s);
-                push_once(&mut new_removed, s);
-            }
-            for s in sudo_removed.iter().filter(|s| groups.contains(*s)) {
-                // Listed again: back where the preference put it.
-                push_once(&mut sudo.prefs, s);
-                drop_from(&mut new_removed, s);
-            }
-        } else {
-            for s in new_removed.drain(..) {
-                push_once(&mut sudo.prefs, &s);
+        let mut groups = want.sudo_groups();
+        for s in &before.restricted {
+            // Kept while a line that may name it cannot be resolved.
+            if want.may_ask(s, st.restricted.sudo.get(s).map_or("", String::as_str)) {
+                groups.insert(s.clone());
             }
         }
+        sudo.restricted = groups.into_iter().collect();
+        // Leaving groups out is a removal: not while an entry is not resolved.
+        sudo.exclusive = exact && (!held || before.exclusive);
     }
 
-    if is_admin {
-        let after: Vec<&String> = live.iter().filter(|m| !remove.contains(m)).chain(add.iter()).collect();
-        // The last local member who can log in stays.
-        if !after.iter().any(|m| f.can_log_in(sys, m).is_some()) {
-            let mut able: Vec<(u32, String)> = remove.iter().filter_map(|m| f.can_log_in(sys, m).map(|uid| (uid, m.clone()))).collect();
-            able.sort();
-            if let Some((_, keep)) = able.into_iter().next() {
+    if f.admins(group) {
+        let after = |remove: &[String]| -> Vec<String> { live.iter().filter(|m| !remove.contains(m)).chain(add.iter()).cloned().collect() };
+        // The last local administrator who can log in with a password stays (the
+        // lowest uid); with none such (a cloud image's key-only account), every
+        // local one who may log in stays.
+        let strict_before: Vec<(u32, String)> = live.iter().filter_map(|m| f.strict(sys, m).map(|uid| (uid, m.clone()))).collect();
+        let now = after(&remove);
+        if let Some((_, keep)) = strict_before.iter().min() {
+            if !now.iter().any(|m| f.strict(sys, m).is_some()) {
+                let keep = keep.clone();
                 remove.retain(|m| *m != keep);
                 ctx.warnings.push(format!("group {group}: kept {keep}: last local administrator"));
                 done.kept.push(format!("{keep} (last local administrator)"));
             }
+        } else if !now.iter().any(|m| f.loose(sys, m).is_some()) {
+            let keep: Vec<String> = remove.iter().filter(|m| f.loose(sys, m).is_some()).cloned().collect();
+            if !keep.is_empty() {
+                remove.retain(|m| !keep.contains(m));
+                ctx.warnings.push(format!(
+                    "group {group}: kept {}: no local administrator has a password lgp can see, so every local one who may log in stays",
+                    keep.join(", ")
+                ));
+                done.kept.extend(keep.iter().map(|m| format!("{m} (local administrator)")));
+            }
         }
         // Never left with no member and no sudo group.
-        fn humans<'a>(m: impl Iterator<Item = &'a String>) -> usize {
-            m.filter(|m| m.as_str() != "root").count()
+        fn humans(m: &[String]) -> usize {
+            m.iter().filter(|m| m.as_str() != "root").count()
         }
-        let sudo_count = |s: &AdminSudo| if f.sudo_counts { s.all().len() } else { 0 };
-        let after_count = humans(live.iter().filter(|m| !remove.contains(m)).chain(add.iter())) + sudo_count(&sudo);
-        let before_count = humans(live.iter()) + sudo_count(&before);
+        let sudo_count = |s: &AdminSudo| if is_admin && f.sudo_counts { s.effective().len() } else { 0 };
+        let after_count = humans(&after(&remove)) + sudo_count(&sudo);
+        let before_count = humans(&live) + sudo_count(&before);
         if after_count == 0 && before_count > 0 {
             ctx.warnings
                 .push(format!("group {group}: refused to remove every member of the administrators group: nobody would be left with administrator rights"));
             done.kept.extend(remove.drain(..).map(|m| format!("{m} (the administrators group is never emptied)")));
             if f.sudo_counts {
                 sudo = before.clone();
-                new_removed = sudo_removed.clone();
             }
         }
     }
 
-    // Additions, then the sudo rights, then removals.
+    // Additions, then the sudo rights, then removals. A record grows before its
+    // change and shrinks after it, saved each time: a crash loses no record.
     for m in &add {
+        let restored = has(&rec.removed, m);
+        // A member a preference item removed was there before lgp: not an addition.
+        if !restored && !has(&rec.added, m) && !pref_removed.contains(m) {
+            rec.added.push(Entry::new(sys, m, want.asked.get(m)));
+            checkpoint(ctx, st, group, rec);
+        }
         sys.exec_ok(Cmd::new("gpasswd").args(["-a", m, group]))?;
         ctx.changes.push(format!("added {m} to group {group} (Restricted Groups)"));
-        if !drop_from(&mut rec.removed, m) {
-            push_once(&mut rec.added, m);
-        }
         done.added.push(m.clone());
+        if restored {
+            take(&mut rec.removed, m);
+            checkpoint(ctx, st, group, rec);
+        }
     }
-    if is_admin && sudo != before {
-        if let Some(why) = write_admin_sudo(ctx, &sudo)? {
-            bail!("{why}; no member was removed");
+    if is_admin {
+        for s in &sudo.restricted {
+            if !st.restricted.sudo.contains_key(s) {
+                st.restricted.sudo.insert(s.clone(), want.asked.get(s).cloned().unwrap_or_default());
+            }
         }
-        *sudo_removed = new_removed;
-        for s in sudo.restricted.iter().filter(|s| !before.restricted.contains(s)) {
-            ctx.changes.push(format!("gave group {s} administrator rights (sudo, {ADMIN_SUDOERS}, Restricted Groups)"));
-            done.sudo_added.push(s.clone());
+        if sudo != before {
+            checkpoint(ctx, st, group, rec);
+            if let Some(why) = write_admin_sudo(ctx, &sudo)? {
+                bail!("{why}; no member was removed");
+            }
+            let (was, now) = (before.effective(), sudo.effective());
+            for s in now.iter().filter(|s| !was.contains(*s)) {
+                ctx.changes.push(format!("gave group {s} administrator rights (sudo, {ADMIN_SUDOERS}, Restricted Groups)"));
+                done.sudo_added.push((*s).clone());
+            }
+            for s in was.iter().filter(|s| !now.contains(*s)) {
+                ctx.changes.push(format!("took administrator rights (sudo) from group {s} (Restricted Groups)"));
+                done.sudo_removed.push((*s).clone());
+            }
         }
-        let now: BTreeSet<&String> = sudo.all();
-        for s in before.all().into_iter().filter(|s| !now.contains(s)) {
-            ctx.changes.push(format!("took administrator rights (sudo) from group {s} (Restricted Groups)"));
-            done.sudo_removed.push(s.clone());
-        }
-    } else if is_admin {
-        *sudo_removed = new_removed;
+        st.restricted.sudo.retain(|s, _| sudo.restricted.contains(s));
     }
     for m in &remove {
+        let ours = has(&rec.added, m);
+        if !ours && !has(&rec.removed, m) {
+            rec.removed.push(Entry::new(sys, m, None));
+            checkpoint(ctx, st, group, rec);
+        }
         sys.exec_ok(Cmd::new("gpasswd").args(["-d", m, group]))?;
         ctx.changes.push(format!("removed {m} from group {group} (Restricted Groups)"));
-        if !drop_from(&mut rec.added, m) {
-            push_once(&mut rec.removed, m);
-        }
         done.removed.push(m.clone());
+        if ours {
+            take(&mut rec.added, m);
+            checkpoint(ctx, st, group, rec);
+        }
     }
     Ok(())
 }

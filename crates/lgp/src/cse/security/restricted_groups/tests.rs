@@ -54,6 +54,7 @@ fn lab(family: &str) -> Harness {
     h.put("/etc/shadow", "root:*:20000:0:99999:7:::\nadmin:$y$x:20000:0:99999:7:::\nalice:$y$x:20000:0:99999:7:::\n");
     h.put("/etc/login.defs", "UID_MIN\t\t\t 1000\nUID_MAX\t\t\t60000\n");
     h.put("/etc/sudoers", "@includedir /etc/sudoers.d\n");
+    h.put("/etc/shells", "# /etc/shells: valid login shells\n/bin/sh\n/bin/bash\n/usr/bin/bash\n");
     install(&h.sys, "sudo");
     install(&h.sys, "visudo");
     let user = |n: &str, uid: u32| format!("{n}:*:{uid}:1668600513::/home/{n}:/bin/bash\n");
@@ -185,6 +186,24 @@ fn state(h: &Harness) -> RgState {
     st.restricted
 }
 
+fn entry(name: &str, uid: u32, local: bool, line: &str) -> Entry {
+    Entry { name: name.into(), uid: Some(uid), local, line: line.into() }
+}
+
+fn names(v: &[Entry]) -> Vec<&str> {
+    v.iter().map(|e| e.name.as_str()).collect()
+}
+
+fn sudo(prefs: &[&str], restricted: &[&str], exclusive: bool) -> AdminSudo {
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect();
+    AdminSudo { prefs: v(prefs), restricted: v(restricted), exclusive }
+}
+
+/// The groups that have the administrators' sudo rights.
+fn sudo_groups(h: &Harness) -> Vec<String> {
+    AdminSudo::read(&h.sys).effective().into_iter().cloned().collect()
+}
+
 #[test]
 fn gpmc_fixture_sets_members_exactly_and_unlinking_puts_everything_back() {
     for family in ["ubuntu", "rocky"] {
@@ -205,8 +224,13 @@ fn gpmc_fixture_sets_members_exactly_and_unlinking_puts_everything_back() {
         assert_eq!(changes(&h), want, "{family}");
         assert_eq!(members(&h, admin), ["admin", "jdoe"]);
         let sudoers = h.file(ADMIN_SUDOERS).unwrap();
-        assert!(sudoers.ends_with("# Security Settings > Restricted Groups:\n%lgp\\ ops ALL=(ALL:ALL) ALL\n%linux\\ admins ALL=(ALL:ALL) ALL\n"), "{sudoers}");
-        assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec![], restricted: vec!["lgp ops".into(), "linux admins".into()] });
+        assert!(
+            sudoers.ends_with(
+                "# Security Settings > Restricted Groups, which sets the members of the administrators group:\n%lgp\\ ops ALL=(ALL:ALL) ALL\n%linux\\ admins ALL=(ALL:ALL) ALL\n"
+            ),
+            "{sudoers}"
+        );
+        assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec![], restricted: vec!["lgp ops".into(), "linux admins".into()], exclusive: true });
 
         let a = item(&r, &format!("Administrators ({admin})"));
         assert_eq!((a.gpo.as_str(), a.outcome), ("Linux Admins", ItemOutcome::Applied));
@@ -219,8 +243,9 @@ fn gpmc_fixture_sets_members_exactly_and_unlinking_puts_everything_back() {
         assert_eq!((dg.outcome, dg.detail.as_deref()), (ItemOutcome::Skipped, Some("a domain group: its members are managed in Active Directory")));
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let st = state(&h);
-        assert_eq!(st.groups["devs"].added, ["asmith", "mlee"]);
-        assert_eq!(st.groups["devs"].removed, ["bob"]);
+        let devs = &st.groups["devs"];
+        assert_eq!(devs.added, [entry("asmith", 1668601106, false, "CORP\\asmith"), entry("mlee", 1668601107, false, &format!("*{DOM}-1107"))]);
+        assert_eq!(devs.removed, [entry("bob", 1002, true, "")]);
         assert_eq!(st.groups[admin].exact.as_deref(), Some("Linux Admins"));
 
         // Refreshed again: nothing to do.
@@ -351,17 +376,37 @@ fn rail_the_administrators_group_is_never_emptied() {
 }
 
 #[test]
-fn a_member_that_cannot_be_resolved_changes_nothing() {
-    // A SID the domain does not know; then offline, where no SID can be named.
+fn a_member_that_cannot_be_resolved_holds_back_removals_only() {
+    // A SID the domain does not know: skipped with a warning (not a hold), the rest applies.
     let mut h = lab("ubuntu");
     gpo(&mut h, "G", &format!("devs__Members = *{DOM}-1199, CORP\\asmith\n"));
     let r = run(&mut h);
-    assert!(changes(&h).is_empty(), "{:?}", changes(&h));
+    assert_eq!(changes(&h), ["gpasswd -a asmith devs", "gpasswd -d bob devs"]);
+    let devs = item(&r, "devs");
+    assert_eq!(devs.outcome, ItemOutcome::Applied);
+    assert!(devs.detail.as_deref().unwrap().contains("no account with this SID; skipped"), "{devs:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("no account with this SID")), "{:?}", r.warnings);
+
+    // A name NSS does not find now (SSSD down): what is resolved is added, nothing is
+    // removed, and what lgp added for a line that is gone still goes.
+    let mut h = lab("ubuntu");
+    gpo(&mut h, "G", &format!("devs__Members = bob, *{DOM}-1107\n"));
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a mlee devs"]);
+    h.put("/etc/group", &h.file("/etc/group").unwrap().replace("devs:x:1005:bob,mlee", "devs:x:1005:bob,mlee,alice"));
+    gpo(&mut h, "G", "devs__Members = bob, CORP\\asmith, CORP\\ghost\n");
+    let r = run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a asmith devs", "gpasswd -d mlee devs"], "alice is not removed while ghost is unresolved");
     let devs = item(&r, "devs");
     assert_eq!(devs.outcome, ItemOutcome::Skipped);
-    assert!(devs.detail.as_deref().unwrap().contains("left as it is") && devs.detail.as_deref().unwrap().contains("no account with this SID"), "{devs:?}");
-    assert!(r.warnings.iter().any(|w| w.contains("group devs: left as it is")), "{:?}", r.warnings);
+    assert!(devs.detail.as_deref().unwrap().contains("not fully applied: CORP\\ghost: not found by NSS"), "{devs:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("group devs: not fully applied")), "{:?}", r.warnings);
+    // Resolved: alice goes.
+    h.fake.respond("getent passwd CORP\\ghost", 0, "ghost:*:1668601120:1668600513::/home/ghost:/bin/bash\n");
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a ghost devs", "gpasswd -d alice devs"]);
 
+    // Offline, where no SID can be named: an administrator added, none removed.
     let mut h = lab("ubuntu");
     gpo(&mut h, "G", &format!("*S-1-5-32-544__Members = *{DOM}-1105\n"));
     h.fake.log.lock().unwrap().clear();
@@ -491,7 +536,7 @@ fn the_sudo_file_has_one_part_each_and_each_reverts_alone() {
     gpo(&mut h, "RG", &format!("*{DOM}-1110__Memberof = *S-1-5-32-544\n*{DOM}-1110__Members =\n"));
     run_prefs(&mut h);
     run(&mut h);
-    assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec!["linux admins".into()], restricted: vec!["lgp ops".into()] });
+    assert_eq!(AdminSudo::read(&h.sys), sudo(&["linux admins"], &["lgp ops"], false));
     let f = h.file(ADMIN_SUDOERS).unwrap();
     assert!(
         f.ends_with(
@@ -509,34 +554,283 @@ fn the_sudo_file_has_one_part_each_and_each_reverts_alone() {
     unlink(&mut h, "RG");
     run_prefs(&mut h);
     run(&mut h);
-    assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec!["linux admins".into()], restricted: vec![] });
+    assert_eq!(AdminSudo::read(&h.sys), sudo(&["linux admins"], &[], false));
 
     // Back, then the preference goes: the other way round.
     gpo(&mut h, "RG", &format!("*{DOM}-1110__Memberof = *S-1-5-32-544\n"));
     run(&mut h);
     unlink(&mut h, "Prefs");
     run_prefs(&mut h);
-    assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec![], restricted: vec!["lgp ops".into()] });
+    assert_eq!(AdminSudo::read(&h.sys), sudo(&[], &["lgp ops"], false));
     unlink(&mut h, "RG");
     run(&mut h);
     assert!(h.file(ADMIN_SUDOERS).is_none());
 }
 
 #[test]
-fn members_of_administrators_take_the_preferences_sudo_groups_out_and_put_them_back() {
+fn members_of_administrators_leave_the_preferences_sudo_groups_out_without_touching_their_part() {
     let mut h = lab("ubuntu");
     h.put(ADMIN_SUDOERS, &sudo_file(&["linux admins".into(), "lgp ops".into()], &[]));
     gpo(&mut h, "RG", &format!("*S-1-5-32-544__Members = admin, alice, *{DOM}-1110\n"));
     let r = run(&mut h);
-    assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec!["lgp ops".into()], restricted: vec!["lgp ops".into()] });
-    assert_eq!(state(&h).sudo_removed, ["linux admins"]);
+    // The preferences' part is kept whole; the group the list leaves out is commented out.
+    assert_eq!(AdminSudo::read(&h.sys), sudo(&["linux admins", "lgp ops"], &["lgp ops"], true));
+    assert_eq!(sudo_groups(&h), ["lgp ops"]);
+    let f = h.file(ADMIN_SUDOERS).unwrap();
+    assert!(f.contains("\n# overridden by Restricted Groups: %linux\\ admins ALL=(ALL:ALL) ALL\n%lgp\\ ops ALL=(ALL:ALL) ALL\n"), "{f}");
     assert!(item(&r, "Administrators (sudo)").detail.as_deref().unwrap().contains("sudo rights taken from group linux admins"), "{:?}", r.items);
     run(&mut h);
     assert!(!h.fake.ran("visudo"), "stable");
     unlink(&mut h, "RG");
     run(&mut h);
-    assert_eq!(AdminSudo::read(&h.sys), AdminSudo { prefs: vec!["lgp ops".into(), "linux admins".into()], restricted: vec![] });
+    assert_eq!(AdminSudo::read(&h.sys), sudo(&["linux admins", "lgp ops"], &[], false));
     assert!(!h.state.cse.contains_key(ID));
+}
+
+/// A preference item that gives a domain group sudo rights, and a Restricted Groups
+/// list for Administrators that leaves it out: the three ways out of it.
+fn both_set_the_administrators(family: &str) -> Harness {
+    let mut h = lab(family);
+    prefs(&mut h, "Prefs", &pref_group("1", "U", ADMINS, r#"<Member name="CORP\Linux Admins" action="ADD" sid=""/>"#));
+    run_prefs(&mut h);
+    assert_eq!(sudo_groups(&h), ["linux admins"]);
+    gpo(&mut h, "RG", "*S-1-5-32-544__Members = admin, alice\n");
+    for _ in 0..2 {
+        run_prefs(&mut h);
+        run(&mut h);
+        assert_eq!(AdminSudo::read(&h.sys), sudo(&["linux admins"], &[], true), "{family}");
+        assert!(sudo_groups(&h).is_empty(), "{family}");
+    }
+    h
+}
+
+#[test]
+fn a_group_never_keeps_sudo_rights_once_both_extensions_are_gone() {
+    for family in ["ubuntu", "rocky"] {
+        // Both unlinked in the same refresh.
+        let mut h = both_set_the_administrators(family);
+        unlink(&mut h, "Prefs");
+        unlink(&mut h, "RG");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert!(h.file(ADMIN_SUDOERS).is_none(), "{family}: {:?}", h.file(ADMIN_SUDOERS));
+
+        // The preference unlinked first: its part goes at once (the members wait),
+        // then Restricted Groups'.
+        let mut h = both_set_the_administrators(family);
+        unlink(&mut h, "Prefs");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert_eq!(AdminSudo::read(&h.sys), sudo(&[], &[], false), "{family}");
+        unlink(&mut h, "RG");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert!(h.file(ADMIN_SUDOERS).is_none(), "{family}");
+        assert!(sudo_groups(&h).is_empty());
+
+        // Restricted Groups unlinked first: the preference's group has its rights back.
+        let mut h = both_set_the_administrators(family);
+        unlink(&mut h, "RG");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert_eq!(AdminSudo::read(&h.sys), sudo(&["linux admins"], &[], false), "{family}");
+        unlink(&mut h, "Prefs");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert!(h.file(ADMIN_SUDOERS).is_none(), "{family}");
+
+        // lgp leave.
+        let mut h = both_set_the_administrators(family);
+        h.gpo_dirs.clear();
+        h.target = CseTarget { leaving: true, ..Default::default() };
+        h.run(&LocalUsersGroups);
+        h.run(&SecuritySettings);
+        assert!(h.file(ADMIN_SUDOERS).is_none(), "{family}: {:?}", h.file(ADMIN_SUDOERS));
+        assert_eq!(h.file("/etc/group").unwrap(), lab(family).file("/etc/group").unwrap());
+    }
+}
+
+#[test]
+fn a_member_both_add_stays_when_restricted_groups_goes() {
+    let mut h = lab("ubuntu");
+    prefs(&mut h, "Prefs", &pref_group("1", "U", ADMINS, r#"<Member name="CORP\jdoe" action="ADD" sid=""/>"#));
+    gpo(&mut h, "RG", "*S-1-5-32-544__Members = admin, alice, CORP\\jdoe\n");
+    run_prefs(&mut h);
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a jdoe sudo"]);
+    // Restricted Groups goes: the preference item takes jdoe over, so he is not
+    // removed for one refresh and added back at the next.
+    unlink(&mut h, "RG");
+    run_prefs(&mut h);
+    assert!(changes(&h).is_empty(), "{:?}", changes(&h));
+    run(&mut h);
+    assert!(changes(&h).is_empty(), "{:?}", changes(&h));
+    assert_eq!(members(&h, "sudo"), ["admin", "alice", "jdoe"]);
+    // Then the preference goes: jdoe goes with it.
+    unlink(&mut h, "Prefs");
+    run_prefs(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -d jdoe sudo"]);
+}
+
+#[test]
+fn rail_a_locked_account_is_not_the_last_local_administrator() {
+    for family in ["ubuntu", "rocky"] {
+        let admin = if family == "rocky" { "wheel" } else { "sudo" };
+        // admin (uid 1000) is locked; alice (1001) has a password: alice is kept.
+        let mut h = lab(family);
+        h.put("/etc/shadow", "root:*:20000:0:99999:7:::\nadmin:!$y$x:20000:0:99999:7:::\nalice:$y$x:20000:0:99999:7:::\n");
+        gpo(&mut h, "Admins", &format!("*S-1-5-32-544__Members = *{DOM}-1104\n"));
+        let r = run(&mut h);
+        assert_eq!(members(&h, admin), ["alice"], "{family}");
+        assert!(r.warnings.iter().any(|w| w == &format!("group {admin}: kept alice: last local administrator")), "{:?}", r.warnings);
+
+        // A locked account in the list does not count: alice stays too.
+        let mut h = lab(family);
+        h.put("/etc/shadow", "root:*:20000:0:99999:7:::\nadmin:!$y$x:20000:0:99999:7:::\nalice:$y$x:20000:0:99999:7:::\n");
+        gpo(&mut h, "Admins", "*S-1-5-32-544__Members = admin\n");
+        run(&mut h);
+        assert_eq!(members(&h, admin), ["admin", "alice"], "{family}");
+
+        // A shell /etc/shells does not list, and an inactive password, do not count either.
+        for (passwd, shadow) in [
+            (PASSWD.replace("/home/alice:/bin/bash", "/home/alice:/bin/zsh"), "alice:$y$x:20000:0:99999:7:::\n"),
+            (PASSWD.to_owned(), "alice:$y$x:100:0:10:7:5::\n"),
+        ] {
+            let mut h = lab(family);
+            h.put("/etc/passwd", &passwd);
+            h.put("/etc/shadow", &format!("admin:$y$x:20000:0:99999:7:::\n{shadow}"));
+            gpo(&mut h, "Admins", "*S-1-5-32-544__Members = alice\n");
+            let r = run(&mut h);
+            assert_eq!(members(&h, admin), ["admin", "alice"], "{family}: {shadow}");
+            assert!(r.warnings.iter().any(|w| w == &format!("group {admin}: kept admin: last local administrator")), "{:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn rail_with_no_local_administrator_with_a_password_every_local_one_stays() {
+    // A cloud image: the accounts log in with a key only.
+    for family in ["ubuntu", "rocky"] {
+        let admin = if family == "rocky" { "wheel" } else { "sudo" };
+        let mut h = lab(family);
+        h.put("/etc/shadow", "root:*:20000:0:99999:7:::\nadmin:!:20000:0:99999:7:::\nalice:*:20000:0:99999:7:::\n");
+        h.put("/etc/group", &h.file("/etc/group").unwrap().replace(":admin,alice", ":admin,alice,jdoe"));
+        gpo(&mut h, "Admins", &format!("*S-1-5-32-544__Members = *{DOM}-1104\n"));
+        let r = run(&mut h);
+        assert_eq!(changes(&h), ["visudo -c -q".to_owned(), format!("gpasswd -d jdoe {admin}")], "{family}");
+        assert_eq!(members(&h, admin), ["admin", "alice"]);
+        assert!(
+            r.warnings.iter().any(|w| w.starts_with(&format!("group {admin}: kept admin, alice: no local administrator has a password"))),
+            "{:?}",
+            r.warnings
+        );
+        run(&mut h);
+        assert!(changes(&h).is_empty(), "stable: {:?}", changes(&h));
+
+        // A local one in the list is enough then.
+        let mut h = lab(family);
+        h.put("/etc/shadow", "admin:!:20000:0:99999:7:::\nalice:*:20000:0:99999:7:::\n");
+        gpo(&mut h, "Admins", "*S-1-5-32-544__Members = admin\n");
+        run(&mut h);
+        assert_eq!(members(&h, admin), ["admin"]);
+    }
+}
+
+#[test]
+fn rail_debians_admin_group_is_an_administrators_group_when_sudoers_names_it() {
+    let mut h = lab("ubuntu");
+    h.put("/etc/sudoers", "@includedir /etc/sudoers.d\n%admin ALL=(ALL) ALL\n");
+    h.put("/etc/group", &h.file("/etc/group").unwrap().replace("admin:x:1000:", "admin:x:1000:alice"));
+    gpo(&mut h, "G", "admin__Members =\n");
+    let r = run(&mut h);
+    assert!(changes(&h).is_empty(), "{:?}", changes(&h));
+    assert!(r.warnings.iter().any(|w| w == "group admin: kept alice: last local administrator"), "{:?}", r.warnings);
+    // Not named by sudoers: an ordinary group.
+    h.put("/etc/sudoers", "@includedir /etc/sudoers.d\n");
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -d alice admin"]);
+}
+
+#[test]
+fn members_are_put_back_and_taken_out_only_if_they_are_the_same_account() {
+    let mut h = lab("ubuntu");
+    gpo(&mut h, "G", &format!("devs__Members = *{DOM}-1107\n"));
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a mlee devs", "gpasswd -d bob devs"]);
+    // bob deleted and made again with another uid; mlee now another domain account.
+    h.put("/etc/passwd", &PASSWD.replace("bob:x:1002:1002", "bob:x:1003:1003"));
+    h.fake.respond("getent passwd mlee", 0, "mlee:*:1668609999:1668600513::/home/mlee:/bin/bash\n");
+    unlink(&mut h, "G");
+    let r = run(&mut h);
+    assert!(changes(&h).is_empty(), "{:?}", changes(&h));
+    assert!(r.warnings.iter().any(|w| w.starts_with("bob was not added back to group devs: it is not the account lgp removed")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.starts_with("mlee stays in group devs: it is not the account lgp added")), "{:?}", r.warnings);
+    assert!(!h.state.cse.contains_key(ID));
+}
+
+#[test]
+fn a_member_qualified_with_at_is_a_domain_one() {
+    let r = Resolver { computer: "LINUX01".into(), domain: "corp.example.com".into() };
+    assert!(!r.is_local_name("jdoe@corp.example.com"));
+    assert!(r.is_local_name("jdoe") && r.is_local_name("linux01\\jdoe"));
+    assert!(!r.is_local_name("CORP\\jdoe"));
+}
+
+#[test]
+fn each_change_is_recorded_on_disk_before_the_next() {
+    let mut h = lab("ubuntu");
+    h.fake.respond("gpasswd -d bob devs", 1, "gpasswd: cannot lock /etc/group");
+    gpo(&mut h, "G", &format!("devs__Members = *{DOM}-1107\n"));
+    h.fake.log.lock().unwrap().clear();
+    let r = h.run_with(&SecuritySettings, Some(&Dir), None);
+    assert_eq!(r.status, CseStatus::Error);
+    // What a crash at the failed removal would leave: the addition, and the removal's intent.
+    let saved: SecState = crate::state::State::load(&h.sys).unwrap().cse_get(ID);
+    let devs = &saved.restricted.groups["devs"];
+    assert_eq!(names(&devs.added), ["mlee"]);
+    assert_eq!(names(&devs.removed), ["bob"]);
+    // The fake's gpasswd edited the file all the same: as it was.
+    h.put("/etc/group", &h.file("/etc/group").unwrap().replace("devs:x:1005:mlee", "devs:x:1005:bob,mlee"));
+    // The next refresh retries the removal; unlinked, bob is not added back twice.
+    h.fake.respond("gpasswd -d bob devs", 0, "");
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -d bob devs"]);
+    unlink(&mut h, "G");
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a bob devs", "gpasswd -d mlee devs"]);
+}
+
+#[test]
+fn the_sudo_part_goes_when_the_administrators_group_does() {
+    let mut h = lab("ubuntu");
+    gpo(&mut h, "G", "devs__Memberof = *S-1-5-32-544\n");
+    run(&mut h);
+    assert_eq!(sudo_groups(&h), ["devs"]);
+    let group: String =
+        h.file("/etc/group").unwrap().lines().filter(|l| !l.starts_with("sudo:") && !l.starts_with("admin:")).map(|l| format!("{l}\n")).collect();
+    h.put("/etc/group", &group);
+    let r = run(&mut h);
+    assert!(h.file(ADMIN_SUDOERS).is_none(), "{:?}", h.file(ADMIN_SUDOERS));
+    assert!(r.changes.iter().any(|c| c == "took administrator rights (sudo) from group devs (Restricted Groups)"), "{:?}", r.changes);
+}
+
+#[test]
+fn an_original_member_a_preference_removed_is_not_recorded_as_added() {
+    let mut h = lab("ubuntu");
+    // The preference makes devs exactly jdoe (bob, there before, goes); Restricted
+    // Groups adds bob back.
+    prefs(&mut h, "Prefs", &pref_group("1", "R", r#"groupName="devs""#, r#"<Member name="CORP\jdoe" action="ADD" sid=""/>"#));
+    gpo(&mut h, "RG", "bob__Memberof = devs\n");
+    run_prefs(&mut h);
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a bob devs"]);
+    assert!(state(&h).groups["devs"].added.is_empty(), "{:?}", state(&h));
+    // The preference goes first, then Restricted Groups: bob, an original member, stays.
+    unlink(&mut h, "Prefs");
+    run_prefs(&mut h);
+    unlink(&mut h, "RG");
+    run(&mut h);
+    assert_eq!(members(&h, "devs"), ["bob"]);
 }
 
 #[test]
@@ -562,6 +856,7 @@ fn a_reverted_removal_of_a_deleted_account_is_dropped() {
     run(&mut h);
     assert_eq!(changes(&h), ["gpasswd -a alice devs", "gpasswd -d bob devs"]);
     h.fake.respond("getent passwd bob", 2, "");
+    h.put("/etc/passwd", &PASSWD.replace("bob:x:1002:1002:Bob:/home/bob:/bin/bash\n", ""));
     unlink(&mut h, "G");
     let r = run(&mut h);
     assert_eq!(changes(&h), ["gpasswd -d alice devs"]);

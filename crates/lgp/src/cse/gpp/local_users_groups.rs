@@ -46,12 +46,16 @@
 //!
 //! **Restricted Groups** (Security Settings, [`crate::cse::security::restricted_groups`])
 //! apply after preferences and win, as on Windows: an item that changes a group a
-//! `__Members` line sets is skipped as overridden (its removal waits too), and a
-//! member a `__Memberof` line adds is never removed here, so the two never undo
-//! each other. `/etc/sudoers.d/lgp-admins` has one part for each (the file's
-//! single writer is [`write_admin_sudo`]); each changes only its own part.
+//! `__Members` line sets is skipped as overridden (its members' removal waits
+//! too), and a member a `__Memberof` line adds is never removed here, so the two
+//! never undo each other. An item that adds a member Restricted Groups added takes
+//! it over, so it stays when Restricted Groups stops applying.
+//! `/etc/sudoers.d/lgp-admins` has one part for each (the file's single writer is
+//! [`write_admin_sudo`]); each changes and reverts only its own part, and the
+//! preferences' groups an administrators `__Members` line leaves out are kept in
+//! their part, commented out.
 
-use super::{process, Handler, ItemOutcome, ItemResult, PrefItem, Unfinished};
+use super::{process, Handler, ItemOutcome, ItemResult, PrefItem, Records, Unfinished};
 use crate::cse::groups::nss_name;
 use crate::cse::security::restricted_groups::{self, Overrides};
 use crate::cse::{header, sudo, Cse, CseCtx, Outcome};
@@ -315,16 +319,41 @@ pub fn linux_group_for(sys: &Sys, distro: &Distro, sid: &str, name: &str) -> Opt
 const PREFS_PART: &str = "# Group Policy Preferences > Local Users and Groups:";
 /// Starts the part Restricted Groups writes ([`crate::cse::security::restricted_groups`]).
 const RESTRICTED_PART: &str = "# Security Settings > Restricted Groups:";
+/// Starts it while Restricted Groups sets the administrators' members
+/// (`__Members`): the preferences' groups it does not list are commented out.
+const RESTRICTED_SETS: &str = "# Security Settings > Restricted Groups, which sets the members of the administrators group:";
+/// Before a preference group that line leaves out.
+const OVERRIDDEN: &str = "# overridden by Restricted Groups: ";
 
 /// The groups [`ADMIN_SUDOERS`] gives the administrators' sudo rights, by who put
-/// them there. Each part is changed by its own extension and the other is kept as
-/// it is, so both revert independently; a group may be in both.
+/// them there. Each part is changed by its own extension only and the other is
+/// kept as it is, so both revert independently; a group may be in both. The file
+/// written is composed from both: the preferences' part, minus the groups an
+/// administrators `__Members` line leaves out ([`AdminSudo::exclusive`]), plus
+/// Restricted Groups' part.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdminSudo {
-    /// Local Users and Groups preferences.
+    /// Local Users and Groups preferences: what they ask for, including the
+    /// groups Restricted Groups overrides.
     pub prefs: Vec<String>,
     /// Security Settings > Restricted Groups.
     pub restricted: Vec<String>,
+    /// Restricted Groups sets the administrators' members: only the groups in
+    /// `restricted` have the rights (Restricted Groups' setting).
+    pub exclusive: bool,
+}
+
+fn sudoers_group_name(rest: &str) -> String {
+    let mut name = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => name.extend(chars.next()),
+            c if c.is_whitespace() => break,
+            c => name.push(c),
+        }
+    }
+    name
 }
 
 impl AdminSudo {
@@ -336,18 +365,15 @@ impl AdminSudo {
             match line.trim() {
                 PREFS_PART => restricted = false,
                 RESTRICTED_PART => restricted = true,
+                RESTRICTED_SETS => (restricted, out.exclusive) = (true, true),
                 _ => {}
             }
-            let Some(rest) = line.strip_prefix('%') else { continue };
-            let mut name = String::new();
-            let mut chars = rest.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' => name.extend(chars.next()),
-                    c if c.is_whitespace() => break,
-                    c => name.push(c),
-                }
-            }
+            let rest = match (line.strip_prefix('%'), line.strip_prefix(OVERRIDDEN).and_then(|l| l.strip_prefix('%'))) {
+                (Some(r), _) => r,
+                (None, Some(r)) if !restricted => r,
+                _ => continue,
+            };
+            let name = sudoers_group_name(rest);
             if !name.is_empty() {
                 if restricted { &mut out.restricted } else { &mut out.prefs }.push(name);
             }
@@ -355,35 +381,55 @@ impl AdminSudo {
         out
     }
 
-    /// Every group with the administrators' sudo rights, once each.
-    pub fn all(&self) -> BTreeSet<&String> {
-        self.prefs.iter().chain(&self.restricted).collect()
+    /// Whether a preference group is left out by Restricted Groups.
+    fn left_out(&self, g: &String) -> bool {
+        self.exclusive && !self.restricted.contains(g)
+    }
+
+    /// Every group that has the administrators' sudo rights, once each.
+    pub fn effective(&self) -> BTreeSet<&String> {
+        self.prefs.iter().filter(|g| !self.left_out(g)).chain(&self.restricted).collect()
+    }
+
+    /// The file: both parts, the preference groups Restricted Groups leaves out
+    /// commented out (so the preferences' part is kept whole).
+    pub(crate) fn file(&self) -> String {
+        let mut s = header("#", "groups with the administrators' sudo rights (Local Users and Groups preferences, Restricted Groups)");
+        s.push_str("# Linux groups cannot contain groups, so each of these gets the administrators' sudo rights.\n");
+        let line = |g: &String| format!("%{} ALL=(ALL:ALL) ALL\n", sudo::escape(g));
+        if !self.prefs.is_empty() {
+            s.push_str(PREFS_PART);
+            s.push('\n');
+            for g in &self.prefs {
+                if self.left_out(g) {
+                    s.push_str(OVERRIDDEN);
+                }
+                s.push_str(&line(g));
+            }
+        }
+        if !self.restricted.is_empty() || self.exclusive {
+            s.push_str(if self.exclusive { RESTRICTED_SETS } else { RESTRICTED_PART });
+            s.push('\n');
+            for g in &self.restricted {
+                s.push_str(&line(g));
+            }
+        }
+        s
     }
 }
 
 /// Sudo rights file: groups listed one per line as `%name ALL=(ALL:ALL) ALL`, in
-/// one part per extension.
+/// one part per extension. The preferences' part.
 fn read_sudo_groups(sys: &Sys) -> Vec<String> {
     AdminSudo::read(sys).prefs
 }
 
+#[cfg(test)]
 pub(crate) fn sudo_file(prefs: &[String], restricted: &[String]) -> String {
-    let mut s = header("#", "groups with the administrators' sudo rights (Local Users and Groups preferences, Restricted Groups)");
-    s.push_str("# Linux groups cannot contain groups, so each of these gets the administrators' sudo rights.\n");
-    for (part, groups) in [(PREFS_PART, prefs), (RESTRICTED_PART, restricted)] {
-        if groups.is_empty() {
-            continue;
-        }
-        s.push_str(part);
-        s.push('\n');
-        for g in groups {
-            s.push_str(&format!("%{} ALL=(ALL:ALL) ALL\n", sudo::escape(g)));
-        }
-    }
-    s
+    AdminSudo { prefs: prefs.to_vec(), restricted: restricted.to_vec(), exclusive: false }.file()
 }
 
-/// Writes [`ADMIN_SUDOERS`] with both parts (removed when both are empty): a
+/// Writes [`ADMIN_SUDOERS`] with both parts (removed when no group is left): a
 /// temporary file next to it, checked with `visudo`, then renamed into place.
 /// The one writer of the file. `Ok(Some(why))`: not written.
 pub(crate) fn write_admin_sudo(ctx: &mut CseCtx, sudo: &AdminSudo) -> Result<Option<String>> {
@@ -402,7 +448,7 @@ pub(crate) fn write_admin_sudo(ctx: &mut CseCtx, sudo: &AdminSudo) -> Result<Opt
         let path = sys.path(ADMIN_SUDOERS);
         // sudo skips files with a '.' in /etc/sudoers.d, so the temporary file is never read.
         let tmp = sys.path("/etc/sudoers.d/.lgp-admins.new");
-        write_atomic(&tmp, sudo_file(&sudo.prefs, &sudo.restricted).as_bytes(), 0o440)?;
+        write_atomic(&tmp, sudo.file().as_bytes(), 0o440)?;
         let checked = sys.query(Cmd::new("visudo").args(["-c", "-q", "-f", &tmp.display().to_string()]));
         let rejected = match checked {
             Ok(out) if out.ok() => None,
@@ -431,7 +477,7 @@ pub(crate) fn sudoers_reads_dropins(sys: &Sys) -> bool {
 }
 
 /// The groups a sudoers file names (`%name`, `%:name`), escapes resolved.
-fn sudoers_groups(text: &str) -> Vec<String> {
+pub(crate) fn sudoers_groups(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim_start();
@@ -466,6 +512,18 @@ fn sudoers_groups(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The members the preferences' items added to and removed from local group
+/// `group`, from their records (for Restricted Groups, which runs after them).
+pub(crate) fn preference_members(state: &crate::state::State, group: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let records: Records<Record> = state.cse_get("gpp-groups");
+    let (mut added, mut removed) = (BTreeSet::new(), BTreeSet::new());
+    for g in records.items.values().filter_map(|r| r.record.group.as_ref()).filter(|g| g.name == group) {
+        added.extend(g.added.iter().cloned());
+        removed.extend(g.removed.iter().cloned());
+    }
+    (added, removed)
 }
 
 /// Whether `/etc/sudoers` or a file in `/etc/sudoers.d` names group `name`.
@@ -567,9 +625,12 @@ impl Resolver {
         Member::Unknown("not found by NSS (getent)".into())
     }
 
-    /// `name` or `COMPUTER\name`: a local account.
+    /// `name` or `COMPUTER\name`: a local account (`name@domain` is a domain one).
     pub fn is_local_name(&self, name: &str) -> bool {
-        name.rsplit_once('\\').is_none_or(|(d, _)| d.eq_ignore_ascii_case(&self.computer))
+        match name.rsplit_once('\\') {
+            Some((d, _)) => d.eq_ignore_ascii_case(&self.computer),
+            None => !name.contains('@'),
+        }
     }
 }
 
@@ -656,9 +717,21 @@ impl Lug {
         }
         let stays = |m: &String| self.plans.get(admin).is_none_or(|p| p.current.contains(m));
         let others = live.iter().filter(|m| m.as_str() != user && m.as_str() != "root" && stays(m)).count();
-        let groups =
-            if self.sudo_counts { read_sudo_groups(sys).iter().filter(|g| self.sudo.as_ref().is_none_or(|p| p.current.contains(g))).count() } else { 0 };
+        let groups = self.sudo_count(sys, self.sudo.as_ref().map(|p| p.current.as_slice()));
         (others + groups == 0).then(|| format!("{user} is the last member of the administrators group {admin}; nobody would be left with administrator rights"))
+    }
+
+    /// How many groups have the administrators' sudo rights (0 if sudo does not
+    /// read them), with the preferences' part `prefs` if given.
+    fn sudo_count(&self, sys: &Sys, prefs: Option<&[String]>) -> usize {
+        if !self.sudo_counts {
+            return 0;
+        }
+        let mut file = AdminSudo::read(sys);
+        if let Some(p) = prefs {
+            file.prefs = p.to_vec();
+        }
+        file.effective().len()
     }
 
     fn plan(&mut self, sys: &Sys, group: &str, key: &str) -> &mut Plan {
@@ -674,8 +747,16 @@ impl Lug {
     }
 
     fn add_member(&mut self, sys: &Sys, group: &str, member: &str, key: &str, rec: Option<&mut GroupRecord>) {
+        let rg_added = self.overrides.added(group, member);
         let plan = self.plan(sys, group, key);
         if plan.current.iter().any(|m| m == member) {
+            // Restricted Groups added it: the item takes it over, so that it stays
+            // when Restricted Groups stops applying.
+            if let Some(r) = rec.filter(|_| rg_added) {
+                if !r.added.iter().any(|m| m == member) {
+                    r.added.push(member.to_owned());
+                }
+            }
             return;
         }
         plan.current.push(member.to_owned());
@@ -1197,6 +1278,15 @@ impl Lug {
         Ok(None)
     }
 
+    fn revert_sudo(&mut self, sys: &Sys, key: &str, g: &GroupRecord) {
+        for s in &g.sudo_added {
+            self.remove_sudo(sys, s, key, None);
+        }
+        for s in &g.sudo_removed {
+            self.add_sudo(sys, s, key, None);
+        }
+    }
+
     fn revert_group(&mut self, ctx: &mut CseCtx, key: &str, g: &GroupRecord) -> Result<Option<String>> {
         let sys = ctx.sys;
         let Some(entry) = local_group(sys, &g.name) else { return Ok(None) }; // gone already
@@ -1204,8 +1294,12 @@ impl Lug {
             ctx.warnings.push(format!("group {} has another gid than the group lgp changed; left alone", g.name));
             return Ok(None);
         }
-        // While Restricted Groups sets the group's members, the record waits.
+        // While Restricted Groups sets the group's members, the members wait; the
+        // sudo rights are the preferences' own part of the file, reverted now.
         if let Some(why) = self.overrides.overridden(&g.name) {
+            if self.is_admin(&g.name) {
+                self.revert_sudo(sys, key, g);
+            }
             return Ok(Some(why));
         }
         if g.created {
@@ -1222,12 +1316,7 @@ impl Lug {
             }
         }
         if self.is_admin(&g.name) {
-            for s in &g.sudo_added {
-                self.remove_sudo(sys, s, key, None);
-            }
-            for s in &g.sudo_removed {
-                self.add_sudo(sys, s, key, None);
-            }
+            self.revert_sudo(sys, key, g);
         }
         if let Some(old) = g.renamed_from.as_ref().filter(|old| **old != g.name) {
             if local_group(sys, old).is_some() || nss_name(sys, "group", old).is_some() {
@@ -1350,8 +1439,8 @@ impl Handler for Lug {
         }
         let removed = |p: &Plan, m: &String| p.original.contains(m) && !p.current.contains(m);
         let after_members = humans(live.iter().filter(|m| !removed(&plan, m)).chain(plan.current.iter().filter(|m| !live.contains(m))));
-        let sudo_now = if self.sudo_counts { read_sudo_groups(sys).len() } else { 0 };
-        let sudo_after = if self.sudo_counts { sudo_plan.as_ref().map_or(sudo_now, |s| s.current.len()) } else { 0 };
+        let sudo_now = self.sudo_count(sys, None);
+        let sudo_after = self.sudo_count(sys, sudo_plan.as_ref().map(|s| s.current.as_slice()));
         if after_members + sudo_after == 0 && humans(live.iter()) + sudo_now > 0 {
             let why = format!(
                 "refused to remove every member of the administrators group {admin}: nobody would be left with administrator rights; its members were kept"

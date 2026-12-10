@@ -46,24 +46,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GPOs). Administrators is `sudo` or `wheel`, Users is `users`; SIDs are named by the
   domain (LDAP), accounts found through NSS; a group in Administrators gets the
   administrators' sudo rights in its own part of `/etc/sudoers.d/lgp-admins`. Safety
-  rails: Administrators never loses its last local member who can log in ("kept
-  <user>: last local administrator") and is never left with no member and no sudo
-  group; root is never removed; system accounts are never added or removed; nobody is
-  removed from their primary group; a group with a member lgp cannot resolve (offline,
-  unknown SID or name) is left as it is; additions, then sudo rights, then removals.
-  `lgp result` lists each group with its GPO, members, what was added and removed and
-  who a rail kept.
+  rails: Administrators never loses its last local administrator who can log in with
+  a password (not locked, expired or inactive, a shell from `/etc/shells`; "kept
+  <user>: last local administrator"), or, with none such (a key-only cloud image),
+  any local member who may log in; the same for Debian's `admin` group when sudoers
+  names it; it is never left with no member and no sudo group; root is never removed;
+  system accounts are never added or removed; nobody is removed from their primary
+  group; a member lgp cannot resolve now (offline, a name NSS does not find) holds
+  back the group's removals, and a SID the domain does not know is skipped with a
+  warning; additions, then sudo rights, then removals, with the state saved around
+  each. `lgp result` lists each group with its GPO, members, what was added and
+  removed and who a rail kept.
 
 ### Changed
 
 - Restricted Groups are reverted when they stop applying and on `lgp leave` (the
-  members lgp removed come back, the ones it added go), where Windows leaves them in
-  place. Where they set a group's members they win over the Local Users and Groups
-  preference, whose items for that group are reported as overridden; a member "This
-  group is a member of" adds is never removed by a preference item.
+  members lgp removed come back, the ones it added go, each only if it is still the
+  same account by uid and local or domain), where Windows leaves them in place. Where
+  they set a group's members they win over the Local Users and Groups preference,
+  whose items for that group are reported as overridden; a member "This group is a
+  member of" adds is never removed by a preference item, and one a preference item
+  adds too stays when Restricted Groups goes.
 - `/etc/sudoers.d/lgp-admins` has one part for the preference and one for Restricted
-  Groups, each changed and reverted on its own; a file written by an earlier version
+  Groups, each changed and reverted on its own; the file is the preference's part,
+  minus the groups an Administrators "Members of this group" list leaves out
+  (commented out), plus Restricted Groups' part. A file written by an earlier version
   is the preference's part.
+- Local Users and Groups: a member named `name@domain` is a domain member.
 - Security settings are reverted when their GPO stops applying and on `lgp leave`
   (login.defs lines, each account's password ages, PAM profiles and features,
   authselect's pam_faillock lines, `faillock.conf`, `pwhistory.conf`), where Windows

@@ -541,35 +541,49 @@ name; other built-in groups have no Linux counterpart and are skipped with a war
 
 Safety rails:
 
-* **Administrators never loses its last local member who can log in** (a local account
-  from `UID_MIN` to `UID_MAX` with a login shell and not expired): when a list would
-  remove them all, lgp keeps the one with the lowest uid, with the warning "kept
-  <user>: last local administrator", so that a domain outage cannot shut every
-  administrator out. Domain users and groups do not count for this. Administrators is
-  also never left with no member and no sudo group at all.
+* **Administrators never loses its last local administrator.** That is a local account
+  from `UID_MIN` to `UID_MAX` that can log in with a password: a password hash that is
+  not locked (`!`, `*`, empty), not expired or inactive, and a shell `/etc/shells`
+  lists that is not nologin, false, true or git-shell. If Administrators has one, at
+  least one stays: when a list would remove them all, lgp keeps the one with the lowest
+  uid ("kept <user>: last local administrator"). If it has none (a cloud image whose
+  account logs in with an SSH key only), every local member that may log in (the same
+  test without the password and `/etc/shells`) stays, with a warning. Domain users and
+  groups, and a locked account in the list, do not count, so a domain outage cannot
+  shut every administrator out. Administrators is also never left with no member and
+  no sudo group at all. On Debian and Ubuntu the same holds for the `admin` group when
+  `/etc/sudoers` names it (`%admin`).
 * Root is never removed from a group; system accounts (uid outside `UID_MIN`..`UID_MAX`)
   are never added or removed; no user is removed from their primary group.
-* A group with a member lgp cannot resolve now (offline, where the domain cannot name
-  a SID; a SID the domain does not know; a name NSS does not find) is left exactly as
-  it is, with a warning; a built-in principal (Everyone, Authenticated Users, ...) is
-  skipped with a warning and the rest applies.
+* A member lgp cannot resolve now (offline, where the domain cannot name a SID; a name
+  NSS does not find) holds back the group's removals, with a warning: what is resolved
+  is added, and what lgp added for an entry no line names any more is still taken
+  out. A SID the domain does not know, and a built-in principal (Everyone,
+  Authenticated Users, ...), are skipped with a warning and the rest applies.
 * Additions are written first, then the sudo rights, then removals; a sudoers file
-  `visudo` rejects is not written, and then nobody is removed.
+  `visudo` rejects is not written, and then nobody is removed. The state is saved
+  around each change, so an interrupted refresh loses no record.
 
 **With the Local Users and Groups preference**: Security Settings apply after
-preferences and win, as on Windows. A preference item that changes a group "Members of
-this group" sets is skipped and reported as overridden by Restricted Groups (its
-removal waits while it is); in Administrators, the preference's sudo groups that the
-list leaves out are taken out too. A member that "This group is a member of" adds is
-never removed by a preference item. So the two never undo each other's change at every
-refresh. `/etc/sudoers.d/lgp-admins` has one part for each, and each changes and
-reverts only its own.
+preferences and win, as on Windows. A preference item that changes the members of a
+group "Members of this group" sets is skipped and reported as overridden by Restricted
+Groups (the removal of its members waits while it is). A member that "This group is a
+member of" adds is never removed by a preference item, and a member both add stays when
+Restricted Groups stops applying (the item takes it over). `/etc/sudoers.d/lgp-admins`
+has one part for each, and each changes and reverts only its own: the file is the
+preference's part, minus the groups a "Members of this group" list for Administrators
+leaves out (kept in the file, commented out), plus Restricted Groups' part. So the two
+never undo each other's change at every refresh, and a group keeps no sudo rights once
+neither applies.
 
 **Unlike Windows, which leaves Restricted Groups in place**, lgp records every member it
-added and removed, and when the setting no longer applies (and on `lgp leave`) it puts
-back the members it removed and removes the ones it added, not the ones that were
-there before. `lgp result` lists each group with the GPO that set it, the members it
-was given, what was added and removed, and who was kept by a rail.
+added and removed, with its uid and whether it is a local or a domain account, and when
+the setting no longer applies (and on `lgp leave`) it puts back the members it removed
+and removes the ones it added, not the ones that were there before, and only if the
+account of that name is still the one recorded (else a warning). A member a preference
+item had removed is not lgp's addition. `lgp result` lists each group with the GPO that
+set it, the members it was given, what was added and removed, and who was kept by a
+rail.
 
 ## Supported distributions
 
