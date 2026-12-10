@@ -808,3 +808,32 @@ policies:
     elements:
       - { type: decimal, id: IntervalMinutes, label: "Refresh user policy every (minutes):", min: 0, max: 44640, default: 90 }
       - { type: decimal, id: OffsetMinutes, label: "Plus a random delay of up to (minutes):", min: 0, max: 1440, default: 30 }
+
+  - id: ChangeWatch
+    category: Linux_GroupPolicy
+    class: Machine
+    key: GroupPolicy
+    name: Refresh when Group Policy changes
+    explain: |
+      Linux computers do not answer "Group Policy Update..." in GPMC. Instead, lgp checks Active Directory every
+      few minutes, with the computer's credentials, for a change to the GPOs that apply: a GPO edited (its version
+      number), linked, unlinked, enforced, disabled or given another WMI filter, Block Inheritance turned on or off,
+      or the computer moved to another OU. The same is checked for each domain user who is logged on. When something
+      changed, the computer (or that user) refreshes policy within the next two minutes, at a random moment so
+      that a whole OU does not ask the domain controller at the same second. The check only reads; nothing is
+      written to Active Directory.
+
+      To make the computers a GPO applies to refresh without changing a setting, run Invoke-LgpUpdate.ps1 -Gpo with
+      the GPO's name (shipped with lgp) on a Windows computer with GPMC: it changes the GPO's version.
+
+      Changes to security filtering or group membership are not seen by this check: they apply at the next
+      regular refresh.
+
+      If you enable this policy, choose how often to check, in minutes.
+
+      If you disable this policy, lgp does not check: changes apply at the regular refresh.
+
+      If you do not configure this policy, lgp checks every 5 minutes. "Turn off background refresh of Group
+      Policy" turns this check off as well.
+    elements:
+      - { type: decimal, id: IntervalMinutes, label: "Check for changes every (minutes):", min: 1, max: 1440, default: 5 }

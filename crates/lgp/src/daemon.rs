@@ -13,15 +13,28 @@
 //! needed to read their groups, OU and GPOs. A user whose refresh fails does
 //! not hold up the others.
 //!
+//! The change watch stands in for GPMC's "Group Policy Update...", which Linux
+//! computers do not answer: every few minutes (Linux > Group Policy > "Refresh
+//! when Group Policy changes", 5 when not configured) it reads, with the
+//! computer's credentials, the SOM chain and linked GPOs of the computer and of
+//! each logged-on domain user, and compares their fingerprint with the one the
+//! principal's last refresh saved ([`watch_due`]). When they differ, that
+//! principal is refreshed after a random wait of up to two minutes
+//! ([`watch_jitter`]), so that an edited GPO does not send a whole OU to the
+//! domain controller in the same second; a user's refresh is made due, and runs
+//! in the user refresh like any other (it yields to logons). A poll that fails
+//! triggers nothing.
+//!
 //! Beside them, the daemon watches logon sessions for the logoff work the PAM
 //! close hook cannot do ([`crate::sessions`]).
 
 use crate::cse::UserInfo;
 use crate::rsop::{self, NativeSettings};
-use crate::source::Principal;
+use crate::source::{PolicySource, Principal};
 use crate::sys::Sys;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Seconds until the next refresh: interval plus a random part of the offset.
@@ -46,6 +59,20 @@ pub fn user_delay(machine: &NativeSettings, user: Option<&NativeSettings>, rando
     Some(next_delay(interval, offset, random))
 }
 
+/// The change watch's rule: the principal is refreshed when the directory's
+/// fingerprint is not the one its last refresh saved (or none was saved).
+pub fn watch_due(saved: Option<&str>, polled: &str) -> bool {
+    saved != Some(polled)
+}
+
+/// The longest random wait before a refresh the change watch starts.
+pub const WATCH_JITTER_MAX: Duration = Duration::from_secs(120);
+
+/// The random wait before a refresh the change watch starts: 0 to 120 seconds.
+pub fn watch_jitter(random: u64) -> Duration {
+    Duration::from_secs(random % (WATCH_JITTER_MAX.as_secs() + 1))
+}
+
 fn random() -> u64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     // xorshift on time and pid: plenty for spreading load across a fleet.
@@ -62,9 +89,11 @@ pub fn run(sys: &Sys) -> Result<()> {
         Ok(changed) => changed.iter().for_each(|c| log::info!("upgraded join setup: {c}")),
         Err(e) => log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}"),
     }
+    let watched = Mutex::new(Watched::default());
     std::thread::scope(|scope| {
         scope.spawn(|| supervise("the session watch", RESTART_PAUSE, None, || crate::sessions::watch(sys)));
-        scope.spawn(|| supervise("the background refresh of user policy", RESTART_PAUSE, None, || user_refresh_loop(sys)));
+        scope.spawn(|| supervise("the background refresh of user policy", RESTART_PAUSE, None, || user_refresh_loop(sys, &watched)));
+        scope.spawn(|| supervise("the change watch", RESTART_PAUSE, None, || watch_loop(sys, &watched)));
         refresh_loop(sys)
     })
 }
@@ -104,13 +133,266 @@ fn refresh_loop(sys: &Sys) -> Result<()> {
             log::info!("background refresh is turned off by policy; skipping");
             continue;
         }
-        match crate::update_machine(sys, false) {
-            Ok(r) => {
-                let errors = r.errors.len() + r.extensions.iter().filter(|x| x.status == crate::cse::CseStatus::Error).count();
-                log::info!("policy refresh finished: {} GPO(s) applied, {errors} error(s)", r.applied.len());
-            }
-            Err(e) => log::error!("policy refresh failed: {e:#}"),
+        refresh_machine(sys);
+    }
+}
+
+fn refresh_machine(sys: &Sys) {
+    match crate::update_machine(sys, false) {
+        Ok(r) => {
+            let errors = r.errors.len() + r.extensions.iter().filter(|x| x.status == crate::cse::CseStatus::Error).count();
+            log::info!("policy refresh finished: {} GPO(s) applied, {errors} error(s)", r.applied.len());
         }
+        Err(e) => log::error!("policy refresh failed: {e:#}"),
+    }
+}
+
+fn machine_native(sys: &Sys) -> NativeSettings {
+    rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default()
+}
+
+/// What the change watch and the background refresh of user policy share, and
+/// what the watch remembers between its checks.
+#[derive(Debug, Default)]
+pub struct Watched {
+    /// The logged-on domain users whose policy is refreshed in the background: uid -> name.
+    users: BTreeMap<u32, String>,
+    /// Users whose GPOs changed in the directory: uid -> when their refresh is due.
+    due: BTreeMap<u32, Instant>,
+    /// By RSOP key: the polled fingerprint that last started a refresh. A
+    /// refresh that cannot finish online keeps the old fingerprint in its RSOP;
+    /// it is not started again for the same directory (the regular refresh
+    /// retries), only when the directory changes again.
+    triggered: BTreeMap<String, String>,
+    /// By RSOP key, for an RSOP whose fingerprint was read with the user's own
+    /// ticket (a logon): that RSOP's time, and the first fingerprint the watch
+    /// read for it with the computer's, which later polls compare with.
+    baselines: BTreeMap<String, (String, String)>,
+    /// Where the last poll that worked read; found again after one that
+    /// failed, after [`WATCH_REDISCOVER`], or when the configured domain
+    /// controller changed.
+    connection: Option<Found>,
+}
+
+/// A [`crate::ad::Connection`] the change watch found, when, and the domain
+/// controller configured then.
+#[derive(Debug, Clone)]
+struct Found {
+    conn: crate::ad::Connection,
+    at: Instant,
+    configured_dc: Option<String>,
+}
+
+impl Watched {
+    /// Whether to refresh the principal whose RSOP is `key`, its directory now
+    /// reading `polled`: when [`watch_due`] says so, and once per polled value.
+    fn should_refresh(&mut self, sys: &Sys, key: &str, polled: &str) -> bool {
+        let saved = match rsop::load(sys, key).ok().flatten() {
+            // The user's ticket may see other GPOs than the computer's (a GPO
+            // only the computer may read): the watch's own first read is the baseline.
+            Some(r) if r.watch_user_ticket => match self.baselines.get(key) {
+                Some((time, fp)) if *time == r.time => Some(fp.clone()),
+                _ => {
+                    self.baselines.insert(key.to_owned(), (r.time, polled.to_owned()));
+                    self.triggered.remove(key);
+                    return false;
+                }
+            },
+            last => {
+                self.baselines.remove(key);
+                last.and_then(|r| r.watch_fingerprint)
+            }
+        };
+        if !watch_due(saved.as_deref(), polled) {
+            self.triggered.remove(key);
+            return false;
+        }
+        if self.triggered.get(key).is_some_and(|t| t == polled) {
+            return false;
+        }
+        self.triggered.insert(key.to_owned(), polled.to_owned());
+        true
+    }
+
+    /// Forgets what it remembers of principals no longer watched (a user who
+    /// logged off): their next logon starts afresh.
+    fn forget_others(&mut self, keys: &std::collections::BTreeSet<String>) {
+        self.triggered.retain(|k, _| keys.contains(k));
+        self.baselines.retain(|k, _| keys.contains(k));
+    }
+}
+
+/// The data, also after a thread panicked holding the lock (it is only maps).
+fn watched(shared: &Mutex<Watched>) -> MutexGuard<'_, Watched> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What one poll read: the fingerprint of the computer (`None`: the check was
+/// skipped) and of each user it could read, by uid.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Polled {
+    pub machine: Option<String>,
+    pub users: BTreeMap<u32, String>,
+}
+
+/// Reads the fingerprint of the computer and of each user in `src`. The
+/// computer's failing fails the poll; a user whose read fails is left out
+/// until the next one. Stops before each read when a logon waits for the
+/// refresh lock (the logon goes first; the domain controller may be slow).
+pub fn poll(sys: &Sys, src: &dyn PolicySource, users: &BTreeMap<u32, String>) -> Result<Polled> {
+    use anyhow::Context;
+    if logon_waits(sys) {
+        return Ok(Polled::default());
+    }
+    let machine = src.fingerprint(&Principal::Machine).context("cannot read the computer's GPOs")?;
+    // Under loopback the user's GPOs come from the computer's chain too.
+    let loopback = rsop::load(sys, "machine").ok().flatten().is_some_and(|r| r.native.loopback_mode.is_some());
+    let mut polled = Polled { machine: Some(machine.clone()), users: BTreeMap::new() };
+    for (uid, name) in users {
+        if logon_waits(sys) {
+            break;
+        }
+        match src.fingerprint(&Principal::User { name: name.clone(), ccache: None }) {
+            Ok(fp) => {
+                polled.users.insert(*uid, if loopback { crate::source::with_loopback(&fp, &machine) } else { fp });
+            }
+            Err(e) => log::debug!("change watch: cannot read {name}'s GPOs ({e:#}); trying again at the next check"),
+        }
+    }
+    Ok(polled)
+}
+
+/// The longest the change watch sleeps at once, so that a shorter interval or
+/// Disabled takes effect within about a minute.
+const WATCH_STEP: Duration = Duration::from_secs(60);
+
+/// What the change watch does `waited` after its last check, `minutes` being
+/// its interval now (`None`: off): sleep this long, or check now (`None`).
+pub fn watch_wait(waited: Duration, minutes: Option<u32>) -> Option<Duration> {
+    let Some(m) = minutes else { return Some(WATCH_STEP) };
+    let interval = Duration::from_secs(u64::from(m) * 60);
+    (waited < interval).then(|| (interval - waited).min(WATCH_STEP))
+}
+
+/// The change watch (see the module).
+fn watch_loop(sys: &Sys, shared: &Mutex<Watched>) {
+    let (mut last, mut since) = (None, Instant::now());
+    loop {
+        let minutes = machine_native(sys).change_watch();
+        if minutes != last {
+            match minutes {
+                Some(m) => log::info!("change watch: checking the domain for changed Group Policy every {m} minute(s)"),
+                None => log::info!("change watch: off by policy"),
+            }
+            last = minutes;
+        }
+        match watch_wait(since.elapsed(), minutes) {
+            Some(step) => std::thread::sleep(step),
+            None => {
+                watch_tick(sys, shared, &mut |users| poll_domain(sys, shared, users), &mut std::thread::sleep, &mut || refresh_machine(sys));
+                since = Instant::now();
+            }
+        }
+    }
+}
+
+/// Whether a logon waits for the refresh lock: the watch then stops its check.
+fn logon_waits(sys: &Sys) -> bool {
+    let waits = crate::engine::logon_pending(sys);
+    if waits {
+        log::debug!("change watch: a logon waits; stopping this check");
+    }
+    waits
+}
+
+/// A ticket the watch reuses must stay valid for this much longer.
+const WATCH_TGT_MIN: Duration = Duration::from_secs(10 * 60);
+/// The watch finds a domain controller again at least this often.
+const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
+
+/// [`poll`] on the domain, with the computer's credentials (read only). It
+/// takes no refresh lock, so a slow domain controller never keeps a logon
+/// waiting: it has its own ticket cache ([`crate::ad::WATCH_CCACHE`]), reused
+/// while valid, and writes nothing a refresh reads. It reads from the domain
+/// controller and site of the last computer refresh (so that both read the
+/// same SOMs) unless one is configured, with the naming contexts it found,
+/// found again after a failed poll, every hour, or when the configured domain
+/// controller changed.
+fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>) -> Result<Polled> {
+    if logon_waits(sys) {
+        return Ok(Polled::default());
+    }
+    let read = || -> Result<Polled> {
+        let cfg = crate::config::Config::require(sys)?;
+        let ccache = crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)?;
+        let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
+        let found = match cached {
+            Some(f) => f,
+            None if logon_waits(sys) => return Ok(Polled::default()),
+            None => Found { conn: crate::ad::AdSource::discover(sys, &cfg, &ccache)?, at: Instant::now(), configured_dc: cfg.domain_controller.clone() },
+        };
+        let mut at = found.conn.clone();
+        if let Some(r) = rsop::load(sys, "machine").ok().flatten().filter(|r| r.online) {
+            if cfg.domain_controller.is_none() {
+                at.dc = r.dc.unwrap_or(at.dc);
+            }
+            at.site = r.site;
+        }
+        let polled = poll(sys, &crate::ad::AdSource::with_connection(sys, &cfg, at, ccache, false), users)?;
+        watched(shared).connection = Some(found);
+        Ok(polled)
+    };
+    let result = read();
+    if result.is_err() {
+        watched(shared).connection = None;
+    }
+    result
+}
+
+/// One check of the change watch, unless it is off (then nothing is read):
+/// `poll_with` connects and runs [`poll`] for the users; the users whose GPOs
+/// changed are made due after a random wait, and the computer, if it changed,
+/// is refreshed with `refresh` after one (`wait`).
+pub fn watch_tick(
+    sys: &Sys,
+    shared: &Mutex<Watched>,
+    poll_with: &mut dyn FnMut(&BTreeMap<u32, String>) -> Result<Polled>,
+    wait: &mut dyn FnMut(Duration),
+    refresh: &mut dyn FnMut(),
+) {
+    let native = machine_native(sys);
+    if native.change_watch().is_none() {
+        return;
+    }
+    // Users only while their policy is refreshed in the background.
+    let users = if user_delay(&native, None, 0).is_some() { watched(shared).users.clone() } else { BTreeMap::new() };
+    let polled = match poll_with(&users) {
+        Ok(p) => p,
+        Err(e) => {
+            log::debug!("change watch: cannot reach the domain ({e:#}); trying again at the next check");
+            return;
+        }
+    };
+    let now = Instant::now();
+    let machine_due = {
+        let mut w = watched(shared);
+        let user_key = |name: &String| rsop::key_for(&Principal::User { name: name.clone(), ccache: None });
+        w.forget_others(&users.values().map(user_key).chain(["machine".to_owned()]).collect());
+        for (uid, fp) in &polled.users {
+            let Some(name) = users.get(uid) else { continue };
+            if w.should_refresh(sys, &user_key(name), fp) {
+                let jitter = watch_jitter(random());
+                log::info!("change watch: Group Policy for {name} changed in the domain; refreshing it in {} seconds", jitter.as_secs());
+                w.due.insert(*uid, now + jitter);
+            }
+        }
+        polled.machine.as_deref().is_some_and(|fp| w.should_refresh(sys, "machine", fp))
+    };
+    if machine_due {
+        let jitter = watch_jitter(random());
+        log::info!("change watch: Group Policy for this computer changed in the domain; refreshing it in {} seconds", jitter.as_secs());
+        wait(jitter);
+        refresh();
     }
 }
 
@@ -194,6 +476,14 @@ impl UserSchedule {
         }
     }
 
+    /// Makes a scheduled user's refresh due at `at` if that is sooner (the
+    /// change watch saw their GPOs change).
+    pub fn bring_forward(&mut self, uid: u32, at: Instant) {
+        if let Some(t) = self.due.get_mut(&uid) {
+            *t = (*t).min(at);
+        }
+    }
+
     #[cfg(test)]
     pub fn next(&self, uid: u32) -> Option<Instant> {
         self.due.get(&uid).copied()
@@ -209,13 +499,25 @@ fn delay_for(sys: &Sys, machine: &NativeSettings, user: Option<&UserInfo>) -> Op
     user_delay(machine, own.as_ref(), random()).map(Duration::from_secs)
 }
 
+/// Between the change watch and the user refresh: the users the watch saw
+/// change are brought forward in `schedule`, and the watch gets the users
+/// `schedule` refreshes in the background (the others it does not poll).
+pub fn share_with_watch(shared: &Mutex<Watched>, schedule: &mut UserSchedule, users: &BTreeMap<u32, Known>) {
+    let mut w = watched(shared);
+    for (uid, at) in std::mem::take(&mut w.due) {
+        schedule.bring_forward(uid, at);
+    }
+    w.users = schedule.due.keys().filter_map(|uid| Some((*uid, users.get(uid)?.user.as_ref()?.name.clone()))).collect();
+}
+
 /// The background refresh of user policy (see the module).
-fn user_refresh_loop(sys: &Sys) {
+fn user_refresh_loop(sys: &Sys, shared: &Mutex<Watched>) {
     let mut schedule = UserSchedule::default();
     // uid -> the domain user, looked up when first seen and before each refresh.
     let mut users: BTreeMap<u32, Known> = BTreeMap::new();
     loop {
         std::thread::sleep(USER_POLL);
+        share_with_watch(shared, &mut schedule, &users);
         user_tick(sys, &mut schedule, &mut users, &mut |user| {
             let r = crate::update_user_background(sys, user, USER_LOCK_WAIT_SECS)?;
             let errors = r.errors.len() + r.extensions.iter().filter(|x| x.status == crate::cse::CseStatus::Error).count();
@@ -474,5 +776,509 @@ mod tests {
         user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
         assert_eq!(s.due.keys().copied().collect::<Vec<_>>(), vec![1500]);
         assert!(!users.contains_key(&1600));
+    }
+
+    // ---------------------------------------------------------------- change watch
+
+    use crate::engine::Engine;
+    use crate::source::testing::Fixture;
+    use crate::source::Snapshot;
+    use lgp_core::gplink::GpLink;
+    use lgp_core::gpo::Gpo;
+    use lgp_core::resolve::{Som, SomKind};
+    use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
+
+    const DOMAIN: &str = "DC=corp,DC=example,DC=com";
+    const LINUX_OU: &str = "OU=Linux,DC=corp,DC=example,DC=com";
+
+    fn link(guid: &str) -> GpLink {
+        GpLink { gpo_dn: format!("CN={guid},CN=Policies,CN=System,{DOMAIN}"), guid: guid.into(), options: 0 }
+    }
+
+    /// A domain with "Default Domain Policy" {A} on the domain and "Linux
+    /// Baseline" {B} on the Linux OU.
+    fn domain() -> Snapshot {
+        let gpo = |guid: &str, name: &str| (guid.to_owned(), Gpo { guid: guid.into(), display_name: name.into(), version: 1, ..Default::default() });
+        Snapshot {
+            dc: "dc1.corp.example.com".into(),
+            principal_dn: format!("CN=LINUX01,{LINUX_OU}"),
+            sids: vec![Sid::well_known(AUTHENTICATED_USERS)],
+            soms: vec![
+                Som { dn: DOMAIN.into(), kind: SomKind::Domain, links: vec![link("{A}")], block_inheritance: false },
+                Som { dn: LINUX_OU.into(), kind: SomKind::Ou, links: vec![link("{B}")], block_inheritance: false },
+            ],
+            gpos: [gpo("{A}", "Default Domain Policy"), gpo("{B}", "Linux Baseline")].into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    fn refresh_machine_from(sys: &Sys, src: &Fixture) {
+        Engine::new(sys, None).refresh(Some(src), &Principal::Machine, None, vec![]).unwrap();
+    }
+
+    fn refresh_user_from(sys: &Sys, src: &Fixture, name: &str, uid: u32) {
+        let user = UserInfo { name: name.into(), uid, gid: uid, home: format!("/home/{name}") };
+        Engine::new(sys, None).refresh(Some(src), &Principal::User { name: name.into(), ccache: None }, Some(&user), vec![]).unwrap();
+    }
+
+    /// What a [`watch_tick`] did, in order: `wait <seconds>` and `refresh`.
+    fn tick(sys: &Sys, shared: &Mutex<Watched>, src: &Fixture) -> Vec<String> {
+        tick_with(sys, shared, src, &|| {})
+    }
+
+    /// [`tick`], whose refresh of the computer runs `refresh` too.
+    fn tick_with(sys: &Sys, shared: &Mutex<Watched>, src: &Fixture, refresh: &dyn Fn()) -> Vec<String> {
+        let events = std::cell::RefCell::new(Vec::new());
+        watch_tick(sys, shared, &mut |users| poll(sys, src, users), &mut |d| events.borrow_mut().push(format!("wait {}", d.as_secs())), &mut || {
+            events.borrow_mut().push("refresh".into());
+            refresh();
+        });
+        events.into_inner()
+    }
+
+    fn waited_then_refreshed(events: &[String]) -> bool {
+        matches!(events, [w, r] if r == "refresh" && w.strip_prefix("wait ").and_then(|s| s.parse::<u64>().ok()).is_some_and(|s| s <= 120))
+    }
+
+    #[test]
+    fn the_watch_rule_and_its_jitter() {
+        assert!(!watch_due(Some("0123456789abcdef"), "0123456789abcdef"));
+        assert!(watch_due(Some("0123456789abcdef"), "fedcba9876543210"));
+        assert!(watch_due(None, "0123456789abcdef"), "never refreshed online: refresh");
+        // AC6: 0 to 120 seconds, both ends included.
+        assert_eq!(watch_jitter(0), Duration::ZERO);
+        assert_eq!(watch_jitter(120), WATCH_JITTER_MAX);
+        assert_eq!(watch_jitter(121), Duration::ZERO);
+        for r in [1, 7, 119, 1_000_003, u64::MAX, random(), random()] {
+            assert!(watch_jitter(r) <= Duration::from_secs(120), "{r}");
+        }
+    }
+
+    /// AC4: Not Configured = every 5 minutes, Enabled = its interval, Disabled
+    /// or "Turn off background refresh of Group Policy" = off.
+    #[test]
+    fn the_watch_interval_follows_the_policies() {
+        let n = |m: Option<u32>, disabled: bool, bg_off: bool| NativeSettings {
+            change_watch_minutes: m,
+            change_watch_disabled: disabled,
+            background_refresh_disabled: bg_off,
+            ..Default::default()
+        };
+        assert_eq!(n(None, false, false).change_watch(), Some(5));
+        assert_eq!(n(Some(15), false, false).change_watch(), Some(15));
+        assert_eq!(n(Some(0), false, false).change_watch(), Some(1));
+        assert_eq!(n(Some(5000), false, false).change_watch(), Some(1440));
+        assert_eq!(n(None, true, false).change_watch(), None);
+        assert_eq!(n(Some(15), false, true).change_watch(), None);
+    }
+
+    /// AC1, AC2, AC6: an unchanged directory refreshes nothing; a GPO edited,
+    /// a link added or removed, Block Inheritance or a GPO's flags changed
+    /// refresh the computer, after the random wait; once refreshed, quiet again.
+    #[test]
+    fn a_change_in_the_computers_gpos_refreshes_it_after_the_jitter() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        let saved = rsop::load(&sys, "machine").unwrap().unwrap().watch_fingerprint;
+        assert!(saved.is_some());
+        assert_eq!(poll(&sys, &src, &BTreeMap::new()).unwrap().machine, saved, "AC1: the poll reads what the refresh saved");
+        assert!(tick(&sys, &shared, &src).is_empty(), "AC1: nothing changed, nothing ran");
+
+        type Change = (&'static str, fn(&mut Snapshot));
+        let changes: Vec<Change> = vec![
+            ("versionNumber", |s| s.gpos.get_mut("{B}").unwrap().version = 2),
+            ("new link", |s| s.soms[1].links.push(link("{C}"))),
+            ("removed link", |s| s.soms[0].links.clear()),
+            ("gPOptions", |s| s.soms[1].block_inheritance = true),
+            ("flags", |s| s.gpos.get_mut("{A}").unwrap().flags = 2),
+        ];
+        for (what, change) in changes {
+            change(&mut src.snap);
+            let events = tick(&sys, &shared, &src);
+            assert!(waited_then_refreshed(&events), "{what}: {events:?}");
+            // The refresh saves what it applied; the next check is quiet.
+            refresh_machine_from(&sys, &src);
+            assert!(tick(&sys, &shared, &src).is_empty(), "{what}: refreshed again");
+        }
+        assert!(watched(&shared).due.is_empty(), "no user is due");
+    }
+
+    /// AC3: a change in one logged-on user's GPOs makes only that user due,
+    /// within the jitter, and the refresh runs in the user refresh's own tick.
+    #[test]
+    fn a_change_in_a_users_gpos_makes_only_that_user_due() {
+        let (_d, sys, fake) = testing::sys();
+        domain_users(&fake, &[(1500, "jdoe"), (1600, "asmith")]);
+        logind(&sys, "2", 1500, "user", "active");
+        logind(&sys, "3", 1600, "user", "active");
+        let staff = |name: &str| Snapshot { principal_dn: format!("CN={name},OU=Staff,{DOMAIN}"), ..domain() };
+        let mut src = Fixture::new(&sys, domain());
+        src.users.insert("jdoe".into(), staff("jdoe"));
+        src.users.insert("asmith".into(), staff("asmith"));
+        refresh_machine_from(&sys, &src);
+        refresh_user_from(&sys, &src, "jdoe", 1500);
+        refresh_user_from(&sys, &src, "asmith", 1600);
+
+        // The user refresh schedules both (90 minutes away) and shares them with the watch.
+        let shared = Mutex::new(Watched::default());
+        let (mut s, mut users) = (UserSchedule::default(), BTreeMap::new());
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        share_with_watch(&shared, &mut s, &users);
+        assert_eq!(watched(&shared).users, BTreeMap::from([(1500, "jdoe".to_owned()), (1600, "asmith".to_owned())]));
+        assert!(tick(&sys, &shared, &src).is_empty());
+        assert!(watched(&shared).due.is_empty());
+
+        // jdoe's GPO is edited: jdoe is due within two minutes; asmith and the computer are not.
+        src.users.get_mut("jdoe").unwrap().gpos.get_mut("{B}").unwrap().version = 2;
+        let before = Instant::now();
+        assert!(tick(&sys, &shared, &src).is_empty(), "the computer is not refreshed");
+        let due: Vec<(u32, Instant)> = watched(&shared).due.iter().map(|(u, t)| (*u, *t)).collect();
+        assert_eq!(due.iter().map(|(u, _)| *u).collect::<Vec<_>>(), vec![1500]);
+        assert!(due[0].1 >= before && due[0].1 <= Instant::now() + WATCH_JITTER_MAX);
+
+        share_with_watch(&shared, &mut s, &users);
+        assert!(watched(&shared).due.is_empty(), "handed over");
+        assert!(s.next(1500).unwrap() <= Instant::now() + WATCH_JITTER_MAX);
+        assert!(s.next(1600).unwrap() > Instant::now() + Duration::from_secs(89 * 60));
+        // When it is due, the normal user refresh runs it (and only it).
+        s.due.insert(1500, Instant::now() - Duration::from_secs(1));
+        let mut refreshed = Vec::new();
+        user_tick(&sys, &mut s, &mut users, &mut |u| {
+            refreshed.push(u.name.clone());
+            Ok(())
+        });
+        assert_eq!(refreshed, ["jdoe"]);
+        assert!(s.next(1500).unwrap() > Instant::now() + Duration::from_secs(89 * 60), "back to the usual interval");
+    }
+
+    /// Under loopback a user's GPOs come from the computer's chain too: a
+    /// change there makes the user due as well.
+    #[test]
+    fn under_loopback_the_computers_chain_counts_for_users() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        let mut machine = rsop::load(&sys, "machine").unwrap().unwrap();
+        machine.native.loopback_mode = Some(1);
+        rsop::save(&sys, "machine", &machine).unwrap();
+        refresh_user_from(&sys, &src, "jdoe", 1500);
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        assert!(tick(&sys, &shared, &src).is_empty() && watched(&shared).due.is_empty(), "the saved fingerprint has both chains");
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
+        assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500]);
+    }
+
+    /// A refresh the watch started that cannot finish online (SYSVOL fails,
+    /// the cached refresh keeps the old fingerprint) is not started again at
+    /// every check: once per change in the directory.
+    #[test]
+    fn a_refresh_that_cannot_finish_online_is_started_once() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        let before = rsop::load(&sys, "machine").unwrap().unwrap().watch_fingerprint;
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        let broken = Fixture { fail: true, ..Fixture::new(&sys, src.snap.clone()) };
+        let failing = || refresh_machine_from(&sys, &broken);
+        assert!(waited_then_refreshed(&tick_with(&sys, &shared, &src, &failing)));
+        assert_eq!(rsop::load(&sys, "machine").unwrap().unwrap().watch_fingerprint, before, "the offline refresh kept the old one");
+        for _ in 0..3 {
+            assert!(tick_with(&sys, &shared, &src, &failing).is_empty(), "started again for the same directory");
+        }
+        // Another change: one more try.
+        src.snap.gpos.get_mut("{A}").unwrap().version = 2;
+        assert!(waited_then_refreshed(&tick_with(&sys, &shared, &src, &failing)));
+        assert!(tick_with(&sys, &shared, &src, &failing).is_empty());
+        // The regular refresh gets through: quiet, and a later change is seen.
+        refresh_machine_from(&sys, &src);
+        assert!(tick(&sys, &shared, &src).is_empty());
+        assert!(watched(&shared).triggered.is_empty());
+        src.snap.gpos.get_mut("{A}").unwrap().version = 3;
+        assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
+    }
+
+    /// A logon reads the user's GPOs with the user's own ticket, which may not
+    /// read a GPO the computer can (a GPC without Read for the user,
+    /// MS16-072): the watch, reading with the computer's, takes its first read
+    /// as the baseline instead of refreshing right after the logon.
+    #[test]
+    fn a_gpo_only_the_computer_can_read_does_not_refresh_after_a_logon() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        let mut users_view = domain();
+        users_view.gpos.remove("{B}");
+        let logon = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let principal = Principal::User { name: "jdoe".into(), ccache: Some("FILE:/tmp/krb5cc_1500".into()) };
+        let r = Engine::new(&sys, None).refresh(Some(&Fixture::new(&sys, users_view)), &principal, Some(&logon), vec![]).unwrap();
+        assert!(r.watch_user_ticket);
+        assert_ne!(r.watch_fingerprint, poll(&sys, &src, &watched(&shared).users).unwrap().users.get(&1500).cloned());
+
+        for _ in 0..3 {
+            assert!(tick(&sys, &shared, &src).is_empty());
+            assert!(watched(&shared).due.is_empty(), "refreshed after the logon for nothing");
+        }
+        // A real change is still seen.
+        src.snap.gpos.get_mut("{A}").unwrap().version = 2;
+        refresh_machine_from(&sys, &src);
+        tick(&sys, &shared, &src);
+        assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500]);
+        // The background refresh reads with the computer's ticket: compared as usual.
+        watched(&shared).due.clear();
+        refresh_user_from(&sys, &src, "jdoe", 1500);
+        assert!(!rsop::load(&sys, "user-jdoe").unwrap().unwrap().watch_user_ticket);
+        tick(&sys, &shared, &src);
+        assert!(watched(&shared).due.is_empty() && watched(&shared).baselines.is_empty());
+    }
+
+    /// The watch sleeps a minute at a time, so a shorter interval or Disabled
+    /// takes effect within about a minute.
+    #[test]
+    fn the_watch_sleeps_in_steps_and_follows_a_new_interval() {
+        assert_eq!(watch_wait(Duration::ZERO, Some(5)), Some(WATCH_STEP));
+        assert_eq!(watch_wait(Duration::from_secs(270), Some(5)), Some(Duration::from_secs(30)));
+        assert_eq!(watch_wait(Duration::from_secs(300), Some(5)), None);
+        assert_eq!(watch_wait(Duration::ZERO, None), Some(WATCH_STEP));
+        // Checks (seconds) over `until`, with the interval `policy` says at each moment.
+        let checks = |policy: &dyn Fn(u64) -> Option<u32>, until: u64| {
+            let (mut t, mut since, mut at) = (0, 0, Vec::new());
+            while t < until {
+                match watch_wait(Duration::from_secs(t - since), policy(t)) {
+                    Some(step) => {
+                        assert!(step <= WATCH_STEP && !step.is_zero());
+                        t += step.as_secs();
+                    }
+                    None => {
+                        at.push(t);
+                        since = t;
+                    }
+                }
+            }
+            at
+        };
+        assert_eq!(checks(&|_| Some(5), 960), [300, 600, 900]);
+        assert_eq!(checks(&|t| (t < 420).then_some(5), 1800), [300], "Disabled after 7 minutes");
+        let shorter = checks(&|t| Some(if t < 150 { 15 } else { 1 }), 400);
+        assert!(shorter[0] <= 150 + 60, "15 minutes, then 1 from 2.5 minutes: {shorter:?}");
+        assert!(shorter.windows(2).all(|w| w[1] - w[0] == 60), "{shorter:?}");
+    }
+
+    /// A domain where the poll on the domain works: lgp.toml, a computer
+    /// refresh from "dc1" in site HQ, a valid ticket, `adcli info` answering
+    /// "dc9" in site Branch. Returns the computer's account search.
+    fn polled_domain(sys: &Sys, fake: &crate::sys::testing::FakeRunner, extra_config: &str) -> String {
+        let config = format!(
+            "domain = \"corp.example.com\"\nrealm = \"CORP.EXAMPLE.COM\"\ncomputer_account = \"LINUX01$\"\nkeytab = \"/etc/krb5.keytab\"\n{extra_config}"
+        );
+        sys.write_file(crate::config::CONFIG_PATH, config.as_bytes(), 0o644).unwrap();
+        refresh_machine_from(sys, &Fixture::new(sys, Snapshot { site: Some("HQ".into()), ..domain() }));
+        let expires = chrono::Local::now() + chrono::Duration::hours(9);
+        fake.respond("klist -s", 0, "");
+        fake.respond("klist -c", 0, &format!("{0}  {0}  krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n", expires.format("%m/%d/%y %H:%M:%S")));
+        fake.respond("adcli info", 0, "domain-controller = dc9.corp.example.com\ncomputer-site = Branch\n");
+        // Any other search: the rootDSE (and SOMs without links).
+        fake.respond(
+            "ldapsearch",
+            0,
+            "dn: \ndefaultNamingContext: DC=corp,DC=example,DC=com\nconfigurationNamingContext: CN=Configuration,DC=corp,DC=example,DC=com\n",
+        );
+        let computer = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=20 -l 20 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b \
+                        DC=corp,DC=example,DC=com -s sub (&(objectCategory=computer)(sAMAccountName=LINUX01$))";
+        fake.respond(computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        fake.log.lock().unwrap().clear();
+        computer.to_owned()
+    }
+
+    /// The poll on the domain reuses a valid ticket in its own cache and the
+    /// naming contexts it found, finds them again after a failure or an hour,
+    /// and reads from the domain controller and site the last computer refresh used.
+    #[test]
+    fn the_poll_reuses_what_it_can() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let shared = Mutex::new(Watched::default());
+        let none = BTreeMap::new();
+        assert!(poll_domain(&sys, &shared, &none).unwrap().machine.is_some());
+        assert!(poll_domain(&sys, &shared, &none).unwrap().machine.is_some());
+        let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
+        assert_eq!((ran("adcli info"), ran("kinit"), ran(&computer)), (1, 0, 2), "found once, the ticket reused: {:?}", fake.commands());
+        assert!(fake.commands().iter().all(|c| !c.contains("machine.ccache")), "the refreshes' cache untouched");
+        assert!(fake.commands().iter().any(|c| c.contains("-b CN=HQ,CN=Sites,CN=Configuration")), "the refresh's site");
+        assert!(!fake.commands().iter().any(|c| c.contains("CN=Branch")));
+        // The domain controller fails: found again at the next poll.
+        fake.respond(&computer, 1, "");
+        assert!(poll_domain(&sys, &shared, &none).is_err());
+        assert!(watched(&shared).connection.is_none());
+        fake.respond(&computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!(ran("adcli info"), 2);
+        // An hour later: found again.
+        let hour_ago = Instant::now().checked_sub(WATCH_REDISCOVER).unwrap();
+        watched(&shared).connection.as_mut().unwrap().at = hour_ago;
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!(ran("adcli info"), 3);
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!(ran("adcli info"), 3);
+    }
+
+    /// A domain controller configured in lgp.toml wins, and a new one there
+    /// is used at the next poll.
+    #[test]
+    fn the_poll_follows_the_configured_domain_controller() {
+        let (_d, sys, fake) = testing::sys();
+        polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+        let shared = Mutex::new(Watched::default());
+        let none = BTreeMap::new();
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        let config = std::fs::read_to_string(sys.path(crate::config::CONFIG_PATH)).unwrap();
+        sys.write_file(crate::config::CONFIG_PATH, config.replace("dc1.", "dc2.").as_bytes(), 0o644).unwrap();
+        fake.log.lock().unwrap().clear();
+        let _ = poll_domain(&sys, &shared, &none);
+        assert!(fake.ran("adcli info --domain-controller=dc2.corp.example.com"), "{:?}", fake.commands());
+        let reads: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("ldapsearch")).collect();
+        assert!(!reads.is_empty() && reads.iter().all(|c| c.contains("ldap://dc2.corp.example.com")), "{reads:?}");
+    }
+
+    /// The poll takes no refresh lock: a logon (or any refresh) can take it at
+    /// any moment of a poll, also one that fails; and the poll stops before
+    /// its next read when a logon waits.
+    #[test]
+    fn a_poll_never_keeps_a_logon_waiting() {
+        let (d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let shared = Mutex::new(Watched::default());
+        let users = BTreeMap::from([(1500, "jdoe".to_owned())]);
+        // Each command of the poll: can a logon take the lock now?
+        let root = d.path().to_path_buf();
+        let took = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let t = took.clone();
+        fake.on_run("", move || {
+            let logon = Sys::new(root.clone(), false, Box::new(crate::sys::testing::FakeRunner::default()));
+            t.lock().unwrap().push(crate::engine::lock_within(&logon, Some(Duration::ZERO)).is_ok());
+        });
+        assert!(poll_domain(&sys, &shared, &users).is_ok());
+        fake.respond(&computer, 1, "");
+        assert!(poll_domain(&sys, &shared, &users).is_err());
+        let took = took.lock().unwrap().clone();
+        assert!(took.len() > 5 && took.iter().all(|t| *t), "{took:?}");
+
+        // A logon waits: nothing is read.
+        let pending = sys.path("/run/lgp/logon-pending/4242");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(&pending, b"").unwrap();
+        fake.log.lock().unwrap().clear();
+        assert_eq!(poll_domain(&sys, &shared, &users).unwrap(), Polled::default());
+        assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+        std::fs::remove_file(&pending).unwrap();
+        // A logon starts waiting during the computer's read: no user is read.
+        fake.respond(&computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        let mark = pending.clone();
+        fake.on_run(&computer, move || std::fs::write(&mark, b"").unwrap());
+        let polled = poll_domain(&sys, &shared, &users).unwrap();
+        assert!(polled.users.is_empty());
+        assert!(!fake.commands().iter().any(|c| c.contains("sAMAccountName=jdoe")), "{:?}", fake.commands());
+    }
+
+    /// What the watch remembers of a user goes when the user logs off: a
+    /// refresh started for one directory (B) that did not finish, a logoff,
+    /// a logon back at A, then B again is a change again.
+    #[test]
+    fn a_user_who_logs_off_starts_afresh() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        refresh_user_from(&sys, &src, "jdoe", 1500);
+        // B: jdoe is due; the refresh does not happen (jdoe logs off first).
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        refresh_machine_from(&sys, &src);
+        tick(&sys, &shared, &src);
+        assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500]);
+        assert!(watched(&shared).triggered.contains_key("user-jdoe"));
+        // Logoff.
+        {
+            let mut w = watched(&shared);
+            w.users.clear();
+            w.due.clear();
+        }
+        tick(&sys, &shared, &src);
+        assert!(!watched(&shared).triggered.contains_key("user-jdoe") && watched(&shared).baselines.is_empty(), "forgotten");
+        // Back to A; jdoe logs on (the user's own ticket).
+        src.snap.gpos.get_mut("{B}").unwrap().version = 1;
+        refresh_machine_from(&sys, &src);
+        let logon = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let principal = Principal::User { name: "jdoe".into(), ccache: Some("FILE:/tmp/krb5cc_1500".into()) };
+        Engine::new(&sys, None).refresh(Some(&src), &principal, Some(&logon), vec![]).unwrap();
+        watched(&shared).users.insert(1500, "jdoe".into());
+        tick(&sys, &shared, &src);
+        assert!(watched(&shared).due.is_empty(), "the logon's baseline");
+        // B again: a change.
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        refresh_machine_from(&sys, &src);
+        tick(&sys, &shared, &src);
+        assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500], "B is a change again, not a refresh already started");
+    }
+
+    /// AC4: off by policy, the watch reads nothing (no kinit, no LDAP); on, it
+    /// goes to the domain.
+    #[test]
+    fn a_watch_that_is_off_reads_nothing() {
+        let (_d, sys, fake) = testing::sys();
+        sys.write_file(
+            crate::config::CONFIG_PATH,
+            b"domain = \"corp.example.com\"\nrealm = \"CORP.EXAMPLE.COM\"\ncomputer_account = \"LINUX01$\"\nkeytab = \"/etc/krb5.keytab\"\n",
+            0o644,
+        )
+        .unwrap();
+        crate::config::Config::require(&sys).unwrap();
+        let shared = Mutex::new(Watched::default());
+        let mut ran = false;
+        let mut check = |native: NativeSettings| {
+            let mut r = rsop::load(&sys, "machine").unwrap().unwrap_or_else(|| {
+                refresh_machine_from(&sys, &Fixture::new(&sys, domain()));
+                rsop::load(&sys, "machine").unwrap().unwrap()
+            });
+            r.native = native;
+            rsop::save(&sys, "machine", &r).unwrap();
+            fake.log.lock().unwrap().clear();
+            watch_tick(&sys, &shared, &mut |users| poll_domain(&sys, &shared, users), &mut |_| {}, &mut || ran = true);
+            fake.commands()
+        };
+        assert_eq!(check(NativeSettings { change_watch_disabled: true, ..Default::default() }), Vec::<String>::new());
+        assert_eq!(check(NativeSettings { background_refresh_disabled: true, ..Default::default() }), Vec::<String>::new());
+        let on = check(NativeSettings::default());
+        assert!(on.iter().any(|c| c.starts_with("kinit")), "{on:?}");
+        assert!(!ran, "the fake domain answered nothing useful: no refresh");
+    }
+
+    /// AC5: a poll that fails (no domain controller, kinit failing) triggers
+    /// nothing, for the computer or for users.
+    #[test]
+    fn a_failed_poll_triggers_nothing() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        // Connecting fails.
+        let (mut waited, mut refreshed) = (false, false);
+        watch_tick(&sys, &shared, &mut |_| anyhow::bail!("cannot authenticate as LINUX01$"), &mut |_| waited = true, &mut || refreshed = true);
+        assert!(!waited && !refreshed);
+        // Connected, but every read fails.
+        src.fail = true;
+        assert!(tick(&sys, &shared, &src).is_empty());
+        assert!(watched(&shared).due.is_empty());
+        // Back: the change is seen.
+        src.fail = false;
+        assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
     }
 }

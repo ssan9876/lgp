@@ -38,6 +38,10 @@ struct Gathered {
     sids: Option<Vec<Sid>>,
     resolution: Resolution,
     dirs: Vec<GpoDir>,
+    /// The change watch's fingerprint of what was gathered online, and whether
+    /// it was read with the user's own ticket.
+    fingerprint: Option<String>,
+    user_ticket: bool,
 }
 
 pub struct Engine<'a> {
@@ -207,6 +211,11 @@ fn native_settings(defs: &Definitions, reg: &PolicyRegistry, scope: Scope) -> Na
         allowed.sort();
         allowed.dedup();
         n.slow_link_allowed = allowed;
+        let watch = Settings::new(defs, reg).policy("ChangeWatch");
+        if watch.enabled() {
+            n.change_watch_minutes = Some(watch.decimal("IntervalMinutes"));
+        }
+        n.change_watch_disabled = watch.disabled();
     }
     n
 }
@@ -288,6 +297,12 @@ impl<'a> Engine<'a> {
             Principal::Machine => self.cfg.map(|c| c.computer_account.clone()).unwrap_or_else(|| "local".into()),
             Principal::User { name, .. } => name.clone(),
         };
+        // Offline: the last one read online, so that the watch still sees a
+        // change made while the domain was away, and nothing else.
+        let (watch_fingerprint, watch_user_ticket) = match gathered.fingerprint {
+            Some(fp) => (Some(fp), gathered.user_ticket),
+            None => previous.as_ref().map(|p| (p.watch_fingerprint.clone(), p.watch_user_ticket)).unwrap_or_default(),
+        };
         let rsop = Rsop {
             scope,
             principal: principal_name,
@@ -306,6 +321,8 @@ impl<'a> Engine<'a> {
             native,
             errors,
             dry_run: self.sys.dry_run,
+            watch_fingerprint,
+            watch_user_ticket,
         };
         if !self.sys.dry_run {
             rsop::save(self.sys, &key, &rsop)?;
@@ -450,6 +467,9 @@ impl<'a> Engine<'a> {
         };
         let mut resolution = resolve(&snap.soms, &snap.gpos, scope, &snap.sids, &wmi_check);
         let mut gpos = snap.gpos.clone();
+        // From the snapshot this refresh applies, so that the watch compares
+        // the directory with what is in effect.
+        let mut fingerprint = crate::source::fingerprint(&snap.soms, &snap.gpos);
 
         if let Principal::User { .. } = principal {
             let mode = rsop::load(self.sys, "machine").ok().flatten().and_then(|r| r.native.loopback_mode);
@@ -458,6 +478,7 @@ impl<'a> Engine<'a> {
                 // computer, filtered with the user's token.
                 let msnap = src.snapshot(&Principal::Machine)?;
                 let mres = resolve(&msnap.soms, &msnap.gpos, Scope::User, &snap.sids, &wmi_check);
+                fingerprint = crate::source::with_loopback(&fingerprint, &crate::source::fingerprint(&msnap.soms, &msnap.gpos));
                 gpos.extend(msnap.gpos);
                 resolution = if mode == 2 {
                     mres
@@ -483,12 +504,25 @@ impl<'a> Engine<'a> {
             sids: Some(snap.sids),
             resolution,
             dirs,
+            fingerprint: Some(fingerprint),
+            user_ticket: matches!(principal, Principal::User { ccache: Some(_), .. }),
         })
     }
 
     /// Offline: re-apply the GPOs of the last successful refresh from the cache.
     fn gather_cached(&self, previous: Option<&Rsop>, errors: &mut Vec<String>) -> Gathered {
-        let mut g = Gathered { online: false, dc: None, site: None, dn: None, sid: None, sids: None, resolution: Resolution::default(), dirs: Vec::new() };
+        let mut g = Gathered {
+            online: false,
+            dc: None,
+            site: None,
+            dn: None,
+            sid: None,
+            sids: None,
+            resolution: Resolution::default(),
+            dirs: Vec::new(),
+            fingerprint: None,
+            user_ticket: false,
+        };
         let Some(prev) = previous else { return g };
         g.dc = prev.dc.clone();
         g.site = prev.site.clone();
@@ -542,39 +576,16 @@ mod slow_link_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{Directory, Snapshot};
+    use crate::source::testing::Fixture;
+    use crate::source::Snapshot;
     use crate::sys::testing;
     use lgp_core::gplink::GpLink;
     use lgp_core::regpol::{PolEntry, RegValue};
     use lgp_core::resolve::{DenyReason, Som, SomKind};
     use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
-    use std::path::PathBuf;
 
-    /// An in-memory domain whose GPO folders are written straight into lgp's SYSVOL cache.
-    pub(super) struct Fixture<'a> {
-        pub(super) sys: &'a Sys,
-        pub(super) snap: Snapshot,
-        /// `gPCWQLFilter` reference -> (msWMI-Name, msWMI-Parm2).
-        pub(super) wmi: HashMap<String, (String, String)>,
-        pub(super) fail: bool,
-    }
-
-    impl<'a> PolicySource for Fixture<'a> {
-        fn snapshot(&self, _: &Principal) -> Result<Snapshot> {
-            if self.fail {
-                anyhow::bail!("domain controller unreachable");
-            }
-            Ok(self.snap.clone())
-        }
-        fn wmi_filter(&self, r: &str) -> Result<Option<(String, String)>> {
-            Ok(self.wmi.get(r).cloned())
-        }
-        fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {
-            Ok(self.sys.path(gpo_cache_dir(&gpo.guid)))
-        }
-        fn directory(&self) -> Option<&dyn Directory> {
-            None
-        }
+    fn fixture<'a>(sys: &'a Sys, snap: Snapshot, wmi: HashMap<String, (String, String)>, fail: bool) -> Fixture<'a> {
+        Fixture { wmi, fail, ..Fixture::new(sys, snap) }
     }
 
     pub(super) fn add_gpo(sys: &Sys, snap: &mut Snapshot, name: &str, wmi: Option<&str>, entries: &[PolEntry]) -> GpLink {
@@ -603,7 +614,7 @@ mod tests {
         let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
         let link = add_gpo(&sys, &mut snap, "Base", None, &motd("hello"));
         snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
-        let src = Fixture { sys: &sys, snap, wmi: HashMap::new(), fail: false };
+        let src = fixture(&sys, snap, HashMap::new(), false);
         let (always, never) = (|| true, || false);
         let asked = std::cell::Cell::new(0);
         let after_one = || {
@@ -644,6 +655,70 @@ mod tests {
         assert_eq!(crate::daemon::user_delay(&none, Some(&n), 600), Some(30 * 60), "the whole offset");
         assert_eq!(crate::daemon::user_delay(&none, Some(&n), 601), Some(20 * 60));
         assert_eq!(crate::daemon::user_delay(&none, Some(&n), 300), Some(25 * 60));
+    }
+
+    /// Linux > Group Policy > "Refresh when Group Policy changes", and what
+    /// `lgp result` says of it (AC4, AC8).
+    #[test]
+    fn the_change_watch_policy_and_its_result_line() {
+        let (_d, sys, _fake) = testing::sys();
+        let d = Definitions::builtin();
+        let p = d.policy("ChangeWatch").unwrap();
+        let k = d.policy_key(p);
+        let shown = |entries: &[PolEntry]| {
+            let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+            let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, entries);
+            snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+            let r = Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap, HashMap::new(), false)), &Principal::Machine, None, vec![]).unwrap();
+            let line = rsop::render(&r, false).lines().find(|l| l.contains("Change watch:")).map(str::to_owned);
+            (r.native.change_watch(), line.unwrap_or_default())
+        };
+        assert_eq!(shown(&[]), (Some(5), "  Change watch:        every 5 minutes".into()), "not configured");
+        let enabled = [PolEntry::new(&k, "ChangeWatch", &RegValue::Dword(1)), PolEntry::new(&k, "ChangeWatch_IntervalMinutes", &RegValue::Dword(15))];
+        assert_eq!(shown(&enabled), (Some(15), "  Change watch:        every 15 minutes".into()));
+        assert_eq!(shown(&[PolEntry::new(&k, "ChangeWatch", &RegValue::Dword(0))]), (None, "  Change watch:        off".into()), "disabled");
+        let bg_off = [PolEntry::new(SYSTEM_POLICIES_LEGACY, "DisableBkGndGroupPolicy", &RegValue::Dword(1))];
+        assert_eq!(shown(&bg_off), (None, "  Change watch:        off".into()), "background refresh turned off");
+        // A user's result does not show it.
+        let user = Rsop { scope: Scope::User, ..rsop::load(&sys, "machine").unwrap().unwrap() };
+        assert!(!rsop::render(&user, false).contains("Change watch"));
+    }
+
+    /// Invoke-LgpUpdate.ps1 -Gpo writes `RefreshRequest` beside the Linux >
+    /// Group Policy settings to raise the GPO's version: no setting reads it.
+    #[test]
+    fn the_refresh_request_value_is_no_setting() {
+        let (_d, sys, _fake) = testing::sys();
+        let d = Definitions::builtin();
+        let key = d.policy_key(d.policy("ChangeWatch").unwrap());
+        assert_eq!(key, r"Software\Policies\LinuxGP\GroupPolicy", "the key the script writes to");
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, &[PolEntry::new(&key, "RefreshRequest", &RegValue::String("2026-12-10T09:30:00Z".into()))]);
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+        let r = Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap, HashMap::new(), false)), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(r.settings.is_empty(), "{:?}", r.settings);
+        assert!(r.extensions.iter().all(|x| x.status != crate::cse::CseStatus::Error && x.warnings.is_empty()), "{:?}", r.extensions);
+        assert_eq!(r.native, NativeSettings::default());
+    }
+
+    /// The fingerprint a refresh saves is the one of what it read online; an
+    /// offline refresh keeps the last one read online.
+    #[test]
+    fn the_refresh_saves_the_watch_fingerprint() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, &motd("hello"));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+        let expected = crate::source::fingerprint(&snap.soms, &snap.gpos);
+        let mut src = fixture(&sys, snap, HashMap::new(), false);
+        let engine = Engine::new(&sys, None);
+        assert_eq!(engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap().watch_fingerprint.as_deref(), Some(expected.as_str()));
+        src.fail = true;
+        let offline = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(!offline.online);
+        assert_eq!(offline.watch_fingerprint.as_deref(), Some(expected.as_str()));
+        assert_eq!(rsop::load(&sys, "machine").unwrap().unwrap().watch_fingerprint, Some(expected));
     }
 
     #[test]
@@ -699,7 +774,7 @@ mod tests {
         let engine = Engine::new(&sys, Some(&cfg));
         let read_motd = || std::fs::read_to_string(sys.path("/etc/motd")).ok();
 
-        let mut src = Fixture { sys: &sys, snap, wmi, fail: false };
+        let mut src = fixture(&sys, snap, wmi, false);
         let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         let names: Vec<_> = r.applied.iter().map(|a| a.name.as_str()).collect();
@@ -774,7 +849,7 @@ mod tests {
         snap.gpos.get_mut(&link.guid).unwrap().version = 1 | (1 << 16); // both halves edited
         snap.soms = vec![Som { dn: "OU=Staff,DC=corp,DC=example,DC=com".into(), kind: SomKind::Ou, links: vec![link], block_inheritance: false }];
         let engine = Engine::new(&sys, None);
-        let mut src = Fixture { sys: &sys, snap, wmi: HashMap::new(), fail: false };
+        let mut src = fixture(&sys, snap, HashMap::new(), false);
 
         let m = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
         assert_eq!((m.native.user_refresh_minutes, m.native.user_refresh_offset_minutes, m.native.user_refresh_disabled), (Some(45), Some(5), false));
@@ -845,27 +920,21 @@ mod tests {
             native: NativeSettings::default(),
             errors: vec![],
             dry_run: false,
+            watch_fingerprint: None,
+            watch_user_ticket: false,
         };
         rsop::save(&sys, "user-jdoe", &user_rsop).unwrap();
 
         sys.dry_run = true;
-        Engine::new(&sys, None)
-            .refresh(Some(&Fixture { sys: &sys, snap: snap.clone(), wmi: HashMap::new(), fail: false }), &Principal::Machine, None, vec![])
-            .unwrap();
+        Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap.clone(), HashMap::new(), false)), &Principal::Machine, None, vec![]).unwrap();
         assert!(cached(&sys, &unlinked), "dry-run removed a cached GPO");
         sys.dry_run = false;
 
-        let offline = Engine::new(&sys, None).refresh(
-            Some(&Fixture { sys: &sys, snap: snap.clone(), wmi: HashMap::new(), fail: true }),
-            &Principal::Machine,
-            None,
-            vec![],
-        );
+        let offline = Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap.clone(), HashMap::new(), true)), &Principal::Machine, None, vec![]);
         assert!(!offline.unwrap().online);
         assert!(cached(&sys, &unlinked), "an offline refresh removed a cached GPO");
 
-        let r =
-            Engine::new(&sys, None).refresh(Some(&Fixture { sys: &sys, snap, wmi: HashMap::new(), fail: false }), &Principal::Machine, None, vec![]).unwrap();
+        let r = Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap, HashMap::new(), false)), &Principal::Machine, None, vec![]).unwrap();
         assert!(r.online);
         assert!(cached(&sys, &machine) && cached(&sys, &user));
         assert!(!cached(&sys, &unlinked), "the unlinked GPO is still cached");
@@ -907,7 +976,7 @@ mod tests {
         snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links, block_inheritance: false }];
 
         let engine = Engine::new(&sys, None);
-        let src = Fixture { sys: &sys, snap, wmi, fail: false };
+        let src = fixture(&sys, snap, wmi, false);
         let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
         let mut applied: Vec<_> = r.applied.iter().map(|a| a.name.as_str()).collect();
         applied.sort();

@@ -30,7 +30,9 @@ crates/lgp        the agent and CLI
   state.rs        managed files with backups, per-CSE state  (/var/lib/lgp/state.json)
   join.rs         lgp join / lgp leave
   daemon.rs       background refresh (the computer, and each logged-on domain
-                  user), and the session watch;  pam.rs  user policy
+                  user), the change watch (a poll of the SOM chains and GPOs that
+                  refreshes soon when their fingerprint changed), and the session
+                  watch;  pam.rs  user policy
                   (and drive maps) at logon, logoff work at logoff
   sessions.rs     logon sessions: recorded at logon, logoff work (logoff scripts,
                   drive disconnection) claimed once by the close hook or the daemon
@@ -64,7 +66,15 @@ admx/                 generated LinuxGP.admx + en-US/LinuxGP.adml
    including "nothing", which is how removed policies are undone. A CSE failure is
    reported and does not stop the others. Config files are validated (`sshd -t`,
    `visudo -c`) and rolled back if rejected.
-8. **RSoP** is saved to `/var/lib/lgp/rsop/*.json` for `lgp result`.
+8. **RSoP** is saved to `/var/lib/lgp/rsop/*.json` for `lgp result`, with the
+   fingerprint of step 3's SOMs and GPO versions (`watch_fingerprint`), which the
+   daemon's change watch compares with a cheaper poll of the same objects
+   (`PolicySource::fingerprint`: no token groups, no DACLs), and whether it was read
+   with the user's own ticket (`watch_user_ticket`: the watch then takes its own
+   first read as the baseline). The poll takes no refresh lock (its own ticket
+   cache, `watch.ccache`; it stops when a logon waits), reuses the ticket and the
+   naming contexts (`ad::Connection`, found again hourly) across polls,
+   and starts at most one refresh per polled fingerprint (`daemon::Watched`).
 
 If the domain cannot be reached, steps 1–5 are skipped and the GPO list of the last
 successful refresh is re-applied from the cache (so drift is still corrected).
@@ -74,7 +84,7 @@ successful refresh is re-applied from the cache (so drift is still corrected).
 | Windows setting | Where lgp reads it |
 |---|---|
 | Group Policy refresh interval for computers / offset | `HKLM\Software\Policies\Microsoft\Windows\System` `GroupPolicyRefreshTime(Offset)` |
-| Turn off background refresh of Group Policy | `...\CurrentVersion\Policies\System` `DisableBkGndGroupPolicy` |
+| Turn off background refresh of Group Policy (also turns off the change watch) | `...\CurrentVersion\Policies\System` `DisableBkGndGroupPolicy` |
 | User Group Policy loopback processing mode | `...\Windows\System` `UserPolicyMode` |
 | Scripts (Startup/Shutdown/Logon/Logoff) | `<GPO>\{Machine,User}\Scripts\scripts.ini` |
 | Allow/Deny log on locally, through RDS | evaluated by SSSD (`ad_gpo_access_control = enforcing`) |

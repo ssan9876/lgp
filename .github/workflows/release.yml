@@ -53,6 +53,9 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/lgp" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp -R admx "dist/$name/"
+          # The Windows side of a remote refresh (README, "Refreshing from Windows").
+          mkdir -p "dist/$name/tools/windows"
+          cp tools/windows/Invoke-LgpUpdate.ps1 "dist/$name/tools/windows/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           tar -tzvf "dist/$name.tar.gz"
       - uses: actions/upload-artifact@v7

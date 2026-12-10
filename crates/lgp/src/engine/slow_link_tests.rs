@@ -1,11 +1,12 @@
 //! Slow link detection in a whole refresh: which extensions run, and that a
 //! skipped one keeps what it did before.
 
-use super::tests::{add_gpo, motd, Fixture};
+use super::tests::{add_gpo, motd};
 use super::*;
 use crate::cse::packages::SOFTWARE_INSTALLATION_CSE;
 use crate::cse::scripts::{machine_dir, user_dir, SCRIPTS_CSE};
 use crate::link::testing::link;
+use crate::source::testing::Fixture;
 use crate::source::Snapshot;
 use crate::sys::testing::{self as systest, FakeRunner};
 use lgp_core::regpol::{PolEntry, RegValue};
@@ -32,7 +33,7 @@ fn domain<'a>(sys: &'a Sys, extra: &[PolEntry]) -> Fixture<'a> {
         std::fs::write(scripts.join(phase).join(script), "#!/bin/sh\ntrue\n").unwrap();
     }
     snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![gpo], block_inheritance: false }];
-    Fixture { sys, snap, wmi: HashMap::new(), fail: false }
+    Fixture::new(sys, snap)
 }
 
 fn machine_entries(extra: &[PolEntry]) -> Vec<PolEntry> {

@@ -490,5 +490,14 @@
         <decimal id="OffsetMinutes" valueName="UserPolicyRefresh_OffsetMinutes" minValue="0" maxValue="1440" />
       </elements>
     </policy>
+    <policy name="ChangeWatch" class="Machine" displayName="$(string.ChangeWatch)" explainText="$(string.ChangeWatch_Help)" presentation="$(presentation.ChangeWatch)" key="Software\Policies\LinuxGP\GroupPolicy" valueName="ChangeWatch">
+      <parentCategory ref="Linux_GroupPolicy" />
+      <supportedOn ref="SUPPORTED_LinuxGP" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+      <elements>
+        <decimal id="IntervalMinutes" valueName="ChangeWatch_IntervalMinutes" minValue="1" maxValue="1440" />
+      </elements>
+    </policy>
   </policies>
 </policyDefinitions>

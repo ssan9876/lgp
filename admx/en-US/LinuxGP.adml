@@ -265,6 +265,18 @@ If you enable this policy, choose the interval and the largest random offset, in
 If you disable this policy, user policy is applied only at logon.
 
 If you do not configure this policy, the Windows setting &quot;Set Group Policy refresh interval for users&quot; applies when the user&apos;s GPOs set it, otherwise every 90 minutes plus up to 30. &quot;Turn off background refresh of Group Policy&quot; (Computer Configuration) turns this refresh off as well.</string>
+      <string id="ChangeWatch">Refresh when Group Policy changes</string>
+      <string id="ChangeWatch_Help">Linux computers do not answer &quot;Group Policy Update...&quot; in GPMC. Instead, lgp checks Active Directory every few minutes, with the computer&apos;s credentials, for a change to the GPOs that apply: a GPO edited (its version number), linked, unlinked, enforced, disabled or given another WMI filter, Block Inheritance turned on or off, or the computer moved to another OU. The same is checked for each domain user who is logged on. When something changed, the computer (or that user) refreshes policy within the next two minutes, at a random moment so that a whole OU does not ask the domain controller at the same second. The check only reads; nothing is written to Active Directory.
+
+To make the computers a GPO applies to refresh without changing a setting, run Invoke-LgpUpdate.ps1 -Gpo with the GPO&apos;s name (shipped with lgp) on a Windows computer with GPMC: it changes the GPO&apos;s version.
+
+Changes to security filtering or group membership are not seen by this check: they apply at the next regular refresh.
+
+If you enable this policy, choose how often to check, in minutes.
+
+If you disable this policy, lgp does not check: changes apply at the regular refresh.
+
+If you do not configure this policy, lgp checks every 5 minutes. &quot;Turn off background refresh of Group Policy&quot; turns this check off as well.</string>
     </stringTable>
     <presentationTable>
       <presentation id="SshPermitRootLogin">
@@ -415,6 +427,9 @@ If you do not configure this policy, the Windows setting &quot;Set Group Policy 
       <presentation id="UserPolicyRefresh">
         <decimalTextBox refId="IntervalMinutes" defaultValue="90">Refresh user policy every (minutes):</decimalTextBox>
         <decimalTextBox refId="OffsetMinutes" defaultValue="30">Plus a random delay of up to (minutes):</decimalTextBox>
+      </presentation>
+      <presentation id="ChangeWatch">
+        <decimalTextBox refId="IntervalMinutes" defaultValue="5">Check for changes every (minutes):</decimalTextBox>
       </presentation>
     </presentationTable>
   </resources>

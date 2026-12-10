@@ -566,7 +566,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/rsop")));
         let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/scripts")));
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
-        let _ = std::fs::remove_file(sys.path(format!("{STATE_DIR}/machine.ccache")));
+        for ccache in ["machine.ccache", "watch.ccache"] {
+            let _ = std::fs::remove_file(sys.path(format!("{STATE_DIR}/{ccache}")));
+        }
         // Only when nothing else is left in it (a kept state.json, a file of the admin's).
         let _ = std::fs::remove_dir(sys.path(STATE_DIR));
     }
@@ -649,7 +651,7 @@ mod tests {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644).unwrap();
         state::sync_files(sys, &mut st, "environment", &[DesiredFile::new(PAM_ENV_FILE, "A=\"1\"\n", 0o644)], &mut ch, None).unwrap();
         st.save(sys).unwrap();
-        for f in ["rsop/machine.json", "rsop/user-jdoe.json", "machine.ccache"] {
+        for f in ["rsop/machine.json", "rsop/user-jdoe.json", "machine.ccache", "watch.ccache"] {
             std::fs::create_dir_all(sys.path(format!("{STATE_DIR}/{f}")).parent().unwrap()).unwrap();
             std::fs::write(sys.path(format!("{STATE_DIR}/{f}")), b"{}").unwrap();
         }
