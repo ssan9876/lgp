@@ -193,11 +193,14 @@ of each GPO linked there, and compares a fingerprint of them with the one the la
 refresh saved. Per check that is one search for each account (the computer and each
 logged-on user) and one read for each OU, the domain, the site and each GPO, read once
 even when several of them share it: typically 5 to 10 small LDAP reads for the
-computer and 1 to 3 more per user in other OUs. It reuses the computer's Kerberos
-ticket (`kinit` only when it has less than 10 minutes left) and the domain controller
-it found (`adcli info` and the rootDSE again only after a check failed), and reads
-the site the last refresh used. It holds the refresh lock while it reads: when a
-refresh is running, that check is skipped. When the fingerprints differ, the computer,
+computer and 1 to 3 more per user in other OUs. It keeps the computer's Kerberos
+ticket in its own cache, `/var/lib/lgp/watch.ccache` (`kinit` only when it has less
+than 10 minutes left), and the naming contexts it found (`adcli info` and the rootDSE
+again after a check failed, every hour, and when `domain_controller` in
+`/etc/lgp/lgp.toml` changes); it reads from the domain controller and site the last
+refresh used (the configured domain controller, if one is). It takes no refresh lock,
+so a slow domain controller never keeps a logon waiting, and it stops its check when
+a logon is waiting. When the fingerprints differ, the computer,
 or that user, refreshes after a random wait of up to two minutes, so that a whole OU
 does not ask the domain controller in the same second; a user's refresh runs like the
 background user refresh ([above](#user-policy)) and gives way to a logon. It
@@ -249,7 +252,9 @@ release tarball), run on a Windows computer with RSAT:
   (letters, digits, dots and hyphens) is skipped, never passed to ssh. It shows one
   row per computer: `Computer`, `Status` (`Succeeded`, `Failed`, `Failed (ssh)`,
   `Failed (timeout; ssh stopped)` after `-TimeoutSeconds`, 300 by default, `Skipped
-  (invalid host name)`), `ExitCode` and a `Detail` line. `-Force` runs `lgp update
+  (invalid host name)`), `ExitCode` and a `Detail` line. A timeout stops `ssh.exe` on
+  your computer only: `lgp update` on the Linux computer may still finish (its journal
+  says so). A job that fails gives its own `Failed` row; the others still run. `-Force` runs `lgp update
   --force` (every GPO downloaded again);
   `-User` signs in as another account; `-WhatIf` lists the computers and the commands
   without running them. ssh runs in batch mode, so a host key it does not know yet

@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refreshes that computer or user after a random wait of 0 to 120 seconds. A user's
   refresh goes through the background user refresh and gives way to a logon; a check
   that fails triggers nothing, and a change triggers one refresh even when that
-  refresh cannot reach the domain. A check runs under the refresh lock (skipped while
-  a refresh runs) and reuses the computer's ticket and the domain controller it
-  found; after a logon, which reads with the user's own ticket, the first check sets
+  refresh cannot reach the domain. A check takes no refresh lock (it has its own ticket
+  cache, `/var/lib/lgp/watch.ccache`, which `lgp leave` removes, and stops when a logon
+  waits), reuses the computer's ticket while valid, reads from the domain controller
+  and site of the last refresh, and finds a domain controller again every hour; after a logon, which reads with the user's own ticket, the first check sets
   the user's starting point (`watch_user_ticket` in the RSOP). New policy *Linux > Group Policy > Refresh when Group
   Policy changes* (Enabled: 1 to 1440 minutes; Disabled: off; Not Configured: 5
   minutes); *Turn off background refresh of Group Policy* turns it off too. `lgp

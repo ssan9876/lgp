@@ -71,8 +71,9 @@ admx/                 generated LinuxGP.admx + en-US/LinuxGP.adml
    daemon's change watch compares with a cheaper poll of the same objects
    (`PolicySource::fingerprint`: no token groups, no DACLs), and whether it was read
    with the user's own ticket (`watch_user_ticket`: the watch then takes its own
-   first read as the baseline). The poll holds the refresh lock, reuses the
-   computer's ticket and the domain controller (`ad::Connection`) across polls,
+   first read as the baseline). The poll takes no refresh lock (its own ticket
+   cache, `watch.ccache`; it stops when a logon waits), reuses the ticket and the
+   naming contexts (`ad::Connection`, found again hourly) across polls,
    and starts at most one refresh per polled fingerprint (`daemon::Watched`).
 
 If the domain cannot be reached, steps 1–5 are skipped and the GPO list of the last
