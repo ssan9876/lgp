@@ -25,6 +25,10 @@ pub struct State {
     /// Free-form per-CSE state (packages installed, original service states...).
     #[serde(default)]
     pub cse: BTreeMap<String, serde_json::Value>,
+    /// The directories lgp created for a managed file (by its path), deepest
+    /// first: removed with it when they are empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made_dirs: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +165,7 @@ pub fn sync_files(
         snapshot.push((p.clone(), read_with_mode(sys, p)?));
     }
     let files_before = state.files.clone();
+    let dirs_before = state.made_dirs.clone();
 
     let mut local = Vec::new();
     let result = apply_files(sys, state, owner, desired, &previously, &mut local).and_then(|changed| {
@@ -196,6 +201,7 @@ pub fn sync_files(
                 }
             }
             state.files = files_before;
+            state.made_dirs = dirs_before;
             Err(e)
         }
     }
@@ -233,6 +239,16 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile) -> 
             None => None,
         };
         state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup });
+        // The directories writing it creates: removed with it.
+        let mut made = Vec::new();
+        let mut dir = std::path::Path::new(&d.path).parent();
+        while let Some(p) = dir.filter(|p| p.parent().is_some() && !sys.path(p).exists()) {
+            made.push(p.to_string_lossy().into_owned());
+            dir = p.parent();
+        }
+        if !made.is_empty() {
+            state.made_dirs.insert(d.path.clone(), made);
+        }
     }
     if let Some((content, mode)) = &current {
         if *content == d.content && *mode == d.mode {
@@ -249,9 +265,21 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile) -> 
 /// deletes the file. Returns whether an original was restored.
 pub fn release(sys: &Sys, state: &mut State, path: &str) -> Result<bool> {
     let Some(m) = state.files.remove(path) else { return Ok(false) };
+    let made = state.made_dirs.remove(path).unwrap_or_default();
     if sys.dry_run {
         return Ok(m.backup.is_some());
     }
+    let restored = restore(sys, path, m)?;
+    // The directories lgp created for it go too, if nothing else is in them.
+    if !restored {
+        for d in made {
+            let _ = std::fs::remove_dir(sys.path(&d));
+        }
+    }
+    Ok(restored)
+}
+
+fn restore(sys: &Sys, path: &str, m: ManagedFile) -> Result<bool> {
     let real = sys.path(path);
     match m.backup {
         Some(b) => {
@@ -283,6 +311,31 @@ pub fn release(sys: &Sys, state: &mut State, path: &str) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::sys::testing;
+
+    #[test]
+    fn a_directory_made_for_a_file_goes_with_it_when_empty() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc/security")).unwrap();
+        let mut st = State::default();
+        let mut ch = Vec::new();
+        let want = vec![DesiredFile::new("/etc/security/pwquality.conf.d/90-lgp.conf", "minlen = 14\n", 0o644)];
+        sync_files(&sys, &mut st, "pwquality", &want, &mut ch, None).unwrap();
+        assert!(sys.path("/etc/security/pwquality.conf.d/90-lgp.conf").exists());
+        sync_files(&sys, &mut st, "pwquality", &[], &mut ch, None).unwrap();
+        assert!(!sys.path("/etc/security/pwquality.conf.d").exists());
+        assert!(sys.path("/etc/security").exists(), "it was there before");
+        assert!(st.made_dirs.is_empty());
+
+        // Not removed if something else is in it, nor if it was there before.
+        sync_files(&sys, &mut st, "pwquality", &want, &mut ch, None).unwrap();
+        std::fs::write(sys.path("/etc/security/pwquality.conf.d/50-admin.conf"), "x").unwrap();
+        sync_files(&sys, &mut st, "pwquality", &[], &mut ch, None).unwrap();
+        assert!(sys.path("/etc/security/pwquality.conf.d/50-admin.conf").exists());
+        sync_files(&sys, &mut st, "pwquality", &want, &mut ch, None).unwrap();
+        std::fs::remove_file(sys.path("/etc/security/pwquality.conf.d/50-admin.conf")).unwrap();
+        sync_files(&sys, &mut st, "pwquality", &[], &mut ch, None).unwrap();
+        assert!(sys.path("/etc/security/pwquality.conf.d").exists());
+    }
 
     #[test]
     fn writes_restores_and_removes() {

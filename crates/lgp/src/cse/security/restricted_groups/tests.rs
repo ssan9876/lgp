@@ -239,7 +239,7 @@ fn gpmc_fixture_sets_members_exactly_and_unlinking_puts_everything_back() {
         assert!(d.contains("added by \"This group is a member of\": group lgp ops (sudo rights)") && d.contains("added jdoe; removed alice"), "{d}");
         assert_eq!(item(&r, "Users (users)").detail.as_deref(), Some("members set by GPO Linux Admins: none; removed alice, bob"));
         // The domain group's empty "Members" line, written next to its "Member of": no warning.
-        let dg = item(&r, &format!("*{DOM}-1110__Members"));
+        let dg = item(&r, "LGP Ops__Members");
         assert_eq!((dg.outcome, dg.detail.as_deref()), (ItemOutcome::Skipped, Some("a domain group: its members are managed in Active Directory")));
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let st = state(&h);
@@ -432,18 +432,20 @@ fn groups_lgp_cannot_change_are_reported() {
         &mut h,
         "G",
         &format!(
-            "*{DOM}-1104__Members = jdoe\n*S-1-5-32-555__Members = bob\nghosts__Members = bob\n*{DOM}-1106__Memberof = *{DOM}-1104\nLGP Ops__Memberof = devs\n"
+            "*{DOM}-1104__Members = jdoe\n*S-1-5-32-555__Members = bob\nghosts__Members = bob\n*{DOM}-1106__Memberof = *{DOM}-1104\nLGP Ops__Memberof = devs\n*{DOM}-1199__Members = bob\n"
         ),
     );
     let r = run(&mut h);
     assert!(changes(&h).is_empty(), "{:?}", changes(&h));
     let detail = |name: &str| item(&r, name).detail.clone().unwrap();
-    assert_eq!(detail(&format!("*{DOM}-1104__Members")), "lgp cannot change the members of a domain group");
+    // A domain group's line is named by the domain; one it cannot name shows the SID.
+    assert_eq!(detail("Linux Admins__Members"), "lgp cannot change the members of a domain group");
+    assert_eq!(detail(&format!("{DOM}-1199__Members")), "lgp cannot change the members of a domain group");
     assert_eq!(detail("*S-1-5-32-555__Members"), "built-in group S-1-5-32-555 has no Linux counterpart");
     assert_eq!(detail("ghosts__Members"), "there is no group ghosts on this computer");
-    assert!(detail(&format!("*{DOM}-1106__Memberof")).contains("lgp cannot change the members of a domain group"));
+    assert!(detail("asmith__Memberof").contains("lgp cannot change the members of a domain group"));
     assert!(detail("devs").contains("LGP Ops (lgp ops) is a group, and Linux groups cannot contain groups"), "{:?}", r.items);
-    assert_eq!(r.warnings.len(), 5, "{:?}", r.warnings);
+    assert_eq!(r.warnings.len(), 6, "{:?}", r.warnings);
 }
 
 #[test]
@@ -861,5 +863,72 @@ fn a_reverted_removal_of_a_deleted_account_is_dropped() {
     let r = run(&mut h);
     assert_eq!(changes(&h), ["gpasswd -d alice devs"]);
     assert!(r.warnings.iter().any(|w| w == "bob was not added back to group devs: the account no longer exists"), "{:?}", r.warnings);
+    assert!(!h.state.cse.contains_key(ID));
+}
+
+/// The members the preference items' records say they added to `group`.
+fn pref_added(h: &Harness, group: &str) -> Vec<String> {
+    crate::cse::gpp::local_users_groups::preference_members(&h.state, group).0.into_iter().collect()
+}
+
+#[test]
+fn a_member_the_preference_added_and_restricted_groups_removed_is_never_put_back() {
+    for family in ["ubuntu", "rocky"] {
+        let admin = if family == "rocky" { "wheel" } else { "sudo" };
+        let mut h = lab(family);
+        prefs(&mut h, "Prefs", &pref_group("1", "U", ADMINS, r#"<Member name="CORP\jdoe" action="ADD" sid=""/>"#));
+        gpo(&mut h, "RG", &format!("*S-1-5-32-544__Members = *{DOM}-1104, CORP\\jdoe, admin\n"));
+        run_prefs(&mut h);
+        run(&mut h);
+        assert!(members(&h, admin).contains(&"jdoe".to_owned()));
+        // Restricted Groups goes: the preference takes jdoe over.
+        unlink(&mut h, "RG");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert_eq!(pref_added(&h, admin), ["jdoe"]);
+        // In one refresh the preference goes (its removal waits: overridden) and
+        // Restricted Groups comes back without jdoe: he is removed, as no original.
+        unlink(&mut h, "Prefs");
+        gpo(&mut h, "RG", &format!("*S-1-5-32-544__Members = *{DOM}-1104, admin\n"));
+        run_prefs(&mut h);
+        run(&mut h);
+        assert!(changes(&h).contains(&format!("gpasswd -d jdoe {admin}")), "{family}: {:?}", changes(&h));
+        assert!(!names(&state(&h).groups[admin].removed).contains(&"jdoe"), "{family}: {:?}", state(&h));
+        assert!(pref_added(&h, admin).is_empty(), "{family}");
+        // Every GPO gone: jdoe is not put back by either.
+        unlink(&mut h, "RG");
+        run_prefs(&mut h);
+        run(&mut h);
+        assert_eq!(members(&h, admin), ["admin", "alice"], "{family}");
+        let records: crate::cse::gpp::Records<crate::cse::gpp::local_users_groups::Record> = h.state.cse_get("gpp-groups");
+        assert!(records.items.is_empty(), "{family}: {:?}", records.items.keys());
+        assert!(!h.state.cse.contains_key(ID), "{family}");
+    }
+}
+
+#[test]
+fn a_member_restricted_groups_added_and_the_preference_removed_is_never_put_back() {
+    let mut h = lab("ubuntu");
+    gpo(&mut h, "RG", &format!("*{DOM}-1106__Memberof = devs\n"));
+    run(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -a asmith devs"]);
+    // Restricted Groups goes, but its removal fails: pending.
+    unlink(&mut h, "RG");
+    h.fake.respond("gpasswd -d asmith devs", 1, "");
+    h.fake.log.lock().unwrap().clear();
+    h.run_with(&SecuritySettings, Some(&Dir), None);
+    h.put("/etc/group", &h.file("/etc/group").unwrap().replace("devs:x:1005:bob", "devs:x:1005:bob,asmith"));
+    assert_eq!(names(&state(&h).groups["devs"].added), ["asmith"]);
+    // The preference removes asmith: not an original member of devs to put back.
+    h.fake.respond("gpasswd -d asmith devs", 0, "");
+    prefs(&mut h, "Prefs", &pref_group("1", "U", r#"groupName="devs""#, r#"<Member name="CORP\asmith" action="REMOVE" sid=""/>"#));
+    run_prefs(&mut h);
+    assert_eq!(changes(&h), ["gpasswd -d asmith devs"]);
+    run(&mut h);
+    assert!(changes(&h).is_empty(), "{:?}", changes(&h));
+    unlink(&mut h, "Prefs");
+    run_prefs(&mut h);
+    run(&mut h);
+    assert_eq!(members(&h, "devs"), ["bob"]);
     assert!(!h.state.cse.contains_key(ID));
 }

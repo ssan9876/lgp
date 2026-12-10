@@ -526,6 +526,22 @@ pub(crate) fn preference_members(state: &crate::state::State, group: &str) -> (B
     (added, removed)
 }
 
+/// Restricted Groups removed `member` from `group`, which a preference item had
+/// added (its removal may be pending): the items' records forget it, so that
+/// neither side puts it back.
+pub(crate) fn settle_preference_added(state: &mut crate::state::State, group: &str, member: &str) {
+    let mut records: Records<Record> = state.cse_get("gpp-groups");
+    let mut changed = false;
+    for g in records.items.values_mut().filter_map(|r| r.record.group.as_mut()).filter(|g| g.name == group) {
+        let before = g.added.len();
+        g.added.retain(|m| m != member);
+        changed |= g.added.len() != before;
+    }
+    if changed {
+        state.cse_set("gpp-groups", &records);
+    }
+}
+
 /// Whether `/etc/sudoers` or a file in `/etc/sudoers.d` names group `name`.
 fn sudoers_name_group(sys: &Sys, name: &str) -> bool {
     let mut files = vec!["/etc/sudoers".to_owned()];
@@ -778,6 +794,9 @@ impl Lug {
             ctx.warnings.push(format!("{member} stays in group {group}: Restricted Groups (Security Settings) adds it"));
             return;
         }
+        // Restricted Groups' records say it added the member (its removal may be
+        // pending): not a member from before, so the item never puts it back.
+        let rg_added = self.overrides.added(group, member);
         let plan = self.plan(ctx.sys, group, key);
         let Some(i) = plan.current.iter().position(|m| m == member) else { return };
         plan.current.remove(i);
@@ -785,7 +804,7 @@ impl Lug {
         if let Some(r) = rec {
             if let Some(i) = r.added.iter().position(|m| m == member) {
                 r.added.remove(i);
-            } else if !r.removed.iter().any(|m| m == member) {
+            } else if !rg_added && !r.removed.iter().any(|m| m == member) {
                 r.removed.push(member.to_owned());
             }
         }

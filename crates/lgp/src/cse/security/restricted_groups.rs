@@ -71,8 +71,8 @@
 
 use super::{SecState, Templates, ID};
 use crate::cse::gpp::local_users_groups::{
-    admin_group, is_expired, local_group, local_user, login_defs, preference_members, shadow_field, sudoers_groups, sudoers_reads_dropins, write_admin_sudo,
-    AdminSudo, Member, PwEntry, Resolver, ADMINISTRATORS_SID, ADMIN_SUDOERS, USERS_SID,
+    admin_group, is_expired, local_group, local_user, login_defs, preference_members, settle_preference_added, shadow_field, sudoers_groups,
+    sudoers_reads_dropins, write_admin_sudo, AdminSudo, Member, PwEntry, Resolver, ADMINISTRATORS_SID, ADMIN_SUDOERS, USERS_SID,
 };
 use crate::cse::gpp::{ItemOutcome, ItemResult};
 use crate::cse::groups::nss_name;
@@ -460,6 +460,17 @@ impl Want {
     }
 }
 
+/// How `lgp result` names a line: its key, with a domain SID named by the domain
+/// (`LGP Ops__Members`), or without its `*` when the domain cannot name it.
+fn line_name(ctx: &CseCtx, l: &RgLine) -> String {
+    let (Some(i), Some(sid)) = (l.key.rfind("__"), l.group.strip_prefix('*').map(str::trim)) else { return l.key.clone() };
+    if !sid.to_ascii_uppercase().starts_with("S-1-5-21-") {
+        return l.key.clone();
+    }
+    let name = ctx.directory.and_then(|d| d.sid_name(sid).ok().flatten()).unwrap_or_else(|| sid.to_owned());
+    format!("{name}{}", &l.key[i..])
+}
+
 /// An entry as written in a line, for comparing lines across refreshes.
 fn norm(entry: &str) -> String {
     entry.trim().to_uppercase()
@@ -473,10 +484,11 @@ fn wants(ctx: &mut CseCtx, t: &Templates, items: &mut Vec<ItemResult>) -> BTreeM
     let mut wants: BTreeMap<String, Want> = BTreeMap::new();
     let mut winners: BTreeMap<String, usize> = BTreeMap::new();
     let mut skip = |ctx: &mut CseCtx, l: &RgLine, why: String, warn: bool| {
+        let name = line_name(ctx, l);
         if warn {
-            ctx.warnings.push(format!("{KIND} {:?} (GPO {}): {why}", l.key, l.gpo));
+            ctx.warnings.push(format!("{KIND} {name:?} (GPO {}): {why}", l.gpo));
         }
-        items.push(ItemResult { gpo: l.gpo.clone(), kind: KIND.into(), name: l.key.clone(), outcome: ItemOutcome::Skipped, detail: Some(why) });
+        items.push(ItemResult { gpo: l.gpo.clone(), kind: KIND.into(), name, outcome: ItemOutcome::Skipped, detail: Some(why) });
     };
     let is_domain_group = |ctx: &CseCtx, t: &Target| match t {
         Target::Domain => true,
@@ -1035,7 +1047,11 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
     }
     for m in &remove {
         let ours = has(&rec.added, m);
-        if !ours && !has(&rec.removed, m) {
+        // A preference item's records say it added the member (its removal may be
+        // pending): not a member from before, so it is never put back; the item's
+        // records forget it too.
+        let theirs = !ours && pref_added.contains(m);
+        if !ours && !theirs && !has(&rec.removed, m) {
             rec.removed.push(Entry::new(sys, m, None));
             checkpoint(ctx, st, group, rec);
         }
@@ -1044,6 +1060,11 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
         done.removed.push(m.clone());
         if ours {
             take(&mut rec.added, m);
+        }
+        if theirs {
+            settle_preference_added(ctx.state, group, m);
+        }
+        if ours || theirs {
             checkpoint(ctx, st, group, rec);
         }
     }

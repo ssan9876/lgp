@@ -104,6 +104,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Local accounts now follow the domain's account policy.** Once upgraded, a joined
+  machine applies the account policy of its GPOs (normally the Default Domain Policy:
+  password history, minimum length and complexity, minimum password age, and account
+  lockout if the domain sets it) to local accounts' password changes and logons, as
+  Windows does; domain accounts keep following the domain. The maximum password age
+  applies only to accounts created afterwards, unless the Linux policy **Apply
+  password age policy to existing local accounts** is enabled. Unlinking the GPO, or
+  `lgp leave`, puts everything back.
 - Restricted Groups are reverted when they stop applying and on `lgp leave` (the
   members lgp removed come back, the ones it added go, each only if it is still the
   same account by uid and local or domain), where Windows leaves them in place. Where
