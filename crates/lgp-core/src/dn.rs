@@ -1,7 +1,8 @@
 //! Distinguished-name helpers.
 
 /// Splits a DN into its RDNs (`["CN=x", "OU=y", "DC=corp"]`), honoring `\,` escapes.
-/// The spaces around each RDN are dropped, but not an escaped one (`OU=a\ `).
+/// The spaces (U+0020) around each RDN are dropped, but not an escaped one
+/// (`OU=a\ `); other whitespace, such as U+00A0, is part of the value.
 pub fn split_dn(dn: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -20,21 +21,22 @@ pub fn split_dn(dn: &str) -> Vec<String> {
             cur.push(c);
         }
     }
-    if !cur.trim().is_empty() {
+    if !cur.trim_matches(' ').is_empty() {
         out.push(trim_rdn(&cur).to_owned());
     }
     out
 }
 
-/// `rdn` without the spaces around it, keeping a trailing space that a
-/// backslash escapes (part of the value, RFC 4514).
+/// `rdn` without the spaces (U+0020, the only space RFC 4514 escapes) around
+/// it, keeping a trailing space that a backslash escapes (part of the value).
 fn trim_rdn(rdn: &str) -> &str {
-    let rdn = rdn.trim_start();
-    let trimmed = rdn.trim_end();
+    let rdn = rdn.trim_start_matches(' ');
+    let trimmed = rdn.trim_end_matches(' ');
     let backslashes = trimmed.len() - trimmed.trim_end_matches('\\').len();
-    match rdn[trimmed.len()..].chars().next() {
-        Some(space) if backslashes % 2 == 1 => &rdn[..trimmed.len() + space.len_utf8()],
-        _ => trimmed,
+    if backslashes % 2 == 1 && trimmed.len() < rdn.len() {
+        &rdn[..trimmed.len() + 1]
+    } else {
+        trimmed
     }
 }
 
@@ -107,6 +109,17 @@ mod tests {
         assert_eq!(split_dn("OU=a\\\\ ,DC=corp"), ["OU=a\\\\", "DC=corp"]);
         assert_eq!(split_dn("CN=x,OU=a\\ "), ["CN=x", "OU=a\\ "]);
         assert_eq!(ou_chain("CN=x,OU=a\\ ,DC=corp,DC=com"), ["OU=a\\ ,DC=corp,DC=com"]);
+    }
+
+    /// Only U+0020 is trimmed: a no-break space (U+00A0) at either end of a
+    /// value is part of the name, as in Active Directory.
+    #[test]
+    fn a_no_break_space_stays() {
+        assert_eq!(split_dn("CN=x,OU=Linux\u{a0},DC=corp"), ["CN=x", "OU=Linux\u{a0}", "DC=corp"]);
+        assert_eq!(split_dn("CN=x, OU=\u{a0}Linux ,DC=corp"), ["CN=x", "OU=\u{a0}Linux", "DC=corp"]);
+        assert_eq!(split_dn("OU=Linux\u{a0}"), ["OU=Linux\u{a0}"]);
+        assert_eq!(split_dn("\u{a0}"), ["\u{a0}"]);
+        assert_eq!(ou_chain("CN=x,OU=Linux\u{a0},DC=corp"), ["OU=Linux\u{a0},DC=corp"]);
     }
 
     #[test]

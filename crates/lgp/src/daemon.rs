@@ -1193,16 +1193,28 @@ mod tests {
     /// lock, a poll runs to its end, computer and user, without waiting for it.
     #[test]
     fn a_poll_runs_while_a_refresh_holds_the_lock() {
-        let (_d, sys, fake) = testing::sys();
+        let (dir, sys, fake) = testing::sys();
         polled_domain(&sys, &fake, "");
         let _held = crate::engine::lock(&sys).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        // The thread owns the temporary root: if it is left behind (the poll
+        // waits), the root goes only when the poll ends.
+        let poll = std::thread::spawn(move || {
+            let _dir = dir;
             let shared = Mutex::new(Watched::default());
             let users = BTreeMap::from([(1500, "jdoe".to_owned())]);
             let _ = tx.send(poll_domain(&sys, &shared, &users).map(|p| p.machine.is_some()).map_err(|e| format!("{e:#}")));
         });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("the poll waited for the lock"), Ok(true));
+        let polled = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(polled) => polled,
+            // The poll panicked: fail with its message.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match poll.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => panic!("the poll ended without a result"),
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the poll waited for the lock"),
+        };
+        assert_eq!(polled, Ok(true));
         assert!(fake.commands().iter().any(|c| c.contains("sAMAccountName=jdoe")), "the user read too: {:?}", fake.commands());
     }
 

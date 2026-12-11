@@ -45,7 +45,7 @@ const BATCH_MAX: usize = 50;
 /// The RDNs of `dn` as Active Directory compares them: case and the spaces
 /// around the separators ignored (an escaped trailing space is kept).
 fn rdn_keys(dn: &str) -> Vec<String> {
-    split_dn(dn).iter().map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim_start())).to_ascii_lowercase()).collect()
+    split_dn(dn).iter().map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim_start_matches(' '))).to_ascii_lowercase()).collect()
 }
 
 /// `dn` as Active Directory compares it ([`rdn_keys`]). Matches what a search
@@ -267,7 +267,8 @@ impl<'a> AdSource<'a> {
             // A subtree search from the domain, yet cheap: the lab's DC (Server
             // 2025, event 1644) resolves each distinguishedName term by index
             // ("Used indexes: idx_distinguishedName", "Visited entries: 3" for
-            // 3 terms), so its cost does not grow with the domain's size.
+            // 3 terms; docs/LAB.md row 121), so its cost does not grow with
+            // the domain's size.
             let found: HashMap<String, ldif::Entry> =
                 ldap.search(&self.default_nc, LScope::Sub, &any_dn(&dns), SOM_ATTRS)?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
             let mut soms = self.soms.borrow_mut();
@@ -739,6 +740,13 @@ mod tests {
     /// terms) with only the entries its filter names, as a directory does, so
     /// that a term left out of the filter is an object not found. Every
     /// command goes to the fake too, which logs it and answers the others.
+    ///
+    /// Only the two searches the change watch makes find anything: the
+    /// SOMs, a subtree search of the domain ([`DOMAIN`]), and the GPOs, a
+    /// subtree search of its Policies container for groupPolicyContainer
+    /// objects. Any other base, scope or filter finds nothing, as Active
+    /// Directory answers a search of the wrong container (or code 32, which
+    /// `Ldap::search` reads as empty too).
     struct ByDn {
         fake: crate::sys::testing::FakeRunner,
         entries: Entries,
@@ -750,6 +758,17 @@ mod tests {
             let line = cmd.display();
             if !line.contains("(distinguishedName=") {
                 return Ok(out);
+            }
+            let after = |flag: &str| cmd.args.iter().position(|a| a == flag).and_then(|i| cmd.args.get(i + 1)).map_or("", String::as_str);
+            let filter = cmd.args.iter().find(|a| a.contains("(distinguishedName=")).map_or("", String::as_str);
+            let pinned = after("-s") == "sub"
+                && if filter.starts_with("(&(objectClass=groupPolicyContainer)(|") {
+                    dn_key(after("-b")) == dn_key(&format!("CN=Policies,CN=System,{DOMAIN}"))
+                } else {
+                    filter.starts_with("(|") && dn_key(after("-b")) == dn_key(DOMAIN)
+                };
+            if !pinned {
+                return Ok(crate::sys::CmdOut::default());
             }
             // A value has no `)`: the filter escapes it as `\29`.
             let asked: Vec<String> =
@@ -992,6 +1011,9 @@ mod tests {
     fn dn_keys_ignore_case_and_spaces() {
         assert_eq!(dn_key("cn={ab},cn=policies, cn = System,DC=corp"), dn_key("CN={AB},CN=Policies,CN=System,DC=corp"));
         assert_ne!(dn_key("OU=a\\,b,DC=corp"), dn_key("OU=a,OU=b,DC=corp"));
+        // Only U+0020 is a space around a separator; U+00A0 is part of the name.
+        assert_ne!(dn_key("OU=\u{a0}Linux,DC=corp"), dn_key("OU=Linux,DC=corp"));
+        assert_ne!(dn_key("OU=Linux\u{a0},DC=corp"), dn_key("OU=Linux,DC=corp"));
     }
 
     /// AC4/AC5 (parity-trusted-roots): the enterprise roots and the NTAuth store come
