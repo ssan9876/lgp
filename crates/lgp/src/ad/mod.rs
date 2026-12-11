@@ -39,14 +39,26 @@ fn gpo_attrs_without_sd() -> Vec<&'static str> {
 }
 
 /// The most DNs the change watch asks for in one search (an OR of
-/// `distinguishedName` matches); more are read one by one.
+/// `distinguishedName` matches); more take one search for each [`BATCH_MAX`].
 const BATCH_MAX: usize = 50;
 
-/// `dn` as Active Directory compares it: case and the spaces around the
-/// separators ignored. Matches what a search returned with what was asked.
+/// The RDNs of `dn` as Active Directory compares them: case and the spaces
+/// around the separators ignored (an escaped trailing space is kept).
+fn rdn_keys(dn: &str) -> Vec<String> {
+    split_dn(dn).iter().map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim_start())).to_ascii_lowercase()).collect()
+}
+
+/// `dn` as Active Directory compares it ([`rdn_keys`]). Matches what a search
+/// returned with what was asked.
 fn dn_key(dn: &str) -> String {
-    let rdns: Vec<String> = split_dn(dn).iter().map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim()))).collect();
-    rdns.join(",").to_ascii_lowercase()
+    rdn_keys(dn).join(",")
+}
+
+/// Whether `dn` is below `container`, compared RDN by RDN: an escaped comma
+/// (`OU=x\,cn=policies`) is part of one RDN, not a separator.
+fn is_below(dn: &str, container: &str) -> bool {
+    let (dn, container) = (rdn_keys(dn), rdn_keys(container));
+    dn.len() > container.len() && dn.ends_with(&container)
 }
 
 /// A filter matching any of `dns`, each escaped.
@@ -236,59 +248,70 @@ impl<'a> AdSource<'a> {
     }
 
     /// For the change watch: reads the domain and the OUs above `dn` that
-    /// this source has not read yet in one search of the domain, so that
-    /// [`Self::chain`] finds them read. The site is in the configuration
-    /// partition, which that search does not reach: `chain` reads it alone.
+    /// this source has not read yet in one search of the domain for each
+    /// [`BATCH_MAX`], so that [`Self::chain`] finds them read. The site is in
+    /// the configuration partition, which that search does not reach: `chain`
+    /// reads it alone.
     fn prefetch_chain(&self, ldap: &Ldap, dn: &str) -> Result<()> {
         let mut wanted = vec![(self.default_nc.clone(), SomKind::Domain)];
         wanted.extend(ou_chain(dn).into_iter().map(|ou| (ou, SomKind::Ou)));
         let read = self.soms.borrow();
         wanted.retain(|(dn, _)| !read.contains_key(&(ldap.ccache.clone(), dn.to_ascii_lowercase())));
         drop(read);
-        // One left is read alone as before; too many would make a long filter.
-        if !(2..=BATCH_MAX).contains(&wanted.len()) {
+        // One left is read alone, as before.
+        if wanted.len() < 2 {
             return Ok(());
         }
-        let dns: Vec<&str> = wanted.iter().map(|(dn, _)| dn.as_str()).collect();
-        let found: HashMap<String, ldif::Entry> =
-            ldap.search(&self.default_nc, LScope::Sub, &any_dn(&dns), SOM_ATTRS)?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
-        let mut soms = self.soms.borrow_mut();
-        for (dn, kind) in wanted {
-            // Not returned: no such object, as a base search would have said.
-            let som = found.get(&dn_key(&dn)).map(|e| som_from(&dn, kind, e));
-            soms.insert((ldap.ccache.clone(), dn.to_ascii_lowercase()), som);
+        for chunk in wanted.chunks(BATCH_MAX) {
+            let dns: Vec<&str> = chunk.iter().map(|(dn, _)| dn.as_str()).collect();
+            // A subtree search from the domain, yet cheap: the lab's DC (Server
+            // 2025, event 1644) resolves each distinguishedName term by index
+            // ("Used indexes: idx_distinguishedName", "Visited entries: 3" for
+            // 3 terms), so its cost does not grow with the domain's size.
+            let found: HashMap<String, ldif::Entry> =
+                ldap.search(&self.default_nc, LScope::Sub, &any_dn(&dns), SOM_ATTRS)?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
+            let mut soms = self.soms.borrow_mut();
+            for (dn, kind) in chunk {
+                // Not returned: no such object, as a base search would have said.
+                let som = found.get(&dn_key(dn)).map(|e| som_from(dn, *kind, e));
+                soms.insert((ldap.ccache.clone(), dn.to_ascii_lowercase()), som);
+            }
         }
         Ok(())
     }
 
     /// For the change watch: reads the GPOs linked to `soms` that this source
     /// has not read yet (without security descriptors) in one search of the
-    /// domain's Policies container, so that [`Self::linked_gpos`] finds them
-    /// read. A GPO elsewhere (linked from another domain) is read alone.
+    /// domain's Policies container for each [`BATCH_MAX`], so that
+    /// [`Self::linked_gpos`] finds them read. A GPO elsewhere (linked from
+    /// another domain) is read alone.
     fn prefetch_gpos(&self, ldap: &Ldap, soms: &[Som]) -> Result<()> {
         let policies = format!("CN=Policies,CN=System,{}", self.default_nc);
-        let inside = format!(",{}", dn_key(&policies));
-        let mut wanted: Vec<&str> = Vec::new();
-        let mut keys: Vec<String> = Vec::new();
+        let mut wanted: Vec<(&str, String)> = Vec::new();
         {
             let read = self.gpos.borrow();
             for link in soms.iter().flat_map(|s| s.links.iter()) {
                 let key = dn_key(&link.gpo_dn);
-                if key.ends_with(&inside) && !keys.contains(&key) && !read.contains_key(&(ldap.ccache.clone(), link.gpo_dn.to_ascii_lowercase(), false)) {
-                    keys.push(key);
-                    wanted.push(&link.gpo_dn);
+                if is_below(&link.gpo_dn, &policies)
+                    && !wanted.iter().any(|(_, k)| *k == key)
+                    && !read.contains_key(&(ldap.ccache.clone(), link.gpo_dn.to_ascii_lowercase(), false))
+                {
+                    wanted.push((&link.gpo_dn, key));
                 }
             }
         }
-        if !(2..=BATCH_MAX).contains(&wanted.len()) {
+        if wanted.len() < 2 {
             return Ok(());
         }
-        let filter = format!("(&(objectClass=groupPolicyContainer){})", any_dn(&wanted));
-        let found: HashMap<String, ldif::Entry> =
-            ldap.search(&policies, LScope::Sub, &filter, &gpo_attrs_without_sd())?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
-        let mut gpos = self.gpos.borrow_mut();
-        for (dn, key) in wanted.into_iter().zip(keys) {
-            gpos.insert((ldap.ccache.clone(), dn.to_ascii_lowercase(), false), found.get(&key).map(gpo_from));
+        for chunk in wanted.chunks(BATCH_MAX) {
+            let dns: Vec<&str> = chunk.iter().map(|(dn, _)| *dn).collect();
+            let filter = format!("(&(objectClass=groupPolicyContainer){})", any_dn(&dns));
+            let found: HashMap<String, ldif::Entry> =
+                ldap.search(&policies, LScope::Sub, &filter, &gpo_attrs_without_sd())?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
+            let mut gpos = self.gpos.borrow_mut();
+            for (dn, key) in chunk {
+                gpos.insert((ldap.ccache.clone(), dn.to_ascii_lowercase(), false), found.get(key).map(gpo_from));
+            }
         }
         Ok(())
     }
@@ -403,10 +426,14 @@ impl<'a> PolicySource for AdSource<'a> {
 
     /// The change watch's poll: with the computer's ticket, the principal's
     /// entry, its SOMs and their GPOs, without token groups or security
-    /// descriptors (what a refresh reads besides). At most four searches (each
-    /// an `ldapsearch`, a connection and a bind): the entry, the domain and its
-    /// OUs in one, the site, the GPOs in one; fewer for what this source read
-    /// already (a user after the computer, in the same poll).
+    /// descriptors (what a refresh reads besides). Each search is an
+    /// `ldapsearch`, a connection and a bind: the entry, the domain and its
+    /// OUs, the site, the GPOs. So 4 searches for the computer when the domain
+    /// and its OUs are at most [`BATCH_MAX`] (49 OUs) and its GPOs at most
+    /// [`BATCH_MAX`] (3 without a site); one more for each further
+    /// [`BATCH_MAX`], and one for each GPO linked from another domain. Fewer
+    /// for what this source read already: a user after the computer, in the
+    /// same poll, adds 3 (its entry, its OUs, its GPOs).
     fn fingerprint(&self, principal: &Principal) -> Result<String> {
         let ldap = self.ldap(None);
         let entry = self.find(&ldap, principal)??;
@@ -624,7 +651,7 @@ mod tests {
     #[test]
     fn the_watch_poll_reads_less_and_matches_the_refresh() {
         use base64::Engine;
-        let (_d, sys, fake) = crate::sys::testing::sys();
+        let (_d, sys, fake, entries) = by_dn();
         let cfg = Config {
             domain: "corp.example.com".into(),
             realm: "CORP.EXAMPLE.COM".into(),
@@ -646,7 +673,6 @@ mod tests {
         );
         fake.respond(&format!("{P}{computer} -s base"), 0, &format!("dn: {computer}\n"));
         let gpo = |guid: &str| format!("cn={{{guid}}},cn=policies,cn=system,DC=corp,DC=example,DC=com");
-        let (mut soms, mut gpos) = (String::new(), String::new());
         for (som, guid) in [
             ("DC=corp,DC=example,DC=com", "31B2F340-016D-11D2-945F-00C04FB984F9"),
             ("OU=Linux,DC=corp,DC=example,DC=com", "B0C1A2D3-0000-4000-8000-000000000001"),
@@ -655,12 +681,9 @@ mod tests {
             let gpo_entry = format!("dn: {}\ncn: {{{guid}}}\ndisplayName: GPO {guid}\nversionNumber: 7\nflags: 0\n", gpo(guid));
             fake.respond(&format!("{P}{som} -s base"), 0, &som_entry);
             fake.respond(&format!("{P}{} -s base", gpo(guid)), 0, &gpo_entry);
-            soms.push_str(&format!("{som_entry}\n"));
-            gpos.push_str(&format!("{gpo_entry}\n"));
+            // The watch's searches of several at once find them by DN.
+            entries.lock().unwrap().extend([som_entry, gpo_entry]);
         }
-        // The watch's searches of several at once.
-        fake.respond(&format!("{P}DC=corp,DC=example,DC=com -s sub (|(distinguishedName="), 0, &soms);
-        fake.respond(&format!("{P}CN=Policies,CN=System,DC=corp,DC=example,DC=com -s sub (&(objectClass=groupPolicyContainer)(|"), 0, &gpos);
         let snap = src.snapshot(&Principal::Machine).unwrap();
         assert_eq!(snap.gpos.len(), 2);
         let refreshed = crate::source::fingerprint(&snap.soms, &snap.gpos);
@@ -709,13 +732,66 @@ mod tests {
         Principal::User { name: "jdoe".into(), ccache: None }
     }
 
+    /// Directory entries (LDIF) that a search of several objects finds.
+    type Entries = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Answers a search of several objects (an OR of `(distinguishedName=…)`
+    /// terms) with only the entries its filter names, as a directory does, so
+    /// that a term left out of the filter is an object not found. Every
+    /// command goes to the fake too, which logs it and answers the others.
+    struct ByDn {
+        fake: crate::sys::testing::FakeRunner,
+        entries: Entries,
+    }
+
+    impl crate::sys::Runner for ByDn {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<crate::sys::CmdOut> {
+            let out = self.fake.run(cmd)?;
+            let line = cmd.display();
+            if !line.contains("(distinguishedName=") {
+                return Ok(out);
+            }
+            // A value has no `)`: the filter escapes it as `\29`.
+            let asked: Vec<String> =
+                line.split("(distinguishedName=").skip(1).map(|t| dn_key(&unescape_filter(t.split(')').next().unwrap_or_default()))).collect();
+            let entry_dn = |e: &str| e.lines().next().and_then(|l| l.strip_prefix("dn: ")).map(dn_key).unwrap_or_default();
+            let stdout = self.entries.lock().unwrap().iter().filter(|e| asked.contains(&entry_dn(e))).map(|e| format!("{}\n\n", e.trim_end())).collect();
+            Ok(crate::sys::CmdOut { code: 0, stdout, stderr: String::new() })
+        }
+    }
+
+    /// The `\XX` escapes of a filter value undone.
+    fn unescape_filter(value: &str) -> String {
+        let mut out = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let hex: String = chars.by_ref().take(2).collect();
+                out.push(char::from(u8::from_str_radix(&hex, 16).unwrap()));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// A `Sys` whose fake answers searches of several objects by DN, from
+    /// the entries given.
+    fn by_dn() -> (tempfile::TempDir, Sys, crate::sys::testing::FakeRunner, Entries) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::sys::testing::FakeRunner::default();
+        let entries = Entries::default();
+        let sys = Sys::new(dir.path().to_path_buf(), false, Box::new(ByDn { fake: fake.clone(), entries: entries.clone() }));
+        (dir, sys, fake, entries)
+    }
+
     /// A directory the fake answers both ways: one search per object, as a
     /// refresh reads, and several objects at once, as the change watch reads.
     /// The site HQ, the domain, OU=Corp (Block Inheritance) with OU=Linux
     /// (prod) and the computer in it, OU=Staff,OU=People with jdoe. Links name
     /// GPOs in lower case or as Active Directory has them, one a deleted GPO,
     /// and with `other_domain` one a GPO of another domain.
-    fn directory(fake: &crate::sys::testing::FakeRunner, other_domain: bool) {
+    fn directory(fake: &crate::sys::testing::FakeRunner, entries: &Entries, other_domain: bool) {
         use base64::Engine;
         let sid = |rid: &str| base64::engine::general_purpose::STANDARD.encode(Sid::well_known(&format!("S-1-5-21-1-2-3-{rid}")).to_bytes());
         let gpo_dn = |guid: &str| format!("CN={{{guid}}},CN=Policies,CN=System,{DOMAIN}");
@@ -730,14 +806,12 @@ mod tests {
             (format!("OU=People,{DOMAIN}"), link(PEOPLE, 0), 0),
             (format!("OU=Staff,OU=People,{DOMAIN}"), format!("{}{}", link(STAFF, 0), link(LINUX, 1)), 0),
         ];
-        let mut all = String::new();
+        let mut entries = entries.lock().unwrap();
         for (dn, gplink, options) in soms {
             let entry = format!("dn: {dn}\ngPLink: {gplink}\ngPOptions: {options}\n\n");
             fake.respond(&format!("{LDAP_SEARCH}{dn} -s base"), 0, &entry);
-            all.push_str(&entry);
+            entries.push(entry);
         }
-        fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s sub (|(distinguishedName="), 0, &all);
-        let mut all = String::new();
         for (guid, version, flags, wmi) in [
             (DEFAULT_DOMAIN_POLICY, 3, 0, ""),
             (CORP, 12, 0, ""),
@@ -755,9 +829,8 @@ mod tests {
             // A refresh asks with the DN the link names.
             fake.respond(&format!("{LDAP_SEARCH}cn={{{guid}}},cn=policies,cn=system,{DOMAIN} -s base"), 0, &entry);
             fake.respond(&format!("{LDAP_SEARCH}{dn} -s base"), 0, &entry);
-            all.push_str(&entry);
+            entries.push(entry);
         }
-        fake.respond(&format!("{LDAP_SEARCH}CN=Policies,CN=System,{DOMAIN} -s sub (&(objectClass=groupPolicyContainer)(|"), 0, &all);
         fake.respond(&format!("{LDAP_SEARCH}cn={{{DELETED}}},cn=policies,cn=system,{DOMAIN} -s base"), 32, "");
         fake.respond(
             &format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base"),
@@ -786,9 +859,9 @@ mod tests {
     /// GPO, a GPO of another domain, and an OU whose name a filter escapes.
     #[test]
     fn the_watch_reads_several_at_once_and_matches_the_refresh() {
-        let (_d, sys, fake) = crate::sys::testing::sys();
+        let (_d, sys, fake, entries) = by_dn();
         let cfg = config();
-        directory(&fake, true);
+        directory(&fake, &entries, true);
         let refresh = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
         let machine = refresh.snapshot(&Principal::Machine).unwrap();
         let user = refresh.snapshot(&jdoe()).unwrap();
@@ -824,9 +897,9 @@ mod tests {
     #[test]
     fn a_watch_poll_makes_few_searches_per_principal() {
         for (conn, computer) in [(with_site(), 4), (connection(), 3)] {
-            let (_d, sys, fake) = crate::sys::testing::sys();
+            let (_d, sys, fake, entries) = by_dn();
             let cfg = config();
-            directory(&fake, false);
+            directory(&fake, &entries, false);
             let searches = || fake.commands().iter().filter(|c| c.starts_with("ldapsearch")).count();
             let src = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
             let polled = crate::daemon::poll(&sys, &src, &std::collections::BTreeMap::new()).unwrap();
@@ -840,25 +913,79 @@ mod tests {
         }
     }
 
-    /// Up to [`BATCH_MAX`] SOMs are read in one search; more one by one,
-    /// rather than in one very long filter.
+    /// The `(distinguishedName=` terms of each search, in order.
+    fn terms(fake: &crate::sys::testing::FakeRunner) -> Vec<usize> {
+        fake.commands().iter().map(|c| c.matches("(distinguishedName=").count()).collect()
+    }
+
+    fn gpo_guid(i: usize) -> String {
+        format!("{i:08X}-0000-4000-8000-000000000000")
+    }
+
+    /// The domain and its OUs, [`BATCH_MAX`] in each search: 50 in one, 51 in
+    /// two, 120 in three, rather than one search per object or one very long
+    /// filter.
     #[test]
-    fn a_long_chain_is_read_one_by_one() {
-        for (ous, batched) in [(BATCH_MAX - 1, true), (BATCH_MAX, false)] {
-            let (_d, sys, fake) = crate::sys::testing::sys();
+    fn a_long_chain_takes_a_search_for_each_fifty() {
+        for (wanted, expected) in [(BATCH_MAX, vec![0, 50]), (BATCH_MAX + 1, vec![0, 50, 1]), (120, vec![0, 50, 50, 20])] {
+            let (_d, sys, fake, entries) = by_dn();
             let cfg = config();
-            let chain: String = (0..ous).map(|i| format!("OU=L{i},")).collect();
+            // The domain and wanted - 1 OUs.
+            let chain: String = (0..wanted - 1).map(|i| format!("OU=L{i},")).collect();
             fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s sub (&(objectCategory=computer)"), 0, &format!("dn: CN=LINUX01,{chain}{DOMAIN}\n"));
+            entries
+                .lock()
+                .unwrap()
+                .extend(ou_chain(&format!("CN=LINUX01,{chain}{DOMAIN}")).into_iter().chain([DOMAIN.to_owned()]).map(|dn| format!("dn: {dn}\n")));
             let src = AdSource::with_connection(&sys, &cfg, connection(), MACHINE_CCACHE_FILE.into(), false);
             src.fingerprint(&Principal::Machine).unwrap();
-            let terms: Vec<usize> = fake.commands().iter().map(|c| c.matches("(distinguishedName=").count()).collect();
-            if batched {
-                assert_eq!(terms, [0, BATCH_MAX], "the account, then the domain and {ous} OUs at once");
-            } else {
-                assert_eq!(terms.len(), 1 + 1 + ous, "{ous} OUs");
-                assert!(terms.iter().all(|&n| n == 0), "{terms:?}");
-            }
+            assert_eq!(terms(&fake), expected, "the account, then {wanted} objects");
+            assert_eq!(src.soms.borrow().values().filter(|s| s.is_some()).count(), wanted, "each one asked for and found");
         }
+    }
+
+    /// The GPOs, [`BATCH_MAX`] in each search: 50 in one, 51 in two, 120 in
+    /// three.
+    #[test]
+    fn many_gpos_take_a_search_for_each_fifty() {
+        for (linked, expected) in [(BATCH_MAX, vec![0, 0, 50]), (BATCH_MAX + 1, vec![0, 0, 50, 1]), (120, vec![0, 0, 50, 50, 20])] {
+            let (_d, sys, fake, entries) = by_dn();
+            let cfg = config();
+            fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s sub (&(objectCategory=computer)"), 0, &format!("dn: CN=LINUX01,CN=Computers,{DOMAIN}\n"));
+            let links: String = (0..linked).map(|i| format!("[LDAP://cn={{{}}},cn=policies,cn=system,{DOMAIN};0]", gpo_guid(i))).collect();
+            fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s base"), 0, &format!("dn: {DOMAIN}\ngPLink: {links}\n"));
+            entries
+                .lock()
+                .unwrap()
+                .extend((0..linked).map(|i| format!("dn: CN={{{0}}},CN=Policies,CN=System,{DOMAIN}\ncn: {{{0}}}\nversionNumber: 1\nflags: 0\n", gpo_guid(i))));
+            let src = AdSource::with_connection(&sys, &cfg, connection(), MACHINE_CCACHE_FILE.into(), false);
+            src.fingerprint(&Principal::Machine).unwrap();
+            assert_eq!(terms(&fake), expected, "the account, the domain alone, then {linked} GPOs");
+            assert_eq!(src.gpos.borrow().values().filter(|g| g.is_some()).count(), linked, "each one asked for and found");
+        }
+    }
+
+    /// Only a GPO in the domain's Policies container is read with the others;
+    /// an RDN whose escaped comma makes its name end like that container is
+    /// not in it, and is read alone like a GPO of another domain.
+    #[test]
+    fn a_gpo_only_named_like_the_policies_container_is_read_alone() {
+        let policies = format!("CN=Policies,CN=System,{DOMAIN}");
+        let odd = format!("cn={{{}}},OU=x\\,cn=policies,cn=system,{DOMAIN}", gpo_guid(9));
+        assert!(is_below(&format!("cn={{{}}},cn=policies, cn=System,dc=corp,DC=example,DC=com", gpo_guid(1)), &policies));
+        assert!(!is_below(&odd, &policies));
+        assert!(!is_below(&policies, &policies));
+        assert!(!is_below(OTHER_DOMAIN_GPO, &policies));
+
+        let (_d, sys, fake, _entries) = by_dn();
+        let cfg = config();
+        fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s sub (&(objectCategory=computer)"), 0, &format!("dn: CN=LINUX01,CN=Computers,{DOMAIN}\n"));
+        let links: String = [gpo_guid(1), gpo_guid(2)].iter().map(|g| format!("[LDAP://cn={{{g}}},cn=policies,cn=system,{DOMAIN};0]")).collect();
+        fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s base"), 0, &format!("dn: {DOMAIN}\ngPLink: {links}[LDAP://{odd};0]\n"));
+        let src = AdSource::with_connection(&sys, &cfg, connection(), MACHINE_CCACHE_FILE.into(), false);
+        src.fingerprint(&Principal::Machine).unwrap();
+        assert_eq!(terms(&fake), [0, 0, 2, 0], "{:?}", fake.commands());
+        assert!(fake.ran(&format!("{LDAP_SEARCH}{odd} -s base")), "{:?}", fake.commands());
     }
 
     #[test]

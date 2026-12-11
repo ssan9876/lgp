@@ -250,10 +250,9 @@ disabled, its WMI filter changed, *Block Inheritance* turned on or off, the comp
 or user moved to another OU. It reads only the `gPLink` and `gPOptions` of the site,
 the domain and each OU above the account, and the version, flags and WMI filter link
 of each GPO linked there, and compares a fingerprint of them with the one the last
-refresh saved. Per check that is one search for each account (the computer and each
-logged-on user) and one read for each OU, the domain, the site and each GPO, read once
-even when several of them share it: typically 5 to 10 small LDAP reads for the
-computer and 1 to 3 more per user in other OUs. It keeps the computer's Kerberos
+refresh saved. It reads each object once per check, even when the computer and users
+share it, and several at once: the account, the domain and its OUs in one search, the
+site, the GPOs in one search (the numbers are below). It keeps the computer's Kerberos
 ticket in its own cache, `/var/lib/lgp/watch.ccache` (`kinit` only when it has less
 than 10 minutes left), and the naming contexts it found (`adcli info` and the rootDSE
 again after a check failed, every hour, and when `domain_controller` in
@@ -282,9 +281,14 @@ minutes); Disabled turns the check off; Not Configured checks every 5 minutes. A
 new interval or Disabled takes effect within a minute of the refresh that applies it.
 *Turn off background refresh of Group Policy* (Windows) turns it off too. `lgp result`
 shows it as `Change watch: every 5 minutes` (or `off`). The check writes nothing to
-Active Directory, and it is small: at most four LDAP searches (each a connection and a
-bind) for the computer (its account; its domain and OUs at once; its site; its GPOs
-at once), three without a site, and at most three more for each logged-on user.
+Active Directory, and it is small: 4 LDAP searches (each a connection and a bind) per
+check for up to 49 OUs and 50 GPOs (3 without a site): the computer's account; its
+domain and OUs at once; its site; its GPOs at once. Each logged-on user adds 3 (its
+account, its OUs, its GPOs; fewer for what the computer's search already read). One
+more search for each further 50 OUs (with the domain) or 50 GPOs, and one for each
+GPO linked from another domain; finding a domain controller again, every hour, adds
+a rootDSE read. The domain controller finds each object of a search by index, so a
+search costs the same in a large domain.
 
 **On demand: `tools/windows/Invoke-LgpUpdate.ps1`** (in the repository and in the
 release tarball), run on a Windows computer with RSAT:

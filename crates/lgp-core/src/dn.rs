@@ -1,6 +1,7 @@
 //! Distinguished-name helpers.
 
 /// Splits a DN into its RDNs (`["CN=x", "OU=y", "DC=corp"]`), honoring `\,` escapes.
+/// The spaces around each RDN are dropped, but not an escaped one (`OU=a\ `).
 pub fn split_dn(dn: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -13,16 +14,28 @@ pub fn split_dn(dn: &str) -> Vec<String> {
             cur.push(c);
             escaped = true;
         } else if c == ',' {
-            out.push(cur.trim().to_owned());
+            out.push(trim_rdn(&cur).to_owned());
             cur.clear();
         } else {
             cur.push(c);
         }
     }
     if !cur.trim().is_empty() {
-        out.push(cur.trim().to_owned());
+        out.push(trim_rdn(&cur).to_owned());
     }
     out
+}
+
+/// `rdn` without the spaces around it, keeping a trailing space that a
+/// backslash escapes (part of the value, RFC 4514).
+fn trim_rdn(rdn: &str) -> &str {
+    let rdn = rdn.trim_start();
+    let trimmed = rdn.trim_end();
+    let backslashes = trimmed.len() - trimmed.trim_end_matches('\\').len();
+    match rdn[trimmed.len()..].chars().next() {
+        Some(space) if backslashes % 2 == 1 => &rdn[..trimmed.len() + space.len_utf8()],
+        _ => trimmed,
+    }
 }
 
 fn rdn_type(rdn: &str) -> String {
@@ -84,6 +97,16 @@ mod tests {
             ]
         );
         assert!(ou_chain("CN=PC,CN=Computers,DC=corp,DC=com").is_empty());
+    }
+
+    /// An escaped trailing space is part of the value; unescaped ones around
+    /// an RDN are not, and an escaped backslash escapes no space.
+    #[test]
+    fn an_escaped_trailing_space_stays() {
+        assert_eq!(split_dn("CN=x, OU=a\\ ,DC=corp "), ["CN=x", "OU=a\\ ", "DC=corp"]);
+        assert_eq!(split_dn("OU=a\\\\ ,DC=corp"), ["OU=a\\\\", "DC=corp"]);
+        assert_eq!(split_dn("CN=x,OU=a\\ "), ["CN=x", "OU=a\\ "]);
+        assert_eq!(ou_chain("CN=x,OU=a\\ ,DC=corp,DC=com"), ["OU=a\\ ,DC=corp,DC=com"]);
     }
 
     #[test]
