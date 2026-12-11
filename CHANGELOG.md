@@ -75,7 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Policy changes* (Enabled: 1 to 1440 minutes; Disabled: off; Not Configured: 5
   minutes); *Turn off background refresh of Group Policy* turns it off too. `lgp
   result` shows `Change watch: every N minutes` or `off`. Security filtering and group
-  membership are not watched.
+  membership are not watched. A check makes at most four LDAP searches for the computer
+  (the domain and its OUs in one, the GPOs in one) and three for each logged-on user.
 - `tools/windows/Invoke-LgpUpdate.ps1`, shipped in the release tarball: `-Gpo <name>`
   touches a GPO (the value `RefreshRequest` under
   `HKLM\Software\Policies\LinuxGP\GroupPolicy`, which no setting reads) so that every

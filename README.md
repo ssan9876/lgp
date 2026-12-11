@@ -282,7 +282,9 @@ minutes); Disabled turns the check off; Not Configured checks every 5 minutes. A
 new interval or Disabled takes effect within a minute of the refresh that applies it.
 *Turn off background refresh of Group Policy* (Windows) turns it off too. `lgp result`
 shows it as `Change watch: every 5 minutes` (or `off`). The check writes nothing to
-Active Directory.
+Active Directory, and it is small: at most four LDAP searches (each a connection and a
+bind) for the computer (its account; its domain and OUs at once; its site; its GPOs
+at once), three without a site, and at most three more for each logged-on user.
 
 **On demand: `tools/windows/Invoke-LgpUpdate.ps1`** (in the repository and in the
 release tarball), run on a Windows computer with RSAT:

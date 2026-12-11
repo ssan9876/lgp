@@ -11,7 +11,7 @@ use crate::source::{Directory, PkiStore, PolicySource, Principal, Snapshot};
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use ldap::{Ldap, Scope as LScope};
-use lgp_core::dn::{escape_filter, ou_chain};
+use lgp_core::dn::{escape_filter, ou_chain, split_dn};
 use lgp_core::gplink::{parse_gplink, GPOPTIONS_BLOCK_INHERITANCE};
 use lgp_core::gpo::{normalize_guid, wmi_filter_id, Gpo};
 use lgp_core::resolve::{Som, SomKind};
@@ -31,6 +31,53 @@ const GPO_ATTRS: &[&str] = &[
     "gPCUserExtensionNames",
     "gPCWQLFilter",
 ];
+
+const SOM_ATTRS: &[&str] = &["gPLink", "gPOptions"];
+
+fn gpo_attrs_without_sd() -> Vec<&'static str> {
+    GPO_ATTRS.iter().copied().filter(|a| *a != "nTSecurityDescriptor").collect()
+}
+
+/// The most DNs the change watch asks for in one search (an OR of
+/// `distinguishedName` matches); more are read one by one.
+const BATCH_MAX: usize = 50;
+
+/// `dn` as Active Directory compares it: case and the spaces around the
+/// separators ignored. Matches what a search returned with what was asked.
+fn dn_key(dn: &str) -> String {
+    let rdns: Vec<String> = split_dn(dn).iter().map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim()))).collect();
+    rdns.join(",").to_ascii_lowercase()
+}
+
+/// A filter matching any of `dns`, each escaped.
+fn any_dn(dns: &[&str]) -> String {
+    let terms: String = dns.iter().map(|dn| format!("(distinguishedName={})", escape_filter(dn))).collect();
+    format!("(|{terms})")
+}
+
+fn som_from(dn: &str, kind: SomKind, e: &ldif::Entry) -> Som {
+    Som {
+        dn: dn.to_owned(),
+        kind,
+        links: e.str("gPLink").map(|l| parse_gplink(&l)).unwrap_or_default(),
+        block_inheritance: e.u32("gPOptions").unwrap_or(0) & GPOPTIONS_BLOCK_INHERITANCE != 0,
+    }
+}
+
+fn gpo_from(e: &ldif::Entry) -> Gpo {
+    Gpo {
+        guid: normalize_guid(&e.str("cn").unwrap_or_default()),
+        dn: e.dn.clone(),
+        display_name: e.str("displayName").unwrap_or_default(),
+        file_sys_path: e.str("gPCFileSysPath").unwrap_or_default(),
+        version: e.u32("versionNumber").unwrap_or(0),
+        flags: e.u32("flags").unwrap_or(0),
+        security_descriptor: e.first("nTSecurityDescriptor").map(<[u8]>::to_vec),
+        machine_extensions: e.str("gPCMachineExtensionNames").unwrap_or_default(),
+        user_extensions: e.str("gPCUserExtensionNames").unwrap_or_default(),
+        wmi_filter: e.str("gPCWQLFilter").filter(|s| !s.trim().is_empty()),
+    }
+}
 
 /// The refreshes' credential cache.
 const MACHINE_CCACHE: &str = "machine.ccache";
@@ -183,14 +230,67 @@ impl<'a> AdSource<'a> {
         if let Some(s) = self.soms.borrow().get(&key) {
             return Ok(s.clone());
         }
-        let som = ldap.base(dn, &["gPLink", "gPOptions"])?.map(|e| Som {
-            dn: dn.to_owned(),
-            kind,
-            links: e.str("gPLink").map(|l| parse_gplink(&l)).unwrap_or_default(),
-            block_inheritance: e.u32("gPOptions").unwrap_or(0) & GPOPTIONS_BLOCK_INHERITANCE != 0,
-        });
+        let som = ldap.base(dn, SOM_ATTRS)?.map(|e| som_from(dn, kind, &e));
         self.soms.borrow_mut().insert(key, som.clone());
         Ok(som)
+    }
+
+    /// For the change watch: reads the domain and the OUs above `dn` that
+    /// this source has not read yet in one search of the domain, so that
+    /// [`Self::chain`] finds them read. The site is in the configuration
+    /// partition, which that search does not reach: `chain` reads it alone.
+    fn prefetch_chain(&self, ldap: &Ldap, dn: &str) -> Result<()> {
+        let mut wanted = vec![(self.default_nc.clone(), SomKind::Domain)];
+        wanted.extend(ou_chain(dn).into_iter().map(|ou| (ou, SomKind::Ou)));
+        let read = self.soms.borrow();
+        wanted.retain(|(dn, _)| !read.contains_key(&(ldap.ccache.clone(), dn.to_ascii_lowercase())));
+        drop(read);
+        // One left is read alone as before; too many would make a long filter.
+        if !(2..=BATCH_MAX).contains(&wanted.len()) {
+            return Ok(());
+        }
+        let dns: Vec<&str> = wanted.iter().map(|(dn, _)| dn.as_str()).collect();
+        let found: HashMap<String, ldif::Entry> =
+            ldap.search(&self.default_nc, LScope::Sub, &any_dn(&dns), SOM_ATTRS)?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
+        let mut soms = self.soms.borrow_mut();
+        for (dn, kind) in wanted {
+            // Not returned: no such object, as a base search would have said.
+            let som = found.get(&dn_key(&dn)).map(|e| som_from(&dn, kind, e));
+            soms.insert((ldap.ccache.clone(), dn.to_ascii_lowercase()), som);
+        }
+        Ok(())
+    }
+
+    /// For the change watch: reads the GPOs linked to `soms` that this source
+    /// has not read yet (without security descriptors) in one search of the
+    /// domain's Policies container, so that [`Self::linked_gpos`] finds them
+    /// read. A GPO elsewhere (linked from another domain) is read alone.
+    fn prefetch_gpos(&self, ldap: &Ldap, soms: &[Som]) -> Result<()> {
+        let policies = format!("CN=Policies,CN=System,{}", self.default_nc);
+        let inside = format!(",{}", dn_key(&policies));
+        let mut wanted: Vec<&str> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        {
+            let read = self.gpos.borrow();
+            for link in soms.iter().flat_map(|s| s.links.iter()) {
+                let key = dn_key(&link.gpo_dn);
+                if key.ends_with(&inside) && !keys.contains(&key) && !read.contains_key(&(ldap.ccache.clone(), link.gpo_dn.to_ascii_lowercase(), false)) {
+                    keys.push(key);
+                    wanted.push(&link.gpo_dn);
+                }
+            }
+        }
+        if !(2..=BATCH_MAX).contains(&wanted.len()) {
+            return Ok(());
+        }
+        let filter = format!("(&(objectClass=groupPolicyContainer){})", any_dn(&wanted));
+        let found: HashMap<String, ldif::Entry> =
+            ldap.search(&policies, LScope::Sub, &filter, &gpo_attrs_without_sd())?.into_iter().map(|e| (dn_key(&e.dn), e)).collect();
+        let mut gpos = self.gpos.borrow_mut();
+        for (dn, key) in wanted.into_iter().zip(keys) {
+            gpos.insert((ldap.ccache.clone(), dn.to_ascii_lowercase(), false), found.get(&key).map(gpo_from));
+        }
+        Ok(())
     }
 
     /// A GPO's container; `sd`: with its security descriptor (security
@@ -207,27 +307,9 @@ impl<'a> AdSource<'a> {
 
     fn read_gpo_from(&self, ldap: &Ldap, dn: &str, sd: bool) -> Result<Option<Gpo>> {
         const FILTER: &str = "(objectClass=groupPolicyContainer)";
-        let found = if sd {
-            ldap.search_with_sd(dn, LScope::Base, FILTER, GPO_ATTRS)?
-        } else {
-            let attrs: Vec<&str> = GPO_ATTRS.iter().copied().filter(|a| *a != "nTSecurityDescriptor").collect();
-            ldap.search(dn, LScope::Base, FILTER, &attrs)?
-        };
-        let Some(e) = found.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some(Gpo {
-            guid: normalize_guid(&e.str("cn").unwrap_or_default()),
-            dn: e.dn.clone(),
-            display_name: e.str("displayName").unwrap_or_default(),
-            file_sys_path: e.str("gPCFileSysPath").unwrap_or_default(),
-            version: e.u32("versionNumber").unwrap_or(0),
-            flags: e.u32("flags").unwrap_or(0),
-            security_descriptor: e.first("nTSecurityDescriptor").map(<[u8]>::to_vec),
-            machine_extensions: e.str("gPCMachineExtensionNames").unwrap_or_default(),
-            user_extensions: e.str("gPCUserExtensionNames").unwrap_or_default(),
-            wmi_filter: e.str("gPCWQLFilter").filter(|s| !s.trim().is_empty()),
-        }))
+        let found =
+            if sd { ldap.search_with_sd(dn, LScope::Base, FILTER, GPO_ATTRS)? } else { ldap.search(dn, LScope::Base, FILTER, &gpo_attrs_without_sd())? };
+        Ok(found.first().map(gpo_from))
     }
 
     /// Token SIDs: own SID, all (nested) groups from `tokenGroups`, plus the
@@ -321,11 +403,16 @@ impl<'a> PolicySource for AdSource<'a> {
 
     /// The change watch's poll: with the computer's ticket, the principal's
     /// entry, its SOMs and their GPOs, without token groups or security
-    /// descriptors (what a refresh reads besides).
+    /// descriptors (what a refresh reads besides). At most four searches (each
+    /// an `ldapsearch`, a connection and a bind): the entry, the domain and its
+    /// OUs in one, the site, the GPOs in one; fewer for what this source read
+    /// already (a user after the computer, in the same poll).
     fn fingerprint(&self, principal: &Principal) -> Result<String> {
         let ldap = self.ldap(None);
         let entry = self.find(&ldap, principal)??;
+        self.prefetch_chain(&ldap, &entry.dn)?;
         let soms = self.chain(&ldap, &entry.dn)?;
+        self.prefetch_gpos(&ldap, &soms)?;
         let gpos = self.linked_gpos(&ldap, &soms, false)?;
         Ok(crate::source::fingerprint(&soms, &gpos))
     }
@@ -559,17 +646,21 @@ mod tests {
         );
         fake.respond(&format!("{P}{computer} -s base"), 0, &format!("dn: {computer}\n"));
         let gpo = |guid: &str| format!("cn={{{guid}}},cn=policies,cn=system,DC=corp,DC=example,DC=com");
+        let (mut soms, mut gpos) = (String::new(), String::new());
         for (som, guid) in [
             ("DC=corp,DC=example,DC=com", "31B2F340-016D-11D2-945F-00C04FB984F9"),
             ("OU=Linux,DC=corp,DC=example,DC=com", "B0C1A2D3-0000-4000-8000-000000000001"),
         ] {
-            fake.respond(&format!("{P}{som} -s base"), 0, &format!("dn: {som}\ngPLink: [LDAP://{};0]\ngPOptions: 0\n", gpo(guid)));
-            fake.respond(
-                &format!("{P}{} -s base", gpo(guid)),
-                0,
-                &format!("dn: {}\ncn: {{{guid}}}\ndisplayName: GPO {guid}\nversionNumber: 7\nflags: 0\n", gpo(guid)),
-            );
+            let som_entry = format!("dn: {som}\ngPLink: [LDAP://{};0]\ngPOptions: 0\n", gpo(guid));
+            let gpo_entry = format!("dn: {}\ncn: {{{guid}}}\ndisplayName: GPO {guid}\nversionNumber: 7\nflags: 0\n", gpo(guid));
+            fake.respond(&format!("{P}{som} -s base"), 0, &som_entry);
+            fake.respond(&format!("{P}{} -s base", gpo(guid)), 0, &gpo_entry);
+            soms.push_str(&format!("{som_entry}\n"));
+            gpos.push_str(&format!("{gpo_entry}\n"));
         }
+        // The watch's searches of several at once.
+        fake.respond(&format!("{P}DC=corp,DC=example,DC=com -s sub (|(distinguishedName="), 0, &soms);
+        fake.respond(&format!("{P}CN=Policies,CN=System,DC=corp,DC=example,DC=com -s sub (&(objectClass=groupPolicyContainer)(|"), 0, &gpos);
         let snap = src.snapshot(&Principal::Machine).unwrap();
         assert_eq!(snap.gpos.len(), 2);
         let refreshed = crate::source::fingerprint(&snap.soms, &snap.gpos);
@@ -579,7 +670,7 @@ mod tests {
         fake.log.lock().unwrap().clear();
         assert_eq!(src.fingerprint(&Principal::Machine).unwrap(), refreshed);
         let reads = fake.commands();
-        assert_eq!(reads.len(), 5, "the account, two SOMs, two GPOs: {reads:?}");
+        assert_eq!(reads.len(), 3, "the account, the two SOMs in one search, the two GPOs in one: {reads:?}");
         assert!(
             reads.iter().all(|c| !c.contains(" -E ") && !c.contains("nTSecurityDescriptor") && !c.contains("tokenGroups") && !c.contains("member:")),
             "{reads:?}"
@@ -594,6 +685,186 @@ mod tests {
         fake.log.lock().unwrap().clear();
         assert_eq!(src.fingerprint(&Principal::User { name: "jdoe".into(), ccache: None }).unwrap(), refreshed);
         assert_eq!(fake.commands().len(), 1, "{:?}", fake.commands());
+    }
+
+    const LDAP_SEARCH: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b ";
+    const MACHINE_CCACHE_FILE: &str = "FILE:/var/lib/lgp/machine.ccache";
+    const DOMAIN: &str = "DC=corp,DC=example,DC=com";
+    const COMPUTER: &str = "CN=LINUX01,OU=Linux (prod),OU=Corp,DC=corp,DC=example,DC=com";
+    const USER: &str = "CN=John Doe,OU=Staff,OU=People,DC=corp,DC=example,DC=com";
+    const DEFAULT_DOMAIN_POLICY: &str = "31B2F340-016D-11D2-945F-00C04FB984F9";
+    const CORP: &str = "C0000000-0000-4000-8000-00000000000C";
+    const LINUX: &str = "A0000000-0000-4000-8000-00000000000A";
+    const SITE: &str = "50000000-0000-4000-8000-000000000005";
+    const PEOPLE: &str = "B0000000-0000-4000-8000-00000000000B";
+    const STAFF: &str = "F0000000-0000-4000-8000-00000000000F";
+    const DELETED: &str = "DE1E7ED0-0000-4000-8000-000000000000";
+    const OTHER_DOMAIN_GPO: &str = "cn={E0000000-0000-4000-8000-00000000000E},cn=policies,cn=system,DC=other,DC=example,DC=com";
+
+    fn with_site() -> Connection {
+        Connection { site: Some("HQ".into()), ..connection() }
+    }
+
+    fn jdoe() -> Principal {
+        Principal::User { name: "jdoe".into(), ccache: None }
+    }
+
+    /// A directory the fake answers both ways: one search per object, as a
+    /// refresh reads, and several objects at once, as the change watch reads.
+    /// The site HQ, the domain, OU=Corp (Block Inheritance) with OU=Linux
+    /// (prod) and the computer in it, OU=Staff,OU=People with jdoe. Links name
+    /// GPOs in lower case or as Active Directory has them, one a deleted GPO,
+    /// and with `other_domain` one a GPO of another domain.
+    fn directory(fake: &crate::sys::testing::FakeRunner, other_domain: bool) {
+        use base64::Engine;
+        let sid = |rid: &str| base64::engine::general_purpose::STANDARD.encode(Sid::well_known(&format!("S-1-5-21-1-2-3-{rid}")).to_bytes());
+        let gpo_dn = |guid: &str| format!("CN={{{guid}}},CN=Policies,CN=System,{DOMAIN}");
+        let link = |guid: &str, options: u32| format!("[LDAP://cn={{{guid}}},cn=policies,cn=system,{DOMAIN};{options}]");
+        let site = format!("CN=HQ,CN=Sites,CN=Configuration,{DOMAIN}");
+        fake.respond(&format!("{LDAP_SEARCH}{site} -s base"), 0, &format!("dn: {site}\ngPLink: {}\n", link(SITE, 0)));
+        let other = if other_domain { format!("[LDAP://{OTHER_DOMAIN_GPO};0]") } else { String::new() };
+        let soms = [
+            (DOMAIN.to_owned(), link(DEFAULT_DOMAIN_POLICY, 0), 0),
+            (format!("OU=Corp,{DOMAIN}"), format!("{}{}", link(CORP, 2), link(DELETED, 0)), 1),
+            (format!("OU=Linux (prod),OU=Corp,{DOMAIN}"), format!("{}[LDAP://{};0]{other}", link(LINUX, 0), gpo_dn(DEFAULT_DOMAIN_POLICY)), 0),
+            (format!("OU=People,{DOMAIN}"), link(PEOPLE, 0), 0),
+            (format!("OU=Staff,OU=People,{DOMAIN}"), format!("{}{}", link(STAFF, 0), link(LINUX, 1)), 0),
+        ];
+        let mut all = String::new();
+        for (dn, gplink, options) in soms {
+            let entry = format!("dn: {dn}\ngPLink: {gplink}\ngPOptions: {options}\n\n");
+            fake.respond(&format!("{LDAP_SEARCH}{dn} -s base"), 0, &entry);
+            all.push_str(&entry);
+        }
+        fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s sub (|(distinguishedName="), 0, &all);
+        let mut all = String::new();
+        for (guid, version, flags, wmi) in [
+            (DEFAULT_DOMAIN_POLICY, 3, 0, ""),
+            (CORP, 12, 0, ""),
+            (LINUX, 65537, 1, "[corp.example.com;{D0000000-0000-4000-8000-00000000000D};0]"),
+            (SITE, 2, 0, ""),
+            (PEOPLE, 4, 0, ""),
+            (STAFF, 9, 2, ""),
+        ] {
+            let dn = gpo_dn(guid);
+            let mut entry = format!("dn: {dn}\ncn: {{{guid}}}\ndisplayName: GPO {guid}\nversionNumber: {version}\nflags: {flags}\n");
+            if !wmi.is_empty() {
+                entry.push_str(&format!("gPCWQLFilter: {wmi}\n"));
+            }
+            entry.push('\n');
+            // A refresh asks with the DN the link names.
+            fake.respond(&format!("{LDAP_SEARCH}cn={{{guid}}},cn=policies,cn=system,{DOMAIN} -s base"), 0, &entry);
+            fake.respond(&format!("{LDAP_SEARCH}{dn} -s base"), 0, &entry);
+            all.push_str(&entry);
+        }
+        fake.respond(&format!("{LDAP_SEARCH}CN=Policies,CN=System,{DOMAIN} -s sub (&(objectClass=groupPolicyContainer)(|"), 0, &all);
+        fake.respond(&format!("{LDAP_SEARCH}cn={{{DELETED}}},cn=policies,cn=system,{DOMAIN} -s base"), 32, "");
+        fake.respond(
+            &format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base"),
+            0,
+            &format!("dn: {OTHER_DOMAIN_GPO}\ncn: {{E0000000-0000-4000-8000-00000000000E}}\nversionNumber: 5\nflags: 0\n"),
+        );
+        fake.respond(
+            &format!("{LDAP_SEARCH}{DOMAIN} -s sub (&(objectCategory=computer)(sAMAccountName=LINUX01$))"),
+            0,
+            &format!("dn: {COMPUTER}\nobjectSid:: {}\nprimaryGroupID: 515\n", sid("1105")),
+        );
+        fake.respond(
+            &format!("{LDAP_SEARCH}{DOMAIN} -s sub (&(objectCategory=user)(sAMAccountName=jdoe))"),
+            0,
+            &format!("dn: {USER}\nobjectSid:: {}\nprimaryGroupID: 513\n", sid("1500")),
+        );
+        for dn in [COMPUTER, USER] {
+            fake.respond(&format!("{LDAP_SEARCH}{dn} -s base"), 0, &format!("dn: {dn}\n"));
+        }
+    }
+
+    /// The change watch reads several objects in one search and comes to the
+    /// fingerprint a refresh (one search per object) saves for the same
+    /// directory, for the computer and for a user: with a site, Block
+    /// Inheritance, a GPO linked twice and named in another case, a deleted
+    /// GPO, a GPO of another domain, and an OU whose name a filter escapes.
+    #[test]
+    fn the_watch_reads_several_at_once_and_matches_the_refresh() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let cfg = config();
+        directory(&fake, true);
+        let refresh = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+        let machine = refresh.snapshot(&Principal::Machine).unwrap();
+        let user = refresh.snapshot(&jdoe()).unwrap();
+        assert!(fake.commands().iter().all(|c| !c.contains("distinguishedName=")), "a refresh reads one by one");
+        let dns = |s: &Snapshot| s.soms.iter().map(|s| s.dn.clone()).collect::<Vec<_>>();
+        assert_eq!(dns(&machine).len(), 4, "site, domain, two OUs: {:?}", dns(&machine));
+        assert_eq!(machine.gpos.len(), 5, "not the deleted one: {:?}", machine.gpos.keys());
+        assert_eq!((dns(&user).len(), user.gpos.len()), (4, 5), "{:?} {:?}", dns(&user), user.gpos.keys());
+        let machine_fp = crate::source::fingerprint(&machine.soms, &machine.gpos);
+        let user_fp = crate::source::fingerprint(&user.soms, &user.gpos);
+        assert_ne!(machine_fp, user_fp);
+
+        // A new source, as each poll of the watch has: the computer, then the user.
+        let poll = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+        fake.log.lock().unwrap().clear();
+        assert_eq!(poll.fingerprint(&Principal::Machine).unwrap(), machine_fp);
+        assert_eq!(poll.fingerprint(&jdoe()).unwrap(), user_fp);
+        let batches: Vec<String> = fake.commands().into_iter().filter(|c| c.contains("(distinguishedName=")).collect();
+        assert_eq!(batches.len(), 4, "SOMs and GPOs, for each: {batches:?}");
+        assert!(batches.iter().any(|c| c.contains(&format!("(distinguishedName=OU=Linux \\28prod\\29,OU=Corp,{DOMAIN})"))), "{batches:?}");
+        assert!(batches.iter().all(|c| !c.contains("(prod)")), "{batches:?}");
+        assert!(fake.ran(&format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base")), "another domain's GPO is read alone");
+        // The user alone, in a poll of its own.
+        let alone = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+        assert_eq!(alone.fingerprint(&jdoe()).unwrap(), user_fp);
+    }
+
+    /// One poll of the change watch makes at most four searches (each an
+    /// `ldapsearch`: a connection and a bind) for the computer: its account,
+    /// the domain and its OUs, the site, the GPOs; three without a site. A
+    /// logged-on user adds at most three (the site is read once). One search
+    /// per object, this computer took ten and the user five.
+    #[test]
+    fn a_watch_poll_makes_few_searches_per_principal() {
+        for (conn, computer) in [(with_site(), 4), (connection(), 3)] {
+            let (_d, sys, fake) = crate::sys::testing::sys();
+            let cfg = config();
+            directory(&fake, false);
+            let searches = || fake.commands().iter().filter(|c| c.starts_with("ldapsearch")).count();
+            let src = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
+            let polled = crate::daemon::poll(&sys, &src, &std::collections::BTreeMap::new()).unwrap();
+            assert!(polled.machine.is_some());
+            assert_eq!(searches(), computer, "the computer alone: {:?}", fake.commands());
+            fake.log.lock().unwrap().clear();
+            let src = AdSource::with_connection(&sys, &cfg, conn, MACHINE_CCACHE_FILE.into(), false);
+            let polled = crate::daemon::poll(&sys, &src, &std::collections::BTreeMap::from([(1500, "jdoe".to_owned())])).unwrap();
+            assert_eq!(polled.users.len(), 1);
+            assert_eq!(searches(), computer + 3, "the computer and jdoe: {:?}", fake.commands());
+        }
+    }
+
+    /// Up to [`BATCH_MAX`] SOMs are read in one search; more one by one,
+    /// rather than in one very long filter.
+    #[test]
+    fn a_long_chain_is_read_one_by_one() {
+        for (ous, batched) in [(BATCH_MAX - 1, true), (BATCH_MAX, false)] {
+            let (_d, sys, fake) = crate::sys::testing::sys();
+            let cfg = config();
+            let chain: String = (0..ous).map(|i| format!("OU=L{i},")).collect();
+            fake.respond(&format!("{LDAP_SEARCH}{DOMAIN} -s sub (&(objectCategory=computer)"), 0, &format!("dn: CN=LINUX01,{chain}{DOMAIN}\n"));
+            let src = AdSource::with_connection(&sys, &cfg, connection(), MACHINE_CCACHE_FILE.into(), false);
+            src.fingerprint(&Principal::Machine).unwrap();
+            let terms: Vec<usize> = fake.commands().iter().map(|c| c.matches("(distinguishedName=").count()).collect();
+            if batched {
+                assert_eq!(terms, [0, BATCH_MAX], "the account, then the domain and {ous} OUs at once");
+            } else {
+                assert_eq!(terms.len(), 1 + 1 + ous, "{ous} OUs");
+                assert!(terms.iter().all(|&n| n == 0), "{terms:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dn_keys_ignore_case_and_spaces() {
+        assert_eq!(dn_key("cn={ab},cn=policies, cn = System,DC=corp"), dn_key("CN={AB},CN=Policies,CN=System,DC=corp"));
+        assert_ne!(dn_key("OU=a\\,b,DC=corp"), dn_key("OU=a,OU=b,DC=corp"));
     }
 
     /// AC4/AC5 (parity-trusted-roots): the enterprise roots and the NTAuth store come
