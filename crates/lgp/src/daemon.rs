@@ -1161,7 +1161,10 @@ mod tests {
         let t = took.clone();
         fake.on_run("", move || {
             let logon = Sys::new(root.clone(), false, Box::new(crate::sys::testing::FakeRunner::default()));
-            t.lock().unwrap().push(crate::engine::lock_within(&logon, Some(Duration::ZERO)).is_ok());
+            // Up to 1 s, not 0: a process another test starts meanwhile inherits
+            // a probe's flock fd until its exec (BUG-6); a poll holding the lock
+            // would still fail every probe.
+            t.lock().unwrap().push(crate::engine::lock_within(&logon, Some(Duration::from_secs(1))).is_ok());
         });
         assert!(poll_domain(&sys, &shared, &users).is_ok());
         fake.respond(&computer, 1, "");
@@ -1184,6 +1187,23 @@ mod tests {
         let polled = poll_domain(&sys, &shared, &users).unwrap();
         assert!(polled.users.is_empty());
         assert!(!fake.commands().iter().any(|c| c.contains("sAMAccountName=jdoe")), "{:?}", fake.commands());
+    }
+
+    /// The same, held the other way: while a refresh (or a logon) holds the
+    /// lock, a poll runs to its end, computer and user, without waiting for it.
+    #[test]
+    fn a_poll_runs_while_a_refresh_holds_the_lock() {
+        let (_d, sys, fake) = testing::sys();
+        polled_domain(&sys, &fake, "");
+        let _held = crate::engine::lock(&sys).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let shared = Mutex::new(Watched::default());
+            let users = BTreeMap::from([(1500, "jdoe".to_owned())]);
+            let _ = tx.send(poll_domain(&sys, &shared, &users).map(|p| p.machine.is_some()).map_err(|e| format!("{e:#}")));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("the poll waited for the lock"), Ok(true));
+        assert!(fake.commands().iter().any(|c| c.contains("sAMAccountName=jdoe")), "the user read too: {:?}", fake.commands());
     }
 
     /// What the watch remembers of a user goes when the user logs off: a
