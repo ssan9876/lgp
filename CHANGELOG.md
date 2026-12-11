@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2026-12-10
+
 ### Added
 
 - **`lgp result --html <FILE>`**: the result of the last refresh as one self-contained
@@ -555,7 +557,8 @@ domain controller.
   release workflow that publishes static musl binaries for x86_64 and aarch64 with
   SHA256 checksums. Building from source needs Rust 1.85 or newer.
 
-[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.5...HEAD
+[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.6...HEAD
+[0.1.0-alpha.6]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
