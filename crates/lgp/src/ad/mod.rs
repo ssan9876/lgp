@@ -45,7 +45,10 @@ const BATCH_MAX: usize = 50;
 /// The RDNs of `dn` as Active Directory compares them: case and the spaces
 /// around the separators ignored (an escaped trailing space is kept).
 fn rdn_keys(dn: &str) -> Vec<String> {
-    split_dn(dn).iter().map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim_start_matches(' '))).to_ascii_lowercase()).collect()
+    split_dn(dn)
+        .iter()
+        .map(|r| r.split_once('=').map_or_else(|| r.clone(), |(t, v)| format!("{}={}", t.trim(), v.trim_start_matches(' '))).to_ascii_lowercase())
+        .collect()
 }
 
 /// `dn` as Active Directory compares it ([`rdn_keys`]). Matches what a search
