@@ -270,13 +270,34 @@ pub fn release(sys: &Sys, state: &mut State, path: &str) -> Result<bool> {
         return Ok(m.backup.is_some());
     }
     let restored = restore(sys, path, m)?;
-    // The directories lgp created for it go too, if nothing else is in them.
     if !restored {
-        for d in made {
-            let _ = std::fs::remove_dir(sys.path(&d));
-        }
+        remove_made_dirs(sys, state, &made);
     }
     Ok(restored)
+}
+
+/// Removes the directories lgp created for a released file (`made`, deepest
+/// first) while they are empty. Only the first file written into a new
+/// directory records it, so a directory that still holds another file lgp
+/// manages passes to that file, and the last one out removes it. A directory
+/// that holds only files lgp did not write stays, and lgp forgets it.
+fn remove_made_dirs(sys: &Sys, state: &mut State, made: &[String]) {
+    for (i, d) in made.iter().enumerate() {
+        match std::fs::remove_dir(sys.path(d)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                let inside = format!("{d}/");
+                if let Some(heir) = state.files.keys().find(|p| p.starts_with(&inside)).cloned() {
+                    let dirs = state.made_dirs.entry(heir).or_default();
+                    dirs.extend(made[i..].iter().cloned());
+                    dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                    dirs.dedup();
+                }
+                return;
+            }
+        }
+    }
 }
 
 fn restore(sys: &Sys, path: &str, m: ManagedFile) -> Result<bool> {
@@ -335,6 +356,43 @@ mod tests {
         std::fs::remove_file(sys.path("/etc/security/pwquality.conf.d/50-admin.conf")).unwrap();
         sync_files(&sys, &mut st, "pwquality", &[], &mut ch, None).unwrap();
         assert!(sys.path("/etc/security/pwquality.conf.d").exists());
+    }
+
+    #[test]
+    fn a_directory_made_for_several_files_goes_with_the_last_one() {
+        // Only the first file written into a new directory records it; files are
+        // released in path order, so the recorder is not the last one out.
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/usr/local/share")).unwrap();
+        let mut st = State::default();
+        let mut ch = Vec::new();
+        let file = |n: &str| DesiredFile::new(format!("/usr/local/share/ca-certificates/lgp/{n}.crt"), n, 0o644);
+        let dir = "/usr/local/share/ca-certificates/lgp";
+        // Leave releases every file at once.
+        sync_files(&sys, &mut st, "roots", &[file("a"), file("b"), file("c")], &mut ch, None).unwrap();
+        assert_eq!(st.made_dirs.len(), 1, "{:?}", st.made_dirs);
+        sync_files(&sys, &mut st, "roots", &[], &mut ch, None).unwrap();
+        assert!(!sys.path(dir).exists());
+        assert!(!sys.path("/usr/local/share/ca-certificates").exists());
+        assert!(sys.path("/usr/local/share").exists(), "it was there before");
+        assert!(st.made_dirs.is_empty(), "{:?}", st.made_dirs);
+
+        // One at a time, the recorder first, while another file comes in.
+        sync_files(&sys, &mut st, "roots", &[file("a"), file("b")], &mut ch, None).unwrap();
+        sync_files(&sys, &mut st, "roots", &[file("b"), file("c")], &mut ch, None).unwrap();
+        sync_files(&sys, &mut st, "roots", &[file("c")], &mut ch, None).unwrap();
+        assert!(sys.path(dir).exists());
+        sync_files(&sys, &mut st, "roots", &[], &mut ch, None).unwrap();
+        assert!(!sys.path("/usr/local/share/ca-certificates").exists());
+        assert!(st.made_dirs.is_empty(), "{:?}", st.made_dirs);
+
+        // A file lgp did not write keeps the directory, and lgp forgets it.
+        sync_files(&sys, &mut st, "roots", &[file("a"), file("b")], &mut ch, None).unwrap();
+        std::fs::write(sys.path(format!("{dir}/admin.crt")), "admin").unwrap();
+        sync_files(&sys, &mut st, "roots", &[], &mut ch, None).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path(format!("{dir}/admin.crt"))).unwrap(), "admin");
+        assert!(!sys.path(format!("{dir}/a.crt")).exists() && !sys.path(format!("{dir}/b.crt")).exists());
+        assert!(st.made_dirs.is_empty(), "{:?}", st.made_dirs);
     }
 
     #[test]

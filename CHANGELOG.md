@@ -124,6 +124,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After an upgrade, the computer and each logged-on domain user may refresh once at
   the first check: an RSOP saved by an older lgp has no fingerprint to compare with.
 
+### Fixed
+
+- A directory lgp made for several files (such as `/usr/local/share/ca-certificates/lgp`)
+  is removed with the last of them, by `lgp leave`, unlinking or a policy change. Only
+  the first file written into it recorded the directory, so it was left behind,
+  empty, when that file was not the last to go. A directory that holds a file lgp did
+  not write, or that was there before lgp, still stays.
+
 ## [0.1.0-alpha.5] - 2026-12-10
 
 ### Added

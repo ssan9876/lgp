@@ -510,6 +510,88 @@ fn ac7_leave_removes_every_root_and_result_lists_them() {
     }
 }
 
+/// The directories the distribution's packages make, before lgp runs.
+fn system_dirs(h: &Harness, f: Fam) {
+    let dir = match f {
+        Fam::Debian => "/usr/local/share/ca-certificates",
+        Fam::RedHat => REDHAT_DIR,
+    };
+    std::fs::create_dir_all(h.sys.path(dir)).unwrap();
+}
+
+/// AC7 (lab, Ubuntu 24.04): lgp's folder, removed by Disabled and made again by a
+/// later refresh with several roots, goes at `lgp leave`. On Rocky the anchors
+/// directory was there before lgp, so it stays.
+#[test]
+fn ac7_leave_removes_the_folder_lgp_made_again() {
+    for f in FAMILIES {
+        let mut h = harness(f);
+        system_dirs(&h, f);
+        let ad = Ad { roots: Some(vec![ENTERPRISE]), ntauth: None };
+        h.run_with(&TrustedRoots, Some(&ad), None);
+        assert!(h.file(&anchor(f, ENTERPRISE_SHA1)).is_some());
+        h.disable("EnterpriseRoots");
+        h.run_with(&TrustedRoots, Some(&ad), None);
+        if f == Fam::Debian {
+            assert!(!h.sys.exists(DEBIAN_DIR), "Disabled removes lgp's folder");
+        }
+
+        // Not Configured, with a GPO root too: the folder is made again for two files.
+        h.clear();
+        gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob(ROOT));
+        h.run_with(&TrustedRoots, Some(&ad), None);
+        assert!(h.file(&anchor(f, ROOT_SHA1)).is_some() && h.file(&anchor(f, ENTERPRISE_SHA1)).is_some());
+
+        h.clear();
+        h.target.leaving = true;
+        let r = h.run_with(&TrustedRoots, None, None);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(h.state.files.is_empty() && h.state.made_dirs.is_empty(), "{f:?}: {:?}", h.state.made_dirs);
+        match f {
+            Fam::Debian => {
+                assert!(!h.sys.exists(DEBIAN_DIR), "leave removes the folder lgp made");
+                assert!(h.sys.exists("/usr/local/share/ca-certificates"), "it was there before");
+            }
+            Fam::RedHat => assert!(h.sys.exists(REDHAT_DIR), "it was there before"),
+        }
+    }
+}
+
+/// AC6/AC7: an admin's file in lgp's folder keeps the folder and the file at
+/// `lgp leave`; a folder that was there before lgp stays, also when empty.
+#[test]
+fn ac7_leave_keeps_a_folder_with_an_admin_file_or_made_before() {
+    for f in FAMILIES {
+        let mut h = harness(f);
+        system_dirs(&h, f);
+        gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob(ROOT));
+        h.run_with(&TrustedRoots, Some(&Ad { roots: Some(vec![ENTERPRISE]), ntauth: None }), None);
+        let dir = match f {
+            Fam::Debian => DEBIAN_DIR,
+            Fam::RedHat => REDHAT_DIR,
+        };
+        let admin = format!("{dir}/admin-root.crt");
+        h.put(&admin, "admin root\n");
+        h.clear();
+        h.target.leaving = true;
+        assert_eq!(h.run_with(&TrustedRoots, None, None).status, CseStatus::Ok);
+        assert!(h.file(&anchor(f, ROOT_SHA1)).is_none() && h.file(&anchor(f, ENTERPRISE_SHA1)).is_none(), "{f:?}");
+        assert_eq!(h.file(&admin).as_deref(), Some("admin root\n"), "{f:?}");
+        assert!(h.state.made_dirs.is_empty(), "{f:?}: {:?}", h.state.made_dirs);
+    }
+
+    // lgp's Debian folder, made by the admin before lgp: it stays, empty.
+    let mut h = harness(Fam::Debian);
+    std::fs::create_dir_all(h.sys.path(DEBIAN_DIR)).unwrap();
+    gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob(ROOT));
+    h.run_with(&TrustedRoots, Some(&Ad { roots: Some(vec![ENTERPRISE]), ntauth: None }), None);
+    h.clear();
+    h.target.leaving = true;
+    h.run_with(&TrustedRoots, None, None);
+    assert!(h.file(&anchor(Fam::Debian, ROOT_SHA1)).is_none());
+    assert!(h.sys.exists(DEBIAN_DIR), "the admin made it");
+}
+
 #[test]
 fn unsupported_distributions_add_nothing() {
     let mut h = harness(Fam::Debian);
