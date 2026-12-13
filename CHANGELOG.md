@@ -10,12 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *Trust the NTAuth store for smart-card logon (SSSD)*: an NTAuth store with no CA to
-  trust (emptied, or its only CA expired or refused) no longer removes
+  trust (emptied, or every CA in it expired, not yet valid or refused) no longer removes
   `90-lgp-ntauth.conf`, which made SSSD trust its default database
   (`/etc/sssd/pki/sssd_auth_ca_db.pem`) again. lgp now keeps `pam_cert_db_path` on
   `/etc/sssd/pki/lgp-ntauth.pem` and writes that file with no certificate, so SSSD
   refuses smart-card logon, as Windows does with an empty NTAuth store, and warns.
-  Password logon is not affected.
+  Password logon is not affected. Upgrade note: a host with the policy Enabled and an
+  empty NTAuth store (or whose first read of the store failed) used to stay on
+  `sssd_auth_ca_db.pem`; from the first refresh after the upgrade it refuses smart-card
+  logon until the store has a CA lgp accepts.
 
 ## [0.1.0-alpha.6] - 2026-12-10
 
