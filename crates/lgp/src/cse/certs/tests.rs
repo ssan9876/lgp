@@ -422,6 +422,124 @@ fn ac5_an_admin_pam_cert_db_path_is_left_alone() {
     }
 }
 
+/// The PEM SSSD reads for smart-card logon, with `pam_cert_db_path` still
+/// pointing at it, holding no certificate; and the warning saying so.
+fn assert_ntauth_trusts_nothing(h: &Harness, r: &crate::cse::CseResult, what: &str) {
+    let pem = h.file(NTAUTH_PEM).unwrap_or_else(|| panic!("{what}: no {NTAUTH_PEM}"));
+    assert!(!pem.contains("-----BEGIN"), "{what}: {pem}");
+    assert!(pem.lines().all(|l| l.starts_with('#')), "{what}: {pem}");
+    let conf = h.file(NTAUTH_CONF).unwrap_or_else(|| panic!("{what}: no {NTAUTH_CONF}"));
+    assert!(conf.ends_with(&format!("[pam]\npam_cert_db_path = {NTAUTH_PEM}\n")), "{what}: {conf}");
+    assert!(
+        r.warnings.iter().any(|w| w.contains("the NTAuth store has no certificate to trust") && w.contains("refuses smart-card logon")),
+        "{what}: {:?}",
+        r.warnings
+    );
+    assert_eq!(r.status, CseStatus::Ok, "{what}: {:?}", r.detail);
+    assert_eq!(r.items.iter().filter(|i| i.kind == "NTAuth CA").count(), 0, "{what}");
+}
+
+/// REV-trusted-roots-1: an NTAuth store emptied, or whose only CA expired, keeps
+/// SSSD on lgp's PEM, which then holds no certificate: smart-card logon is
+/// refused, as on Windows. Dropping the snippet would make SSSD trust its default
+/// database (here non-empty) again.
+#[test]
+fn ntauth_with_no_certificate_to_trust_keeps_sssd_on_an_empty_pem() {
+    for f in FAMILIES {
+        for (what, emptied) in [("store emptied", Vec::new()), ("only CA expired", vec![EXPIRED])] {
+            let mut h = harness(f);
+            install(&h.sys, "sssd");
+            h.put(SSSD_CONF, JOIN_SSSD_CONF);
+            h.put("/etc/sssd/pki/sssd_auth_ca_db.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+            h.enable("SmartcardNtAuth", &[]);
+            h.run_with(&TrustedRoots, Some(&Ad { roots: Some(Vec::new()), ntauth: Some(vec![ENTERPRISE]) }), None);
+            assert_eq!(pem_sha1(&h, NTAUTH_PEM), ENTERPRISE_SHA1);
+            let restarts = h.fake.commands().iter().filter(|c| c.as_str() == "systemctl try-restart sssd").count();
+
+            let r = h.run_with(&TrustedRoots, Some(&Ad { roots: Some(Vec::new()), ntauth: Some(emptied.clone()) }), None);
+            assert_ntauth_trusts_nothing(&h, &r, what);
+            if !emptied.is_empty() {
+                assert!(r.warnings.iter().any(|w| w.contains("NTAuth certificate is not trusted") && w.contains(EXPIRED_SHA1)), "{:?}", r.warnings);
+            }
+            assert_eq!(
+                h.fake.commands().iter().filter(|c| c.as_str() == "systemctl try-restart sssd").count(),
+                restarts + 1,
+                "{what}: SSSD reads the emptied PEM"
+            );
+            assert_eq!(h.file(SSSD_CONF).unwrap(), JOIN_SSSD_CONF);
+
+            // The store has a CA again: SSSD trusts it.
+            h.run_with(&TrustedRoots, Some(&Ad { roots: Some(Vec::new()), ntauth: Some(vec![ROOT]) }), None);
+            assert_eq!(pem_sha1(&h, NTAUTH_PEM), ROOT_SHA1, "{what}");
+            assert!(h.file(NTAUTH_CONF).is_some());
+
+            // Not configured still removes both files.
+            h.clear();
+            h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+            assert!(h.file(NTAUTH_PEM).is_none() && h.file(NTAUTH_CONF).is_none(), "{f:?} {what}");
+            assert_eq!(h.file(SSSD_CONF).unwrap(), JOIN_SSSD_CONF);
+        }
+    }
+}
+
+/// The first refresh with an empty NTAuth store writes the empty PEM and the
+/// snippet too; Disabled and `lgp leave` remove both.
+#[test]
+fn ntauth_empty_at_the_first_refresh_trusts_no_smart_card_ca() {
+    for f in FAMILIES {
+        let mut h = harness(f);
+        install(&h.sys, "sssd");
+        h.put(SSSD_CONF, JOIN_SSSD_CONF);
+        h.enable("SmartcardNtAuth", &[]);
+        let r = h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+        assert_ntauth_trusts_nothing(&h, &r, "first refresh");
+        assert!(h.fake.ran("systemctl try-restart sssd"));
+
+        h.clear();
+        h.disable("SmartcardNtAuth");
+        h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+        assert!(h.file(NTAUTH_PEM).is_none() && h.file(NTAUTH_CONF).is_none(), "{f:?}: Disabled");
+
+        h.clear();
+        h.enable("SmartcardNtAuth", &[]);
+        h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+        assert!(h.file(NTAUTH_PEM).is_some() && h.file(NTAUTH_CONF).is_some());
+        h.target.leaving = true;
+        h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+        assert!(h.file(NTAUTH_PEM).is_none() && h.file(NTAUTH_CONF).is_none(), "{f:?}: leave");
+        assert_eq!(h.file(SSSD_CONF).unwrap(), JOIN_SSSD_CONF);
+    }
+}
+
+/// An empty NTAuth store with an admin's `pam_cert_db_path`: the admin's setting
+/// still wins (with its warning), and lgp's PEM, for it to point at, holds no certificate.
+#[test]
+fn ntauth_empty_leaves_an_admin_pam_cert_db_path_alone() {
+    let mut h = harness(Fam::Debian);
+    install(&h.sys, "sssd");
+    let text = format!("{JOIN_SSSD_CONF}\n[pam]\npam_cert_db_path = /etc/sssd/pki/sssd_auth_ca_db.pem\n");
+    h.put(SSSD_CONF, &text);
+    h.enable("SmartcardNtAuth", &[]);
+    let r = h.run_with(&TrustedRoots, Some(&no_ad_roots()), None);
+    assert!(r.warnings.iter().any(|w| w.contains("pam_cert_db_path is already set in") && w.contains(SSSD_CONF)), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("the NTAuth store has no certificate to trust")), "{:?}", r.warnings);
+    assert!(h.file(NTAUTH_CONF).is_none());
+    assert!(!h.file(NTAUTH_PEM).unwrap().contains("-----BEGIN"));
+    assert_eq!(h.file(SSSD_CONF).unwrap(), text);
+}
+
+/// Without SSSD nothing is written, whatever the NTAuth store holds.
+#[test]
+fn ntauth_without_sssd_writes_nothing() {
+    for ntauth in [Vec::new(), vec![ENTERPRISE]] {
+        let mut h = harness(Fam::Debian);
+        h.enable("SmartcardNtAuth", &[]);
+        let r = h.run_with(&TrustedRoots, Some(&Ad { roots: Some(Vec::new()), ntauth: Some(ntauth) }), None);
+        assert!(r.warnings.iter().any(|w| w.contains("SSSD is not installed")), "{:?}", r.warnings);
+        assert!(h.file(NTAUTH_PEM).is_none() && h.file(NTAUTH_CONF).is_none());
+    }
+}
+
 /// AC6: CA files in the anchor directories that lgp did not write are never
 /// touched, also when lgp removes its own beside them.
 #[test]

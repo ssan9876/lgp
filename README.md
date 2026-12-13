@@ -919,6 +919,13 @@ on RHEL), curl, package managers and most programs read.
   `pam_cert_db_path`, which lgp then leaves alone (with a warning). Turning smart-card
   logon on in SSSD (`pam_cert_auth`) is up to you.
 
+  An empty NTAuth store refuses smart-card logon. While the policy is Enabled and the
+  store has no CA that passes the checks below (it was emptied, or its only CA expired),
+  lgp still writes `lgp-ntauth.pem`, with no certificate in it, keeps `pam_cert_db_path`
+  pointing at it and warns: SSSD then trusts no CA for smart-card logon, as Windows does
+  with an empty NTAuth store, instead of falling back to its default database. sssd
+  keeps running and password logon is not affected.
+
   This is not quite what Windows does. On Windows, NTAuth is an extra filter: a
   smart-card logon certificate must chain to a trusted root *and* its issuing CA must
   be in NTAuth. SSSD has one list, so on Linux the NTAuth CAs *are* the trust anchors

@@ -371,15 +371,25 @@ impl Cse for TrustedRoots {
             }
         }
 
-        // The NTAuth store, for SSSD.
+        // The NTAuth store, for SSSD. An NTAuth store with no certificate lgp accepts
+        // still becomes the PEM, with no certificate in it: SSSD then trusts no CA for
+        // smart-card logon, as Windows does. Dropping pam_cert_db_path instead would
+        // make SSSD trust its default database again, widening trust as the admin
+        // narrows it. (SSSD reads the file only in p11_child, which fails to load a PEM
+        // without a certificate and so finds no smart card; sssd and password logon run on.)
         let sssd = ctx.sys.have("sssd");
         let mut smartcard = Vec::new();
-        if ntauth && !ntauth_certs.is_empty() && !sssd {
+        if ntauth && !sssd {
             ctx.warnings.push("SSSD is not installed: the NTAuth store is not written".into());
-        } else if ntauth && ntauth_certs.is_empty() {
-            ctx.warnings.push("the NTAuth store has no certificate to trust: SSSD's smart-card CA database is left alone".into());
         } else if ntauth {
-            let pem: String = ntauth_certs.values().map(Accepted::pem).collect();
+            let pem: String = if ntauth_certs.is_empty() {
+                ctx.warnings.push(format!(
+                    "the NTAuth store has no certificate to trust: {NTAUTH_PEM} holds none, so SSSD refuses smart-card logon until the store has one"
+                ));
+                header("#", "the NTAuth store, which has no certificate to trust: SSSD refuses smart-card logon")
+            } else {
+                ntauth_certs.values().map(Accepted::pem).collect()
+            };
             smartcard.push(DesiredFile::new(NTAUTH_PEM, pem, 0o644));
             match admin_cert_db_path(ctx.sys) {
                 Some(file) => ctx
