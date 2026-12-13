@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Automatic updates on Ubuntu derivatives** (Linux Mint, Pop!_OS): Install security
+  updates and Install all updates installed nothing while `lgp result` said OK, because
+  unattended-upgrade read the origins `${distro_id}:${distro_codename}` as the
+  derivative's (`Linuxmint:wilma`), which match no Ubuntu archive. lgp now writes
+  Ubuntu's origins literally with the `UBUNTU_CODENAME` of os-release
+  (`Ubuntu:noble-security`, `UbuntuESMApps:noble-apps-security`,
+  `UbuntuESM:noble-infra-security`, and for all updates `Ubuntu:noble` and
+  `Ubuntu:noble-updates`). A derivative without `UBUNTU_CODENAME` gets a warning and
+  the extension is reported not applicable. Ubuntu's and Debian's files are unchanged.
+
 ## [0.1.0-alpha.6] - 2026-12-10
 
 ### Added

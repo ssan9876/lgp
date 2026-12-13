@@ -28,6 +28,9 @@ pub struct Distro {
     pub name: String,
     pub pretty_name: String,
     pub version_codename: String,
+    /// The Ubuntu release an Ubuntu derivative is built on (os-release's
+    /// UBUNTU_CODENAME: `noble` on Linux Mint 22); empty when not given.
+    pub ubuntu_codename: String,
     pub family: Family,
 }
 
@@ -67,6 +70,7 @@ impl Distro {
             name: get("NAME"),
             pretty_name: get("PRETTY_NAME"),
             version_codename: get("VERSION_CODENAME"),
+            ubuntu_codename: get("UBUNTU_CODENAME"),
             family,
         }
     }
@@ -186,6 +190,14 @@ mod tests {
         assert_eq!(Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"").family, Family::Suse);
         assert_eq!(Distro::from_os_release("ID=endeavouros\nID_LIKE=arch").family, Family::Arch);
         assert_eq!(Distro::from_os_release("ID=alpine").family, Family::Unknown);
+    }
+
+    #[test]
+    fn ubuntu_codename() {
+        let mint = Distro::from_os_release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n");
+        assert_eq!((mint.version_codename.as_str(), mint.ubuntu_codename.as_str()), ("wilma", "noble"));
+        assert_eq!(Distro::from_os_release("ID=pop\nID_LIKE=\"ubuntu debian\"\nUBUNTU_CODENAME=\"jammy\"").ubuntu_codename, "jammy");
+        assert_eq!(Distro::from_os_release("ID=debian\nVERSION_CODENAME=trixie").ubuntu_codename, "");
     }
 
     #[test]

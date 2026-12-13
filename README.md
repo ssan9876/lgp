@@ -958,6 +958,15 @@ or "AD enterprise root"); `lgp leave` removes them all.
 | Arch and derivatives | — | automatic | manual line in the session stack |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
 
+Automatic updates on an Ubuntu derivative (Linux Mint, Pop!_OS: `ID_LIKE=ubuntu`)
+install from Ubuntu's archive: lgp names Ubuntu's origins literally with the
+`UBUNTU_CODENAME` of `/etc/os-release` (`Ubuntu:noble-security` on Linux Mint 22), as
+unattended-upgrade would otherwise read `${distro_id}:${distro_codename}` as the
+derivative's (`Linuxmint:wilma`) and install nothing. The derivative's own repositories
+are not added. On a derivative with no `UBUNTU_CODENAME`, Install security or all
+updates gets a warning, lgp leaves automatic updates to the distribution, and
+*Automatic Updates* is reported not applicable.
+
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
 Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
 (Ubuntu 24.04 and Rocky Linux 9 clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
