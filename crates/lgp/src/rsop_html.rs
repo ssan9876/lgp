@@ -78,12 +78,46 @@ pub fn write_report(out: &Path, report: &str, stdout: &mut dyn std::io::Write) -
     Ok(true)
 }
 
-/// Writes a fresh temp file next to `out` and renames it over `out`. A failed
-/// write never leaves a truncated report, and a symlink at `out` is replaced,
-/// not followed. The temp file is created with O_EXCL, so a file or symlink
-/// planted under its name (`out` may be in a world-writable /tmp) is never
-/// written through.
+/// Writes `content` to `out`, which must be missing or a regular file. Anything
+/// else at `out` (a symlink, directory, device, fifo or socket) is refused and
+/// left as it is: run as root, the rename below would otherwise turn
+/// `/dev/null` or the `/dev/stdout` symlink into a regular file.
 fn write_file(out: &Path, content: &[u8]) -> Result<()> {
+    match std::fs::symlink_metadata(out) {
+        Ok(m) if !m.file_type().is_file() => anyhow::bail!(
+            "{} is {}, not a regular file; lgp writes the report only to a new or regular file (use --html - for standard output)",
+            out.display(),
+            kind(&m.file_type())
+        ),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", out.display())),
+    }
+    replace_file(out, content)
+}
+
+fn kind(t: &std::fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    if t.is_symlink() {
+        "a symlink"
+    } else if t.is_dir() {
+        "a directory"
+    } else if t.is_char_device() || t.is_block_device() {
+        "a device"
+    } else if t.is_fifo() {
+        "a fifo"
+    } else if t.is_socket() {
+        "a socket"
+    } else {
+        "of an unknown type"
+    }
+}
+
+/// Writes a fresh temp file next to `out` and renames it over `out`. A failed
+/// write never leaves a truncated report. The temp file is created with
+/// O_EXCL, so a file or symlink planted under its name (`out` may be in a
+/// world-writable /tmp) is never written through.
+fn replace_file(out: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let dir = match out.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -643,34 +677,97 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_at_the_target_is_replaced_not_followed() {
+    fn a_new_file_is_written_and_a_regular_file_replaced_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("report.html");
+        let mut stdout = Vec::new();
+        assert!(write_report(&out, "<p>a longer first report</p>", &mut stdout).unwrap());
+        assert!(stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<p>a longer first report</p>");
+        let first = std::fs::metadata(&out).unwrap();
+
+        // A shorter report replaces the old one whole, by rename (a new inode), and no temp file is left.
+        assert!(write_report(&out, "<p>short</p>", &mut stdout).unwrap());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<p>short</p>");
+        assert_ne!(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&out).unwrap()), std::os::unix::fs::MetadataExt::ino(&first));
+        assert_eq!(entries(d.path()), ["report.html"]);
+    }
+
+    /// Refuses the target, names what it is and `--html -`, and leaves it and its directory as they were.
+    fn assert_refused(d: &Path, out: &Path, what: &str) {
+        let before = entries(d);
+        let err = format!("{:#}", write_report(out, "<p>report</p>", &mut Vec::new()).unwrap_err());
+        assert!(err.contains(&format!("{} is {what}, not a regular file", out.display())), "{err}");
+        assert!(err.contains("--html -"), "{err}");
+        assert_eq!(entries(d), before);
+    }
+
+    #[test]
+    fn a_symlink_at_the_target_is_refused_and_kept() {
         let d = tempfile::tempdir().unwrap();
         let other = d.path().join("other.txt");
         std::fs::write(&other, "keep me").unwrap();
         let out = d.path().join("report.html");
         std::os::unix::fs::symlink(&other, &out).unwrap();
-
-        let mut stdout = Vec::new();
-        assert!(write_report(&out, "<p>a longer first report</p>", &mut stdout).unwrap());
-        assert!(stdout.is_empty());
+        assert_refused(d.path(), &out, "a symlink");
+        assert!(std::fs::symlink_metadata(&out).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&out).unwrap(), other);
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
-        assert!(std::fs::symlink_metadata(&out).unwrap().file_type().is_file());
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<p>a longer first report</p>");
 
-        // A shorter report replaces the old one whole, and no temp file is left.
-        write_report(&out, "<p>short</p>", &mut stdout).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<p>short</p>");
-        assert_eq!(entries(d.path()), ["other.txt", "report.html"]);
+        // A dangling symlink too: it is not created through.
+        let gone = d.path().join("gone.html");
+        let dangling = d.path().join("dangling.html");
+        std::os::unix::fs::symlink(&gone, &dangling).unwrap();
+        assert_refused(d.path(), &dangling, "a symlink");
+        assert!(std::fs::symlink_metadata(&gone).is_err());
+    }
+
+    #[test]
+    fn a_directory_at_the_target_is_refused_and_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("report.html");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("keep"), "x").unwrap();
+        assert_refused(d.path(), &out, "a directory");
+        assert_eq!(entries(&out), ["keep"]);
+        assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_socket_or_fifo_at_the_target_is_refused_and_kept() {
+        use std::os::unix::fs::FileTypeExt;
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("report.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_refused(d.path(), &sock, "a socket");
+        assert!(std::fs::symlink_metadata(&sock).unwrap().file_type().is_socket());
+
+        let fifo = d.path().join("report.fifo");
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_refused(d.path(), &fifo, "a fifo");
+        assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn a_device_at_the_target_is_refused_and_kept() {
+        use std::os::unix::fs::FileTypeExt;
+        let null = Path::new("/dev/null");
+        assert!(std::fs::symlink_metadata(null).unwrap().file_type().is_char_device());
+        let err = format!("{:#}", write_report(null, "<p>report</p>", &mut Vec::new()).unwrap_err());
+        assert!(err.contains("/dev/null is a device, not a regular file"), "{err}");
+        assert!(std::fs::symlink_metadata(null).unwrap().file_type().is_char_device());
     }
 
     #[test]
     fn a_failed_write_removes_its_temp_file_and_leaves_the_target() {
         let d = tempfile::tempdir().unwrap();
-        // A directory at the target: the rename over it fails after the temp file is written.
+        // Past the check, a directory at the target: the rename over it fails after the temp file is written.
         let out = d.path().join("report.html");
         std::fs::create_dir(&out).unwrap();
         std::fs::write(out.join("keep"), "x").unwrap();
-        let err = format!("{:#}", write_report(&out, "<p>report</p>", &mut Vec::new()).unwrap_err());
+        let err = format!("{:#}", replace_file(&out, b"<p>report</p>").unwrap_err());
         assert!(err.contains(&format!("cannot write {}", out.display())), "{err}");
         assert_eq!(entries(d.path()), ["report.html"]);
         assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
