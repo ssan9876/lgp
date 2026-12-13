@@ -230,15 +230,62 @@ fn a_failed_timer_revert_is_tried_again() {
     assert!(!crate::state::holds_records(&h.state.cse[ID]));
 }
 
-/// Ubuntu's derivatives (ID_LIKE=ubuntu) take Ubuntu's Allowed-Origins.
+/// Linux Mint 22 and Pop!_OS 22.04's os-release (trimmed).
+const MINT_22: &str = "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n";
+const POP_22_04: &str = "NAME=\"Pop!_OS\"\nID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\nUBUNTU_CODENAME=jammy\n";
+
+/// Ubuntu's derivatives (ID_LIKE=ubuntu) take Ubuntu's origins literally, with
+/// UBUNTU_CODENAME: unattended-upgrade would read `${distro_id}` and
+/// `${distro_codename}` as the derivative's (Linuxmint, wilma) and install nothing.
 #[test]
-fn ubuntu_derivatives_use_ubuntu_origins() {
+fn ubuntu_derivatives_name_ubuntu_and_its_codename() {
+    for (os_release, c) in [(MINT_22, "noble"), (POP_22_04, "jammy")] {
+        for mode in ["security", "all"] {
+            let mut h = ubuntu();
+            h.distro = Distro::from_os_release(os_release);
+            enable(&mut h, mode);
+            let r = h.run(&AutomaticUpdates);
+            assert_eq!(r.status, CseStatus::Ok, "{c} {mode}: {:?}", r.detail);
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            let f = h.file(APT_CONF).unwrap();
+            let mut want = format!("Unattended-Upgrade::Allowed-Origins {{\n\t\"Ubuntu:{c}-security\";\n\t\"UbuntuESMApps:{c}-apps-security\";\n\t\"UbuntuESM:{c}-infra-security\";\n");
+            if mode == "all" {
+                want.push_str(&format!("\t\"Ubuntu:{c}\";\n\t\"Ubuntu:{c}-updates\";\n"));
+            }
+            want.push_str("};\n");
+            assert!(f.ends_with(&format!("#clear Unattended-Upgrade::Origins-Pattern;\n{want}")), "{c} {mode}: {f}");
+            assert!(!f.contains('$') && !f.contains("wilma"), "{f}");
+            assert!(h.file(APT_UPGRADE_TIMER_DROPIN).is_some());
+        }
+    }
+}
+
+/// A derivative without UBUNTU_CODENAME: a warning, the extension not reported
+/// OK, and nothing written (a file from an earlier refresh is removed).
+#[test]
+fn a_derivative_without_ubuntu_codename_is_not_applied() {
     let mut h = ubuntu();
-    h.distro = Distro::from_os_release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"");
-    enable(&mut h, "security");
+    enable(&mut h, "all");
     h.run(&AutomaticUpdates);
-    let f = h.file(APT_CONF).unwrap();
-    assert!(f.contains("Unattended-Upgrade::Allowed-Origins {\n") && !f.contains("Origins-Pattern {"), "{f}");
+    assert!(h.file(APT_CONF).is_some());
+
+    h.distro = Distro::from_os_release("ID=somederivative\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"1\"\nVERSION_CODENAME=one\n");
+    for mode in ["security", "all"] {
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::NotApplicable, "{mode}");
+        assert_eq!(r.detail.as_deref(), Some("cannot set the update origins: no UBUNTU_CODENAME in os-release"));
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].starts_with("\"somederivative\" is like Ubuntu but its os-release has no UBUNTU_CODENAME"), "{:?}", r.warnings);
+        assert!(h.file(APT_CONF).is_none() && h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "{mode}");
+        assert!(h.state.files.is_empty(), "{mode}");
+    }
+
+    // Download only names no origin: applied as everywhere.
+    enable(&mut h, "download");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(r.warnings.is_empty() && h.file(APT_CONF).unwrap().contains("APT::Periodic::Unattended-Upgrade \"0\";\n"));
 }
 
 /// AC6: the package missing is a warning naming it, and nothing is written.
@@ -265,6 +312,47 @@ fn a_missing_package_is_a_warning_and_writes_nothing() {
     // Off with no package: nothing to stop, and nothing to say.
     enable(&mut h, "off");
     assert!(h.run(&AutomaticUpdates).warnings.is_empty());
+}
+
+/// Ubuntu's and Debian's file, whole, for Security and All: the origins of an
+/// Ubuntu derivative leave both byte for byte as they were.
+#[test]
+fn ubuntu_and_debian_files_are_pinned() {
+    let head = "// Managed by Linux Group Policy (lgp): automatic updates.\n\
+// Changes made here are overwritten at the next policy refresh; change the GPO instead.\n\
+APT::Periodic::Update-Package-Lists \"1\";\n\
+APT::Periodic::Download-Upgradeable-Packages \"1\";\n\
+APT::Periodic::Unattended-Upgrade \"1\";\n\
+Unattended-Upgrade::Automatic-Reboot \"true\";\n\
+Unattended-Upgrade::Automatic-Reboot-Time \"04:15\";\n\
+#clear Unattended-Upgrade::Allowed-Origins;\n\
+#clear Unattended-Upgrade::Origins-Pattern;\n";
+    let ubuntu_security = "Unattended-Upgrade::Allowed-Origins {\n\
+\t\"${distro_id}:${distro_codename}-security\";\n\
+\t\"${distro_id}ESMApps:${distro_codename}-apps-security\";\n\
+\t\"${distro_id}ESM:${distro_codename}-infra-security\";\n";
+    let ubuntu_all = "\t\"${distro_id}:${distro_codename}\";\n\t\"${distro_id}:${distro_codename}-updates\";\n";
+    let debian_security = "Unattended-Upgrade::Origins-Pattern {\n\
+\t\"origin=Debian,codename=${distro_codename},label=Debian-Security\";\n\
+\t\"origin=Debian,codename=${distro_codename}-security,label=Debian-Security\";\n";
+    let debian_all = "\t\"origin=Debian,codename=${distro_codename},label=Debian\";\n\t\"origin=Debian,codename=${distro_codename}-updates\";\n";
+    let ubuntu_os = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble";
+    let debian_os = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie";
+    let cases = [
+        (ubuntu_os, "security", format!("{head}{ubuntu_security}}};\n")),
+        (ubuntu_os, "all", format!("{head}{ubuntu_security}{ubuntu_all}}};\n")),
+        (debian_os, "security", format!("{head}{debian_security}}};\n")),
+        (debian_os, "all", format!("{head}{debian_security}{debian_all}}};\n")),
+    ];
+    for (os_release, mode, want) in cases {
+        let mut h = ubuntu();
+        h.distro = Distro::from_os_release(os_release);
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{os_release} {mode}: {:?}", r.detail);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(h.file(APT_CONF).unwrap(), want, "{os_release} {mode}");
+    }
 }
 
 #[test]
