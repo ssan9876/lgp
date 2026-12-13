@@ -231,8 +231,8 @@ fn a_failed_timer_revert_is_tried_again() {
 }
 
 /// Linux Mint 22 and Pop!_OS 22.04's os-release (trimmed).
-const MINT_22: &str = "NAME=\"Linux Mint\"\nVERSION=\"22 (Wilma)\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n";
-const POP_22_04: &str = "NAME=\"Pop!_OS\"\nVERSION=\"22.04 LTS\"\nID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\nUBUNTU_CODENAME=jammy\n";
+const MINT_22: &str = "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n";
+const POP_22_04: &str = "NAME=\"Pop!_OS\"\nID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\nUBUNTU_CODENAME=jammy\n";
 
 /// Ubuntu's derivatives (ID_LIKE=ubuntu) take Ubuntu's origins literally, with
 /// UBUNTU_CODENAME: unattended-upgrade would read `${distro_id}` and
@@ -336,11 +336,13 @@ Unattended-Upgrade::Automatic-Reboot-Time \"04:15\";\n\
 \t\"origin=Debian,codename=${distro_codename},label=Debian-Security\";\n\
 \t\"origin=Debian,codename=${distro_codename}-security,label=Debian-Security\";\n";
     let debian_all = "\t\"origin=Debian,codename=${distro_codename},label=Debian\";\n\t\"origin=Debian,codename=${distro_codename}-updates\";\n";
+    let ubuntu_os = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble";
+    let debian_os = "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie";
     let cases = [
-        ("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble", "security", format!("{head}{ubuntu_security}}};\n")),
-        ("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble", "all", format!("{head}{ubuntu_security}{ubuntu_all}}};\n")),
-        ("ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie", "security", format!("{head}{debian_security}}};\n")),
-        ("ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie", "all", format!("{head}{debian_security}{debian_all}}};\n")),
+        (ubuntu_os, "security", format!("{head}{ubuntu_security}}};\n")),
+        (ubuntu_os, "all", format!("{head}{ubuntu_security}{ubuntu_all}}};\n")),
+        (debian_os, "security", format!("{head}{debian_security}}};\n")),
+        (debian_os, "all", format!("{head}{debian_security}{debian_all}}};\n")),
     ];
     for (os_release, mode, want) in cases {
         let mut h = ubuntu();
