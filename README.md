@@ -100,7 +100,9 @@ Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file
-to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). It holds the
+to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). The file must be
+new or a regular file, which is replaced whole; lgp refuses a symlink, directory,
+device, fifo or socket there and leaves it as it is. It holds the
 computer's result: name, time, domain controller, site, online or offline, the link
 to the domain controller ([Slow links](#slow-links)), the change watch, the
 applied GPOs in order with their link and Enforced, the GPOs not applied with the
