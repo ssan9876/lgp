@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *Trust the NTAuth store for smart-card logon (SSSD)*: an NTAuth store with no CA to
+  trust (emptied, or every CA in it expired, not yet valid or refused) no longer removes
+  `90-lgp-ntauth.conf`, which made SSSD trust its default database
+  (`/etc/sssd/pki/sssd_auth_ca_db.pem`) again. lgp now keeps `pam_cert_db_path` on
+  `/etc/sssd/pki/lgp-ntauth.pem`, writes that file with no certificate and warns that
+  the store has no certificate to trust. SSSD then refuses smart-card logon, as Windows
+  does with an empty NTAuth store. Password logon is not affected. Upgrade note: a host
+  with the policy Enabled whose NTAuth store is empty, holds only CAs that are expired,
+  not yet valid or refused, or has never been read from Active Directory (each read failed
+  or the host was offline), used to stay on `sssd_auth_ca_db.pem`; from the first refresh
+  after the upgrade it refuses smart-card logon until the store has a CA lgp accepts.
 - **Automatic updates on Ubuntu derivatives** (Linux Mint, Pop!_OS): Install security
   updates and Install all updates installed nothing while `lgp result` said OK, because
   unattended-upgrade read the origins `${distro_id}:${distro_codename}` as the
