@@ -157,11 +157,21 @@ fn reload_timers(ctx: &mut CseCtx, timers: &[&str]) -> Result<()> {
 
 fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     let mut desired = Vec::new();
+    // Why lgp cannot apply the mode asked for, if it cannot.
+    let mut unset = None;
     if let Some(w) = w {
         if ctx.distro.package_installed(ctx.sys, "unattended-upgrades")? {
-            desired.push(DesiredFile::new(APT_CONF, apt_conf(ctx.distro, w), 0o644));
-            if let Some(t) = &w.time {
-                desired.push(timer_dropin(if w.mode == Mode::Download { APT_DOWNLOAD_TIMER_DROPIN } else { APT_UPGRADE_TIMER_DROPIN }, t));
+            if let Some(conf) = apt_conf(ctx.distro, w) {
+                desired.push(DesiredFile::new(APT_CONF, conf, 0o644));
+                if let Some(t) = &w.time {
+                    desired.push(timer_dropin(if w.mode == Mode::Download { APT_DOWNLOAD_TIMER_DROPIN } else { APT_UPGRADE_TIMER_DROPIN }, t));
+                }
+            } else {
+                ctx.warnings.push(format!(
+                    "{:?} is like Ubuntu but its os-release has no UBUNTU_CODENAME: lgp cannot name Ubuntu's update origins, so automatic updates are left to the distribution",
+                    ctx.distro.id
+                ));
+                unset = Some("cannot set the update origins: no UBUNTU_CODENAME in os-release".to_owned());
             }
         } else if w.mode != Mode::Off {
             ctx.warnings.push(missing("unattended-upgrades"));
@@ -174,7 +184,7 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
         .map(|(_, t)| t)
         .collect();
     reload_timers(ctx, &timers)?;
-    Ok(Outcome::Applied)
+    Ok(unset.map_or(Outcome::Applied, Outcome::NotApplicable))
 }
 
 /// Ubuntu's origins in its own format (Allowed-Origins, as its
@@ -187,7 +197,29 @@ const DEBIAN_SECURITY: [&str; 2] =
     ["origin=Debian,codename=${distro_codename},label=Debian-Security", "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"];
 const DEBIAN_ALL: [&str; 2] = ["origin=Debian,codename=${distro_codename},label=Debian", "origin=Debian,codename=${distro_codename}-updates"];
 
-fn apt_conf(distro: &Distro, w: &Wanted) -> String {
+/// The origin list unattended-upgrades reads on `distro` and its entries:
+/// security, then with `all` the release and its updates. unattended-upgrade
+/// fills `${distro_id}` and `${distro_codename}` from lsb_release, which on an
+/// Ubuntu derivative names the derivative (Linuxmint, wilma) and matches no
+/// Ubuntu archive, so a derivative gets Ubuntu's origins literally with its
+/// UBUNTU_CODENAME (its own repositories are not added); `None` when
+/// os-release gives none.
+fn origins(distro: &Distro, all: bool) -> Option<(&'static str, Vec<String>)> {
+    let list = |security: &[&str], rest: &[&str]| -> Vec<String> { security.iter().chain(rest.iter().filter(|_| all)).map(|o| o.to_string()).collect() };
+    if distro.id == "ubuntu" {
+        Some(("Allowed-Origins", list(&UBUNTU_SECURITY, &UBUNTU_ALL)))
+    } else if distro.id_like.iter().any(|l| l == "ubuntu") {
+        let codename = distro.ubuntu_codename.as_str();
+        let literal = |o: String| o.replace("${distro_id}", "Ubuntu").replace("${distro_codename}", codename);
+        (!codename.is_empty()).then(|| ("Allowed-Origins", list(&UBUNTU_SECURITY, &UBUNTU_ALL).into_iter().map(literal).collect()))
+    } else {
+        Some(("Origins-Pattern", list(&DEBIAN_SECURITY, &DEBIAN_ALL)))
+    }
+}
+
+/// The apt.conf.d file for `w`; `None` when lgp cannot name the origins it
+/// installs from (see [`origins`]).
+fn apt_conf(distro: &Distro, w: &Wanted) -> Option<String> {
     let (lists, download, install) = match w.mode {
         Mode::Off => (false, false, false),
         Mode::Download => (true, true, false),
@@ -199,26 +231,21 @@ fn apt_conf(distro: &Distro, w: &Wanted) -> String {
     s.push_str(&format!("APT::Periodic::Download-Upgradeable-Packages \"{}\";\n", flag(download)));
     s.push_str(&format!("APT::Periodic::Unattended-Upgrade \"{}\";\n", flag(install)));
     if !install {
-        return s;
+        return Some(s);
     }
+    let (list, origins) = origins(distro, w.mode == Mode::All)?;
     s.push_str(&format!("Unattended-Upgrade::Automatic-Reboot \"{}\";\n", w.reboot.is_some()));
     if let Some(t) = &w.reboot {
         s.push_str(&format!("Unattended-Upgrade::Automatic-Reboot-Time \"{t}\";\n"));
     }
     // Lists add up over the files: lgp's replaces those of 50unattended-upgrades.
     s.push_str("#clear Unattended-Upgrade::Allowed-Origins;\n#clear Unattended-Upgrade::Origins-Pattern;\n");
-    let all = w.mode == Mode::All;
-    let (list, origins): (&str, Vec<&str>) = if distro.id == "ubuntu" || distro.id_like.iter().any(|l| l == "ubuntu") {
-        ("Allowed-Origins", UBUNTU_SECURITY.iter().chain(UBUNTU_ALL.iter().filter(|_| all)).copied().collect())
-    } else {
-        ("Origins-Pattern", DEBIAN_SECURITY.iter().chain(DEBIAN_ALL.iter().filter(|_| all)).copied().collect())
-    };
     s.push_str(&format!("Unattended-Upgrade::{list} {{\n"));
     for o in origins {
         s.push_str(&format!("\t\"{o}\";\n"));
     }
     s.push_str("};\n");
-    s
+    Some(s)
 }
 
 // ------------------------------------------------------------------ RHEL family

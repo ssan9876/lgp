@@ -20,6 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not yet valid or refused, or has never been read from Active Directory (each read failed
   or the host was offline), used to stay on `sssd_auth_ca_db.pem`; from the first refresh
   after the upgrade it refuses smart-card logon until the store has a CA lgp accepts.
+- **Automatic updates on Ubuntu derivatives** (Linux Mint, Pop!_OS): Install security
+  updates and Install all updates installed nothing while `lgp result` said OK, because
+  unattended-upgrade read the origins `${distro_id}:${distro_codename}` as the
+  derivative's (`Linuxmint:wilma`), which match no Ubuntu archive. lgp now writes
+  Ubuntu's origins literally with the `UBUNTU_CODENAME` of os-release
+  (`Ubuntu:noble-security`, `UbuntuESMApps:noble-apps-security`,
+  `UbuntuESM:noble-infra-security`, and for all updates `Ubuntu:noble` and
+  `Ubuntu:noble-updates`). A derivative without `UBUNTU_CODENAME` gets a warning and
+  the extension is reported not applicable. Ubuntu's and Debian's files are unchanged.
+- **`lgp result --html <FILE>` no longer replaces what is not a regular file.** It wrote
+  a temp file and renamed it over the target whatever it was, so `sudo lgp result --html
+  /dev/null` turned /dev/null into a regular file, and `--html /dev/stdout` replaced the
+  symlink. It now refuses a symlink, directory, device, fifo or socket at the target,
+  leaves it as it is, and names `--html -` for standard output. A new file or an
+  existing regular file is written as before.
 
 ## [0.1.0-alpha.6] - 2026-12-10
 

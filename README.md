@@ -100,7 +100,9 @@ Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file
-to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). It holds the
+to attach to a ticket, like `gpresult /h` (`-` writes it to stdout). The file must be
+new or a regular file, which is replaced whole; lgp refuses a symlink, directory,
+device, fifo or socket there and leaves it as it is. It holds the
 computer's result: name, time, domain controller, site, online or offline, the link
 to the domain controller ([Slow links](#slow-links)), the change watch, the
 applied GPOs in order with their link and Enforced, the GPOs not applied with the
@@ -965,6 +967,15 @@ or "AD enterprise root"); `lgp leave` removes them all.
 | SUSE, openSUSE | — | automatic | manual line in the session stack |
 | Arch and derivatives | — | automatic | manual line in the session stack |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
+
+Automatic updates on an Ubuntu derivative (Linux Mint, Pop!_OS: `ID_LIKE=ubuntu`)
+install from Ubuntu's archive: lgp names Ubuntu's origins literally with the
+`UBUNTU_CODENAME` of `/etc/os-release` (`Ubuntu:noble-security` on Linux Mint 22), as
+unattended-upgrade would otherwise read `${distro_id}:${distro_codename}` as the
+derivative's (`Linuxmint:wilma`) and install nothing. The derivative's own repositories
+are not added. On a derivative with no `UBUNTU_CODENAME`, Install security or all
+updates gets a warning, lgp leaves automatic updates to the distribution, and
+*Automatic Updates* is reported not applicable.
 
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
 Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
