@@ -267,6 +267,45 @@ fn a_missing_package_is_a_warning_and_writes_nothing() {
     assert!(h.run(&AutomaticUpdates).warnings.is_empty());
 }
 
+/// Ubuntu's and Debian's file, whole, for Security and All: the origins of an
+/// Ubuntu derivative leave both byte for byte as they were.
+#[test]
+fn ubuntu_and_debian_files_are_pinned() {
+    let head = "// Managed by Linux Group Policy (lgp): automatic updates.\n\
+// Changes made here are overwritten at the next policy refresh; change the GPO instead.\n\
+APT::Periodic::Update-Package-Lists \"1\";\n\
+APT::Periodic::Download-Upgradeable-Packages \"1\";\n\
+APT::Periodic::Unattended-Upgrade \"1\";\n\
+Unattended-Upgrade::Automatic-Reboot \"true\";\n\
+Unattended-Upgrade::Automatic-Reboot-Time \"04:15\";\n\
+#clear Unattended-Upgrade::Allowed-Origins;\n\
+#clear Unattended-Upgrade::Origins-Pattern;\n";
+    let ubuntu_security = "Unattended-Upgrade::Allowed-Origins {\n\
+\t\"${distro_id}:${distro_codename}-security\";\n\
+\t\"${distro_id}ESMApps:${distro_codename}-apps-security\";\n\
+\t\"${distro_id}ESM:${distro_codename}-infra-security\";\n";
+    let ubuntu_all = "\t\"${distro_id}:${distro_codename}\";\n\t\"${distro_id}:${distro_codename}-updates\";\n";
+    let debian_security = "Unattended-Upgrade::Origins-Pattern {\n\
+\t\"origin=Debian,codename=${distro_codename},label=Debian-Security\";\n\
+\t\"origin=Debian,codename=${distro_codename}-security,label=Debian-Security\";\n";
+    let debian_all = "\t\"origin=Debian,codename=${distro_codename},label=Debian\";\n\t\"origin=Debian,codename=${distro_codename}-updates\";\n";
+    let cases = [
+        ("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble", "security", format!("{head}{ubuntu_security}}};\n")),
+        ("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble", "all", format!("{head}{ubuntu_security}{ubuntu_all}}};\n")),
+        ("ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie", "security", format!("{head}{debian_security}}};\n")),
+        ("ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie", "all", format!("{head}{debian_security}{debian_all}}};\n")),
+    ];
+    for (os_release, mode, want) in cases {
+        let mut h = ubuntu();
+        h.distro = Distro::from_os_release(os_release);
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{os_release} {mode}: {:?}", r.detail);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(h.file(APT_CONF).unwrap(), want, "{os_release} {mode}");
+    }
+}
+
 #[test]
 fn ini_keys_and_times() {
     let keys = [("a", "1".to_string()), ("b", "2".to_string())];
