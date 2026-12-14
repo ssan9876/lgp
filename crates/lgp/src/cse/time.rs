@@ -57,7 +57,8 @@ const ID: &str = "time";
 pub enum Servers {
     /// lgp leaves the time servers alone, and undoes what it set before.
     Leave,
-    /// The domain controllers of the computer's site, else of the domain.
+    /// Up to four domain controllers of the domain, whatever their site; the
+    /// one adcli picked goes first when it is in the computer's site.
     DomainControllers,
     Hosts(Vec<String>),
 }
