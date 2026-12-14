@@ -40,7 +40,8 @@ pub fn write(out: &Path, content: &[u8], refusal: &str) -> Result<()> {
 fn open_dir(dir: &Path) -> Result<OwnedFd> {
     match openat(libc::AT_FDCWD, dir.as_os_str(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0) {
         Ok(fd) => Ok(fd),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+        // A symlink fails with ENOTDIR (O_DIRECTORY) or ELOOP (O_NOFOLLOW); the lstat only picks the message.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink()) => {
             bail!("{} is a symlink; lgp writes only into a directory named as it is, not through a symlink to one", dir.display())
         }
         Err(e) => Err(e).with_context(|| format!("cannot open the directory {}", dir.display())),
@@ -63,7 +64,7 @@ fn replace_in(dirfd: &OwnedFd, dir: &Path, name: &OsStr, out: &Path, content: &[
     let written = f
         .write_all(content)
         .and_then(|_| f.sync_all())
-        .with_context(|| format!("cannot write {}", dir.join(&tmp).display()))
+        .with_context(|| format!("cannot write {}", dir.join(OsStr::from_bytes(tmp.as_bytes())).display()))
         .and_then(|_| renameat(dirfd, &tmp, name).with_context(|| format!("cannot write {}", out.display())));
     if written.is_err() {
         let _ = unlinkat(dirfd, &tmp);
