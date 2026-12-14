@@ -31,6 +31,9 @@ pub struct Distro {
     /// The Ubuntu release an Ubuntu derivative is built on (os-release's
     /// UBUNTU_CODENAME: `noble` on Linux Mint 22); empty when not given.
     pub ubuntu_codename: String,
+    /// The Debian release a Debian derivative is built on (os-release's
+    /// DEBIAN_CODENAME: `bookworm` on LMDE 6); empty when not given.
+    pub debian_codename: String,
     pub family: Family,
 }
 
@@ -71,6 +74,7 @@ impl Distro {
             pretty_name: get("PRETTY_NAME"),
             version_codename: get("VERSION_CODENAME"),
             ubuntu_codename: get("UBUNTU_CODENAME"),
+            debian_codename: get("DEBIAN_CODENAME"),
             family,
         }
     }
@@ -198,6 +202,9 @@ mod tests {
         assert_eq!((mint.version_codename.as_str(), mint.ubuntu_codename.as_str()), ("wilma", "noble"));
         assert_eq!(Distro::from_os_release("ID=pop\nID_LIKE=\"ubuntu debian\"\nUBUNTU_CODENAME=\"jammy\"").ubuntu_codename, "jammy");
         assert_eq!(Distro::from_os_release("ID=debian\nVERSION_CODENAME=trixie").ubuntu_codename, "");
+        let lmde = Distro::from_os_release("ID=linuxmint\nID_LIKE=debian\nVERSION_CODENAME=faye\nDEBIAN_CODENAME=bookworm\n");
+        assert_eq!((lmde.version_codename.as_str(), lmde.debian_codename.as_str(), lmde.family), ("faye", "bookworm", Family::Debian));
+        assert_eq!(Distro::from_os_release("ID=debian\nVERSION_CODENAME=trixie").debian_codename, "");
     }
 
     #[test]
