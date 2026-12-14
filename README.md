@@ -322,14 +322,18 @@ release tarball), run on a Windows computer with RSAT:
 * `-OU` finds the Linux computers in the OU and below by `operatingSystem` (`lgp join`
   writes the distribution's name there, such as `Ubuntu` or `Rocky Linux`; every
   computer whose `operatingSystem` is set and does not start with `Windows` is taken),
-  narrowed with `-Computer`, and runs `ssh -- <host> sudo -n lgp update` on them, 10 at
+  narrowed with `-Computer` (a name, DNS host name or sAMAccountName, in any case), and
+  runs `ssh -- <host> sudo -n lgp update` on them, 10 at
   a time (`-ThrottleLimit`). It signs in with your Kerberos ticket and does not hand
   the ticket to the computer (`GSSAPIDelegateCredentials=no`: lgp update needs no
   credentials of yours). A computer whose `dNSHostName` is not a plain host name
   (letters, digits, dots and hyphens) is skipped, never passed to ssh. It shows one
   row per computer: `Computer`, `Status` (`Succeeded`, `Failed`, `Failed (ssh)`,
   `Failed (timeout; ssh stopped)` after `-TimeoutSeconds`, 300 by default, `Skipped
-  (invalid host name)`), `ExitCode` and a `Detail` line. A timeout stops `ssh.exe` on
+  (invalid host name)`, and `Skipped` with `not found in <OU> or not a Linux computer`
+  for a name in `-Computer` that found none), `ExitCode` and a `Detail` line. The
+  script exits with code 1 when a computer was skipped or failed, 0 when every one
+  succeeded, also run with `powershell -File` (a scheduled task). A timeout stops `ssh.exe` on
   your computer only: `lgp update` on the Linux computer may still finish (its journal
   says so). A job that fails gives its own `Failed` row; the others still run. `-Force` runs `lgp update
   --force` (every GPO downloaded again);

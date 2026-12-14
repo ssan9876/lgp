@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   -AcceptNewHostKey`, also with `-AcceptNewHostKey`, which cannot help: it trusts new
   keys only. Its row now says `host key changed: check the computer (it may not be the
   one you expect), then remove the old key with ssh-keygen -R <host>`.
+- **Invoke-LgpUpdate.ps1 -Computer**: a name that found no Linux computer in the OU (a
+  typo, a computer in another OU, a Windows computer) was left out without a word, and
+  the script exited 0, so it looked refreshed. It now gets its own row, `Skipped` with
+  `not found in <OU> or not a Linux computer`. `-Computer` also takes a sAMAccountName
+  (with or without its `$`). The script exits with code 1 when a computer was skipped
+  or failed (0 when every one succeeded), also under `powershell -File`.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

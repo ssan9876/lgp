@@ -27,7 +27,8 @@
     rights). A computer whose DNS host name is not a plain host name is
     skipped. A computer that does not answer within -TimeoutSeconds is
     reported, and the ssh.exe on this computer stopped; lgp update on the Linux
-    computer may still finish.
+    computer may still finish. The script exits with code 1 when a computer
+    was skipped or failed, 0 when every one succeeded.
     Needs the ActiveDirectory module (RSAT) and ssh.exe (OpenSSH client).
 
     -WhatIf lists what would be done (the GPO, or each computer and the
@@ -41,7 +42,10 @@
     child OUs).
 
 .PARAMETER Computer
-    Only these computers of the OU (their name or DNS host name).
+    Only these computers of the OU (their name, DNS host name or
+    sAMAccountName, with or without its "$"). A name that finds no Linux
+    computer in the OU gets its own row: Skipped, "not found in <OU> or not a
+    Linux computer".
 
 .PARAMETER Force
     Runs "lgp update --force": every GPO is downloaded again, like gpupdate /force.
@@ -132,15 +136,30 @@ function Update-LgpGpo {
     }
 }
 
+# The names -Computer finds a computer by: its name, DNS host name and
+# sAMAccountName with or without the final "$" (-contains ignores case).
+function Get-LgpComputerName {
+    param($Found)
+    $names = @($Found.Name, $Found.dNSHostName)
+    $sam = $Found.PSObject.Properties['SamAccountName']
+    if ($sam -and $sam.Value) { $names += @($sam.Value, ($sam.Value -replace '\$\z', '')) }
+    @($names | Where-Object { $_ })
+}
+
+# The Linux computers of the OU (only the ones -Computer names, if it is
+# given), and each name in -Computer that found none of them: it was not
+# refreshed, and gets its own row.
 function Get-LgpComputer {
     param([string]$SearchBase, [string[]]$Name)
     Import-Module ActiveDirectory -ErrorAction Stop
-    $found = Get-ADComputer -SearchBase $SearchBase -SearchScope Subtree -Filter * -Properties operatingSystem, dNSHostName |
-        Where-Object { $_.operatingSystem -and $_.operatingSystem -notlike 'Windows*' }
+    $found = @(Get-ADComputer -SearchBase $SearchBase -SearchScope Subtree -Filter * -Properties operatingSystem, dNSHostName |
+            Where-Object { $_.operatingSystem -and $_.operatingSystem -notlike 'Windows*' })
+    $missing = @()
     if ($Name) {
-        $found = $found | Where-Object { $Name -contains $_.Name -or $Name -contains $_.dNSHostName }
+        $found = @($found | Where-Object { $names = Get-LgpComputerName $_; @($Name | Where-Object { $names -contains $_ }).Count -gt 0 })
+        $missing = @($Name | Where-Object { $n = $_; @($found | Where-Object { (Get-LgpComputerName $_) -contains $n }).Count -eq 0 })
     }
-    $found | Sort-Object Name
+    [pscustomobject]@{ Found = @($found | Sort-Object Name); Missing = $missing }
 }
 
 # A DNS host name, nothing else: a value from the directory that started with
@@ -307,12 +326,25 @@ if ($PSCmdlet.ParameterSetName -eq 'Gpo') {
     Update-LgpGpo -Name $Gpo
 }
 else {
-    $targets = @(Get-LgpComputer -SearchBase $OU -Name $Computer)
-    if ($targets.Count -eq 0) {
-        Write-Warning "No Linux computer found in $OU (computers whose operatingSystem does not start with 'Windows')."
-        return
-    }
+    $search = Get-LgpComputer -SearchBase $OU -Name $Computer
     # One object per computer: PowerShell shows them as a table (Computer,
     # Status, ExitCode, Detail), and they can be piped on.
-    Invoke-LgpOverSsh -Targets $targets -Login $User -Full $Force.IsPresent -NewKey $AcceptNewHostKey.IsPresent -Throttle $ThrottleLimit -Timeout $TimeoutSeconds -Ssh $SshPath
+    $rows = @()
+    if ($search.Found.Count -eq 0) {
+        Write-Warning "No Linux computer found in $OU (computers whose operatingSystem does not start with 'Windows')."
+    }
+    else {
+        $rows += @(Invoke-LgpOverSsh -Targets $search.Found -Login $User -Full $Force.IsPresent -NewKey $AcceptNewHostKey.IsPresent -Throttle $ThrottleLimit -Timeout $TimeoutSeconds -Ssh $SshPath)
+    }
+    $rows += @($search.Missing | ForEach-Object {
+            [pscustomobject]@{ Computer = $_; Status = 'Skipped'; ExitCode = $null; Detail = "not found in $OU or not a Linux computer" }
+        })
+    $rows
+    # A computer skipped or failed: exit code 1, for a script or scheduled task
+    # that runs this one. Run with -File (no command line text), exit would end
+    # the process before PowerShell prints the table, so the host is told to
+    # exit with 1 when the script ends instead; at a prompt that would close it.
+    if (@($rows | Where-Object { $_.Status -ne 'Succeeded' }).Count -gt 0) {
+        if ($Host.Name -eq 'ConsoleHost' -and -not $MyInvocation.Line) { $Host.SetShouldExit(1) } else { exit 1 }
+    }
 }
