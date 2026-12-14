@@ -221,14 +221,15 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Command::Result { user, json, .. } => {
-            let key = match user {
-                None => "machine".to_owned(),
-                Some(u) => rsop::key_for(&Principal::User { name: u.clone(), ccache: None }),
+            let principal = match user {
+                None => Principal::Machine,
+                Some(u) => Principal::User { name: u.clone(), ccache: None },
             };
-            match rsop::load(&sys, &key)? {
-                None => println!("{}", rsop::NOTHING_APPLIED),
-                Some(r) if *json => println!("{}", serde_json::to_string_pretty(&r)?),
-                Some(r) => print_rsop(&r, true),
+            let r = rsop::load_required(&sys, &principal)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print_rsop(&r, true);
             }
         }
         Command::Daemon => {
@@ -398,5 +399,40 @@ mod tests {
         // --json with --html, and --all-users without --html, are usage errors.
         assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
         assert!(cli(&["--all-users"]).is_err());
+    }
+
+    /// Nothing saved: text, --json and --html give the same message and fail
+    /// (main turns the error into exit 1), for the computer and for a user.
+    #[test]
+    fn result_without_a_saved_result_fails_the_same_in_every_form() {
+        let (dir, sys, _fake) = sys::testing::sys();
+        let err = |args: &[&str]| {
+            let mut argv = vec!["lgp".to_owned(), "--root".into(), dir.path().display().to_string(), "result".into()];
+            argv.extend(args.iter().map(|a| a.to_string()));
+            format!("{:#}", run(Cli::try_parse_from(argv).unwrap()).expect_err("must fail"))
+        };
+        let forms: [&[&str]; 3] = [&[], &["--json"], &["--html", "-"]];
+
+        // No machine.json: the computer's message, in every form.
+        for form in forms {
+            assert_eq!(err(form), rsop::NOTHING_APPLIED, "{form:?}");
+        }
+
+        let saved = serde_json::json!({
+            "scope": "machine", "principal": "LINUX01$", "principal_dn": null, "time": "2026-12-10 09:00:00 +01:00",
+            "online": true, "dc": null, "site": null, "applied": [], "denied": [], "extensions": [], "settings": [],
+        });
+        rsop::save(&sys, "machine", &serde_json::from_value(saved).unwrap()).unwrap();
+        // A user never refreshed: the user's message, not the computer's, in every form.
+        let want = "no policy result is saved for user nosuchuser: run `sudo lgp update --user nosuchuser`, or log in as nosuchuser";
+        for form in forms {
+            assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), want, "{form:?}");
+        }
+        // The computer's result is there: the text and JSON forms succeed.
+        for form in [&[][..], &["--json"]] {
+            let mut argv = vec!["lgp".to_owned(), "--root".into(), dir.path().display().to_string(), "result".into()];
+            argv.extend(form.iter().map(|a| a.to_string()));
+            assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), 0, "{form:?}");
+        }
     }
 }

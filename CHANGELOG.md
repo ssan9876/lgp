@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`lgp result` exits 1 when no result is saved**, as `lgp result --html` does. It
+  printed "No policy has been applied yet. Run `sudo lgp update`." and exited 0, also for
+  `--user` and `--json`, so a script read success for a user never refreshed, and the hint
+  named the computer. Text, `--json` and `--html` now give the same message on standard
+  error and exit 1: for the computer "No policy has been applied yet. Run `sudo lgp
+  update`.", for a user "no policy result is saved for user <name>: run `sudo lgp update
+  --user <name>`, or log in as <name>". Upgrade note: a script that ran `lgp result` and
+  relied on exit 0 before the first refresh now sees exit 1.
+
 ## [0.1.0-alpha.7] - 2026-12-12
 
 ### Fixed

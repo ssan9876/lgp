@@ -15,7 +15,7 @@ use crate::cse::{CseResult, CseStatus};
 use crate::rsop::{self, Rsop};
 use crate::source::Principal;
 use crate::sys::Sys;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use lgp_core::gpo::Scope;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -47,16 +47,12 @@ impl HostInfo {
 }
 
 /// The RSOPs a report shows: the computer's first, then `user`'s, or with
-/// `all_users` every saved user RSOP by name. Fails like `lgp result` when
-/// the computer has never been refreshed, and names a user with no saved result.
+/// `all_users` every saved user RSOP by name. Fails as `lgp result` does
+/// ([`rsop::load_required`]) when the computer or `user` has no saved result.
 pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Vec<Rsop>> {
-    let machine = rsop::load(sys, "machine")?.ok_or_else(|| anyhow!(rsop::NOTHING_APPLIED))?;
-    let mut out = vec![machine];
+    let mut out = vec![rsop::load_required(sys, &Principal::Machine)?];
     if let Some(u) = user {
-        let key = rsop::key_for(&Principal::User { name: u.to_owned(), ccache: None });
-        let r =
-            rsop::load(sys, &key)?.with_context(|| format!("no policy result is saved for user {u}: run `sudo lgp update --user {u}`, or log in as {u}"))?;
-        out.push(r);
+        out.push(rsop::load_required(sys, &Principal::User { name: u.to_owned(), ccache: None })?);
     }
     if all_users {
         let mut users: Vec<Rsop> = rsop::load_all(sys)?.into_iter().filter(|r| r.scope == Scope::User).collect();
