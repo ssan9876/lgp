@@ -269,8 +269,9 @@ fn run(cli: Cli) -> Result<i32> {
             std::fs::create_dir_all(out.join(lang))?;
             let admx_path = out.join(format!("{stem}.admx"));
             let adml_path = out.join(lang).join(format!("{stem}.adml"));
-            std::fs::write(&admx_path, admx::render_admx(d))?;
-            std::fs::write(&adml_path, admx::render_adml(d))?;
+            const REFUSAL: &str = "lgp writes the templates only to new or regular files";
+            outfile::write(&admx_path, admx::render_admx(d).as_bytes(), REFUSAL)?;
+            outfile::write(&adml_path, admx::render_adml(d).as_bytes(), REFUSAL)?;
             println!("Wrote {} and {}", admx_path.display(), adml_path.display());
             println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
             println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
@@ -345,6 +346,55 @@ mod tests {
     use super::*;
 
     const ALL: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    /// `lgp admx --out` writes both templates through the same writer as
+    /// `result --html`: a symlink, fifo or directory at either name is refused
+    /// and left as it is.
+    #[test]
+    fn admx_out_writes_both_templates_and_refuses_what_is_not_a_regular_file() {
+        use std::os::unix::fs::FileTypeExt;
+        let d = tempfile::tempdir().unwrap();
+        let stem = admx::file_stem(Definitions::builtin());
+        let (admx_name, adml_name) = (format!("{stem}.admx"), format!("en-US/{stem}.adml"));
+        let admx_cmd = |out: &Path| run(Cli::try_parse_from(["lgp", "admx", "--out", out.to_str().unwrap()]).unwrap());
+        let refused = |out: &Path, file: &str, what: &str| {
+            let err = format!("{:#}", admx_cmd(out).unwrap_err());
+            let want = format!("{} is {what}, not a regular file; lgp writes the templates only to new or regular files", out.join(file).display());
+            assert!(err.contains(&want), "{err}");
+        };
+
+        // A normal run writes both.
+        let ok = d.path().join("ok");
+        assert_eq!(admx_cmd(&ok).unwrap(), 0);
+        assert!(std::fs::read_to_string(ok.join(&admx_name)).unwrap().contains("<policyDefinitions "));
+        assert!(std::fs::read_to_string(ok.join(&adml_name)).unwrap().contains("<policyDefinitionResources "));
+
+        // A symlink at the .admx: refused, the file it points to unchanged.
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let s = d.path().join("s");
+        std::fs::create_dir_all(s.join("en-US")).unwrap();
+        std::os::unix::fs::symlink(&victim, s.join(&admx_name)).unwrap();
+        refused(&s, &admx_name, "a symlink");
+        assert_eq!(std::fs::read_link(s.join(&admx_name)).unwrap(), victim);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+        // A fifo at the .adml: refused, never opened (a fifo with no reader would block).
+        let f = d.path().join("f");
+        std::fs::create_dir_all(f.join("en-US")).unwrap();
+        let c = std::ffi::CString::new(f.join(&adml_name).to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        refused(&f, &adml_name, "a fifo");
+        assert!(std::fs::symlink_metadata(f.join(&adml_name)).unwrap().file_type().is_fifo());
+
+        // A directory at the .adml: refused, its content kept.
+        let g = d.path().join("g");
+        std::fs::create_dir_all(g.join(&adml_name)).unwrap();
+        std::fs::write(g.join(&adml_name).join("keep"), "x").unwrap();
+        refused(&g, &adml_name, "a directory");
+        assert_eq!(std::fs::read_to_string(g.join(&adml_name).join("keep")).unwrap(), "x");
+    }
 
     #[test]
     fn path_gets_the_system_directories() {

@@ -1,5 +1,5 @@
 //! Writing a file at a path the user named on the command line (`lgp result
-//! --html FILE`). lgp often runs as root there, and the path may lead through
+//! --html FILE`, the templates of `lgp admx --out DIR`). lgp often runs as root there, and the path may lead through
 //! a directory other users can write to (/tmp), so this is the one place that
 //! decides what such a path may be:
 //!

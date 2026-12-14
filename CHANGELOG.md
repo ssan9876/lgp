@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once and checks, writes and renames in that open directory. The directory itself
   must not be a symlink (`lgp result --html /tmp/link/report.html`, with `link` a
   symlink, is refused; a symlink further up the path is followed as before).
+- **`lgp admx --out <DIR>` no longer writes through a symlink or into a device or fifo.**
+  It wrote `LinuxGP.admx` and `<lang>/LinuxGP.adml` with a plain write, so run with sudo
+  a symlink planted at either name overwrote the file it pointed to, and a device or fifo
+  there was written into. It now writes them as `lgp result --html` writes its report:
+  each must be new or a regular file, which is replaced whole; anything else there is
+  refused and left as it is.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 
