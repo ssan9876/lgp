@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which it puts back when the policy goes. A hand edit to the other mode's plain line
   (`SELINUX=enforcing` over lgp's `SELINUX=permissive`) is now told from lgp's own line
   by lgp's record, so it is treated as the admin's line instead of being reverted.
+- *AppArmor and SELinux Mode*: a profile listed in *AppArmor profiles in complain mode*
+  that is disabled (an entry in `/etc/apparmor.d/disable`, as `aa-disable` makes) is no
+  longer reported as put in complain mode. `apparmor_parser` skips such a profile with
+  exit 0, so it was not loaded at all. lgp now leaves it alone with a warning: no
+  force-complain symlink, no reload, no record. A profile lgp put in complain mode and
+  someone disabled since loses lgp's symlink without a reload, and the change says so
+  instead of "the mode its file sets".
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

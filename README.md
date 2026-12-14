@@ -892,7 +892,10 @@ and `lgp leave` warn by name that it keeps that profile in complain mode. If
 `setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only
 towards enforcing, keeps its record and tries again at the next refresh. Where
 `apparmor_parser` is missing, profiles stay in complain mode, with a warning, until a
-refresh can reload them.
+refresh can reload them. A profile disabled in `/etc/apparmor.d/disable` (as `aa-disable`
+leaves it) is not loaded at all, so lgp leaves it alone and warns that it is not put in
+complain mode; for a profile lgp put in complain mode and someone disabled since, lgp
+removes its symlink and runs no reload.
 
 lgp never enables or disables SELinux or AppArmor and never writes `SELINUX=disabled`.
 Where SELinux is disabled (enabling it needs a relabel and a reboot) or AppArmor is not

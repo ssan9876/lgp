@@ -527,6 +527,58 @@ fn ac1_an_orphan_mark_is_never_taken_for_the_original() {
     assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
 }
 
+/// Disables a profile as aa-disable does: a symlink in /etc/apparmor.d/disable to its
+/// file (`target`), which a dangling one would not be.
+fn disable(h: &Harness, name: &str, target: &str) {
+    std::fs::create_dir_all(h.sys.path(DISABLE_DIR)).unwrap();
+    std::os::unix::fs::symlink(target, h.sys.path(format!("{DISABLE_DIR}/{name}"))).unwrap();
+}
+
+/// REV-mac-mode-3: a disabled profile (apparmor_parser skips it with exit 0) is left
+/// alone with a warning: no force-complain symlink, no parser call, no record, no
+/// "complain mode" change. A dangling entry in disable/ does not disable a profile.
+#[test]
+fn ac3_a_disabled_profile_is_left_alone() {
+    let mut h = ubuntu();
+    disable(&h, CUPSD, &h.sys.path(format!("{APPARMOR_DIR}/{CUPSD}")).to_string_lossy());
+    disable(&h, RSYSLOGD, "/nonexistent/usr.sbin.rsyslogd");
+    h.enable("AppArmorComplainProfiles", &[("Profiles", Val::List(&[CUPSD, RSYSLOGD]))]);
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert_eq!(r.warnings, [format!("AppArmor profile {CUPSD} is disabled ({DISABLE_DIR}/{CUPSD}): not put in complain mode")]);
+    assert!(link(&h, CUPSD).is_none(), "a force-complain symlink for a disabled profile");
+    assert_eq!(h.fake.commands(), [format!("apparmor_parser -r -C {APPARMOR_DIR}/{RSYSLOGD}")]);
+    assert_eq!(complained(&h), [RSYSLOGD]);
+    assert!(!r.changes.iter().any(|c| c.contains(CUPSD)), "{:?}", r.changes);
+    assert!(r.changes.iter().any(|c| c.contains(RSYSLOGD) && c.contains("complain mode")), "{:?}", r.changes);
+}
+
+/// REV-mac-mode-3: a profile lgp put in complain mode and someone disabled since:
+/// lgp's symlink goes, without the reload apparmor_parser would skip, and the change
+/// says so instead of "the mode its file sets"; both when the policy goes and when it
+/// still lists the profile.
+#[test]
+fn ac3_a_profile_disabled_since_loses_lgps_symlink_without_a_reload() {
+    for unlink in [true, false] {
+        let mut h = ubuntu();
+        h.enable("AppArmorComplainProfiles", &[("Profiles", Val::List(&[CUPSD]))]);
+        h.run(&MacMode);
+        assert!(link(&h, CUPSD).is_some());
+        disable(&h, CUPSD, &h.sys.path(format!("{APPARMOR_DIR}/{CUPSD}")).to_string_lossy());
+        if unlink {
+            h.clear();
+        }
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "unlink {unlink}: {r:?}");
+        assert!(link(&h, CUPSD).is_none(), "unlink {unlink}: lgp's symlink stayed");
+        assert_eq!(h.fake.commands().len(), 1, "unlink {unlink}: {:?}", h.fake.commands());
+        assert!(complained(&h).is_empty(), "unlink {unlink}");
+        assert!(!r.changes.iter().any(|c| c.contains("the mode its file sets")), "unlink {unlink}: {:?}", r.changes);
+        assert!(r.changes.iter().any(|c| c.contains("is disabled") && c.contains("ran no reload")), "unlink {unlink}: {:?}", r.changes);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("not put in complain mode")), !unlink, "unlink {unlink}: {r:?}");
+    }
+}
+
 /// AC3/AC4: the force-complain record is on disk before the symlink is used: a crash
 /// right after `apparmor_parser -r -C` does not make lgp's symlink look like someone else's.
 #[test]

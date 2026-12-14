@@ -33,6 +33,9 @@ pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 pub const APPARMOR_ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
 pub const APPARMOR_DIR: &str = "/etc/apparmor.d";
 pub const FORCE_COMPLAIN_DIR: &str = "/etc/apparmor.d/force-complain";
+/// A readable entry here (aa-disable makes a symlink) makes apparmor_parser skip the
+/// profile of that name, with exit 0: it is not loaded at all.
+pub const DISABLE_DIR: &str = "/etc/apparmor.d/disable";
 /// The start of the comment lgp puts right above the `SELINUX=` line it sets. The rest
 /// of the comment is the line it replaced ([`NO_LINE`] when there was none), so lgp's
 /// line can be undone exactly even when its record was lost.
@@ -593,6 +596,17 @@ fn complain_link(name: &str) -> String {
     format!("{FORCE_COMPLAIN_DIR}/{name}")
 }
 
+fn disable_entry(name: &str) -> String {
+    format!("{DISABLE_DIR}/{name}")
+}
+
+/// Whether the profile is disabled: apparmor_parser skips a profile whose entry in
+/// [`DISABLE_DIR`] it can read (access(R_OK), so a dangling symlink does not count), and
+/// loads it neither in complain mode nor as its file says.
+fn profile_disabled(sys: &Sys, name: &str) -> bool {
+    std::fs::metadata(sys.path(disable_entry(name))).is_ok()
+}
+
 impl LinkId {
     fn of(m: &std::fs::Metadata) -> LinkId {
         LinkId { dev: m.dev(), ino: m.ino(), ctime: m.ctime(), ctime_nsec: m.ctime_nsec() }
@@ -665,6 +679,17 @@ fn apparmor(ctx: &mut CseCtx, st: &mut MacState, wanted: &[String]) -> Result<()
     if wanted.is_empty() && st.complain.is_empty() {
         return Ok(());
     }
+    // A disabled profile is left alone: apparmor_parser would skip it, so lgp neither
+    // puts it in complain mode nor keeps its own symlink for it.
+    let mut enabled_profiles = Vec::new();
+    for name in wanted {
+        if profile_disabled(ctx.sys, name) {
+            ctx.warnings.push(format!("AppArmor profile {name} is disabled ({}): not put in complain mode", disable_entry(name)));
+        } else {
+            enabled_profiles.push(name.clone());
+        }
+    }
+    let wanted = enabled_profiles.as_slice();
     let enabled = ctx.sys.read_string_opt(APPARMOR_ENABLED)?.is_some_and(|v| v.trim() == "Y");
     let how = match (enabled, ctx.sys.have("apparmor_parser")) {
         (false, _) => Revert::Unload,
@@ -795,6 +820,13 @@ fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: R
             Revert::Unload => {
                 forget(st, name);
                 ctx.changes.push(format!("AppArmor profile {name}: removed lgp's force-complain symlink (AppArmor is not enabled, so no profile is loaded)"));
+            }
+            Revert::Reload if profile_disabled(ctx.sys, name) => {
+                forget(st, name);
+                ctx.changes.push(format!(
+                    "AppArmor profile {name}: removed lgp's force-complain symlink; the profile is disabled ({}), so apparmor_parser skips it and lgp ran no reload",
+                    disable_entry(name)
+                ));
             }
             Revert::Reload if !ctx.sys.path(profile_file(name)).is_file() => {
                 forget(st, name);
