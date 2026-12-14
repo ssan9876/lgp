@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Change watch after a clock step**: when the computer's clock stepped (a time sync
+  correcting it by an hour, say), the change watch kept reusing its ticket
+  (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
+  `Clock skew too great`, logged at debug level only, so GPO edits were not seen until
+  the next regular refresh. A check that the domain refuses with a Kerberos error a new
+  ticket cures (clock skew, ticket not yet valid or expired, an unusable ticket cache)
+  now removes `watch.ccache`, gets a new ticket and checks again at once. Checks that
+  keep failing for 3 intervals or 15 minutes, whichever is longer, are logged once as a
+  warning with the cause, and the first check that works again once at info level.
+
 ## [0.1.0-alpha.7] - 2026-12-12
 
 ### Fixed

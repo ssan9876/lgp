@@ -172,6 +172,16 @@ pub struct Watched {
     /// failed, after [`WATCH_REDISCOVER`], or when the configured domain
     /// controller changed.
     connection: Option<Found>,
+    /// Checks in a row that could not read the domain, and whether the log
+    /// said so: one warning when they keep failing, one line when one works.
+    failed_checks: u32,
+    said_failing: bool,
+}
+
+/// After this many failed checks in a row the watch has been blind for
+/// max(3 intervals, 15 minutes), `minutes` being its interval: then it says so.
+pub fn failed_checks_to_warn(minutes: u32) -> u32 {
+    15u32.div_ceil(minutes.max(1)).max(3)
 }
 
 /// A [`crate::ad::Connection`] the change watch found, when, and the domain
@@ -318,13 +328,18 @@ const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
 /// same SOMs) unless one is configured, with the naming contexts it found,
 /// found again after a failed poll, every hour, or when the configured domain
 /// controller changed.
+///
+/// A reused ticket keeps the clock offset of the moment it was got, so after
+/// a clock step the domain refuses it until it ends: on an error a new ticket
+/// can cure ([`kerberos_retry_cause`]) the poll removes it, gets a new one and
+/// reads once more.
 fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>) -> Result<Polled> {
     if logon_waits(sys) {
         return Ok(Polled::default());
     }
-    let read = || -> Result<Polled> {
+    let read = |new_ticket: bool| -> Result<Polled> {
         let cfg = crate::config::Config::require(sys)?;
-        let ccache = crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)?;
+        let ccache = if new_ticket { crate::ad::new_watch_ccache(sys, &cfg)? } else { crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)? };
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
         let found = match cached {
             Some(f) => f,
@@ -342,11 +357,35 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
         watched(shared).connection = Some(found);
         Ok(polled)
     };
-    let result = read();
-    if result.is_err() {
+    let mut result = read(false);
+    if let Err(e) = &result {
         watched(shared).connection = None;
+        if let Some(cause) = kerberos_retry_cause(&format!("{e:#}")) {
+            log::debug!("change watch: {cause}; getting a new ticket and checking again");
+            result = read(true);
+            if result.is_err() {
+                watched(shared).connection = None;
+            }
+        }
     }
     result
+}
+
+/// What a new ticket can cure in a failed check of the change watch, for its
+/// log: `None` when the error is not a Kerberos one of those (the network,
+/// LDAP, the domain controller away). The one place that reads the error text.
+pub fn kerberos_retry_cause(error: &str) -> Option<&'static str> {
+    // MIT Kerberos messages (krb5 error tables), as ldapsearch prints them.
+    const CAUSES: [(&str, &str); 6] = [
+        ("clock skew too great", "the domain controller refused the watch's ticket: the clock differs from the domain controller's"),
+        ("ticket not yet valid", "the domain controller refused the watch's ticket: not yet valid (the clock moved)"),
+        ("ticket expired", "the watch's ticket expired"),
+        ("no kerberos credentials available", "the watch's ticket cache holds no usable ticket"),
+        ("matching credential not found", "the watch's ticket cache holds no usable ticket"),
+        ("credentials cache", "the watch's ticket cache cannot be read"),
+    ];
+    let error = error.to_ascii_lowercase();
+    CAUSES.iter().find(|(text, _)| error.contains(text)).map(|(_, cause)| *cause)
 }
 
 /// One check of the change watch, unless it is off (then nothing is read):
@@ -361,18 +400,36 @@ pub fn watch_tick(
     refresh: &mut dyn FnMut(),
 ) {
     let native = machine_native(sys);
-    if native.change_watch().is_none() {
-        return;
-    }
+    let Some(minutes) = native.change_watch() else { return };
     // Users only while their policy is refreshed in the background.
     let users = if user_delay(&native, None, 0).is_some() { watched(shared).users.clone() } else { BTreeMap::new() };
     let polled = match poll_with(&users) {
         Ok(p) => p,
         Err(e) => {
             log::debug!("change watch: cannot reach the domain ({e:#}); trying again at the next check");
+            let mut w = watched(shared);
+            w.failed_checks += 1;
+            if !w.said_failing && w.failed_checks >= failed_checks_to_warn(minutes) {
+                w.said_failing = true;
+                let error = format!("{e:#}");
+                let cause = kerberos_retry_cause(&error).map(|c| format!("{c}; ")).unwrap_or_default();
+                log::warn!(
+                    "change watch: the last {} checks could not read the domain, so changes in Group Policy are not seen until the next regular refresh ({cause}{error})",
+                    w.failed_checks
+                );
+            }
             return;
         }
     };
+    // A check skipped for a logon neither failed nor worked.
+    if polled.machine.is_some() {
+        let mut w = watched(shared);
+        if w.said_failing {
+            log::info!("change watch: reading the domain again after {} failed checks", w.failed_checks);
+        }
+        w.failed_checks = 0;
+        w.said_failing = false;
+    }
     let now = Instant::now();
     let machine_due = {
         let mut w = watched(shared);
@@ -1312,5 +1369,170 @@ mod tests {
         // Back: the change is seen.
         src.fail = false;
         assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
+    }
+
+    /// What the log said on this thread while `f` ran: (level, message).
+    fn logged(f: impl FnOnce()) -> Vec<(log::Level, String)> {
+        thread_local! {
+            static LINES: std::cell::RefCell<Option<Vec<(log::Level, String)>>> = const { std::cell::RefCell::new(None) };
+        }
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                LINES.with(|l| {
+                    if let Some(lines) = l.borrow_mut().as_mut() {
+                        lines.push((r.level(), r.args().to_string()));
+                    }
+                });
+            }
+            fn flush(&self) {}
+        }
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            log::set_logger(&Capture).expect("no other logger in the tests");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        LINES.with(|l| l.borrow_mut().take().unwrap_or_default())
+    }
+
+    fn at(lines: &[(log::Level, String)], level: log::Level) -> Vec<String> {
+        lines.iter().filter(|(l, _)| *l == level).map(|(_, m)| m.clone()).collect()
+    }
+
+    /// What ldapsearch printed in the lab after the client's clock stepped an
+    /// hour (BUG-13).
+    const SKEW: &str = "ldap_sasl_interactive_bind: Local error (-2)\n\tadditional info: SASL(-1): generic failure: GSSAPI Error: \
+                        Unspecified GSS failure.  Minor code may provide more information (Clock skew too great)";
+    const NO_SERVER: &str = "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)";
+
+    /// BUG-13: the one reading of a failed check's error: Kerberos errors a new
+    /// ticket can cure, and nothing else (kinit's own hint about the clock is
+    /// not one: the ticket it could not get is not reused).
+    #[test]
+    fn a_new_ticket_cures_only_kerberos_ticket_errors() {
+        let cause = kerberos_retry_cause;
+        assert!(cause(SKEW).is_some_and(|c| c.contains("clock")), "{:?}", cause(SKEW));
+        for e in [
+            "GSSAPI Error: Unspecified GSS failure.  Minor code may provide more information (Ticket not yet valid)",
+            "GSSAPI Error: ... (Ticket expired)",
+            "GSSAPI Error: ... (No Kerberos credentials available (default cache: FILE:/var/lib/lgp/watch.ccache))",
+            "GSSAPI Error: ... (Matching credential not found)",
+            "GSSAPI Error: ... (Credentials cache file '/var/lib/lgp/watch.ccache' not found)",
+        ] {
+            assert!(cause(e).is_some(), "{e}");
+        }
+        for e in [
+            NO_SERVER,
+            "LDAP search of  on dc1 failed: exit code 255",
+            "cannot authenticate as LINUX01$ with /etc/krb5.keytab: kinit: Cannot contact any KDC for realm 'CORP.EXAMPLE.COM'\n\
+             Common causes: the domain controller is unreachable (network down or blocked), the clock differs from the domain \
+             controller by more than 5 minutes, the computer account was deleted or reset in AD, or DNS cannot find the KDC.",
+            "ldap_search_ext: Insufficient access (50)",
+        ] {
+            assert_eq!(cause(e), None, "{e}");
+        }
+    }
+
+    /// BUG-13: after a clock step the domain refuses the reused ticket; the
+    /// check removes watch.ccache, gets a new ticket and reads again in the
+    /// same tick, which then counts as a check that worked.
+    #[test]
+    fn a_refused_ticket_is_replaced_and_the_check_retried_at_once() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let ccache = sys.path(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE));
+        sys.write_file(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE), b"stale ticket", 0o600).unwrap();
+        fake.respond(&computer, 254, SKEW);
+        let gone_at_kinit = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (seen, f, path, search) = (gone_at_kinit.clone(), fake.clone(), ccache.clone(), computer.clone());
+        fake.on_run("kinit", move || {
+            seen.lock().unwrap().push(!path.exists());
+            f.respond(&search, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        });
+        let shared = Mutex::new(Watched::default());
+        let lines = logged(|| watch_tick(&sys, &shared, &mut |users| poll_domain(&sys, &shared, users), &mut |_| {}, &mut || {}));
+        let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
+        assert_eq!((ran("kinit"), ran(&computer)), (1, 2), "{:?}", fake.commands());
+        assert_eq!(*gone_at_kinit.lock().unwrap(), [true], "watch.ccache removed before the new ticket");
+        assert!(watched(&shared).connection.is_some(), "the retry worked");
+        assert_eq!(watched(&shared).failed_checks, 0);
+        assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
+        assert!(at(&lines, log::Level::Debug).iter().any(|l| l.contains("clock differs") && l.contains("getting a new ticket")), "{lines:?}");
+    }
+
+    /// BUG-13: an error a new ticket cannot cure (the network) keeps the
+    /// ticket and is not retried; a retry that fails too fails the check.
+    #[test]
+    fn other_errors_keep_the_ticket_and_a_retry_is_made_once() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let ccache = sys.path(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE));
+        sys.write_file(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE), b"ticket", 0o600).unwrap();
+        let shared = Mutex::new(Watched::default());
+        let none = BTreeMap::new();
+        fake.respond(&computer, 255, NO_SERVER);
+        assert!(poll_domain(&sys, &shared, &none).is_err());
+        let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
+        assert_eq!((ran("kinit"), ran(&computer)), (0, 1), "{:?}", fake.commands());
+        assert!(ccache.exists(), "the ticket kept");
+        // The clock is wrong for good: one new ticket, one more read, then the check fails.
+        fake.respond(&computer, 254, SKEW);
+        fake.log.lock().unwrap().clear();
+        assert!(poll_domain(&sys, &shared, &none).is_err());
+        assert_eq!((ran("kinit"), ran(&computer)), (1, 2), "{:?}", fake.commands());
+        assert!(watched(&shared).connection.is_none());
+    }
+
+    /// BUG-13: checks that keep failing are said once, at warn, when they span
+    /// max(3 intervals, 15 minutes), with the cause; the first check that
+    /// works again is said once, at info. No line per failed check above debug.
+    #[test]
+    fn a_watch_that_keeps_failing_says_so_once() {
+        assert_eq!([1, 4, 5, 15, 1440].map(failed_checks_to_warn), [15, 4, 3, 3, 3]);
+        let (_d, sys, _fake) = testing::sys();
+        let src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        assert_eq!(machine_native(&sys).change_watch(), Some(5), "every 5 minutes: 3 failed checks");
+        let shared = Mutex::new(Watched::default());
+        let failing = |n: usize| {
+            logged(|| {
+                for _ in 0..n {
+                    watch_tick(&sys, &shared, &mut |_| Err(anyhow::anyhow!("LDAP search of  on dc1 failed: {SKEW}")), &mut |_| {}, &mut || {});
+                }
+            })
+        };
+        let working = || logged(|| assert!(tick(&sys, &shared, &src).is_empty()));
+        let loud = |lines: &[(log::Level, String)]| lines.iter().filter(|(l, _)| *l <= log::Level::Info).cloned().collect::<Vec<_>>();
+
+        let lines = failing(2);
+        assert!(loud(&lines).is_empty(), "below the threshold: {lines:?}");
+        let lines = failing(5);
+        let warned = at(&lines, log::Level::Warn);
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(warned[0].contains("last 3 checks") && warned[0].contains("clock differs") && warned[0].contains("Clock skew too great"), "{warned:?}");
+        assert_eq!(loud(&lines).len(), 1, "{lines:?}");
+        // A check skipped for a logon neither fails nor works.
+        let lines = logged(|| watch_tick(&sys, &shared, &mut |_| Ok(Polled::default()), &mut |_| {}, &mut || {}));
+        assert!(loud(&lines).is_empty() && watched(&shared).said_failing, "{lines:?}");
+        let lines = working();
+        assert_eq!(loud(&lines), [(log::Level::Info, "change watch: reading the domain again after 7 failed checks".to_owned())]);
+        assert!(loud(&working()).is_empty(), "said once");
+        // A short outage, never said; the count starts again.
+        assert!(loud(&failing(2)).is_empty());
+        assert!(loud(&working()).is_empty());
+        assert_eq!(watched(&shared).failed_checks, 0);
+        // A failure that is not Kerberos: said with its own error.
+        let lines = logged(|| {
+            for _ in 0..3 {
+                watch_tick(&sys, &shared, &mut |_| Err(anyhow::anyhow!("{NO_SERVER}")), &mut |_| {}, &mut || {});
+            }
+        });
+        assert_eq!(at(&lines, log::Level::Warn).len(), 1, "{lines:?}");
+        assert!(at(&lines, log::Level::Warn)[0].ends_with(&format!("refresh ({NO_SERVER})")), "{lines:?}");
     }
 }

@@ -256,7 +256,7 @@ refresh saved. It reads each object once per check, even when the computer and u
 share it, and several at once: the account, the domain and its OUs in one search, the
 site, the GPOs in one search (the numbers are below). It keeps the computer's Kerberos
 ticket in its own cache, `/var/lib/lgp/watch.ccache` (`kinit` only when it has less
-than 10 minutes left), and the naming contexts it found (`adcli info` and the rootDSE
+than 10 minutes left or the domain refused it, below), and the naming contexts it found (`adcli info` and the rootDSE
 again after a check failed, every hour, and when `domain_controller` in
 `/etc/lgp/lgp.toml` changes); it reads from the domain controller and site the last
 refresh used (the configured domain controller, if one is). It takes no refresh lock,
@@ -270,7 +270,16 @@ cached GPOs), the regular refresh tries again, not every check. A logon reads th
 user's GPOs with the user's own ticket, which may not see what the computer's sees (a
 GPO the user may not read): the first check after it takes what it reads as the
 starting point instead of refreshing. A check that fails (the domain controller is
-away) triggers nothing and is tried again at the next one. So an edit in GPMC reaches the Linux
+away) triggers nothing and is tried again at the next one. When the domain refuses
+the watch's ticket with a Kerberos error a new ticket cures (`Clock skew too great` or
+`Ticket not yet valid` after the computer's clock stepped, `Ticket expired`, a ticket
+cache it cannot use), the check removes `watch.ccache`, gets a new ticket and reads
+again at once. When checks keep failing for 3 intervals or 15 minutes, whichever is
+longer, the journal says so once, as a warning: `change watch: the last N checks could
+not read the domain, so changes in Group Policy are not seen until the next regular
+refresh (...)`, with the cause; and once, when a check works again, `change watch:
+reading the domain again after N failed checks`. Each failed check is logged at debug
+level only (`RUST_LOG=debug`). So an edit in GPMC reaches the Linux
 computers within about 7 minutes; the journal (`journalctl -u lgp`) says `change watch:
 Group Policy for this computer changed in the domain; refreshing it in N seconds`.
 Changes the check does not see, such as a GPO's security filtering or a group

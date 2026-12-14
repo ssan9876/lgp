@@ -146,6 +146,19 @@ pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result
     }
 }
 
+/// For the change watch, when the domain refused its ticket (the clock
+/// moved, say): removes [`WATCH_CCACHE`] and gets a new ticket there. When
+/// that fails, no ticket is left to be reused at the next check.
+pub fn new_watch_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
+    let path = sys.path(format!("{STATE_DIR}/{WATCH_CCACHE}"));
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| format!("cannot remove {}", path.display()));
+        }
+    }
+    kinit(sys, cfg, WATCH_CCACHE)
+}
+
 /// How much longer the TGT for `realm` in `ccache` is valid; `None` when there
 /// is none, it expired, or `klist` says something this cannot read (then: a new one).
 fn tgt_valid_for(sys: &Sys, ccache: &str, realm: &str) -> Option<std::time::Duration> {
