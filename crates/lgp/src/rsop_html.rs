@@ -47,6 +47,7 @@ impl HostInfo {
 }
 
 /// What a report shows.
+#[derive(Debug)]
 pub struct Collected {
     /// The computer's RSOP first, then the users'.
     pub rsops: Vec<Rsop>,
