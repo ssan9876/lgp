@@ -15,10 +15,10 @@ use crate::cse::{CseResult, CseStatus};
 use crate::rsop::{self, Rsop};
 use crate::source::Principal;
 use crate::sys::Sys;
-use anyhow::{anyhow, Context, Result};
+use anyhow::Result;
 use lgp_core::gpo::Scope;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Facts about the report itself, not about a refresh.
 pub struct HostInfo {
@@ -46,107 +46,52 @@ impl HostInfo {
     }
 }
 
-/// The RSOPs a report shows: the computer's first, then `user`'s, or with
-/// `all_users` every saved user RSOP by name. Fails like `lgp result` when
-/// the computer has never been refreshed, and names a user with no saved result.
-pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Vec<Rsop>> {
-    let machine = rsop::load(sys, "machine")?.ok_or_else(|| anyhow!(rsop::NOTHING_APPLIED))?;
-    let mut out = vec![machine];
+#[derive(Debug)]
+pub struct Collected {
+    /// The computer's RSOP first, then the users'.
+    pub rsops: Vec<Rsop>,
+    /// The saved user results `--all-users` could not read, each naming its file.
+    pub unreadable: Vec<String>,
+}
+
+/// The computer's RSOP first, then `user`'s, or with `all_users` every saved
+/// user RSOP by name. A missing or unreadable result for the computer or `user`
+/// fails as in `lgp result`; a user result `all_users` cannot read goes to
+/// [`Collected::unreadable`] instead, as the report is wanted most when something
+/// is broken.
+pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collected> {
+    let mut out = Collected { rsops: vec![rsop::load_required(sys, &Principal::Machine)?], unreadable: Vec::new() };
     if let Some(u) = user {
-        let key = rsop::key_for(&Principal::User { name: u.to_owned(), ccache: None });
-        let r =
-            rsop::load(sys, &key)?.with_context(|| format!("no policy result is saved for user {u}: run `sudo lgp update --user {u}`, or log in as {u}"))?;
-        out.push(r);
+        out.rsops.push(rsop::load_required(sys, &Principal::User { name: u.to_owned(), ccache: None })?);
     }
     if all_users {
-        let mut users: Vec<Rsop> = rsop::load_all(sys)?.into_iter().filter(|r| r.scope == Scope::User).collect();
+        let mut keys = rsop::keys(sys)?;
+        keys.sort();
+        let mut users = Vec::new();
+        for key in keys.iter().filter(|k| *k != "machine") {
+            match rsop::load(sys, key) {
+                Ok(Some(r)) if r.scope == Scope::User => users.push(r),
+                Ok(_) => {}
+                Err(e) => out.unreadable.push(format!("{e:#}")),
+            }
+        }
         users.sort_by_key(|r| r.principal.to_lowercase());
-        out.extend(users);
+        out.rsops.extend(users);
     }
     Ok(out)
 }
 
-/// Writes the report to the file `out`, or to `stdout` when `out` is `-`.
-/// Returns whether a file was written.
+/// Writes the report to `out`, or to `stdout` when `out` is `-`; returns whether a
+/// file was written. A user names `out` and root may run this, so the file goes
+/// through [`crate::outfile::write`], which refuses a symlink, device or fifo there.
 pub fn write_report(out: &Path, report: &str, stdout: &mut dyn std::io::Write) -> Result<bool> {
     if out.as_os_str() == "-" {
         stdout.write_all(report.as_bytes())?;
         stdout.flush()?;
         return Ok(false);
     }
-    write_file(out, report.as_bytes())?;
+    crate::outfile::write(out, report.as_bytes(), "lgp writes the report only to a new or regular file (use --html - for standard output)")?;
     Ok(true)
-}
-
-/// Writes `content` to `out`, which must be missing or a regular file. Anything
-/// else at `out` (a symlink, directory, device, fifo or socket) is refused and
-/// left as it is: run as root, the rename below would otherwise turn
-/// `/dev/null` or the `/dev/stdout` symlink into a regular file.
-fn write_file(out: &Path, content: &[u8]) -> Result<()> {
-    match std::fs::symlink_metadata(out) {
-        Ok(m) if !m.file_type().is_file() => anyhow::bail!(
-            "{} is {}, not a regular file; lgp writes the report only to a new or regular file (use --html - for standard output)",
-            out.display(),
-            kind(&m.file_type())
-        ),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", out.display())),
-    }
-    replace_file(out, content)
-}
-
-fn kind(t: &std::fs::FileType) -> &'static str {
-    use std::os::unix::fs::FileTypeExt;
-    if t.is_symlink() {
-        "a symlink"
-    } else if t.is_dir() {
-        "a directory"
-    } else if t.is_char_device() || t.is_block_device() {
-        "a device"
-    } else if t.is_fifo() {
-        "a fifo"
-    } else if t.is_socket() {
-        "a socket"
-    } else {
-        "of an unknown type"
-    }
-}
-
-/// Writes a fresh temp file next to `out` and renames it over `out`. A failed
-/// write never leaves a truncated report. The temp file is created with
-/// O_EXCL, so a file or symlink planted under its name (`out` may be in a
-/// world-writable /tmp) is never written through.
-fn replace_file(out: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let dir = match out.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let name = out.file_name().with_context(|| format!("{} is not a file name", out.display()))?.to_string_lossy();
-    let (tmp, mut f) = create_temp(dir, &name)?;
-    let written = f
-        .write_all(content)
-        .and_then(|_| f.sync_all())
-        .with_context(|| format!("cannot write {}", tmp.display()))
-        .and_then(|_| std::fs::rename(&tmp, out).with_context(|| format!("cannot write {}", out.display())));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-fn create_temp(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    for n in 0..100 {
-        let tmp = dir.join(format!(".{name}.{}-{n}.lgp-tmp", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp) {
-            Ok(f) => return Ok((tmp, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("cannot create a file in {}", dir.display())),
-        }
-    }
-    anyhow::bail!("cannot create a temporary file in {}", dir.display())
 }
 
 /// HTML-escapes text for element content and double- or single-quoted attributes.
@@ -165,7 +110,7 @@ pub fn esc(s: &str) -> String {
     o
 }
 
-pub fn render_html(rsops: &[Rsop], host: &HostInfo) -> String {
+pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> String {
     let mut o = String::new();
     o.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
@@ -185,6 +130,10 @@ pub fn render_html(rsops: &[Rsop], host: &HostInfo) -> String {
             let _ = writeln!(o, "<li><a href=\"#rsop-{i}\">{} {}</a></li>", rsop::scope_label(r.scope), esc(&r.principal));
         }
         o.push_str("</ul></nav>\n");
+    }
+    if !unreadable.is_empty() {
+        o.push_str("<h2>Errors</h2>\n<p class=\"hint\">These saved results could not be read and are not in this report.</p>\n");
+        error_list(&mut o, unreadable);
     }
     o.push_str("</header>\n<main>\n");
     for (i, r) in rsops.iter().enumerate() {
@@ -354,7 +303,12 @@ fn errors(o: &mut String, errors: &[String]) {
     if errors.is_empty() {
         return;
     }
-    o.push_str("<h3>Errors</h3>\n<ul class=\"errors\">\n");
+    o.push_str("<h3>Errors</h3>\n");
+    error_list(o, errors);
+}
+
+fn error_list(o: &mut String, errors: &[String]) {
+    o.push_str("<ul class=\"errors\">\n");
     for e in errors {
         let _ = writeln!(o, "<li><span class=\"status status-error\">Error</span> <span class=\"pre\">{}</span></li>", esc(e));
     }
@@ -510,7 +464,7 @@ mod tests {
 
     #[test]
     fn report_holds_every_block_and_nothing_external() {
-        let html = render_html(&[fixture()], &host());
+        let html = render_html(&[fixture()], &[], &host());
         for want in [
             "<!DOCTYPE html>",
             "linux01.corp.example.com",
@@ -558,7 +512,7 @@ mod tests {
     fn offline_and_empty_results_say_so() {
         let mut r = bare("machine", "local");
         r.online = false;
-        let html = render_html(&[r], &host());
+        let html = render_html(&[r], &[], &host());
         assert!(html.contains("<span class=\"offline\">Offline</span>"));
         assert!(html.contains("OFFLINE: local policy only"));
         assert!(html.contains("<dt>Domain controller</dt><dd>(none)</dd>"));
@@ -597,7 +551,7 @@ mod tests {
         user.applied = vec![AppliedGpo { guid: "{4}".into(), name: h("user-gpo"), som: "OU=Staff".into(), enforced: false, version: 1 }];
         let host = HostInfo { computer: h("computer"), version: h("version"), generated: h("generated") };
 
-        let html = render_html(&[r, user], &host);
+        let html = render_html(&[r, user], &[h("unreadable")], &host);
         assert!(!html.contains("<script"), "raw markup leaked:\n{html}");
         assert!(!html.contains(r#"&""#) && !html.contains("&'"));
         for field in [
@@ -630,6 +584,7 @@ mod tests {
             "computer",
             "version",
             "generated",
+            "unreadable",
         ] {
             let escaped = format!("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;&#39;{field}");
             assert!(html.contains(&escaped), "{field} is missing or not escaped");
@@ -638,7 +593,7 @@ mod tests {
 
     #[test]
     fn states_version_time_and_marks_errors_and_warnings_with_class_and_word() {
-        let html = render_html(&[fixture()], &host());
+        let html = render_html(&[fixture()], &[], &host());
         assert!(html.contains("<meta name=\"generator\" content=\"lgp 9.8.7-test\">"));
         assert!(html.contains("<dt>lgp version</dt><dd>9.8.7-test</dd>"));
         assert!(html.contains("<dt>Report generated</dt><dd>2026-12-10 09:30:00 +01:00</dd>"));
@@ -653,7 +608,7 @@ mod tests {
 
     #[test]
     fn sections_follow_the_rsops_with_a_contents_list() {
-        let html = render_html(&[fixture(), bare("user", "jdoe")], &host());
+        let html = render_html(&[fixture(), bare("user", "jdoe")], &[], &host());
         assert!(html.contains("<li><a href=\"#rsop-0\">COMPUTER LINUX01$</a></li>"));
         assert!(html.contains("<li><a href=\"#rsop-1\">USER jdoe</a></li>"));
         let computer = html.find("<section class=\"rsop\" id=\"rsop-0\">").unwrap();
@@ -760,20 +715,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(null).unwrap().file_type().is_char_device());
     }
 
-    #[test]
-    fn a_failed_write_removes_its_temp_file_and_leaves_the_target() {
-        let d = tempfile::tempdir().unwrap();
-        // Past the check, a directory at the target: the rename over it fails after the temp file is written.
-        let out = d.path().join("report.html");
-        std::fs::create_dir(&out).unwrap();
-        std::fs::write(out.join("keep"), "x").unwrap();
-        let err = format!("{:#}", replace_file(&out, b"<p>report</p>").unwrap_err());
-        assert!(err.contains(&format!("cannot write {}", out.display())), "{err}");
-        assert_eq!(entries(d.path()), ["report.html"]);
-        assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
-    }
-
-    /// The labels moved into shared helpers: the text report must read as before.
+    /// The text report takes its labels from the helpers the HTML report shares.
     #[test]
     fn text_report_keeps_its_labels() {
         let text = rsop::render(&fixture(), true);
@@ -803,7 +745,7 @@ mod tests {
         let mut r = fixture();
         r.link = Some(crate::link::LinkInfo { kbps: Some(400), slow: true, threshold_kbps: 500, device: Some("wlan0".into()) });
         r.native.change_watch_minutes = Some(1);
-        let (html, text) = (render_html(std::slice::from_ref(&r), &host()), rsop::render(&r, false));
+        let (html, text) = (render_html(std::slice::from_ref(&r), &[], &host()), rsop::render(&r, false));
         assert!(html.contains("<dt>Link to DC</dt><dd>400 kbps via wlan0 (SLOW: 400 kbps &lt; 500 kbps)</dd>"), "{html}");
         assert!(text.contains("  Link to DC:          400 kbps via wlan0 (SLOW: 400 kbps < 500 kbps)\n"), "{text}");
         assert!(html.contains("<dt>Change watch</dt><dd>every minute</dd>") && text.contains("  Change watch:        every minute\n"));
@@ -811,11 +753,11 @@ mod tests {
         let mut offline = bare("machine", "local");
         offline.online = false;
         offline.native.change_watch_disabled = true;
-        let html = render_html(&[offline], &host());
+        let html = render_html(&[offline], &[], &host());
         assert!(html.contains("<dt>Link to DC</dt><dd>unknown (offline)</dd>") && html.contains("<dt>Change watch</dt><dd>off</dd>"), "{html}");
 
         // Never measured (saved before lgp measured links), and a user's result: neither line.
-        let html = render_html(&[bare("machine", "LINUX01$"), bare("user", "jdoe")], &host());
+        let html = render_html(&[bare("machine", "LINUX01$"), bare("user", "jdoe")], &[], &host());
         assert!(!html.contains("Link to DC"), "{html}");
         assert_eq!(html.matches("<dt>Change watch</dt><dd>every 5 minutes</dd>").count(), 1, "{html}");
     }
@@ -827,7 +769,7 @@ mod tests {
         assert_eq!(err.to_string(), rsop::NOTHING_APPLIED);
 
         rsop::save(&sys, "machine", &fixture()).unwrap();
-        assert_eq!(collect(&sys, None, false).unwrap().len(), 1);
+        assert_eq!(collect(&sys, None, false).unwrap().rsops.len(), 1);
         let err = format!("{:#}", collect(&sys, Some("jdoe"), false).unwrap_err());
         assert!(err.contains("no policy result is saved for user jdoe"), "{err}");
     }
@@ -839,8 +781,35 @@ mod tests {
         for name in ["jdoe", "asmith"] {
             rsop::save(&sys, &rsop::key_for(&Principal::User { name: name.into(), ccache: None }), &bare("user", name)).unwrap();
         }
-        let names = |v: Vec<Rsop>| v.into_iter().map(|r| r.principal).collect::<Vec<_>>();
+        let names = |c: Collected| c.rsops.into_iter().map(|r| r.principal).collect::<Vec<_>>();
         assert_eq!(names(collect(&sys, Some("CORP\\JDoe"), false).unwrap()), ["LINUX01$", "jdoe"]);
         assert_eq!(names(collect(&sys, None, true).unwrap()), ["LINUX01$", "asmith", "jdoe"]);
+    }
+
+    #[test]
+    fn all_users_leaves_out_an_unreadable_user_result_and_names_it() {
+        let (_d, sys, _fake) = testing::sys();
+        rsop::save(&sys, "machine", &fixture()).unwrap();
+        rsop::save(&sys, "user-jdoe", &bare("user", "jdoe")).unwrap();
+        let broken = format!("{}/rsop/user-broken.json", crate::config::STATE_DIR);
+        sys.write_file(&broken, b"{", 0o644).unwrap();
+
+        let c = collect(&sys, None, true).unwrap();
+        assert_eq!(c.rsops.iter().map(|r| r.principal.as_str()).collect::<Vec<_>>(), ["LINUX01$", "jdoe"]);
+        assert_eq!(c.unreadable.len(), 1);
+        assert!(c.unreadable[0].contains(&broken) && c.unreadable[0].contains("EOF while parsing"), "{:?}", c.unreadable);
+
+        let html = render_html(&c.rsops, &c.unreadable, &host());
+        let note = html.find("<h2>Errors</h2>").expect("the note");
+        assert!(html[note..].contains(&format!("<span class=\"pre\">{}</span>", esc(&c.unreadable[0]))), "{html}");
+        assert!(note < html.find("<main>").unwrap(), "the note is in the header");
+        assert!(html.contains("<span class=\"scope\">USER</span> jdoe"));
+
+        assert!(collect(&sys, None, false).unwrap().unreadable.is_empty());
+        // The cache pruner must never work from a partial list.
+        assert!(format!("{:#}", rsop::load_all(&sys).unwrap_err()).contains("user-broken.json"));
+
+        sys.write_file(format!("{}/rsop/machine.json", crate::config::STATE_DIR), b"{", 0o644).unwrap();
+        assert!(format!("{:#}", collect(&sys, None, true).unwrap_err()).contains("machine.json"));
     }
 }

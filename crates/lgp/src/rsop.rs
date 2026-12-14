@@ -6,7 +6,7 @@ use crate::cse::{CseResult, CseStatus};
 use crate::link::LinkInfo;
 use crate::source::Principal;
 use crate::sys::Sys;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use lgp_core::defs::{PolicyState, PolicySummary};
 use lgp_core::gpo::Scope;
 use lgp_core::resolve::{AppliedGpo, DeniedGpo};
@@ -126,9 +126,31 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     }
 }
 
+/// `lgp result` decides here, for text, `--json` and `--html` alike, so all
+/// three give the same message and fail the same way when nothing is saved.
+pub fn load_required(sys: &Sys, principal: &Principal) -> Result<Rsop> {
+    load(sys, &key_for(principal))?.ok_or_else(|| anyhow!(nothing_saved(principal)))
+}
+
+fn nothing_saved(principal: &Principal) -> String {
+    match principal {
+        Principal::Machine => NOTHING_APPLIED.to_owned(),
+        Principal::User { name, .. } => format!("no policy result is saved for user {name}: run `sudo lgp update --user {name}`, or log in as {name}"),
+    }
+}
+
 /// Every stored RSOP (the machine's and each user's). Fails if one cannot be read,
 /// so a caller deciding what is still in use never works from a partial list.
 pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
+    let mut out = Vec::new();
+    for key in keys(sys)? {
+        out.extend(load(sys, &key)?);
+    }
+    Ok(out)
+}
+
+/// The keys of every stored RSOP ("machine", "user-jdoe", ...), unsorted.
+pub fn keys(sys: &Sys) -> Result<Vec<String>> {
     let dir = sys.path(format!("{STATE_DIR}/rsop"));
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
@@ -139,7 +161,7 @@ pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
     for entry in entries {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if let Some(key) = name.strip_suffix(".json") {
-            out.extend(load(sys, key)?);
+            out.push(key.to_owned());
         }
     }
     Ok(out)
@@ -235,7 +257,7 @@ pub fn render(r: &Rsop, verbose: bool) -> String {
 // Labels shared by the text report above and the HTML report (rsop_html.rs), so
 // the two cannot drift apart.
 
-/// What `lgp result` says when no refresh has saved a result yet.
+/// What `lgp result` says when no computer refresh has saved a result yet.
 pub const NOTHING_APPLIED: &str = "No policy has been applied yet. Run `sudo lgp update`.";
 pub const WINNING_GPO: &str = "Winning GPO";
 
