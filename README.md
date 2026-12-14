@@ -878,8 +878,9 @@ its record of each change before making it, so a crash in between still leaves i
 what to put back. When the policy is disabled, unlinked or no longer applies, and on
 `lgp leave`, lgp puts the original `SELINUX=` line back byte for byte. It also runs
 `setenforce` to the mode SELinux ran in before lgp first changed it, even when that
-differs from what the line names (an earlier `setenforce` by hand). Only without that
-record does it use the mode the line names. It removes the force-complain symlinks it
+differs from what the line names (an earlier `setenforce` by hand). That record holds
+only until the computer restarts, since a restart starts SELinux in the mode of the
+file: without a record from the current boot, lgp uses the mode the line names. It removes the force-complain symlinks it
 created, told apart from others by device, inode and change time, not just by name.
 It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
 symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone

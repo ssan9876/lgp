@@ -27,6 +27,7 @@ const RSYSLOGD: &str = "usr.sbin.rsyslogd";
 fn rocky(enforcing: bool, config: &str) -> Harness {
     let mut h = Harness::new();
     h.distro = Distro::from_os_release("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\"");
+    h.put(BOOT_ID, "11111111-1111-4111-8111-111111111111\n");
     h.put(SELINUX_ENFORCE, if enforcing { "1" } else { "0" });
     h.put(SELINUX_CONFIG, config);
     for (cmd, v) in [("setenforce 1", "1"), ("setenforce 0", "0")] {
@@ -552,8 +553,116 @@ fn ac1_failed_write_at_apply_rolls_back_only_to_enforcing() {
     let r = h.run(&MacMode);
     assert_eq!(r.status, CseStatus::Error, "{r:?}");
     assert_eq!(h.fake.commands(), ["setenforce 1"]);
-    assert_eq!(state(&h), MacState { selinux_mode: Some("permissive".into()), ..Default::default() });
+    assert_eq!(
+        state(&h),
+        MacState { selinux_mode: Some("permissive".into()), selinux_boot: Some("11111111-1111-4111-8111-111111111111".into()), ..Default::default() }
+    );
     assert_eq!(h.file(SELINUX_CONFIG).unwrap(), config);
+}
+
+/// A restart: a new boot id, and SELinux starts in the mode the config file names.
+fn reboot(h: &Harness, boot: &str) {
+    h.put(BOOT_ID, &format!("{boot}\n"));
+    let config = h.file(SELINUX_CONFIG).unwrap();
+    let enforcing = selinux_line(&config).and_then(|r| line_mode(&config[r])) == Some(true);
+    h.put(SELINUX_ENFORCE, if enforcing { "1" } else { "0" });
+}
+
+/// REV-mac-mode-1: Enforcing over a `setenforce 0` by hand (the config says enforcing),
+/// then a restart: the running mode recorded before it is dropped at the next refresh,
+/// and the revert runs no `setenforce 0` against the config.
+#[test]
+fn ac1_a_restart_drops_the_running_mode_recorded_before_it() {
+    let mut h = rocky(false, ROCKY_CONFIG);
+    h.enable("SelinuxMode", &[("Mode", Val::Str("enforcing"))]);
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 1"]);
+    assert_eq!(state(&h).selinux_mode.as_deref(), Some("permissive"));
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    let r = h.run(&MacMode);
+    assert!(r.changes.is_empty() && r.warnings.is_empty(), "{r:?}");
+    assert_eq!(state(&h), MacState::default(), "the record from before the restart stays");
+    h.clear();
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert_eq!(h.fake.commands(), ["setenforce 1"], "the revert ran setenforce");
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+    assert_eq!(state(&h), MacState::default());
+}
+
+/// REV-mac-mode-1: the same with the revert as the first run after the restart (the
+/// policy unlinked while the computer was off), and mirrored: Permissive over a
+/// `setenforce 1` by hand on a config that says permissive.
+#[test]
+fn ac1_a_revert_after_a_restart_runs_no_setenforce_from_before_it() {
+    let permissive_config = ROCKY_CONFIG.replace("SELINUX=enforcing", "SELINUX=permissive");
+    for (running, config, mode) in [(false, ROCKY_CONFIG, "enforcing"), (true, permissive_config.as_str(), "permissive")] {
+        let mut h = rocky(running, config);
+        h.enable("SelinuxMode", &[("Mode", Val::Str(mode))]);
+        h.run(&MacMode);
+        assert_eq!(h.fake.commands().len(), 1, "{mode}: {:?}", h.fake.commands());
+        reboot(&h, "22222222-2222-4222-8222-222222222222");
+        h.clear();
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "{mode}: {r:?}");
+        assert_eq!(h.fake.commands().len(), 1, "{mode}: the revert ran {:?}", h.fake.commands());
+        assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), if running { "0" } else { "1" }, "{mode}");
+        assert_eq!(h.file(SELINUX_CONFIG).unwrap(), config, "{mode}");
+        assert_eq!(state(&h), MacState::default(), "{mode}");
+    }
+}
+
+/// REV-mac-mode-1: after a restart the revert runs setenforce to the mode the restored
+/// line names, not to the one recorded before the restart: Permissive on an enforcing
+/// system that ran permissive by hand, a restart (permissive, from lgp's line), unlink.
+#[test]
+fn ac1_after_a_restart_the_revert_follows_the_restored_line() {
+    let mut h = rocky(false, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    assert!(h.fake.commands().is_empty(), "{:?}", h.fake.commands());
+    assert_eq!(state(&h).selinux_mode.as_deref(), Some("permissive"));
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    h.clear();
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert_eq!(h.fake.commands(), ["setenforce 1"]);
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+}
+
+/// REV-mac-mode-1: a record from before lgp kept the boot is stale only when SELinux
+/// already runs the mode of the restored line; otherwise the revert still returns to it.
+#[test]
+fn ac1_a_record_without_a_boot_id() {
+    let legacy = |h: &mut Harness| {
+        let mut st = state(h);
+        assert!(st.selinux_boot.take().is_some());
+        h.state.cse_set(ID, &st);
+    };
+    // Enforcing over a `setenforce 0` by hand, then (perhaps) a restart: it runs the
+    // config's mode, so no `setenforce 0`.
+    let mut h = rocky(false, ROCKY_CONFIG);
+    h.enable("SelinuxMode", &[("Mode", Val::Str("enforcing"))]);
+    h.run(&MacMode);
+    legacy(&mut h);
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 1"]);
+    assert_eq!(state(&h), MacState::default());
+    // Permissive on an enforcing system: SELinux runs lgp's mode, not the restored
+    // line's, so the record is kept and the revert runs `setenforce 1`.
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    legacy(&mut h);
+    h.run(&MacMode);
+    assert_eq!(state(&h).selinux_mode.as_deref(), Some("enforcing"));
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"]);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
 }
 
 /// AC3/AC6: apparmor_parser missing when a profile leaves the list: lgp's symlink and

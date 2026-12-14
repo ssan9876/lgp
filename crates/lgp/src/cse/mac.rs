@@ -27,6 +27,8 @@ pub const ID: &str = "mac-mode";
 pub const SELINUX_CONFIG: &str = "/etc/selinux/config";
 /// Present only while SELinux is enabled (selinuxfs): `1` enforcing, `0` permissive.
 pub const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
+/// A new random id at each boot: tells whether a recorded running mode is from this boot.
+pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 /// `Y` while AppArmor is enabled.
 pub const APPARMOR_ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
 pub const APPARMOR_DIR: &str = "/etc/apparmor.d";
@@ -49,8 +51,13 @@ pub struct MacState {
     /// The `SELINUX=` line lgp replaced in [`SELINUX_CONFIG`].
     pub selinux: Option<SelinuxRecord>,
     /// SELinux's running mode (`enforcing`, `permissive`) before lgp first changed
-    /// SELinux: what a revert returns to.
+    /// SELinux: what a revert returns to, while it is still this boot
+    /// ([`put_back_mode`]).
     pub selinux_mode: Option<String>,
+    /// The boot ([`BOOT_ID`]) `selinux_mode` was recorded in; only set with it. None in
+    /// a record from before lgp kept it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selinux_boot: Option<String>,
     /// The force-complain symlinks lgp created.
     pub complain: Vec<ComplainLink>,
 }
@@ -179,6 +186,44 @@ fn parse_mode(s: &str) -> Option<bool> {
         "permissive" => Some(false),
         _ => None,
     }
+}
+
+/// This boot's id, or None when it cannot be read.
+fn boot_id(sys: &Sys) -> Option<String> {
+    sys.read_string_opt(BOOT_ID).ok().flatten().map(|b| b.trim().to_owned()).filter(|b| !b.is_empty())
+}
+
+/// The running mode recorded in `st` while it still describes this boot, else None. A
+/// reboot starts SELinux in the mode of the config file, so a mode recorded in an
+/// earlier boot is no longer what SELinux ran in before lgp. A record from before lgp
+/// kept the boot is taken as stale only when SELinux already runs the mode the
+/// restored line (`named`) names, so that it never causes a surprise `setenforce`.
+fn recorded_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) -> Option<bool> {
+    let mode = st.selinux_mode.as_deref().and_then(parse_mode)?;
+    let this_boot = match st.selinux_boot.as_deref() {
+        Some(b) => boot == Some(b),
+        None => running != named,
+    };
+    this_boot.then_some(mode)
+}
+
+/// The running mode a revert puts back, from the record, this boot and the mode the
+/// restored `SELINUX=` line names: the recorded mode while it is this boot's
+/// ([`recorded_mode`]), else the line's mode, which the next boot starts in anyway.
+fn put_back_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) -> Option<bool> {
+    recorded_mode(st, boot, running, named).or(named)
+}
+
+/// Drops a recorded running mode that no longer describes this boot.
+fn drop_stale_mode(st: &mut MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) {
+    if st.selinux_mode.is_some() && recorded_mode(st, boot, running, named).is_none() {
+        forget_mode(st);
+    }
+}
+
+fn forget_mode(st: &mut MacState) {
+    st.selinux_mode = None;
+    st.selinux_boot = None;
 }
 
 /// SELinux's mode now: Some(true) enforcing, Some(false) permissive, None when it is
@@ -366,6 +411,7 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         return Ok(());
     }
     let running = selinux_running(ctx.sys)?;
+    let boot = boot_id(ctx.sys);
     let Some(text) = text else {
         if wanted.is_some() {
             ctx.warnings.push(if running.is_none() { SELINUX_DISABLED.to_owned() } else { format!("{SELINUX_CONFIG} does not exist; nothing changed") });
@@ -374,8 +420,9 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         if st.selinux.take().is_some() {
             ctx.warnings.push(format!("{SELINUX_CONFIG} is gone, so lgp has no SELINUX= line to put back; SELinux goes back to the mode it ran in"));
         }
+        drop_stale_mode(st, boot.as_deref(), running, None);
         revert_running(ctx, st, running, None)?;
-        st.selinux_mode = None;
+        forget_mode(st);
         return Ok(());
     };
 
@@ -384,6 +431,7 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         ctx.warnings.push(format!("the SELINUX= line of {SELINUX_CONFIG} was changed since lgp set it: that line stays"));
     }
     let named = selinux_line(&pristine).and_then(|r| line_mode(&pristine[r]));
+    drop_stale_mode(st, boot.as_deref(), running, named);
     match (wanted, running) {
         (Some(_), None) => {
             ctx.warnings.push(SELINUX_DISABLED.to_owned());
@@ -393,7 +441,7 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
             ctx.warnings.push(SELINUX_DISABLED.to_owned());
             Ok(())
         }
-        (Some(w), Some(now)) => selinux_apply(ctx, st, &text, pristine, named, now, w),
+        (Some(w), Some(now)) => selinux_apply(ctx, st, &text, pristine, (named, now, w), boot),
         (None, _) => selinux_revert(ctx, st, &text, pristine, named, running),
     }
 }
@@ -407,7 +455,9 @@ fn refuse_disabled(before: &str, after: &str) -> Result<()> {
 
 /// The policy's mode: the records first, then `setenforce`, then the file. A failed
 /// write moves SELinux back only towards enforcing.
-fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: String, named: Option<bool>, now: bool, w: bool) -> Result<()> {
+/// `modes` is (the mode the restored line names, the running mode, the wanted mode).
+fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: String, modes: (Option<bool>, bool, bool), boot: Option<String>) -> Result<()> {
+    let (named, now, w) = modes;
     let (new_text, rec) = if named == Some(w) {
         (pristine, None)
     } else {
@@ -422,7 +472,10 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
         return Ok(());
     }
     let before = st.clone();
-    st.selinux_mode.get_or_insert_with(|| mode_name(now).to_owned());
+    if st.selinux_mode.is_none() {
+        st.selinux_mode = Some(mode_name(now).to_owned());
+        st.selinux_boot = boot;
+    }
     if file {
         st.selinux = rec;
     }
@@ -442,6 +495,7 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
             // The running mode goes back only to enforcing, never to permissive.
             if !run || (now && setenforce(ctx.sys, true).is_ok()) {
                 st.selinux_mode = before.selinux_mode.clone();
+                st.selinux_boot = before.selinux_boot.clone();
             }
             return Err(e);
         }
@@ -468,14 +522,14 @@ fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Str
         ctx.changes.push(config_change(text, &pristine));
     }
     st.selinux = None;
-    st.selinux_mode = None;
+    forget_mode(st);
     Ok(())
 }
 
-/// `setenforce` back to the mode SELinux ran in before lgp, or, with no record of it,
-/// to the mode the restored line names (`named`).
+/// `setenforce` back to the mode SELinux ran in before lgp, or, with no record of it
+/// from this boot, to the mode the restored line names (`named`): [`put_back_mode`].
 fn revert_running(ctx: &mut CseCtx, st: &MacState, running: Option<bool>, named: Option<bool>) -> Result<()> {
-    let target = st.selinux_mode.as_deref().and_then(parse_mode).or(named);
+    let target = put_back_mode(st, boot_id(ctx.sys).as_deref(), running, named);
     if let (Some(now), Some(t)) = (running, target) {
         if now != t {
             setenforce(ctx.sys, t)?;

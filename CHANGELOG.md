@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- *AppArmor and SELinux Mode*: after a restart, unlinking the SELinux mode policy (or
+  `lgp leave`) no longer runs `setenforce` to the running mode lgp recorded before the
+  restart. With SELINUX=enforcing in `/etc/selinux/config` and a `setenforce 0` by hand,
+  an Enforcing policy, a restart and then an unlink left SELinux Permissive against its
+  own config. lgp now keeps the boot id with the recorded running mode, drops a record
+  from an earlier boot, and then returns SELinux to the mode the restored `SELINUX=` line
+  names. A record from an older lgp without a boot id is dropped when SELinux already
+  runs the mode of the restored line.
+
 ## [0.1.0-alpha.7] - 2026-12-12
 
 ### Fixed
