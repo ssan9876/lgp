@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`lgp result` exits 1 when no result is saved**, as `lgp result --html` does. It
+  printed "No policy has been applied yet. Run `sudo lgp update`." and exited 0, also for
+  `--user` and `--json`, so a script read success for a user never refreshed, and the hint
+  named the computer. Text, `--json` and `--html` now give the same message on standard
+  error and exit 1: for the computer "No policy has been applied yet. Run `sudo lgp
+  update`.", for a user "no policy result is saved for user <name>: run `sudo lgp update
+  --user <name>`, or log in as <name>". Upgrade note: a script that ran `lgp result` and
+  relied on exit 0 before the first refresh now sees exit 1.
+
 ### Fixed
 
 - **Change watch after a clock step**: when the computer's clock stepped (a time sync
@@ -45,6 +56,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The RSOP now keeps when its fingerprint was read online (`watch_read_at`), unchanged
   by offline refreshes, and the watch's starting point follows that: the edit is seen
   at the first check after the domain is back.
+- **`lgp result --html <FILE> --all-users` writes the report when one user's saved
+  result cannot be read** (a truncated file, or one from another lgp version). It
+  failed on that file and wrote nothing, not even the computer's section. It now
+  leaves that user out, lists the file and the reason under Errors at the top of the
+  report, warns on standard error, and writes the computer and the other users (exit 0).
+  An unreadable computer result still fails the command.
+- **`lgp result --html <FILE>` can no longer be raced into replacing a device.** It
+  checked the target by path and then renamed over it by path, so a user who controls
+  a directory on the path could swap it for a symlink in between, and root's rename
+  replaced a device elsewhere with the report. lgp now opens the target's directory
+  once and checks, writes and renames in that open directory. The directory itself
+  must not be a symlink (`lgp result --html /tmp/link/report.html`, with `link` a
+  symlink, is refused; a symlink further up the path is followed as before).
+- **`lgp admx --out <DIR>` no longer writes through a symlink or into a device or fifo.**
+  It wrote `LinuxGP.admx` and `<lang>/LinuxGP.adml` with a plain write, so run with sudo
+  a symlink planted at either name overwrote the file it pointed to, and a device or fifo
+  there was written into. It now writes them as `lgp result --html` writes its report:
+  each must be new or a regular file, which is replaced whole; anything else there is
+  refused and left as it is. As there, the directory a file goes into must not itself
+  be a symlink (`--out` naming a symlink to a directory is refused).
+- **`lgp result --html <FILE>` writes where a plain write would.** It refused a writable
+  file in a directory the user cannot write ("cannot create a file in <dir>: Permission
+  denied"), and a legal file name over about 230 bytes ("File name too long"), because
+  its temp file is made next to the target and its name grew with the target's. The temp
+  name is now `.lgp-tmp.<pid>-<n>`, whatever the target's length, and when the directory
+  does not let lgp create it but the target is a regular file lgp may write, the file is
+  truncated and written in place (opened without following a symlink, and refused unless
+  it is a regular file). A failure names the target as well as the directory. The same
+  holds for `lgp admx --out`.
 - *AppArmor and SELinux Mode*: after a restart, unlinking the SELinux mode policy (or
   `lgp leave`) no longer runs `setenforce` to the running mode lgp recorded before the
   restart. With SELINUX=enforcing in `/etc/selinux/config` and a `setenforce 0` by hand,

@@ -12,6 +12,7 @@ mod engine;
 mod hosts;
 mod join;
 mod link;
+mod outfile;
 mod pam;
 mod pam_setup;
 mod rsop;
@@ -215,21 +216,25 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if failed { 1 } else { 0 });
         }
         Command::Result { user, html: Some(out), all_users, .. } => {
-            let rsops = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
-            let report = rsop_html::render_html(&rsops, &rsop_html::HostInfo::read(&sys)?);
+            let c = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
+            for note in &c.unreadable {
+                eprintln!("lgp: warning: left out of the report: {note}");
+            }
+            let report = rsop_html::render_html(&c.rsops, &c.unreadable, &rsop_html::HostInfo::read(&sys)?);
             if rsop_html::write_report(out, &report, &mut std::io::stdout())? {
                 println!("Wrote {}", out.display());
             }
         }
         Command::Result { user, json, .. } => {
-            let key = match user {
-                None => "machine".to_owned(),
-                Some(u) => rsop::key_for(&Principal::User { name: u.clone(), ccache: None }),
+            let principal = match user {
+                None => Principal::Machine,
+                Some(u) => Principal::User { name: u.clone(), ccache: None },
             };
-            match rsop::load(&sys, &key)? {
-                None => println!("{}", rsop::NOTHING_APPLIED),
-                Some(r) if *json => println!("{}", serde_json::to_string_pretty(&r)?),
-                Some(r) => print_rsop(&r, true),
+            let r = rsop::load_required(&sys, &principal)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print_rsop(&r, true);
             }
         }
         Command::Daemon => {
@@ -265,8 +270,9 @@ fn run(cli: Cli) -> Result<i32> {
             std::fs::create_dir_all(out.join(lang))?;
             let admx_path = out.join(format!("{stem}.admx"));
             let adml_path = out.join(lang).join(format!("{stem}.adml"));
-            std::fs::write(&admx_path, admx::render_admx(d))?;
-            std::fs::write(&adml_path, admx::render_adml(d))?;
+            const REFUSAL: &str = "lgp writes the templates only to new or regular files";
+            outfile::write(&admx_path, admx::render_admx(d).as_bytes(), REFUSAL)?;
+            outfile::write(&adml_path, admx::render_adml(d).as_bytes(), REFUSAL)?;
             println!("Wrote {} and {}", admx_path.display(), adml_path.display());
             println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
             println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
@@ -342,6 +348,63 @@ mod tests {
 
     const ALL: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+    fn result_argv(root: &Path, args: &[&str]) -> Vec<String> {
+        let mut argv = vec!["lgp".to_owned(), "--root".into(), root.display().to_string(), "result".into()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        argv
+    }
+
+    fn saved_rsop(principal: &str, scope: &str) -> Rsop {
+        serde_json::from_value(serde_json::json!({
+            "scope": scope, "principal": principal, "principal_dn": null, "time": "2026-12-10 09:00:00 +01:00",
+            "online": true, "dc": "dc1.corp.example.com", "site": null, "applied": [], "denied": [], "extensions": [], "settings": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn admx_out_writes_both_templates_and_refuses_what_is_not_a_regular_file() {
+        use std::os::unix::fs::FileTypeExt;
+        let d = tempfile::tempdir().unwrap();
+        let stem = admx::file_stem(Definitions::builtin());
+        let (admx_name, adml_name) = (format!("{stem}.admx"), format!("en-US/{stem}.adml"));
+        let admx_cmd = |out: &Path| run(Cli::try_parse_from(["lgp", "admx", "--out", out.to_str().unwrap()]).unwrap());
+        let refused = |out: &Path, file: &str, what: &str| {
+            let err = format!("{:#}", admx_cmd(out).unwrap_err());
+            let want = format!("{} is {what}, not a regular file; lgp writes the templates only to new or regular files", out.join(file).display());
+            assert!(err.contains(&want), "{err}");
+        };
+
+        let ok = d.path().join("ok");
+        assert_eq!(admx_cmd(&ok).unwrap(), 0);
+        assert!(std::fs::read_to_string(ok.join(&admx_name)).unwrap().contains("<policyDefinitions "));
+        assert!(std::fs::read_to_string(ok.join(&adml_name)).unwrap().contains("<policyDefinitionResources "));
+
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let s = d.path().join("s");
+        std::fs::create_dir_all(s.join("en-US")).unwrap();
+        std::os::unix::fs::symlink(&victim, s.join(&admx_name)).unwrap();
+        refused(&s, &admx_name, "a symlink");
+        assert_eq!(std::fs::read_link(s.join(&admx_name)).unwrap(), victim);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+        // A fifo must be refused before any open: with no reader the open would block.
+        let f = d.path().join("f");
+        std::fs::create_dir_all(f.join("en-US")).unwrap();
+        let c = std::ffi::CString::new(f.join(&adml_name).to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        refused(&f, &adml_name, "a fifo");
+        assert!(std::fs::symlink_metadata(f.join(&adml_name)).unwrap().file_type().is_fifo());
+
+        let g = d.path().join("g");
+        std::fs::create_dir_all(g.join(&adml_name)).unwrap();
+        std::fs::write(g.join(&adml_name).join("keep"), "x").unwrap();
+        refused(&g, &adml_name, "a directory");
+        assert_eq!(std::fs::read_to_string(g.join(&adml_name).join("keep")).unwrap(), "x");
+    }
+
     #[test]
     fn path_gets_the_system_directories() {
         assert_eq!(system_path(None).unwrap(), ALL);
@@ -355,27 +418,16 @@ mod tests {
     fn result_html_writes_the_report_from_saved_results() {
         let (dir, sys, _fake) = sys::testing::sys();
         let out = dir.path().join("report.html");
-        let cli = |args: &[&str]| {
-            let mut argv = vec!["lgp".to_owned(), "--root".into(), dir.path().display().to_string(), "result".into()];
-            argv.extend(args.iter().map(|a| a.to_string()));
-            Cli::try_parse_from(argv)
-        };
+        let cli = |args: &[&str]| Cli::try_parse_from(result_argv(dir.path(), args));
         let html = ["--html", out.to_str().unwrap()];
 
         // Never refreshed: fails with `lgp result`'s message, and writes nothing.
         assert_eq!(run(cli(&html).unwrap()).unwrap_err().to_string(), rsop::NOTHING_APPLIED);
         assert!(!out.exists());
 
-        let saved = |principal: &str, scope: &str| -> Rsop {
-            serde_json::from_value(serde_json::json!({
-                "scope": scope, "principal": principal, "principal_dn": null, "time": "2026-12-10 09:00:00 +01:00",
-                "online": true, "dc": "dc1.corp.example.com", "site": null, "applied": [], "denied": [], "extensions": [], "settings": [],
-            }))
-            .unwrap()
-        };
-        rsop::save(&sys, "machine", &saved("LINUX01$", "machine")).unwrap();
-        rsop::save(&sys, "user-jdoe", &saved("jdoe", "user")).unwrap();
-        rsop::save(&sys, "user-asmith", &saved("asmith", "user")).unwrap();
+        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
+        rsop::save(&sys, "user-jdoe", &saved_rsop("jdoe", "user")).unwrap();
+        rsop::save(&sys, "user-asmith", &saved_rsop("asmith", "user")).unwrap();
         // Each run starts with no report, so every assertion reads that run's file.
         let report = |extra: &[&str]| {
             let _ = std::fs::remove_file(&out);
@@ -399,5 +451,42 @@ mod tests {
         // --json with --html, and --all-users without --html, are usage errors.
         assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
         assert!(cli(&["--all-users"]).is_err());
+    }
+
+    #[test]
+    fn result_html_all_users_writes_the_report_past_an_unreadable_user_result() {
+        let (dir, sys, _fake) = sys::testing::sys();
+        let out = dir.path().join("all.html");
+        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
+        rsop::save(&sys, "user-jdoe", &saved_rsop("jdoe", "user")).unwrap();
+        sys.write_file(format!("{}/rsop/user-broken.json", config::STATE_DIR), b"{", 0o644).unwrap();
+        let argv = result_argv(dir.path(), &["--html", out.to_str().unwrap(), "--all-users"]);
+        assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), 0);
+        let html = std::fs::read_to_string(&out).unwrap();
+        assert!(html.contains("LINUX01$") && html.contains("<span class=\"scope\">USER</span> jdoe"), "{html}");
+        assert!(html.contains("<h2>Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
+    }
+
+    /// `main` turns an error from `run` into exit 1, so an error here is the command failing.
+    #[test]
+    fn result_without_a_saved_result_fails_the_same_in_every_form() {
+        let (dir, sys, _fake) = sys::testing::sys();
+        let result = |args: &[&str]| run(Cli::try_parse_from(result_argv(dir.path(), args)).unwrap());
+        let err = |args: &[&str]| format!("{:#}", result(args).expect_err("must fail"));
+        let forms: [&[&str]; 3] = [&[], &["--json"], &["--html", "-"]];
+
+        for form in forms {
+            assert_eq!(err(form), rsop::NOTHING_APPLIED, "{form:?}");
+        }
+
+        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
+        // A user's hint names the user: the computer's would send them to refresh the wrong principal.
+        let want = "no policy result is saved for user nosuchuser: run `sudo lgp update --user nosuchuser`, or log in as nosuchuser";
+        for form in forms {
+            assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), want, "{form:?}");
+        }
+        for form in [&[][..], &["--json"]] {
+            assert_eq!(result(form).unwrap(), 0, "{form:?}");
+        }
     }
 }
