@@ -142,8 +142,10 @@ fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
 
 /// systemd reads a changed drop-in only at `daemon-reload`, and a running timer
 /// keeps the time it computed until it restarts (`try-restart`: only if it runs).
-fn reload_timers(ctx: &mut CseCtx, timers: &[&str]) -> Result<()> {
-    if timers.is_empty() {
+/// `dropin_changed`: lgp wrote or removed a timer drop-in; `timers`: those to
+/// re-arm then. Both package families go through here, the revert included.
+fn reload_timers(ctx: &mut CseCtx, dropin_changed: bool, timers: &[&str]) -> Result<()> {
+    if !dropin_changed {
         return Ok(());
     }
     systemctl(ctx.sys, &["daemon-reload"])?;
@@ -161,17 +163,20 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     let mut unset = None;
     if let Some(w) = w {
         if ctx.distro.package_installed(ctx.sys, "unattended-upgrades")? {
-            if let Some(conf) = apt_conf(ctx.distro, w) {
-                desired.push(DesiredFile::new(APT_CONF, conf, 0o644));
-                if let Some(t) = &w.time {
-                    desired.push(timer_dropin(if w.mode == Mode::Download { APT_DOWNLOAD_TIMER_DROPIN } else { APT_UPGRADE_TIMER_DROPIN }, t));
+            match apt_conf(ctx.distro, w) {
+                Ok(conf) => {
+                    desired.push(DesiredFile::new(APT_CONF, conf, 0o644));
+                    if let Some(t) = &w.time {
+                        desired.push(timer_dropin(if w.mode == Mode::Download { APT_DOWNLOAD_TIMER_DROPIN } else { APT_UPGRADE_TIMER_DROPIN }, t));
+                    }
                 }
-            } else {
-                ctx.warnings.push(format!(
-                    "{:?} is like Ubuntu but its os-release has no UBUNTU_CODENAME: lgp cannot name Ubuntu's update origins, so automatic updates are left to the distribution",
-                    ctx.distro.id
-                ));
-                unset = Some("cannot set the update origins: no UBUNTU_CODENAME in os-release".to_owned());
+                Err(NoCodename { archive, field }) => {
+                    ctx.warnings.push(format!(
+                        "{:?} is like {archive} but its os-release has no {field}: lgp cannot name {archive}'s update origins, so automatic updates are left to the distribution",
+                        ctx.distro.id
+                    ));
+                    unset = Some(format!("cannot set the update origins: no {field} in os-release"));
+                }
             }
         } else if w.mode != Mode::Off {
             ctx.warnings.push(missing("unattended-upgrades"));
@@ -183,7 +188,7 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
         .filter(|(p, _)| changed.iter().any(|c| c == p))
         .map(|(_, t)| t)
         .collect();
-    reload_timers(ctx, &timers)?;
+    reload_timers(ctx, !timers.is_empty(), &timers)?;
     Ok(unset.map_or(Outcome::Applied, Outcome::NotApplicable))
 }
 
@@ -197,29 +202,43 @@ const DEBIAN_SECURITY: [&str; 2] =
     ["origin=Debian,codename=${distro_codename},label=Debian-Security", "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"];
 const DEBIAN_ALL: [&str; 2] = ["origin=Debian,codename=${distro_codename},label=Debian", "origin=Debian,codename=${distro_codename}-updates"];
 
+/// A derivative whose os-release does not name the release it is built on.
+#[derive(Debug, PartialEq, Eq)]
+struct NoCodename {
+    /// "Ubuntu" or "Debian".
+    archive: &'static str,
+    /// The os-release field that was missing.
+    field: &'static str,
+}
+
 /// The origin list unattended-upgrades reads on `distro` and its entries:
 /// security, then with `all` the release and its updates. unattended-upgrade
-/// fills `${distro_id}` and `${distro_codename}` from lsb_release, which on an
-/// Ubuntu derivative names the derivative (Linuxmint, wilma) and matches no
-/// Ubuntu archive, so a derivative gets Ubuntu's origins literally with its
-/// UBUNTU_CODENAME (its own repositories are not added); `None` when
-/// os-release gives none.
-fn origins(distro: &Distro, all: bool) -> Option<(&'static str, Vec<String>)> {
-    let list = |security: &[&str], rest: &[&str]| -> Vec<String> { security.iter().chain(rest.iter().filter(|_| all)).map(|o| o.to_string()).collect() };
-    if distro.id == "ubuntu" {
-        Some(("Allowed-Origins", list(&UBUNTU_SECURITY, &UBUNTU_ALL)))
-    } else if distro.id_like.iter().any(|l| l == "ubuntu") {
-        let codename = distro.ubuntu_codename.as_str();
-        let literal = |o: String| o.replace("${distro_id}", "Ubuntu").replace("${distro_codename}", codename);
-        (!codename.is_empty()).then(|| ("Allowed-Origins", list(&UBUNTU_SECURITY, &UBUNTU_ALL).into_iter().map(literal).collect()))
+/// fills `${distro_id}` and `${distro_codename}` from lsb_release, which on a
+/// derivative names the derivative (Linuxmint, wilma; LMDE: faye) and matches
+/// no archive. So Ubuntu and Debian keep the variables, and a derivative gets
+/// the origins of the archive it is built on (ID_LIKE=ubuntu: Ubuntu's, else
+/// Debian's) literally, with os-release's UBUNTU_CODENAME or DEBIAN_CODENAME;
+/// its own repositories are not added.
+fn origins(distro: &Distro, all: bool) -> Result<(&'static str, Vec<String>), NoCodename> {
+    let like = |name: &str| distro.id == name || distro.id_like.iter().any(|l| l == name);
+    let (archive, field, codename, list, security, rest): (_, _, _, _, &[&str], &[&str]) = if like("ubuntu") {
+        ("Ubuntu", "UBUNTU_CODENAME", &distro.ubuntu_codename, "Allowed-Origins", &UBUNTU_SECURITY, &UBUNTU_ALL)
     } else {
-        Some(("Origins-Pattern", list(&DEBIAN_SECURITY, &DEBIAN_ALL)))
+        ("Debian", "DEBIAN_CODENAME", &distro.debian_codename, "Origins-Pattern", &DEBIAN_SECURITY, &DEBIAN_ALL)
+    };
+    let entries = security.iter().chain(rest.iter().filter(|_| all)).map(|o| o.to_string());
+    if distro.id == archive.to_ascii_lowercase() {
+        Ok((list, entries.collect()))
+    } else if codename.is_empty() {
+        Err(NoCodename { archive, field })
+    } else {
+        Ok((list, entries.map(|o| o.replace("${distro_id}", archive).replace("${distro_codename}", codename)).collect()))
     }
 }
 
-/// The apt.conf.d file for `w`; `None` when lgp cannot name the origins it
+/// The apt.conf.d file for `w`; an error when lgp cannot name the origins it
 /// installs from (see [`origins`]).
-fn apt_conf(distro: &Distro, w: &Wanted) -> Option<String> {
+fn apt_conf(distro: &Distro, w: &Wanted) -> Result<String, NoCodename> {
     let (lists, download, install) = match w.mode {
         Mode::Off => (false, false, false),
         Mode::Download => (true, true, false),
@@ -231,7 +250,7 @@ fn apt_conf(distro: &Distro, w: &Wanted) -> Option<String> {
     s.push_str(&format!("APT::Periodic::Download-Upgradeable-Packages \"{}\";\n", flag(download)));
     s.push_str(&format!("APT::Periodic::Unattended-Upgrade \"{}\";\n", flag(install)));
     if !install {
-        return Some(s);
+        return Ok(s);
     }
     let (list, origins) = origins(distro, w.mode == Mode::All)?;
     s.push_str(&format!("Unattended-Upgrade::Automatic-Reboot \"{}\";\n", w.reboot.is_some()));
@@ -245,7 +264,7 @@ fn apt_conf(distro: &Distro, w: &Wanted) -> Option<String> {
         s.push_str(&format!("\t\"{o}\";\n"));
     }
     s.push_str("};\n");
-    Some(s)
+    Ok(s)
 }
 
 // ------------------------------------------------------------------ RHEL family
@@ -272,16 +291,18 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     }
     let changed = ctx.sync_files_changed(&desired)?;
     let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
-    if dropin_changed {
-        systemctl(ctx.sys, &["daemon-reload"])?;
-    }
-
     let mut st: UpdatesState = ctx.state.cse_get(ID);
-    if timer.is_none() && st.timer_was.is_empty() {
+    if timer.is_none() && st.timer_was.is_empty() && !dropin_changed {
         return Ok(Outcome::Applied);
     }
     let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
-    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now, dropin_changed) };
+    // Re-armed only when enabled: try-restart refuses a masked or missing unit,
+    // and `enable --now` below starts a disabled one with the new drop-in.
+    reload_timers(ctx, dropin_changed, if now == "enabled" { &[DNF_TIMER] } else { &[] })?;
+    if timer.is_none() && st.timer_was.is_empty() {
+        return Ok(Outcome::Applied);
+    }
+    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now) };
     // Forgotten only once put back: a failed revert tries again next time.
     if timer.is_none() && result.is_ok() {
         st.timer_was.clear();
@@ -293,7 +314,7 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
 
 /// Enables or disables dnf-automatic.timer as `timer` asks, recording the
 /// enablement lgp changed; with `timer` `None`, puts the recorded one back.
-fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str, dropin_changed: bool) -> Result<()> {
+fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str) -> Result<()> {
     let on = now == "enabled";
     let want = match timer {
         Some(w) => w,
@@ -301,9 +322,6 @@ fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: 
         None => on,
     };
     if want == on {
-        if on && dropin_changed {
-            systemctl(ctx.sys, &["try-restart", DNF_TIMER])?;
-        }
         return Ok(());
     }
     if timer.is_some() && st.timer_was.is_empty() {

@@ -45,6 +45,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The RSOP now keeps when its fingerprint was read online (`watch_read_at`), unchanged
   by offline refreshes, and the watch's starting point follows that: the edit is seen
   at the first check after the domain is back.
+- *AppArmor and SELinux Mode*: after a restart, unlinking the SELinux mode policy (or
+  `lgp leave`) no longer runs `setenforce` to the running mode lgp recorded before the
+  restart. With SELINUX=enforcing in `/etc/selinux/config` and a `setenforce 0` by hand,
+  an Enforcing policy, a restart and then an unlink left SELinux Permissive against its
+  own config. lgp now keeps the boot id with the recorded running mode, drops a record
+  from an earlier boot, and then returns SELinux to the mode the restored `SELINUX=` line
+  names. A record from an older lgp without a boot id is dropped when SELinux already
+  runs the mode of the restored line.
+- *AppArmor and SELinux Mode*: a `SELINUX=` line changed by hand while the SELinux mode
+  policy still applies no longer gets the warning "that line stays" in the refresh that
+  replaces it. lgp sets its line again and reports one change naming the replaced line,
+  which it puts back when the policy goes. A hand edit to the other mode's plain line
+  (`SELINUX=enforcing` over lgp's `SELINUX=permissive`) is now told from lgp's own line
+  by lgp's record, so it is treated as the admin's line instead of being reverted.
+- *AppArmor and SELinux Mode*: a profile listed in *AppArmor profiles in complain mode*
+  that is disabled (an entry in `/etc/apparmor.d/disable`, as `aa-disable` makes) is no
+  longer reported as put in complain mode. `apparmor_parser` skips such a profile with
+  exit 0, so it was not loaded at all. lgp now leaves it alone with a warning: no
+  force-complain symlink, no reload, no record. A profile lgp put in complain mode and
+  someone disabled since loses lgp's symlink without a reload, and the change says so
+  instead of "the mode its file sets".
+- **Automatic updates on the RHEL family**: setting the policy back to Not configured
+  on a host whose `dnf-automatic.timer` was enabled before lgp removed lgp's run-time
+  drop-in and reloaded systemd, but the running timer kept lgp's time until the next
+  reboot. lgp now restarts the timer (`systemctl try-restart`) whenever it writes or
+  removes its drop-in and the timer is enabled, as it already did for apt's timers.
+- **Automatic updates on Debian derivatives** (LMDE): Install security updates and
+  Install all updates installed nothing while `lgp result` said OK, because
+  unattended-upgrade read `codename=${distro_codename}` as the derivative's (`faye` on
+  LMDE 6), which matches no Debian archive. lgp now writes Debian's origins literally
+  with the `DEBIAN_CODENAME` of os-release (`origin=Debian,codename=bookworm-security`).
+  A Debian derivative without `DEBIAN_CODENAME` (Kali, Raspbian) gets a warning and
+  *Automatic Updates* reported not applicable instead of OK; Download only still
+  applies. Debian and Ubuntu themselves are unchanged.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 
