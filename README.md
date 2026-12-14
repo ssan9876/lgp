@@ -884,7 +884,9 @@ file: without a record from the current boot, lgp uses the mode the line names. 
 created, told apart from others by device, inode and change time, not just by name.
 It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
 symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone
-changed after lgp set it. When lgp's own symlink was changed since (for example by
+changed after lgp set it. While the policy still applies, lgp sets its line again over
+such a line when the line names another mode, and puts that line back when the policy
+goes. When lgp's own symlink was changed since (for example by
 `chown -h`), lgp can no longer tell it from someone else's: it stays, and the refresh
 and `lgp leave` warn by name that it keeps that profile in complain mode. If
 `setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only

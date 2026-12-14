@@ -164,6 +164,88 @@ fn ac1_a_line_changed_since_stays() {
     assert_eq!(state(&h), MacState::default());
 }
 
+/// REV-mac-mode-2: a line someone changed while the policy still applies is replaced by
+/// lgp's again, without a warning that it stays, and recorded as the line to put back:
+/// the unlink brings their line back.
+#[test]
+fn ac1_a_line_changed_while_the_policy_applies_is_replaced_and_put_back() {
+    let theirs = "SELINUX=enforcing # on again until the audit";
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{theirs}\n"));
+    h.put(SELINUX_CONFIG, &edited);
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(r.changes.len(), 1, "{:?}", r.changes);
+    assert!(r.changes[0].contains(&format!("SELINUX=permissive (was {theirs}, changed by hand")), "{:?}", r.changes);
+    assert!(r.changes[0].contains("puts that line back when the policy goes"), "{:?}", r.changes);
+    let marked = ROCKY_CONFIG.replace("SELINUX=enforcing\n", &format!("{SELINUX_MARK}{theirs}\nSELINUX=permissive\n"));
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), marked);
+    assert_eq!(state(&h).selinux.unwrap().line.as_deref(), Some(theirs));
+    let r = h.run(&MacMode);
+    assert!(r.changes.is_empty() && r.warnings.is_empty(), "{r:?}");
+
+    h.clear();
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace("SELINUX=enforcing", theirs));
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+    assert_eq!(state(&h), MacState::default());
+}
+
+/// REV-mac-mode-2: lgp's line edited by hand to the other mode's plain line (one lgp
+/// could have written) is theirs, not lgp's: while the policy applies it is recorded
+/// as the line to put back, and at the revert it stays, with the warning.
+#[test]
+fn ac1_a_hand_edit_to_the_other_plain_line_is_theirs() {
+    let config = ROCKY_CONFIG.replace("SELINUX=enforcing", "SELINUX=enforcing # stock");
+    let hand_edit = |h: &Harness| {
+        let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", "\nSELINUX=enforcing\n");
+        h.put(SELINUX_CONFIG, &edited);
+    };
+    let mut h = rocky(true, &config);
+    permissive(&mut h);
+    h.run(&MacMode);
+    hand_edit(&h);
+    let r = h.run(&MacMode);
+    assert!(r.warnings.is_empty(), "{r:?}");
+    assert_eq!(state(&h).selinux.unwrap().line.as_deref(), Some("SELINUX=enforcing"));
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+
+    let mut h = rocky(true, &config);
+    permissive(&mut h);
+    h.run(&MacMode);
+    hand_edit(&h);
+    h.clear();
+    let r = h.run(&MacMode);
+    assert!(r.warnings.iter().any(|w| w.contains("that line stays")), "{r:?}");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+    assert_eq!(state(&h), MacState::default());
+}
+
+/// REV-mac-mode-2: a line changed by hand that already gives the policy's mode stays
+/// while the policy applies: lgp takes only its mark out, says so, and the line is
+/// no longer lgp's to put back.
+#[test]
+fn ac1_a_changed_line_that_gives_the_policys_mode_stays() {
+    let theirs = "SELINUX=permissive # until the app is fixed";
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{theirs}\n"));
+    h.put(SELINUX_CONFIG, &edited);
+    let r = h.run(&MacMode);
+    assert!(r.warnings.iter().any(|w| w.contains("that line stays")), "{r:?}");
+    assert_eq!(r.changes, [format!("{SELINUX_CONFIG}: removed lgp's mark above {theirs}, a line changed by hand since lgp set it")]);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace("SELINUX=enforcing", theirs));
+    assert_eq!(state(&h).selinux, None);
+}
+
 /// AC1: a failed setenforce changes nothing: the file and the record stay as they were.
 #[test]
 fn ac1_failed_setenforce_changes_nothing() {

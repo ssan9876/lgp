@@ -317,7 +317,8 @@ pub fn set_selinux_line(text: &str, enforcing: bool) -> (String, SelinuxRecord) 
 /// lgp's own line is never taken for the original. With a record, lgp's line is undone
 /// also when its mark is gone (a tool that strips comments). A file converted to CRLF
 /// since keeps its line ends. A line that lgp did not write is someone else's and stays:
-/// only the mark goes, and the bool is false.
+/// only the mark goes, and the bool is false. With a record, lgp's line is the one it
+/// recorded writing, so a hand edit to the other mode's plain line is someone else's too.
 pub fn restore_selinux_line(text: &str, rec: Option<&SelinuxRecord>) -> (String, bool) {
     if let Some(r) = selinux_line(text) {
         let line = &text[r.clone()];
@@ -348,7 +349,11 @@ pub fn restore_selinux_line(text: &str, rec: Option<&SelinuxRecord>) -> (String,
                     None if said.starts_with(SELINUX_KEY) => Some(Some(said.to_owned())),
                     None => None,
                 };
-                if let (Some(original), true) = (original, LGP_LINES.contains(&body)) {
+                let lgps = match rec {
+                    Some(rec) => body == rec.written,
+                    None => LGP_LINES.contains(&body),
+                };
+                if let (Some(original), true) = (original, lgps) {
                     return (put_back(s, original), true);
                 }
             }
@@ -426,10 +431,9 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         return Ok(());
     };
 
+    // `changed`: someone changed lgp's line since lgp set it; `pristine` holds their line.
     let (pristine, ours) = restore_selinux_line(&text, st.selinux.as_ref());
-    if !ours {
-        ctx.warnings.push(format!("the SELINUX= line of {SELINUX_CONFIG} was changed since lgp set it: that line stays"));
-    }
+    let changed = !ours;
     let named = selinux_line(&pristine).and_then(|r| line_mode(&pristine[r]));
     drop_stale_mode(st, boot.as_deref(), running, named);
     match (wanted, running) {
@@ -441,8 +445,8 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
             ctx.warnings.push(SELINUX_DISABLED.to_owned());
             Ok(())
         }
-        (Some(w), Some(now)) => selinux_apply(ctx, st, &text, pristine, (named, now, w), boot),
-        (None, _) => selinux_revert(ctx, st, &text, pristine, named, running),
+        (Some(w), Some(now)) => selinux_apply(ctx, st, &text, (pristine, changed), (named, now, w), boot),
+        (None, _) => selinux_revert(ctx, st, &text, (pristine, changed), named, running),
     }
 }
 
@@ -455,9 +459,11 @@ fn refuse_disabled(before: &str, after: &str) -> Result<()> {
 
 /// The policy's mode: the records first, then `setenforce`, then the file. A failed
 /// write moves SELinux back only towards enforcing.
-/// `modes` is (the mode the restored line names, the running mode, the wanted mode).
-fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: String, modes: (Option<bool>, bool, bool), boot: Option<String>) -> Result<()> {
-    let (named, now, w) = modes;
+/// `restored` is the file with lgp's edit undone, and whether someone changed lgp's line
+/// since ([`changed_line`]); `modes` is (the mode the restored line names, the running
+/// mode, the wanted mode).
+fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (String, bool), modes: (Option<bool>, bool, bool), boot: Option<String>) -> Result<()> {
+    let ((pristine, changed), (named, now, w)) = (restored, modes);
     let (new_text, rec) = if named == Some(w) {
         (pristine, None)
     } else {
@@ -499,7 +505,8 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
             }
             return Err(e);
         }
-        ctx.changes.push(config_change(text, &new_text));
+        let change = if changed { changed_line(ctx, st.selinux.as_ref(), &new_text) } else { config_change(text, &new_text) };
+        ctx.changes.push(change);
     }
     if run {
         ctx.changes.push(format!("SELinux mode: {} -> {} (setenforce {})", mode_name(now), mode_name(w), u8::from(w)));
@@ -510,7 +517,9 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
 /// Back to what was there before lgp: the running mode first, so a file that cannot be
 /// written leaves SELinux in its mode from before lgp, and the records stay for the next
 /// refresh to finish.
-fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: String, named: Option<bool>, running: Option<bool>) -> Result<()> {
+fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (String, bool), named: Option<bool>, running: Option<bool>) -> Result<()> {
+    let (pristine, changed) = restored;
+    let note = changed.then(|| changed_line(ctx, None, &pristine));
     refuse_disabled(text, &pristine)?;
     revert_running(ctx, st, running, named)?;
     if pristine != text {
@@ -519,11 +528,35 @@ fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Str
                 .push(format!("cannot put the original SELINUX= line back in {SELINUX_CONFIG} ({e:#}); lgp keeps its record and the next refresh tries again"));
             return Ok(());
         }
-        ctx.changes.push(config_change(text, &pristine));
+        ctx.changes.push(note.unwrap_or_else(|| config_change(text, &pristine)));
     }
     st.selinux = None;
     forget_mode(st);
     Ok(())
+}
+
+/// What lgp says about a `SELINUX=` line someone changed since lgp set it, once per
+/// refresh: the one place that words what becomes of it. While the policy applies and
+/// needs another mode, lgp sets its line again over theirs and records theirs as the
+/// line to put back (`rec`, the record of that edit): only a change line, no warning.
+/// When the policy goes, or their line already gives the policy's mode, their line
+/// stays in `after` and is no longer lgp's: a warning, and a change line saying that
+/// only lgp's mark went. Returns the change line to report once the file is written.
+fn changed_line(ctx: &mut CseCtx, rec: Option<&SelinuxRecord>, after: &str) -> String {
+    if let Some(rec) = rec {
+        return match &rec.line {
+            Some(theirs) => format!(
+                "{SELINUX_CONFIG}: {} (was {theirs}, changed by hand since lgp set it; lgp puts that line back when the policy goes)",
+                rec.written
+            ),
+            None => format!("{SELINUX_CONFIG}: {} (lgp's line was taken out by hand since lgp set it; it goes again when the policy goes)", rec.written),
+        };
+    }
+    ctx.warnings.push(format!("the SELINUX= line of {SELINUX_CONFIG} was changed since lgp set it: that line stays"));
+    match selinux_line(after) {
+        Some(r) => format!("{SELINUX_CONFIG}: removed lgp's mark above {}, a line changed by hand since lgp set it", &after[r]),
+        None => format!("{SELINUX_CONFIG}: removed lgp's mark (its SELINUX= line was taken out by hand since lgp set it)"),
+    }
 }
 
 /// `setenforce` back to the mode SELinux ran in before lgp, or, with no record of it
