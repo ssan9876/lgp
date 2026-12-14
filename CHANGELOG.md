@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a symlink planted at either name overwrote the file it pointed to, and a device or fifo
   there was written into. It now writes them as `lgp result --html` writes its report:
   each must be new or a regular file, which is replaced whole; anything else there is
-  refused and left as it is.
+  refused and left as it is. As there, the directory a file goes into must not itself
+  be a symlink (`--out` naming a symlink to a directory is refused).
 
 ## [0.1.0-alpha.7] - 2026-12-12
 
