@@ -214,8 +214,11 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if failed { 1 } else { 0 });
         }
         Command::Result { user, html: Some(out), all_users, .. } => {
-            let rsops = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
-            let report = rsop_html::render_html(&rsops, &rsop_html::HostInfo::read(&sys)?);
+            let c = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
+            for note in &c.unreadable {
+                eprintln!("lgp: warning: left out of the report: {note}");
+            }
+            let report = rsop_html::render_html(&c.rsops, &c.unreadable, &rsop_html::HostInfo::read(&sys)?);
             if rsop_html::write_report(out, &report, &mut std::io::stdout())? {
                 println!("Wrote {}", out.display());
             }
@@ -399,6 +402,29 @@ mod tests {
         // --json with --html, and --all-users without --html, are usage errors.
         assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
         assert!(cli(&["--all-users"]).is_err());
+    }
+
+    /// An unreadable saved user result: --all-users still writes the report,
+    /// with the computer, the readable users and a note naming the file, and exits 0.
+    #[test]
+    fn result_html_all_users_writes_the_report_past_an_unreadable_user_result() {
+        let (dir, sys, _fake) = sys::testing::sys();
+        let out = dir.path().join("all.html");
+        let saved = |principal: &str, scope: &str| -> Rsop {
+            serde_json::from_value(serde_json::json!({
+                "scope": scope, "principal": principal, "principal_dn": null, "time": "2026-12-10 09:00:00 +01:00",
+                "online": true, "dc": null, "site": null, "applied": [], "denied": [], "extensions": [], "settings": [],
+            }))
+            .unwrap()
+        };
+        rsop::save(&sys, "machine", &saved("LINUX01$", "machine")).unwrap();
+        rsop::save(&sys, "user-jdoe", &saved("jdoe", "user")).unwrap();
+        sys.write_file(format!("{}/rsop/user-broken.json", config::STATE_DIR), b"{", 0o644).unwrap();
+        let argv = ["lgp", "--root", dir.path().to_str().unwrap(), "result", "--html", out.to_str().unwrap(), "--all-users"];
+        assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), 0);
+        let html = std::fs::read_to_string(&out).unwrap();
+        assert!(html.contains("LINUX01$") && html.contains("<span class=\"scope\">USER</span> jdoe"), "{html}");
+        assert!(html.contains("<h2>Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
     }
 
     /// Nothing saved: text, --json and --html give the same message and fail

@@ -144,6 +144,15 @@ pub fn nothing_saved(principal: &Principal) -> String {
 /// Every stored RSOP (the machine's and each user's). Fails if one cannot be read,
 /// so a caller deciding what is still in use never works from a partial list.
 pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
+    let mut out = Vec::new();
+    for key in keys(sys)? {
+        out.extend(load(sys, &key)?);
+    }
+    Ok(out)
+}
+
+/// The keys of every stored RSOP ("machine", "user-jdoe", ...), unsorted.
+pub fn keys(sys: &Sys) -> Result<Vec<String>> {
     let dir = sys.path(format!("{STATE_DIR}/rsop"));
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
@@ -154,7 +163,7 @@ pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
     for entry in entries {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if let Some(key) = name.strip_suffix(".json") {
-            out.extend(load(sys, key)?);
+            out.push(key.to_owned());
         }
     }
     Ok(out)

@@ -46,18 +46,40 @@ impl HostInfo {
     }
 }
 
+/// What a report shows.
+pub struct Collected {
+    /// The computer's RSOP first, then the users'.
+    pub rsops: Vec<Rsop>,
+    /// With `--all-users`: one line per saved user result that could not be
+    /// read, naming its file. The report says so and shows the others.
+    pub unreadable: Vec<String>,
+}
+
 /// The RSOPs a report shows: the computer's first, then `user`'s, or with
 /// `all_users` every saved user RSOP by name. Fails as `lgp result` does
-/// ([`rsop::load_required`]) when the computer or `user` has no saved result.
-pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Vec<Rsop>> {
-    let mut out = vec![rsop::load_required(sys, &Principal::Machine)?];
+/// ([`rsop::load_required`]) when the computer or `user` has no saved result,
+/// or it cannot be read. A saved user result that `all_users` cannot read is
+/// left out and listed in [`Collected::unreadable`]: the report is wanted most
+/// when something is broken. (`rsop::load_all` fails instead, for the cache
+/// pruner, which must never work from a partial list.)
+pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collected> {
+    let mut out = Collected { rsops: vec![rsop::load_required(sys, &Principal::Machine)?], unreadable: Vec::new() };
     if let Some(u) = user {
-        out.push(rsop::load_required(sys, &Principal::User { name: u.to_owned(), ccache: None })?);
+        out.rsops.push(rsop::load_required(sys, &Principal::User { name: u.to_owned(), ccache: None })?);
     }
     if all_users {
-        let mut users: Vec<Rsop> = rsop::load_all(sys)?.into_iter().filter(|r| r.scope == Scope::User).collect();
+        let mut keys = rsop::keys(sys)?;
+        keys.sort();
+        let mut users = Vec::new();
+        for key in keys.iter().filter(|k| *k != "machine") {
+            match rsop::load(sys, key) {
+                Ok(Some(r)) if r.scope == Scope::User => users.push(r),
+                Ok(_) => {}
+                Err(e) => out.unreadable.push(format!("{e:#}")),
+            }
+        }
         users.sort_by_key(|r| r.principal.to_lowercase());
-        out.extend(users);
+        out.rsops.extend(users);
     }
     Ok(out)
 }
@@ -161,7 +183,9 @@ pub fn esc(s: &str) -> String {
     o
 }
 
-pub fn render_html(rsops: &[Rsop], host: &HostInfo) -> String {
+/// The report for `rsops`; `unreadable` lists saved results left out (see
+/// [`Collected::unreadable`]), shown under the header.
+pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> String {
     let mut o = String::new();
     o.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
@@ -181,6 +205,10 @@ pub fn render_html(rsops: &[Rsop], host: &HostInfo) -> String {
             let _ = writeln!(o, "<li><a href=\"#rsop-{i}\">{} {}</a></li>", rsop::scope_label(r.scope), esc(&r.principal));
         }
         o.push_str("</ul></nav>\n");
+    }
+    if !unreadable.is_empty() {
+        o.push_str("<h2>Errors</h2>\n<p class=\"hint\">These saved results could not be read and are not in this report.</p>\n");
+        error_list(&mut o, unreadable);
     }
     o.push_str("</header>\n<main>\n");
     for (i, r) in rsops.iter().enumerate() {
@@ -350,7 +378,12 @@ fn errors(o: &mut String, errors: &[String]) {
     if errors.is_empty() {
         return;
     }
-    o.push_str("<h3>Errors</h3>\n<ul class=\"errors\">\n");
+    o.push_str("<h3>Errors</h3>\n");
+    error_list(o, errors);
+}
+
+fn error_list(o: &mut String, errors: &[String]) {
+    o.push_str("<ul class=\"errors\">\n");
     for e in errors {
         let _ = writeln!(o, "<li><span class=\"status status-error\">Error</span> <span class=\"pre\">{}</span></li>", esc(e));
     }
@@ -506,7 +539,7 @@ mod tests {
 
     #[test]
     fn report_holds_every_block_and_nothing_external() {
-        let html = render_html(&[fixture()], &host());
+        let html = render_html(&[fixture()], &[], &host());
         for want in [
             "<!DOCTYPE html>",
             "linux01.corp.example.com",
@@ -554,7 +587,7 @@ mod tests {
     fn offline_and_empty_results_say_so() {
         let mut r = bare("machine", "local");
         r.online = false;
-        let html = render_html(&[r], &host());
+        let html = render_html(&[r], &[], &host());
         assert!(html.contains("<span class=\"offline\">Offline</span>"));
         assert!(html.contains("OFFLINE: local policy only"));
         assert!(html.contains("<dt>Domain controller</dt><dd>(none)</dd>"));
@@ -593,7 +626,7 @@ mod tests {
         user.applied = vec![AppliedGpo { guid: "{4}".into(), name: h("user-gpo"), som: "OU=Staff".into(), enforced: false, version: 1 }];
         let host = HostInfo { computer: h("computer"), version: h("version"), generated: h("generated") };
 
-        let html = render_html(&[r, user], &host);
+        let html = render_html(&[r, user], &[h("unreadable")], &host);
         assert!(!html.contains("<script"), "raw markup leaked:\n{html}");
         assert!(!html.contains(r#"&""#) && !html.contains("&'"));
         for field in [
@@ -626,6 +659,7 @@ mod tests {
             "computer",
             "version",
             "generated",
+            "unreadable",
         ] {
             let escaped = format!("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;&#39;{field}");
             assert!(html.contains(&escaped), "{field} is missing or not escaped");
@@ -634,7 +668,7 @@ mod tests {
 
     #[test]
     fn states_version_time_and_marks_errors_and_warnings_with_class_and_word() {
-        let html = render_html(&[fixture()], &host());
+        let html = render_html(&[fixture()], &[], &host());
         assert!(html.contains("<meta name=\"generator\" content=\"lgp 9.8.7-test\">"));
         assert!(html.contains("<dt>lgp version</dt><dd>9.8.7-test</dd>"));
         assert!(html.contains("<dt>Report generated</dt><dd>2026-12-10 09:30:00 +01:00</dd>"));
@@ -649,7 +683,7 @@ mod tests {
 
     #[test]
     fn sections_follow_the_rsops_with_a_contents_list() {
-        let html = render_html(&[fixture(), bare("user", "jdoe")], &host());
+        let html = render_html(&[fixture(), bare("user", "jdoe")], &[], &host());
         assert!(html.contains("<li><a href=\"#rsop-0\">COMPUTER LINUX01$</a></li>"));
         assert!(html.contains("<li><a href=\"#rsop-1\">USER jdoe</a></li>"));
         let computer = html.find("<section class=\"rsop\" id=\"rsop-0\">").unwrap();
@@ -799,7 +833,7 @@ mod tests {
         let mut r = fixture();
         r.link = Some(crate::link::LinkInfo { kbps: Some(400), slow: true, threshold_kbps: 500, device: Some("wlan0".into()) });
         r.native.change_watch_minutes = Some(1);
-        let (html, text) = (render_html(std::slice::from_ref(&r), &host()), rsop::render(&r, false));
+        let (html, text) = (render_html(std::slice::from_ref(&r), &[], &host()), rsop::render(&r, false));
         assert!(html.contains("<dt>Link to DC</dt><dd>400 kbps via wlan0 (SLOW: 400 kbps &lt; 500 kbps)</dd>"), "{html}");
         assert!(text.contains("  Link to DC:          400 kbps via wlan0 (SLOW: 400 kbps < 500 kbps)\n"), "{text}");
         assert!(html.contains("<dt>Change watch</dt><dd>every minute</dd>") && text.contains("  Change watch:        every minute\n"));
@@ -807,11 +841,11 @@ mod tests {
         let mut offline = bare("machine", "local");
         offline.online = false;
         offline.native.change_watch_disabled = true;
-        let html = render_html(&[offline], &host());
+        let html = render_html(&[offline], &[], &host());
         assert!(html.contains("<dt>Link to DC</dt><dd>unknown (offline)</dd>") && html.contains("<dt>Change watch</dt><dd>off</dd>"), "{html}");
 
         // Never measured (saved before lgp measured links), and a user's result: neither line.
-        let html = render_html(&[bare("machine", "LINUX01$"), bare("user", "jdoe")], &host());
+        let html = render_html(&[bare("machine", "LINUX01$"), bare("user", "jdoe")], &[], &host());
         assert!(!html.contains("Link to DC"), "{html}");
         assert_eq!(html.matches("<dt>Change watch</dt><dd>every 5 minutes</dd>").count(), 1, "{html}");
     }
@@ -823,7 +857,7 @@ mod tests {
         assert_eq!(err.to_string(), rsop::NOTHING_APPLIED);
 
         rsop::save(&sys, "machine", &fixture()).unwrap();
-        assert_eq!(collect(&sys, None, false).unwrap().len(), 1);
+        assert_eq!(collect(&sys, None, false).unwrap().rsops.len(), 1);
         let err = format!("{:#}", collect(&sys, Some("jdoe"), false).unwrap_err());
         assert!(err.contains("no policy result is saved for user jdoe"), "{err}");
     }
@@ -835,8 +869,39 @@ mod tests {
         for name in ["jdoe", "asmith"] {
             rsop::save(&sys, &rsop::key_for(&Principal::User { name: name.into(), ccache: None }), &bare("user", name)).unwrap();
         }
-        let names = |v: Vec<Rsop>| v.into_iter().map(|r| r.principal).collect::<Vec<_>>();
+        let names = |c: Collected| c.rsops.into_iter().map(|r| r.principal).collect::<Vec<_>>();
         assert_eq!(names(collect(&sys, Some("CORP\\JDoe"), false).unwrap()), ["LINUX01$", "jdoe"]);
         assert_eq!(names(collect(&sys, None, true).unwrap()), ["LINUX01$", "asmith", "jdoe"]);
+    }
+
+    /// One unreadable user result: --all-users still shows the computer and the
+    /// other users, and names the file it left out; the pruner's load_all still fails.
+    #[test]
+    fn all_users_leaves_out_an_unreadable_user_result_and_names_it() {
+        let (_d, sys, _fake) = testing::sys();
+        rsop::save(&sys, "machine", &fixture()).unwrap();
+        rsop::save(&sys, "user-jdoe", &bare("user", "jdoe")).unwrap();
+        let broken = format!("{}/rsop/user-broken.json", crate::config::STATE_DIR);
+        sys.write_file(&broken, b"{", 0o644).unwrap();
+
+        let c = collect(&sys, None, true).unwrap();
+        assert_eq!(c.rsops.iter().map(|r| r.principal.as_str()).collect::<Vec<_>>(), ["LINUX01$", "jdoe"]);
+        assert_eq!(c.unreadable.len(), 1);
+        assert!(c.unreadable[0].contains(&broken) && c.unreadable[0].contains("EOF while parsing"), "{:?}", c.unreadable);
+
+        let html = render_html(&c.rsops, &c.unreadable, &host());
+        let note = html.find("<h2>Errors</h2>").expect("the note");
+        assert!(html[note..].contains(&format!("<span class=\"pre\">{}</span>", esc(&c.unreadable[0]))), "{html}");
+        assert!(note < html.find("<main>").unwrap(), "the note is in the header");
+        assert!(html.contains("<span class=\"scope\">USER</span> jdoe"));
+
+        // Without --all-users the broken file is not read and nothing is noted.
+        assert!(collect(&sys, None, false).unwrap().unreadable.is_empty());
+        // The cache pruner keeps failing closed.
+        assert!(format!("{:#}", rsop::load_all(&sys).unwrap_err()).contains("user-broken.json"));
+
+        // An unreadable computer result still fails the report.
+        sys.write_file(format!("{}/rsop/machine.json", crate::config::STATE_DIR), b"{", 0o644).unwrap();
+        assert!(format!("{:#}", collect(&sys, None, true).unwrap_err()).contains("machine.json"));
     }
 }

@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --user <name>`, or log in as <name>". Upgrade note: a script that ran `lgp result` and
   relied on exit 0 before the first refresh now sees exit 1.
 
+### Fixed
+
+- **`lgp result --html <FILE> --all-users` writes the report when one user's saved
+  result cannot be read** (a truncated file, or one from another lgp version). It
+  failed on that file and wrote nothing, not even the computer's section. It now
+  leaves that user out, lists the file and the reason under Errors at the top of the
+  report, warns on standard error, and writes the computer and the other users (exit 0).
+  An unreadable computer result still fails the command.
+
 ## [0.1.0-alpha.7] - 2026-12-12
 
 ### Fixed
