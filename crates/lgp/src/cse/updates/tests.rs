@@ -333,7 +333,8 @@ fn a_derivative_without_ubuntu_codename_is_not_applied() {
 }
 
 /// LMDE 6's os-release (trimmed).
-const LMDE_6: &str = "PRETTY_NAME=\"LMDE 6 (faye)\"\nNAME=\"LMDE\"\nVERSION_ID=\"6\"\nVERSION_CODENAME=faye\nID=linuxmint\nID_LIKE=debian\nDEBIAN_CODENAME=bookworm\n";
+const LMDE_6: &str =
+    "PRETTY_NAME=\"LMDE 6 (faye)\"\nNAME=\"LMDE\"\nVERSION_ID=\"6\"\nVERSION_CODENAME=faye\nID=linuxmint\nID_LIKE=debian\nDEBIAN_CODENAME=bookworm\n";
 
 /// Debian's derivatives (ID_LIKE=debian, not like Ubuntu) take Debian's origins
 /// literally, with DEBIAN_CODENAME: unattended-upgrade would read
