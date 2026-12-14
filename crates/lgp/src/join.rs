@@ -8,6 +8,7 @@ use crate::cse::environment::{self, PAM_ENV_FILE};
 use crate::cse::{CseResult, CseStatus, UserInfo};
 use crate::distro::{Distro, Family};
 use crate::engine::Engine;
+use crate::hosts::{self, HOSTS};
 use crate::pam_setup::{self, Before};
 use crate::state::{self, DesiredFile, State};
 use crate::sys::{Cmd, Sys};
@@ -73,6 +74,8 @@ struct JoinState {
     keytab_existed: bool,
     /// PAM and NSS before join installed packages; None for joins by 0.1.0-alpha.1.
     before: Option<Before>,
+    /// The line of /etc/hosts join put the FQDN first on, for leave to put back.
+    hosts: Option<hosts::HostsEdit>,
 }
 
 fn step(msg: &str) {
@@ -239,6 +242,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         join_files(sys, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
+    js.hosts = resolve_to_fqdn(sys, &hostname, &fqdn);
 
     install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?)?;
 
@@ -308,6 +312,27 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
     let js: JoinState = State::load(sys)?.cse_get(OWNER);
     changed.extend(pam_setup::refresh(sys, &js.pam)?);
     Ok(changed)
+}
+
+/// Join's step for Kerberos ssh: a short `hostname` resolves to the joined
+/// `fqdn` (see [`hosts`]); a host name that is an FQDN already needs nothing.
+/// Prints what it changed. A failure is said and does not stop the join: the
+/// computer is joined, only ssh with Kerberos would be refused.
+fn resolve_to_fqdn(sys: &Sys, hostname: &str, fqdn: &str) -> Option<hosts::HostsEdit> {
+    if hostname.is_empty() || hostname.contains('.') {
+        return None;
+    }
+    match hosts::put_fqdn_first(sys, hostname, fqdn) {
+        Ok(Some(edit)) => {
+            println!("    {HOSTS}: {hostname} now resolves to {fqdn} (for Kerberos ssh): `{}` was `{}`", edit.written, edit.original);
+            Some(edit)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            println!("    warning: {HOSTS} not changed ({e:#}): ssh with Kerberos needs {hostname} to resolve to {fqdn}");
+            None
+        }
+    }
 }
 
 /// True when the lgp .deb or .rpm is installed: it ships the units.
@@ -499,7 +524,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
 
     let mut st = State::load(sys)?;
-    let js: JoinState = st.cse_get(OWNER);
+    let mut js: JoinState = st.cse_get(OWNER);
     let mut warnings = Vec::new();
     step("Removing SSSD and the lgp hook from PAM");
     // Leave must get to the end even when a step fails: report it instead.
@@ -535,6 +560,18 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     state::sync_files(sys, &mut st, OWNER, &[], &mut changes, None)?;
     if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings) {
         warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
+    }
+    if let Some(edit) = js.hosts.take() {
+        match hosts::put_back(sys, &edit) {
+            Ok(true) => println!("    {HOSTS}: put back `{}`", edit.original),
+            Ok(false) => warnings.push(format!("{HOSTS}: the line lgp join wrote (`{}`) was changed since, so it was left as it is", edit.written)),
+            Err(e) => {
+                warnings.push(format!("{HOSTS} was not restored: {e:#}"));
+                js.hosts = Some(edit);
+            }
+        }
+        // A leave run again (policy left to revert) does not try it twice.
+        st.cse_set(OWNER, &js);
     }
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
@@ -862,6 +899,89 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sys.path(units::DEBIAN_PAM_PROFILE_PATH)).unwrap(), units::DEBIAN_PAM_PROFILE);
         assert!(fake.ran("pam-auth-update --package"));
         assert!(refresh_join_files(&sys).unwrap().is_empty(), "a second start changes nothing");
+    }
+
+    /// /etc/hosts of an Ubuntu cloud image named lgp-ubu24.
+    const CLOUD_HOSTS: &str = "127.0.0.1 localhost\n127.0.1.1 lgp-ubu24 lgp-ubu24\n\n::1 ip6-localhost ip6-loopback\n";
+    const JOINED_FQDN: &str = "lgp-ubu24.corp.example.com";
+
+    /// BUG-12: join makes a short host name resolve to the joined FQDN on the
+    /// host's own /etc/hosts line, and records the line; a host name that is an
+    /// FQDN already changes nothing. sshd's acceptor check is never touched.
+    #[test]
+    fn join_makes_a_short_host_name_resolve_to_the_fqdn() {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24.corp.example.com", JOINED_FQDN), None);
+        assert_eq!(resolve_to_fqdn(&sys, "", JOINED_FQDN), None);
+        assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN).unwrap();
+        assert_eq!(edit.original, "127.0.1.1 lgp-ubu24 lgp-ubu24");
+        assert_eq!(
+            std::fs::read_to_string(sys.path(HOSTS)).unwrap(),
+            "127.0.0.1 localhost\n127.0.1.1 lgp-ubu24.corp.example.com lgp-ubu24 lgp-ubu24\n\n::1 ip6-localhost ip6-loopback\n"
+        );
+        // The record survives the state file.
+        let mut st = State::default();
+        st.cse_set(OWNER, &JoinState { hosts: Some(edit.clone()), ..Default::default() });
+        assert_eq!(st.cse_get::<JoinState>(OWNER).hosts, Some(edit));
+        let written: Vec<String> = walk(sys.path("/")).into_iter().filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("GSSAPIStrictAcceptorCheck"))).collect();
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    /// Every file under `dir`.
+    fn walk(dir: std::path::PathBuf) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk(e.path()));
+            } else {
+                out.push(e.path().display().to_string());
+            }
+        }
+        out
+    }
+
+    /// BUG-12: leave puts the line back byte for byte, with or without
+    /// --keep-policy; a line changed since is left as it is, and leave goes on.
+    #[test]
+    fn leave_puts_the_hosts_line_back_exactly() {
+        for args in [&REVERT, &KEEP_POLICY] {
+            let (_d, sys, _fake) = testing::sys();
+            sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+            let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN);
+            joined(&sys, &JoinState { pam: "manual".into(), hosts: edit, ..Default::default() });
+            leave(&sys, args).unwrap();
+            assert_eq!(std::fs::read(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS.as_bytes());
+        }
+        // cloud-init wrote the file again, with a line of its own.
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN);
+        let theirs = "127.0.1.1 lgp-ubu24.other.example lgp-ubu24\n";
+        sys.write_file(HOSTS, theirs.as_bytes(), 0o644).unwrap();
+        joined(&sys, &JoinState { pam: "manual".into(), hosts: edit, ..Default::default() });
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), theirs);
+        assert!(Config::load(&sys).unwrap().is_none(), "leave finished");
+    }
+
+    /// BUG-12: a leave that must run again (policy left to revert) has put the
+    /// line back already and does not try it again.
+    #[test]
+    fn a_leave_run_again_puts_the_hosts_line_back_once() {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+        let mut st = State::load(&sys).unwrap();
+        st.cse_set(OWNER, &JoinState { pam: "manual".into(), hosts: resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN), ..Default::default() });
+        st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
+        st.save(&sys).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert!(Config::load(&sys).unwrap().is_some(), "leave must run again");
+        assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        assert_eq!((js.pam.as_str(), js.hosts), ("manual", None));
     }
 
     #[test]

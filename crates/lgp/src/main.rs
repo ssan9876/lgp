@@ -9,6 +9,7 @@ mod cse;
 mod daemon;
 mod distro;
 mod engine;
+mod hosts;
 mod join;
 mod link;
 mod pam;

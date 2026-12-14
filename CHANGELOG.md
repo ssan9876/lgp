@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `not found in <OU> or not a Linux computer`. `-Computer` also takes a sAMAccountName
   (with or without its `$`). The script exits with code 1 when a computer was skipped
   or failed (0 when every one succeeded), also under `powershell -File`.
+- **ssh with Kerberos to a computer with a short host name**: on cloud images
+  (`/etc/hosts` maps the short host name to 127.0.1.1 or 127.0.0.1 without the domain)
+  sshd refused every Kerberos login after `lgp join` ("No key table entry found matching
+  host/<name>@"), because the name resolved to itself while the keytab holds the FQDN.
+  `lgp join` now puts the FQDN first on the host's own `/etc/hosts` line and prints the
+  line before and after; `lgp leave` puts it back byte for byte. sshd's
+  `GSSAPIStrictAcceptorCheck` stays on. Computers joined by an earlier version: run
+  `lgp leave` and `lgp join` again, or put the FQDN first on that line yourself.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

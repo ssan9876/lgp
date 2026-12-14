@@ -95,6 +95,18 @@ On each Linux computer (its DNS must point at the domain controllers):
 sudo lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=example,DC=com"
 ```
 
+A computer whose host name is short, as on cloud images (`/etc/hosts` maps
+`lgp-ubu24` to 127.0.1.1 or 127.0.0.1 without the domain), would refuse ssh with
+Kerberos: sshd accepts a ticket only for the name the host name resolves to
+(`GSSAPIStrictAcceptorCheck`, on by default), and the computer's keytab holds its FQDN.
+So join puts the FQDN first on the host's own line
+(`127.0.1.1 lgp-ubu24.corp.example.com lgp-ubu24`) and prints the line before and
+after. `GSSAPIStrictAcceptorCheck` stays on. `lgp leave` puts that line back byte for
+byte, unless it changed since (then it says so and leaves it). A host name that is an
+FQDN already, or one `/etc/hosts` does not name on a line of its own, is not touched.
+cloud-init with `manage_etc_hosts: true` writes `/etc/hosts` again at each boot: give
+it the FQDN there (`fqdn:` in the user data).
+
 Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
 Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
