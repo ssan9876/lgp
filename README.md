@@ -44,8 +44,8 @@ Security filtering, WMI filters                                         sshd, su
   complain mode, trust of the domain's enterprise root CAs and NTAuth store, GNOME
   settings and screen
   lock, Group Policy (the user refresh interval and the change watch), and System:
-  time servers (chrony or systemd-timesyncd: the site's domain
-  controllers or a list), automatic updates (unattended-upgrades or dnf-automatic:
+  time servers (chrony or systemd-timesyncd: up to four domain controllers of the
+  domain, the one in the computer's site first, or a list), automatic updates (unattended-upgrades or dnf-automatic:
   off, download only, security or all updates, run and restart times) and the
   system journal (journald storage, size, retention); and in User Configuration, per
   user: GNOME wallpaper, screen saver, screen lock, favorite applications, network
