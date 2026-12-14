@@ -126,15 +126,13 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     }
 }
 
-/// The saved result for `principal`, or an error saying none is saved and how
-/// to get one. `lgp result` decides here, for text, `--json` and `--html`
-/// alike, so all three give the same message and fail the same way.
+/// `lgp result` decides here, for text, `--json` and `--html` alike, so all
+/// three give the same message and fail the same way when nothing is saved.
 pub fn load_required(sys: &Sys, principal: &Principal) -> Result<Rsop> {
     load(sys, &key_for(principal))?.ok_or_else(|| anyhow!(nothing_saved(principal)))
 }
 
-/// What `lgp result` says when `principal` has no saved result.
-pub fn nothing_saved(principal: &Principal) -> String {
+fn nothing_saved(principal: &Principal) -> String {
     match principal {
         Principal::Machine => NOTHING_APPLIED.to_owned(),
         Principal::User { name, .. } => format!("no policy result is saved for user {name}: run `sudo lgp update --user {name}`, or log in as {name}"),

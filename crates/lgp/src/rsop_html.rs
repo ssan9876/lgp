@@ -46,23 +46,19 @@ impl HostInfo {
     }
 }
 
-/// What a report shows.
 #[derive(Debug)]
 pub struct Collected {
     /// The computer's RSOP first, then the users'.
     pub rsops: Vec<Rsop>,
-    /// With `--all-users`: one line per saved user result that could not be
-    /// read, naming its file. The report says so and shows the others.
+    /// The saved user results `--all-users` could not read, each naming its file.
     pub unreadable: Vec<String>,
 }
 
-/// The RSOPs a report shows: the computer's first, then `user`'s, or with
-/// `all_users` every saved user RSOP by name. Fails as `lgp result` does
-/// ([`rsop::load_required`]) when the computer or `user` has no saved result,
-/// or it cannot be read. A saved user result that `all_users` cannot read is
-/// left out and listed in [`Collected::unreadable`]: the report is wanted most
-/// when something is broken. (`rsop::load_all` fails instead, for the cache
-/// pruner, which must never work from a partial list.)
+/// The computer's RSOP first, then `user`'s, or with `all_users` every saved
+/// user RSOP by name. A missing or unreadable result for the computer or `user`
+/// fails as in `lgp result`; a user result `all_users` cannot read goes to
+/// [`Collected::unreadable`] instead, as the report is wanted most when something
+/// is broken.
 pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collected> {
     let mut out = Collected { rsops: vec![rsop::load_required(sys, &Principal::Machine)?], unreadable: Vec::new() };
     if let Some(u) = user {
@@ -85,8 +81,9 @@ pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collect
     Ok(out)
 }
 
-/// Writes the report to the file `out`, or to `stdout` when `out` is `-`.
-/// Returns whether a file was written.
+/// Writes the report to `out`, or to `stdout` when `out` is `-`; returns whether a
+/// file was written. A user names `out` and root may run this, so the file goes
+/// through [`crate::outfile::write`], which refuses a symlink, device or fifo there.
 pub fn write_report(out: &Path, report: &str, stdout: &mut dyn std::io::Write) -> Result<bool> {
     if out.as_os_str() == "-" {
         stdout.write_all(report.as_bytes())?;
@@ -113,8 +110,6 @@ pub fn esc(s: &str) -> String {
     o
 }
 
-/// The report for `rsops`; `unreadable` lists saved results left out (see
-/// [`Collected::unreadable`]), shown under the header.
 pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> String {
     let mut o = String::new();
     o.push_str(
@@ -720,7 +715,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(null).unwrap().file_type().is_char_device());
     }
 
-    /// The labels moved into shared helpers: the text report must read as before.
+    /// The text report takes its labels from the helpers the HTML report shares.
     #[test]
     fn text_report_keeps_its_labels() {
         let text = rsop::render(&fixture(), true);
@@ -791,8 +786,6 @@ mod tests {
         assert_eq!(names(collect(&sys, None, true).unwrap()), ["LINUX01$", "asmith", "jdoe"]);
     }
 
-    /// One unreadable user result: --all-users still shows the computer and the
-    /// other users, and names the file it left out; the pruner's load_all still fails.
     #[test]
     fn all_users_leaves_out_an_unreadable_user_result_and_names_it() {
         let (_d, sys, _fake) = testing::sys();
@@ -812,12 +805,10 @@ mod tests {
         assert!(note < html.find("<main>").unwrap(), "the note is in the header");
         assert!(html.contains("<span class=\"scope\">USER</span> jdoe"));
 
-        // Without --all-users the broken file is not read and nothing is noted.
         assert!(collect(&sys, None, false).unwrap().unreadable.is_empty());
-        // The cache pruner keeps failing closed.
+        // The cache pruner must never work from a partial list.
         assert!(format!("{:#}", rsop::load_all(&sys).unwrap_err()).contains("user-broken.json"));
 
-        // An unreadable computer result still fails the report.
         sys.write_file(format!("{}/rsop/machine.json", crate::config::STATE_DIR), b"{", 0o644).unwrap();
         assert!(format!("{:#}", collect(&sys, None, true).unwrap_err()).contains("machine.json"));
     }
