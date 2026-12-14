@@ -194,6 +194,50 @@ fn dnf_timer_enabled_before_lgp_stays() {
     assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC);
 }
 
+/// Removing the run time re-arms a timer that stays enabled, as writing it does:
+/// the drop-in goes, and the running timer must drop lgp's time (apt does the same).
+#[test]
+fn dnf_revert_restarts_the_timer_it_keeps() {
+    let mut h = rocky("enabled");
+    enable(&mut h, "security");
+    h.run(&AutomaticUpdates);
+    assert!(h.file(DNF_TIMER_DROPIN).is_some());
+    assert_eq!(count(&h, "systemctl try-restart dnf-automatic.timer"), 1);
+
+    h.clear();
+    let n = h.fake.commands().len();
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(h.file(DNF_TIMER_DROPIN).is_none());
+    let revert = &h.fake.commands()[n..];
+    let at = |c: &str| revert.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} not run: {revert:?}"));
+    assert!(at("systemctl daemon-reload") < at("systemctl try-restart dnf-automatic.timer"), "{revert:?}");
+    assert!(!revert.iter().any(|c| c.starts_with("systemctl enable") || c.starts_with("systemctl disable")), "{revert:?}");
+
+    // Nothing left to change: no reload, no restart.
+    let n = h.fake.commands().len();
+    h.run(&AutomaticUpdates);
+    assert!(!h.fake.commands()[n..].iter().any(|c| c.starts_with("systemctl")), "{:?}", &h.fake.commands()[n..]);
+}
+
+/// A drop-in removed while the timer is disabled or gone: reloaded, not restarted.
+#[test]
+fn dnf_revert_does_not_restart_a_timer_that_is_not_enabled() {
+    for state in ["disabled", "masked", "not-found"] {
+        let mut h = rocky("enabled");
+        enable(&mut h, "security");
+        h.run(&AutomaticUpdates);
+        h.fake.respond(IS_ENABLED, 1, &format!("{state}\n"));
+        h.clear();
+        let n = h.fake.commands().len();
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{state}: {:?}", r.detail);
+        let revert = &h.fake.commands()[n..];
+        assert!(revert.iter().any(|c| c == "systemctl daemon-reload"), "{state}: {revert:?}");
+        assert!(!revert.iter().any(|c| c.starts_with("systemctl try-restart")), "{state}: {revert:?}");
+    }
+}
+
 /// "Off" stops a timer the admin enabled; revert enables it again.
 #[test]
 fn dnf_off_disables_the_timer_and_revert_enables_it() {

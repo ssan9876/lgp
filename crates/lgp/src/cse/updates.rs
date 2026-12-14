@@ -142,8 +142,10 @@ fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
 
 /// systemd reads a changed drop-in only at `daemon-reload`, and a running timer
 /// keeps the time it computed until it restarts (`try-restart`: only if it runs).
-fn reload_timers(ctx: &mut CseCtx, timers: &[&str]) -> Result<()> {
-    if timers.is_empty() {
+/// `dropin_changed`: lgp wrote or removed a timer drop-in; `timers`: those to
+/// re-arm then. Both package families go through here, the revert included.
+fn reload_timers(ctx: &mut CseCtx, dropin_changed: bool, timers: &[&str]) -> Result<()> {
+    if !dropin_changed {
         return Ok(());
     }
     systemctl(ctx.sys, &["daemon-reload"])?;
@@ -183,7 +185,7 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
         .filter(|(p, _)| changed.iter().any(|c| c == p))
         .map(|(_, t)| t)
         .collect();
-    reload_timers(ctx, &timers)?;
+    reload_timers(ctx, !timers.is_empty(), &timers)?;
     Ok(unset.map_or(Outcome::Applied, Outcome::NotApplicable))
 }
 
@@ -272,16 +274,18 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     }
     let changed = ctx.sync_files_changed(&desired)?;
     let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
-    if dropin_changed {
-        systemctl(ctx.sys, &["daemon-reload"])?;
-    }
-
     let mut st: UpdatesState = ctx.state.cse_get(ID);
-    if timer.is_none() && st.timer_was.is_empty() {
+    if timer.is_none() && st.timer_was.is_empty() && !dropin_changed {
         return Ok(Outcome::Applied);
     }
     let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
-    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now, dropin_changed) };
+    // Re-armed only when enabled: try-restart refuses a masked or missing unit,
+    // and `enable --now` below starts a disabled one with the new drop-in.
+    reload_timers(ctx, dropin_changed, if now == "enabled" { &[DNF_TIMER] } else { &[] })?;
+    if timer.is_none() && st.timer_was.is_empty() {
+        return Ok(Outcome::Applied);
+    }
+    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now) };
     // Forgotten only once put back: a failed revert tries again next time.
     if timer.is_none() && result.is_ok() {
         st.timer_was.clear();
@@ -293,7 +297,7 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
 
 /// Enables or disables dnf-automatic.timer as `timer` asks, recording the
 /// enablement lgp changed; with `timer` `None`, puts the recorded one back.
-fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str, dropin_changed: bool) -> Result<()> {
+fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str) -> Result<()> {
     let on = now == "enabled";
     let want = match timer {
         Some(w) => w,
@@ -301,9 +305,6 @@ fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: 
         None => on,
     };
     if want == on {
-        if on && dropin_changed {
-            systemctl(ctx.sys, &["try-restart", DNF_TIMER])?;
-        }
         return Ok(());
     }
     if timer.is_some() && st.timer_was.is_empty() {

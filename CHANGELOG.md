@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Automatic updates on the RHEL family**: setting the policy back to Not configured
+  on a host whose `dnf-automatic.timer` was enabled before lgp removed lgp's run-time
+  drop-in and reloaded systemd, but the running timer kept lgp's time until the next
+  reboot. lgp now restarts the timer (`systemctl try-restart`) whenever it writes or
+  removes its drop-in and the timer is enabled, as it already did for apt's timers.
+
 ## [0.1.0-alpha.7] - 2026-12-12
 
 ### Fixed
