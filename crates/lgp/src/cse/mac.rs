@@ -462,7 +462,14 @@ fn refuse_disabled(before: &str, after: &str) -> Result<()> {
 /// `restored` is the file with lgp's edit undone, and whether someone changed lgp's line
 /// since ([`changed_line`]); `modes` is (the mode the restored line names, the running
 /// mode, the wanted mode).
-fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (String, bool), modes: (Option<bool>, bool, bool), boot: Option<String>) -> Result<()> {
+fn selinux_apply(
+    ctx: &mut CseCtx,
+    st: &mut MacState,
+    text: &str,
+    restored: (String, bool),
+    modes: (Option<bool>, bool, bool),
+    boot: Option<String>,
+) -> Result<()> {
     let ((pristine, changed), (named, now, w)) = (restored, modes);
     let (new_text, rec) = if named == Some(w) {
         (pristine, None)
@@ -545,10 +552,9 @@ fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (St
 fn changed_line(ctx: &mut CseCtx, rec: Option<&SelinuxRecord>, after: &str) -> String {
     if let Some(rec) = rec {
         return match &rec.line {
-            Some(theirs) => format!(
-                "{SELINUX_CONFIG}: {} (was {theirs}, changed by hand since lgp set it; lgp puts that line back when the policy goes)",
-                rec.written
-            ),
+            Some(theirs) => {
+                format!("{SELINUX_CONFIG}: {} (was {theirs}, changed by hand since lgp set it; lgp puts that line back when the policy goes)", rec.written)
+            }
             None => format!("{SELINUX_CONFIG}: {} (lgp's line was taken out by hand since lgp set it; it goes again when the policy goes)", rec.written),
         };
     }
