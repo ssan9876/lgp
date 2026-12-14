@@ -30,6 +30,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   force-complain symlink, no reload, no record. A profile lgp put in complain mode and
   someone disabled since loses lgp's symlink without a reload, and the change says so
   instead of "the mode its file sets".
+- **Automatic updates on the RHEL family**: setting the policy back to Not configured
+  on a host whose `dnf-automatic.timer` was enabled before lgp removed lgp's run-time
+  drop-in and reloaded systemd, but the running timer kept lgp's time until the next
+  reboot. lgp now restarts the timer (`systemctl try-restart`) whenever it writes or
+  removes its drop-in and the timer is enabled, as it already did for apt's timers.
+- **Automatic updates on Debian derivatives** (LMDE): Install security updates and
+  Install all updates installed nothing while `lgp result` said OK, because
+  unattended-upgrade read `codename=${distro_codename}` as the derivative's (`faye` on
+  LMDE 6), which matches no Debian archive. lgp now writes Debian's origins literally
+  with the `DEBIAN_CODENAME` of os-release (`origin=Debian,codename=bookworm-security`).
+  A Debian derivative without `DEBIAN_CODENAME` (Kali, Raspbian) gets a warning and
+  *Automatic Updates* reported not applicable instead of OK; Download only still
+  applies. Debian and Ubuntu themselves are unchanged.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

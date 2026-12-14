@@ -194,6 +194,50 @@ fn dnf_timer_enabled_before_lgp_stays() {
     assert_eq!(h.file(DNF_AUTOMATIC_CONF).unwrap(), ROCKY_AUTOMATIC);
 }
 
+/// Removing the run time re-arms a timer that stays enabled, as writing it does:
+/// the drop-in goes, and the running timer must drop lgp's time (apt does the same).
+#[test]
+fn dnf_revert_restarts_the_timer_it_keeps() {
+    let mut h = rocky("enabled");
+    enable(&mut h, "security");
+    h.run(&AutomaticUpdates);
+    assert!(h.file(DNF_TIMER_DROPIN).is_some());
+    assert_eq!(count(&h, "systemctl try-restart dnf-automatic.timer"), 1);
+
+    h.clear();
+    let n = h.fake.commands().len();
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(h.file(DNF_TIMER_DROPIN).is_none());
+    let revert = &h.fake.commands()[n..];
+    let at = |c: &str| revert.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} not run: {revert:?}"));
+    assert!(at("systemctl daemon-reload") < at("systemctl try-restart dnf-automatic.timer"), "{revert:?}");
+    assert!(!revert.iter().any(|c| c.starts_with("systemctl enable") || c.starts_with("systemctl disable")), "{revert:?}");
+
+    // Nothing left to change: no reload, no restart.
+    let n = h.fake.commands().len();
+    h.run(&AutomaticUpdates);
+    assert!(!h.fake.commands()[n..].iter().any(|c| c.starts_with("systemctl")), "{:?}", &h.fake.commands()[n..]);
+}
+
+/// A drop-in removed while the timer is disabled or gone: reloaded, not restarted.
+#[test]
+fn dnf_revert_does_not_restart_a_timer_that_is_not_enabled() {
+    for state in ["disabled", "masked", "not-found"] {
+        let mut h = rocky("enabled");
+        enable(&mut h, "security");
+        h.run(&AutomaticUpdates);
+        h.fake.respond(IS_ENABLED, 1, &format!("{state}\n"));
+        h.clear();
+        let n = h.fake.commands().len();
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{state}: {:?}", r.detail);
+        let revert = &h.fake.commands()[n..];
+        assert!(revert.iter().any(|c| c == "systemctl daemon-reload"), "{state}: {revert:?}");
+        assert!(!revert.iter().any(|c| c.starts_with("systemctl try-restart")), "{state}: {revert:?}");
+    }
+}
+
 /// "Off" stops a timer the admin enabled; revert enables it again.
 #[test]
 fn dnf_off_disables_the_timer_and_revert_enables_it() {
@@ -277,6 +321,67 @@ fn a_derivative_without_ubuntu_codename_is_not_applied() {
         assert_eq!(r.detail.as_deref(), Some("cannot set the update origins: no UBUNTU_CODENAME in os-release"));
         assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
         assert!(r.warnings[0].starts_with("\"somederivative\" is like Ubuntu but its os-release has no UBUNTU_CODENAME"), "{:?}", r.warnings);
+        assert!(h.file(APT_CONF).is_none() && h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "{mode}");
+        assert!(h.state.files.is_empty(), "{mode}");
+    }
+
+    // Download only names no origin: applied as everywhere.
+    enable(&mut h, "download");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(r.warnings.is_empty() && h.file(APT_CONF).unwrap().contains("APT::Periodic::Unattended-Upgrade \"0\";\n"));
+}
+
+/// LMDE 6's os-release (trimmed).
+const LMDE_6: &str =
+    "PRETTY_NAME=\"LMDE 6 (faye)\"\nNAME=\"LMDE\"\nVERSION_ID=\"6\"\nVERSION_CODENAME=faye\nID=linuxmint\nID_LIKE=debian\nDEBIAN_CODENAME=bookworm\n";
+
+/// Debian's derivatives (ID_LIKE=debian, not like Ubuntu) take Debian's origins
+/// literally, with DEBIAN_CODENAME: unattended-upgrade would read
+/// `${distro_codename}` as the derivative's (faye) and install nothing.
+#[test]
+fn debian_derivatives_name_their_debian_codename() {
+    for mode in ["security", "all"] {
+        let mut h = ubuntu();
+        h.distro = Distro::from_os_release(LMDE_6);
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{mode}: {:?}", r.detail);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let f = h.file(APT_CONF).unwrap();
+        let mut want = "Unattended-Upgrade::Origins-Pattern {\n\
+\t\"origin=Debian,codename=bookworm,label=Debian-Security\";\n\
+\t\"origin=Debian,codename=bookworm-security,label=Debian-Security\";\n"
+            .to_owned();
+        if mode == "all" {
+            want.push_str("\t\"origin=Debian,codename=bookworm,label=Debian\";\n\t\"origin=Debian,codename=bookworm-updates\";\n");
+        }
+        want.push_str("};\n");
+        assert!(f.ends_with(&format!("#clear Unattended-Upgrade::Origins-Pattern;\n{want}")), "{mode}: {f}");
+        assert!(!f.contains('$') && !f.contains("faye"), "{f}");
+    }
+}
+
+/// A Debian derivative without DEBIAN_CODENAME (Kali, Raspbian): a warning, the
+/// extension not reported OK, and nothing written, as for Ubuntu's derivatives.
+#[test]
+fn a_debian_derivative_without_debian_codename_is_not_applied() {
+    let mut h = ubuntu();
+    h.distro = Distro::from_os_release(LMDE_6);
+    enable(&mut h, "all");
+    h.run(&AutomaticUpdates);
+    assert!(h.file(APT_CONF).is_some());
+
+    h.distro = Distro::from_os_release("ID=kali\nID_LIKE=debian\nVERSION_ID=\"2024.4\"\nVERSION_CODENAME=kali-rolling\n");
+    for mode in ["security", "all"] {
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::NotApplicable, "{mode}");
+        assert_eq!(r.detail.as_deref(), Some("cannot set the update origins: no DEBIAN_CODENAME in os-release"));
+        assert_eq!(
+            r.warnings,
+            ["\"kali\" is like Debian but its os-release has no DEBIAN_CODENAME: lgp cannot name Debian's update origins, so automatic updates are left to the distribution"]
+        );
         assert!(h.file(APT_CONF).is_none() && h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "{mode}");
         assert!(h.state.files.is_empty(), "{mode}");
     }

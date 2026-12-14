@@ -44,8 +44,8 @@ Security filtering, WMI filters                                         sshd, su
   complain mode, trust of the domain's enterprise root CAs and NTAuth store, GNOME
   settings and screen
   lock, Group Policy (the user refresh interval and the change watch), and System:
-  time servers (chrony or systemd-timesyncd: the site's domain
-  controllers or a list), automatic updates (unattended-upgrades or dnf-automatic:
+  time servers (chrony or systemd-timesyncd: up to four domain controllers of the
+  domain, the one in the computer's site first, or a list), automatic updates (unattended-upgrades or dnf-automatic:
   off, download only, security or all updates, run and restart times) and the
   system journal (journald storage, size, retention); and in User Configuration, per
   user: GNOME wallpaper, screen saver, screen lock, favorite applications, network
@@ -978,8 +978,11 @@ Automatic updates on an Ubuntu derivative (Linux Mint, Pop!_OS: `ID_LIKE=ubuntu`
 install from Ubuntu's archive: lgp names Ubuntu's origins literally with the
 `UBUNTU_CODENAME` of `/etc/os-release` (`Ubuntu:noble-security` on Linux Mint 22), as
 unattended-upgrade would otherwise read `${distro_id}:${distro_codename}` as the
-derivative's (`Linuxmint:wilma`) and install nothing. The derivative's own repositories
-are not added. On a derivative with no `UBUNTU_CODENAME`, Install security or all
+derivative's (`Linuxmint:wilma`) and install nothing. A Debian derivative (LMDE:
+`ID_LIKE=debian`) likewise gets Debian's origins with the `DEBIAN_CODENAME` of
+`/etc/os-release` (`origin=Debian,codename=bookworm-security` on LMDE 6, not `faye`).
+The derivative's own repositories are not added. On a derivative with no
+`UBUNTU_CODENAME` or `DEBIAN_CODENAME` (Kali, Raspbian), Install security or all
 updates gets a warning, lgp leaves automatic updates to the distribution, and
 *Automatic Updates* is reported not applicable.
 
