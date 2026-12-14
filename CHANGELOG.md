@@ -37,6 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line before and after; `lgp leave` puts it back byte for byte. sshd's
   `GSSAPIStrictAcceptorCheck` stays on. Computers joined by an earlier version: run
   `lgp leave` and `lgp join` again, or put the FQDN first on that line yourself.
+- **Change watch, a GPO edited while the domain was away**: for a user whose last
+  online read was a logon, an offline refresh of the user's policy meanwhile (a second
+  logon, or the background user refresh) was taken for a new logon, so when the domain
+  was back the watch took the edited directory as its starting point and never
+  refreshed the user (the edit came with the regular refresh, 90 to 120 minutes later).
+  The RSOP now keeps when its fingerprint was read online (`watch_read_at`), unchanged
+  by offline refreshes, and the watch's starting point follows that: the edit is seen
+  at the first check after the domain is back.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

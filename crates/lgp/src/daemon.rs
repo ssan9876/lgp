@@ -165,8 +165,9 @@ pub struct Watched {
     /// retries), only when the directory changes again.
     triggered: BTreeMap<String, String>,
     /// By RSOP key, for an RSOP whose fingerprint was read with the user's own
-    /// ticket (a logon): that RSOP's time, and the first fingerprint the watch
-    /// read for it with the computer's, which later polls compare with.
+    /// ticket (a logon): when that read was made ([`rsop::Rsop::watch_read`]),
+    /// and the first fingerprint the watch read for it with the computer's,
+    /// which later polls compare with.
     baselines: BTreeMap<String, (String, String)>,
     /// Where the last poll that worked read; found again after one that
     /// failed, after [`WATCH_REDISCOVER`], or when the configured domain
@@ -199,11 +200,13 @@ impl Watched {
     fn should_refresh(&mut self, sys: &Sys, key: &str, polled: &str) -> bool {
         let saved = match rsop::load(sys, key).ok().flatten() {
             // The user's ticket may see other GPOs than the computer's (a GPO
-            // only the computer may read): the watch's own first read is the baseline.
+            // only the computer may read): the watch's own first read after
+            // that logon's online read is the baseline. An offline refresh
+            // keeps the online read's time, so it keeps the baseline too.
             Some(r) if r.watch_user_ticket => match self.baselines.get(key) {
-                Some((time, fp)) if *time == r.time => Some(fp.clone()),
+                Some((read, fp)) if read == r.watch_read() => Some(fp.clone()),
                 _ => {
-                    self.baselines.insert(key.to_owned(), (r.time, polled.to_owned()));
+                    self.baselines.insert(key.to_owned(), (r.watch_read().to_owned(), polled.to_owned()));
                     self.triggered.remove(key);
                     return false;
                 }
@@ -1368,6 +1371,74 @@ mod tests {
         assert!(watched(&shared).due.is_empty());
         // Back: the change is seen.
         src.fail = false;
+        assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
+    }
+
+    /// jdoe logged on (read with jdoe's own ticket) and the watch took its
+    /// baseline; then the domain went away and `offline` refreshes jdoe's
+    /// policy with `ccache` (a second logon, or the background refresh with
+    /// `None`), after `edit` changed the directory. Returns the users due
+    /// after the watch's check with the domain back.
+    fn due_after_an_offline_refresh(ccache: Option<&str>, edit: impl Fn(&mut Fixture)) -> Vec<u32> {
+        let (_d, sys, _fake) = testing::sys();
+        let mut src = Fixture::new(&sys, domain());
+        src.users.insert("jdoe".into(), Snapshot { principal_dn: format!("CN=jdoe,OU=Staff,{DOMAIN}"), ..domain() });
+        refresh_machine_from(&sys, &src);
+        let jdoe = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let logon = Principal::User { name: "jdoe".into(), ccache: Some("FILE:/tmp/krb5cc_1500".into()) };
+        let online = Engine::new(&sys, None).refresh(Some(&src), &logon, Some(&jdoe), vec![]).unwrap();
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        assert!(tick(&sys, &shared, &src).is_empty() && watched(&shared).due.is_empty(), "the logon's baseline");
+
+        edit(&mut src);
+        // A later second: the offline RSOP has a time of its own.
+        std::thread::sleep(Duration::from_millis(1100));
+        let away = Fixture { fail: true, ..Fixture::new(&sys, src.snap.clone()) };
+        let principal = Principal::User { name: "jdoe".into(), ccache: ccache.map(str::to_owned) };
+        let offline = Engine::new(&sys, None).refresh(Some(&away), &principal, Some(&jdoe), vec![]).unwrap();
+        assert!(!offline.online && offline.watch_user_ticket && offline.time != online.time, "{offline:?}");
+        assert_eq!((&offline.watch_fingerprint, offline.watch_read()), (&online.watch_fingerprint, online.time.as_str()), "the online read kept");
+
+        tick(&sys, &shared, &src);
+        let due = watched(&shared).due.keys().copied().collect();
+        // And quiet afterwards, edit or not.
+        watched(&shared).due.clear();
+        tick(&sys, &shared, &src);
+        assert!(watched(&shared).due.is_empty(), "triggered twice for one edit");
+        due
+    }
+
+    /// REV-remote-refresh-1: a GPO edited while the domain was away is seen
+    /// when it is back, also when the user's policy was refreshed offline
+    /// meanwhile (an offline refresh is not a new logon baseline).
+    #[test]
+    fn an_edit_made_while_the_domain_was_away_is_seen_after_an_offline_refresh() {
+        let edit = |src: &mut Fixture| src.users.get_mut("jdoe").unwrap().gpos.get_mut("{B}").unwrap().version = 2;
+        assert_eq!(due_after_an_offline_refresh(Some("FILE:/tmp/krb5cc_1500"), edit), [1500], "an offline logon");
+        assert_eq!(due_after_an_offline_refresh(None, edit), [1500], "an offline background refresh");
+    }
+
+    /// REV-remote-refresh-1: with nothing edited, an offline refresh makes
+    /// nobody due when the domain is back.
+    #[test]
+    fn an_offline_refresh_alone_makes_nobody_due() {
+        assert!(due_after_an_offline_refresh(Some("FILE:/tmp/krb5cc_1500"), |_| {}).is_empty());
+        assert!(due_after_an_offline_refresh(None, |_| {}).is_empty());
+    }
+
+    /// The computer the same way: an offline refresh keeps the last online
+    /// fingerprint, so an edit made while the domain was away refreshes it.
+    #[test]
+    fn the_computer_sees_an_edit_made_while_the_domain_was_away() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        let mut src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        assert!(tick(&sys, &shared, &src).is_empty());
+        src.snap.gpos.get_mut("{B}").unwrap().version = 2;
+        refresh_machine_from(&sys, &Fixture { fail: true, ..Fixture::new(&sys, src.snap.clone()) });
+        assert!(!rsop::load(&sys, "machine").unwrap().unwrap().online);
         assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
     }
 

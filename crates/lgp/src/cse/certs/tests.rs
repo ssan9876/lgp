@@ -606,6 +606,7 @@ fn ac7_leave_removes_every_root_and_result_lists_them() {
                 dry_run: false,
                 watch_fingerprint: None,
                 watch_user_ticket: false,
+                watch_read_at: None,
             },
             false,
         );
