@@ -878,18 +878,24 @@ its record of each change before making it, so a crash in between still leaves i
 what to put back. When the policy is disabled, unlinked or no longer applies, and on
 `lgp leave`, lgp puts the original `SELINUX=` line back byte for byte. It also runs
 `setenforce` to the mode SELinux ran in before lgp first changed it, even when that
-differs from what the line names (an earlier `setenforce` by hand). Only without that
-record does it use the mode the line names. It removes the force-complain symlinks it
+differs from what the line names (an earlier `setenforce` by hand). That record holds
+only until the computer restarts, since a restart starts SELinux in the mode of the
+file: without a record from the current boot, lgp uses the mode the line names. It removes the force-complain symlinks it
 created, told apart from others by device, inode and change time, not just by name.
 It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
 symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone
-changed after lgp set it. When lgp's own symlink was changed since (for example by
+changed after lgp set it. While the policy still applies, lgp sets its line again over
+such a line when the line names another mode, and puts that line back when the policy
+goes. When lgp's own symlink was changed since (for example by
 `chown -h`), lgp can no longer tell it from someone else's: it stays, and the refresh
 and `lgp leave` warn by name that it keeps that profile in complain mode. If
 `setenforce`, `apparmor_parser` or a file write fails, lgp undoes that change only
 towards enforcing, keeps its record and tries again at the next refresh. Where
 `apparmor_parser` is missing, profiles stay in complain mode, with a warning, until a
-refresh can reload them.
+refresh can reload them. A profile disabled in `/etc/apparmor.d/disable` (as `aa-disable`
+leaves it) is not loaded at all, so lgp leaves it alone and warns that it is not put in
+complain mode; for a profile lgp put in complain mode and someone disabled since, lgp
+removes its symlink and runs no reload.
 
 lgp never enables or disables SELinux or AppArmor and never writes `SELINUX=disabled`.
 Where SELinux is disabled (enabling it needs a relabel and a reboot) or AppArmor is not

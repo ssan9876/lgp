@@ -27,10 +27,15 @@ pub const ID: &str = "mac-mode";
 pub const SELINUX_CONFIG: &str = "/etc/selinux/config";
 /// Present only while SELinux is enabled (selinuxfs): `1` enforcing, `0` permissive.
 pub const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
+/// A new random id at each boot: tells whether a recorded running mode is from this boot.
+pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 /// `Y` while AppArmor is enabled.
 pub const APPARMOR_ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
 pub const APPARMOR_DIR: &str = "/etc/apparmor.d";
 pub const FORCE_COMPLAIN_DIR: &str = "/etc/apparmor.d/force-complain";
+/// A readable entry here (aa-disable makes a symlink) makes apparmor_parser skip the
+/// profile of that name, with exit 0: it is not loaded at all.
+pub const DISABLE_DIR: &str = "/etc/apparmor.d/disable";
 /// The start of the comment lgp puts right above the `SELINUX=` line it sets. The rest
 /// of the comment is the line it replaced ([`NO_LINE`] when there was none), so lgp's
 /// line can be undone exactly even when its record was lost.
@@ -49,8 +54,13 @@ pub struct MacState {
     /// The `SELINUX=` line lgp replaced in [`SELINUX_CONFIG`].
     pub selinux: Option<SelinuxRecord>,
     /// SELinux's running mode (`enforcing`, `permissive`) before lgp first changed
-    /// SELinux: what a revert returns to.
+    /// SELinux: what a revert returns to, while it is still this boot
+    /// ([`put_back_mode`]).
     pub selinux_mode: Option<String>,
+    /// The boot ([`BOOT_ID`]) `selinux_mode` was recorded in; only set with it. None in
+    /// a record from before lgp kept it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selinux_boot: Option<String>,
     /// The force-complain symlinks lgp created.
     pub complain: Vec<ComplainLink>,
 }
@@ -181,6 +191,43 @@ fn parse_mode(s: &str) -> Option<bool> {
     }
 }
 
+fn boot_id(sys: &Sys) -> Option<String> {
+    sys.read_string_opt(BOOT_ID).ok().flatten().map(|b| b.trim().to_owned()).filter(|b| !b.is_empty())
+}
+
+/// The running mode recorded in `st` if it is this boot's, else None: a reboot starts
+/// SELinux in the config file's mode, so a mode recorded in another boot is not the one
+/// to put back. A record without a boot id cannot be dated, so it counts as another
+/// boot's only when SELinux runs the mode the restored line (`named`) names: dropping it
+/// then runs no `setenforce` the admin would not expect.
+fn recorded_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) -> Option<bool> {
+    let mode = st.selinux_mode.as_deref().and_then(parse_mode)?;
+    let this_boot = match st.selinux_boot.as_deref() {
+        Some(b) => boot == Some(b),
+        None => running != named,
+    };
+    this_boot.then_some(mode)
+}
+
+/// The running mode a revert puts back: the recorded one while it is this boot's, else
+/// the restored line's (`named`), which the next boot starts in anyway.
+fn put_back_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) -> Option<bool> {
+    recorded_mode(st, boot, running, named).or(named)
+}
+
+/// Forgets a recorded running mode that is not this boot's, so that the next change lgp
+/// makes records the mode SELinux runs in this boot as the one to put back.
+fn drop_stale_mode(st: &mut MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) {
+    if st.selinux_mode.is_some() && recorded_mode(st, boot, running, named).is_none() {
+        forget_mode(st);
+    }
+}
+
+fn forget_mode(st: &mut MacState) {
+    st.selinux_mode = None;
+    st.selinux_boot = None;
+}
+
 /// SELinux's mode now: Some(true) enforcing, Some(false) permissive, None when it is
 /// disabled (no selinuxfs, or `getenforce` says Disabled).
 fn selinux_running(sys: &Sys) -> Result<Option<bool>> {
@@ -272,7 +319,8 @@ pub fn set_selinux_line(text: &str, enforcing: bool) -> (String, SelinuxRecord) 
 /// lgp's own line is never taken for the original. With a record, lgp's line is undone
 /// also when its mark is gone (a tool that strips comments). A file converted to CRLF
 /// since keeps its line ends. A line that lgp did not write is someone else's and stays:
-/// only the mark goes, and the bool is false.
+/// only the mark goes, and the bool is false. With a record, lgp's line is the one it
+/// recorded writing, so a hand edit to the other mode's plain line is someone else's too.
 pub fn restore_selinux_line(text: &str, rec: Option<&SelinuxRecord>) -> (String, bool) {
     if let Some(r) = selinux_line(text) {
         let line = &text[r.clone()];
@@ -303,7 +351,11 @@ pub fn restore_selinux_line(text: &str, rec: Option<&SelinuxRecord>) -> (String,
                     None if said.starts_with(SELINUX_KEY) => Some(Some(said.to_owned())),
                     None => None,
                 };
-                if let (Some(original), true) = (original, LGP_LINES.contains(&body)) {
+                let lgps = match rec {
+                    Some(rec) => body == rec.written,
+                    None => LGP_LINES.contains(&body),
+                };
+                if let (Some(original), true) = (original, lgps) {
                     return (put_back(s, original), true);
                 }
             }
@@ -347,7 +399,9 @@ fn config_change(before: &str, after: &str) -> String {
     format!("{SELINUX_CONFIG}: {} (was {})", line(after), line(before))
 }
 
-/// Makes SELinux's mode `wanted`, or (None) puts back what lgp changed.
+/// Makes SELinux's mode `wanted`, or (None) puts back what lgp changed. A recorded
+/// running mode from another boot is dropped first ([`drop_stale_mode`]), as both ways
+/// would otherwise take it for the mode SELinux ran in before lgp.
 fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<()> {
     let text = match ctx.sys.read_opt(SELINUX_CONFIG)? {
         None => None,
@@ -366,6 +420,7 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         return Ok(());
     }
     let running = selinux_running(ctx.sys)?;
+    let boot = boot_id(ctx.sys);
     let Some(text) = text else {
         if wanted.is_some() {
             ctx.warnings.push(if running.is_none() { SELINUX_DISABLED.to_owned() } else { format!("{SELINUX_CONFIG} does not exist; nothing changed") });
@@ -374,16 +429,16 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         if st.selinux.take().is_some() {
             ctx.warnings.push(format!("{SELINUX_CONFIG} is gone, so lgp has no SELINUX= line to put back; SELinux goes back to the mode it ran in"));
         }
+        drop_stale_mode(st, boot.as_deref(), running, None);
         revert_running(ctx, st, running, None)?;
-        st.selinux_mode = None;
+        forget_mode(st);
         return Ok(());
     };
 
     let (pristine, ours) = restore_selinux_line(&text, st.selinux.as_ref());
-    if !ours {
-        ctx.warnings.push(format!("the SELINUX= line of {SELINUX_CONFIG} was changed since lgp set it: that line stays"));
-    }
+    let changed = !ours;
     let named = selinux_line(&pristine).and_then(|r| line_mode(&pristine[r]));
+    drop_stale_mode(st, boot.as_deref(), running, named);
     match (wanted, running) {
         (Some(_), None) => {
             ctx.warnings.push(SELINUX_DISABLED.to_owned());
@@ -393,8 +448,8 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
             ctx.warnings.push(SELINUX_DISABLED.to_owned());
             Ok(())
         }
-        (Some(w), Some(now)) => selinux_apply(ctx, st, &text, pristine, named, now, w),
-        (None, _) => selinux_revert(ctx, st, &text, pristine, named, running),
+        (Some(w), Some(now)) => selinux_apply(ctx, st, &text, (pristine, changed), (named, now, w), boot),
+        (None, _) => selinux_revert(ctx, st, &text, (pristine, changed), named, running),
     }
 }
 
@@ -407,7 +462,18 @@ fn refuse_disabled(before: &str, after: &str) -> Result<()> {
 
 /// The policy's mode: the records first, then `setenforce`, then the file. A failed
 /// write moves SELinux back only towards enforcing.
-fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: String, named: Option<bool>, now: bool, w: bool) -> Result<()> {
+/// `restored` is the file with lgp's edit undone, and whether someone changed lgp's line
+/// since ([`changed_line`]); `modes` is (the mode the restored line names, the running
+/// mode, the wanted mode).
+fn selinux_apply(
+    ctx: &mut CseCtx,
+    st: &mut MacState,
+    text: &str,
+    restored: (String, bool),
+    modes: (Option<bool>, bool, bool),
+    boot: Option<String>,
+) -> Result<()> {
+    let ((pristine, changed), (named, now, w)) = (restored, modes);
     let (new_text, rec) = if named == Some(w) {
         (pristine, None)
     } else {
@@ -422,7 +488,10 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
         return Ok(());
     }
     let before = st.clone();
-    st.selinux_mode.get_or_insert_with(|| mode_name(now).to_owned());
+    if st.selinux_mode.is_none() {
+        st.selinux_mode = Some(mode_name(now).to_owned());
+        st.selinux_boot = boot;
+    }
     if file {
         st.selinux = rec;
     }
@@ -442,10 +511,12 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
             // The running mode goes back only to enforcing, never to permissive.
             if !run || (now && setenforce(ctx.sys, true).is_ok()) {
                 st.selinux_mode = before.selinux_mode.clone();
+                st.selinux_boot = before.selinux_boot.clone();
             }
             return Err(e);
         }
-        ctx.changes.push(config_change(text, &new_text));
+        let change = if changed { changed_line(ctx, st.selinux.as_ref(), &new_text) } else { config_change(text, &new_text) };
+        ctx.changes.push(change);
     }
     if run {
         ctx.changes.push(format!("SELinux mode: {} -> {} (setenforce {})", mode_name(now), mode_name(w), u8::from(w)));
@@ -456,7 +527,9 @@ fn selinux_apply(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Stri
 /// Back to what was there before lgp: the running mode first, so a file that cannot be
 /// written leaves SELinux in its mode from before lgp, and the records stay for the next
 /// refresh to finish.
-fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: String, named: Option<bool>, running: Option<bool>) -> Result<()> {
+fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (String, bool), named: Option<bool>, running: Option<bool>) -> Result<()> {
+    let (pristine, changed) = restored;
+    let note = changed.then(|| changed_line(ctx, None, &pristine));
     refuse_disabled(text, &pristine)?;
     revert_running(ctx, st, running, named)?;
     if pristine != text {
@@ -465,17 +538,37 @@ fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, pristine: Str
                 .push(format!("cannot put the original SELINUX= line back in {SELINUX_CONFIG} ({e:#}); lgp keeps its record and the next refresh tries again"));
             return Ok(());
         }
-        ctx.changes.push(config_change(text, &pristine));
+        ctx.changes.push(note.unwrap_or_else(|| config_change(text, &pristine)));
     }
     st.selinux = None;
-    st.selinux_mode = None;
+    forget_mode(st);
     Ok(())
 }
 
-/// `setenforce` back to the mode SELinux ran in before lgp, or, with no record of it,
-/// to the mode the restored line names (`named`).
+/// The change line for a `SELINUX=` line edited by hand over lgp's, worded in one place so
+/// that apply and revert tell the admin the same thing. With `rec` (lgp set its line over
+/// theirs and keeps theirs to put back) nothing of theirs is lost, so it is no warning.
+/// Without, their line stays in `after` and lgp gives up its claim to it, which the
+/// admin should hear: a warning too.
+fn changed_line(ctx: &mut CseCtx, rec: Option<&SelinuxRecord>, after: &str) -> String {
+    if let Some(rec) = rec {
+        return match &rec.line {
+            Some(theirs) => {
+                format!("{SELINUX_CONFIG}: {} (was {theirs}, changed by hand since lgp set it; lgp puts that line back when the policy goes)", rec.written)
+            }
+            None => format!("{SELINUX_CONFIG}: {} (lgp's line was taken out by hand since lgp set it; it goes again when the policy goes)", rec.written),
+        };
+    }
+    ctx.warnings.push(format!("the SELINUX= line of {SELINUX_CONFIG} was changed since lgp set it: that line stays"));
+    match selinux_line(after) {
+        Some(r) => format!("{SELINUX_CONFIG}: removed lgp's mark above {}, a line changed by hand since lgp set it", &after[r]),
+        None => format!("{SELINUX_CONFIG}: removed lgp's mark (its SELINUX= line was taken out by hand since lgp set it)"),
+    }
+}
+
+/// `setenforce` back to [`put_back_mode`].
 fn revert_running(ctx: &mut CseCtx, st: &MacState, running: Option<bool>, named: Option<bool>) -> Result<()> {
-    let target = st.selinux_mode.as_deref().and_then(parse_mode).or(named);
+    let target = put_back_mode(st, boot_id(ctx.sys).as_deref(), running, named);
     if let (Some(now), Some(t)) = (running, target) {
         if now != t {
             setenforce(ctx.sys, t)?;
@@ -498,6 +591,16 @@ fn profile_file(name: &str) -> String {
 
 fn complain_link(name: &str) -> String {
     format!("{FORCE_COMPLAIN_DIR}/{name}")
+}
+
+fn disable_entry(name: &str) -> String {
+    format!("{DISABLE_DIR}/{name}")
+}
+
+/// Whether apparmor_parser skips the profile ([`DISABLE_DIR`]). It tests the entry with
+/// access(R_OK), which follows a symlink as metadata does: a dangling one does not count.
+fn profile_disabled(sys: &Sys, name: &str) -> bool {
+    std::fs::metadata(sys.path(disable_entry(name))).is_ok()
 }
 
 impl LinkId {
@@ -567,11 +670,21 @@ enum Revert {
 }
 
 /// Puts the profiles in `wanted` in complain mode; the others lgp put there leave it
-/// first, through [`restore_profiles`].
+/// first, through [`restore_profiles`]. A disabled profile counts as not wanted, with a
+/// warning: apparmor_parser skips it, so complain mode could only be claimed, not made.
 fn apparmor(ctx: &mut CseCtx, st: &mut MacState, wanted: &[String]) -> Result<()> {
     if wanted.is_empty() && st.complain.is_empty() {
         return Ok(());
     }
+    let mut enabled_profiles = Vec::new();
+    for name in wanted {
+        if profile_disabled(ctx.sys, name) {
+            ctx.warnings.push(format!("AppArmor profile {name} is disabled ({}): not put in complain mode", disable_entry(name)));
+        } else {
+            enabled_profiles.push(name.clone());
+        }
+    }
+    let wanted = enabled_profiles.as_slice();
     let enabled = ctx.sys.read_string_opt(APPARMOR_ENABLED)?.is_some_and(|v| v.trim() == "Y");
     let how = match (enabled, ctx.sys.have("apparmor_parser")) {
         (false, _) => Revert::Unload,
@@ -634,8 +747,9 @@ fn complain(ctx: &mut CseCtx, st: &mut MacState, name: &str) -> Result<()> {
 /// Takes the profiles lgp put in complain mode, other than `keep`, out of it, as `how`
 /// says. Only symlinks recorded as lgp's and still the same file are removed; one
 /// removed or replaced by someone else is forgotten, and one still pointing to lgp's
-/// target but changed is left alone and named when it is forgotten. The record says a reload is due
-/// before the symlink goes, and stays until the reload is done. Returns the errors.
+/// target but changed is left alone and named when it is forgotten. The record says a
+/// reload is due before the symlink goes, and stays until the reload is done. A disabled
+/// profile gets no reload: apparmor_parser would skip it. Returns the errors.
 fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: Revert) -> Vec<String> {
     let mut failed = Vec::new();
     let mut held = Vec::new();
@@ -645,8 +759,9 @@ fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: R
         let kept = keep.iter().any(|k| k == name);
         if rec.unrecognised || (present && !is_our_link(ctx.sys, &rec) && links_to_profile(ctx.sys, name)) {
             // Still lgp's target, but no longer lgp's file: it may be an admin's now, so
-            // it stays. The record stays while the profile is wanted, so that the revert,
-            // however much later, still tells the admin what keeps it in complain mode.
+            // it stays. The record stays while the profile is wanted (and not disabled), so
+            // that the revert, however much later, tells the admin what keeps it in
+            // complain mode.
             match (present, kept) {
                 (false, _) => forget(st, name),
                 (true, true) if !rec.unrecognised => {
@@ -702,6 +817,13 @@ fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: R
             Revert::Unload => {
                 forget(st, name);
                 ctx.changes.push(format!("AppArmor profile {name}: removed lgp's force-complain symlink (AppArmor is not enabled, so no profile is loaded)"));
+            }
+            Revert::Reload if profile_disabled(ctx.sys, name) => {
+                forget(st, name);
+                ctx.changes.push(format!(
+                    "AppArmor profile {name}: removed lgp's force-complain symlink; the profile is disabled ({}), so apparmor_parser skips it and lgp ran no reload",
+                    disable_entry(name)
+                ));
             }
             Revert::Reload if !ctx.sys.path(profile_file(name)).is_file() => {
                 forget(st, name);
