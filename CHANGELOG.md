@@ -20,6 +20,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Change watch after a clock step**: when the computer's clock stepped (a time sync
+  correcting it by an hour, say), the change watch kept reusing its ticket
+  (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
+  `Clock skew too great`, logged at debug level only, so GPO edits were not seen until
+  the next regular refresh. A check that the domain refuses with a Kerberos error a new
+  ticket cures (clock skew, ticket not yet valid or expired, an unusable ticket cache)
+  now removes `watch.ccache`, gets a new ticket and checks again at once. Checks that
+  keep failing for 3 intervals or 15 minutes, whichever is longer, are logged once as a
+  warning with the cause, and the first check that works again once at info level.
+- **Invoke-LgpUpdate.ps1, changed host key**: a computer whose SSH host key changed
+  (re-created, say) was reported as `unknown host key: connect once with ssh, or use
+  -AcceptNewHostKey`, also with `-AcceptNewHostKey`, which cannot help: it trusts new
+  keys only. Its row now says `host key changed: check the computer (it may not be the
+  one you expect), then remove the old key with ssh-keygen -R <host>`.
+- **Invoke-LgpUpdate.ps1 -Computer**: a name that found no Linux computer in the OU (a
+  typo, a computer in another OU, a Windows computer) was left out without a word, and
+  the script exited 0, so it looked refreshed. It now gets its own row, `Skipped` with
+  `not found in <OU> or not a Linux computer`. `-Computer` also takes a sAMAccountName
+  (with or without its `$`). The script exits with code 1 when a computer was skipped
+  or failed (0 when every one succeeded), also under `powershell -File`.
+- **ssh with Kerberos to a computer with a short host name**: on cloud images
+  (`/etc/hosts` maps the short host name to 127.0.1.1 or 127.0.0.1 without the domain)
+  sshd refused every Kerberos login after `lgp join` ("No key table entry found matching
+  host/<name>@"), because the name resolved to itself while the keytab holds the FQDN.
+  `lgp join` now puts the FQDN first on the host's own `/etc/hosts` line and prints the
+  line before and after; `lgp leave` puts it back byte for byte. sshd's
+  `GSSAPIStrictAcceptorCheck` stays on. Computers joined by an earlier version: run
+  `lgp leave` and `lgp join` again, or put the FQDN first on that line yourself.
+- **Change watch, a GPO edited while the domain was away**: for a user whose last
+  online read was a logon, an offline refresh of the user's policy meanwhile (a second
+  logon, or the background user refresh) was taken for a new logon, so when the domain
+  was back the watch took the edited directory as its starting point and never
+  refreshed the user (the edit came with the regular refresh, 90 to 120 minutes later).
+  The RSOP now keeps when its fingerprint was read online (`watch_read_at`), unchanged
+  by offline refreshes, and the watch's starting point follows that: the edit is seen
+  at the first check after the domain is back.
 - **`lgp result --html <FILE> --all-users` writes the report when one user's saved
   result cannot be read** (a truncated file, or one from another lgp version). It
   failed on that file and wrote nothing, not even the computer's section. It now

@@ -249,7 +249,8 @@ impl<'a> Engine<'a> {
     }
 
     /// One complete policy refresh for `principal`. `source` is `None` when
-    /// the domain is unreachable (`errors` then says why); cached GPOs are used.
+    /// the domain is unreachable (`errors` then says why); cached GPOs are used,
+    /// and the RSOP keeps the watch fingerprint of the last online read, and when.
     pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
         let scope = match principal {
             Principal::Machine => Scope::Machine,
@@ -297,11 +298,12 @@ impl<'a> Engine<'a> {
             Principal::Machine => self.cfg.map(|c| c.computer_account.clone()).unwrap_or_else(|| "local".into()),
             Principal::User { name, .. } => name.clone(),
         };
-        // Offline: the last one read online, so that the watch still sees a
+        // Offline: the last online read's, so that the watch still sees a
         // change made while the domain was away, and nothing else.
-        let (watch_fingerprint, watch_user_ticket) = match gathered.fingerprint {
-            Some(fp) => (Some(fp), gathered.user_ticket),
-            None => previous.as_ref().map(|p| (p.watch_fingerprint.clone(), p.watch_user_ticket)).unwrap_or_default(),
+        let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string();
+        let (watch_fingerprint, watch_user_ticket, watch_read_at) = match gathered.fingerprint {
+            Some(fp) => (Some(fp), gathered.user_ticket, Some(time.clone())),
+            None => previous.as_ref().map(|p| (p.watch_fingerprint.clone(), p.watch_user_ticket, Some(p.watch_read().to_owned()))).unwrap_or_default(),
         };
         let rsop = Rsop {
             scope,
@@ -309,7 +311,7 @@ impl<'a> Engine<'a> {
             principal_dn: gathered.dn,
             principal_sid: gathered.sid.as_ref().map(Sid::to_string),
             sids: gathered.sids.iter().flatten().map(Sid::to_string).collect(),
-            time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+            time,
             online: gathered.online,
             dc: gathered.dc,
             site: gathered.site,
@@ -323,6 +325,7 @@ impl<'a> Engine<'a> {
             dry_run: self.sys.dry_run,
             watch_fingerprint,
             watch_user_ticket,
+            watch_read_at,
         };
         if !self.sys.dry_run {
             rsop::save(self.sys, &key, &rsop)?;
@@ -922,6 +925,7 @@ mod tests {
             dry_run: false,
             watch_fingerprint: None,
             watch_user_ticket: false,
+            watch_read_at: None,
         };
         rsop::save(&sys, "user-jdoe", &user_rsop).unwrap();
 

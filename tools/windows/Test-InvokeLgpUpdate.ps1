@@ -5,7 +5,8 @@
     anything. Stub ActiveDirectory and GroupPolicy modules stand in for the
     real ones (the stub Set-GPRegistryValue fails if it runs). Then it runs
     the script with a stand-in for ssh.exe: the arguments ssh gets, invalid
-    host names skipped, a sudo refusal, and a computer that does not answer
+    host names skipped, a sudo refusal, a changed and an unknown host key,
+    another ssh failure, and a computer that does not answer
     (its ssh stopped). Takes about half a minute. Exits 1 on a failure.
 
 .EXAMPLE
@@ -42,8 +43,8 @@ try {
     Set-Content -Path (Join-Path $stubs 'ActiveDirectory\ActiveDirectory.psm1') -Value @'
 function Get-ADComputer {
     param($SearchBase, $SearchScope, $Filter, $Properties)
-    [pscustomobject]@{ Name = 'LINUX01'; dNSHostName = 'linux01.corp.example.com'; operatingSystem = 'Ubuntu' }
-    [pscustomobject]@{ Name = 'ROCKY01'; dNSHostName = 'rocky01.corp.example.com'; operatingSystem = 'Rocky Linux' }
+    [pscustomobject]@{ Name = 'LINUX01'; dNSHostName = 'linux01.corp.example.com'; SamAccountName = 'LINUX01$'; operatingSystem = 'Ubuntu' }
+    [pscustomobject]@{ Name = 'ROCKY01'; dNSHostName = 'rocky01.corp.example.com'; SamAccountName = 'ROCKY01$'; operatingSystem = 'Rocky Linux' }
     [pscustomobject]@{ Name = 'WIN11'; dNSHostName = 'win11.corp.example.com'; operatingSystem = 'Windows 11 Pro' }
     [pscustomobject]@{ Name = 'NOOS'; dNSHostName = 'noos.corp.example.com'; operatingSystem = $null }
     [pscustomobject]@{ Name = 'BADOPT'; dNSHostName = '-oProxyCommand=calc.exe'; operatingSystem = 'Ubuntu' }
@@ -109,6 +110,24 @@ class FakeSsh {
         switch (System.Environment.GetEnvironmentVariable("LGP_FAKE_SSH")) {
             case "args": System.Console.WriteLine("args: " + string.Join("|", args)); return 3;
             case "sudo": System.Console.Error.WriteLine("sudo: a password is required"); return 1;
+            case "changed":
+                // What Windows OpenSSH printed in the lab for a re-created VM (BUG-11).
+                System.Console.Error.WriteLine("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+                System.Console.Error.WriteLine("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @");
+                System.Console.Error.WriteLine("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+                System.Console.Error.WriteLine("IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!");
+                System.Console.Error.WriteLine("Add correct host key in C:\\Users\\svc-lgp/.ssh/known_hosts to get rid of this message.");
+                System.Console.Error.WriteLine("Offending ECDSA key in C:\\Users\\svc-lgp/.ssh/known_hosts:6");
+                System.Console.Error.WriteLine("Host key for linux01.corp.example.com has changed and you have requested strict checking.");
+                System.Console.Error.WriteLine("Host key verification failed.");
+                return 255;
+            case "unknown":
+                System.Console.Error.WriteLine("No ECDSA host key is known for linux01.corp.example.com and you have requested strict checking.");
+                System.Console.Error.WriteLine("Host key verification failed.");
+                return 255;
+            case "refused":
+                System.Console.Error.WriteLine("ssh: connect to host linux01.corp.example.com port 22: Connection refused");
+                return 255;
             case "sleep":
                 System.Threading.Thread.Sleep(20000);
                 System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("LGP_FAKE_MARKER"), "finished");
@@ -123,9 +142,9 @@ class FakeSsh {
         if ($LASTEXITCODE -ne 0) { throw "cannot build the ssh stand-in: $built" }
     }
     $env:LGP_FAKE_MARKER = $marker
-    # The rows, as objects, from a child PowerShell.
+    # The rows, as objects, from a child PowerShell; $LASTEXITCODE is then the script's exit code.
     function Invoke-ChildRow([hashtable]$Params) {
-        & $exe -NoProfile -ExecutionPolicy Bypass -Command { param($s, $p) & $s @p } -args $script, $Params
+        & $exe -NoProfile -ExecutionPolicy Bypass -Command { param($s, $p) & $s @p; exit $LASTEXITCODE } -args $script, $Params
     }
     # ssh.exe that cannot start: each job fails; each is a row, and the run goes on.
     $rows = @(Invoke-ChildRow @{ OU = $ou; SshPath = (Join-Path $stubs 'no-such-ssh.exe') })
@@ -136,14 +155,45 @@ class FakeSsh {
     if (Test-Path $fake) {
         $env:LGP_FAKE_SSH = 'ok'
         $rows = @(Invoke-ChildRow @{ OU = $ou; User = 'jdoe'; SshPath = $fake })
+        $code = $LASTEXITCODE
         $shown = $rows | Format-List | Out-String -Width 400
         $linux = $rows | Where-Object Computer -eq 'LINUX01'
-        Test-That 'a run gives one row per computer, invalid host names skipped' (
+        Test-That 'a run gives one row per computer, invalid host names skipped (exit code 1)' (
             ($rows.Computer -join ',') -eq 'BADAT,BADK,BADNL,BADOPT,LINUX01,ROCKY01' -and
             @($rows | Where-Object Status -eq 'Skipped (invalid host name)').Count -eq 4 -and
-            @($rows | Where-Object Status -eq 'Succeeded').Count -eq 2
-        ) $shown
+            @($rows | Where-Object Status -eq 'Succeeded').Count -eq 2 -and $code -eq 1
+        ) "exit code $code`n$shown"
         Test-That 'success: Succeeded' ($linux -and $linux.ExitCode -eq 0 -and $linux.Detail -eq 'Group Policy refreshed') $shown
+
+        # A name in -Computer that finds no Linux computer (misspelt, a Windows
+        # computer) gets its own row, and the exit code says so.
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = @('linux01', 'linux0l', 'WIN11'); SshPath = $fake })
+        $code = $LASTEXITCODE
+        $shown = "exit code $code`n" + ($rows | Format-List | Out-String -Width 400)
+        Test-That '-Computer: a name not found gets a Skipped row, and exit code 1' (
+            ($rows.Computer -join ',') -eq 'LINUX01,linux0l,WIN11' -and
+            $rows[0].Status -eq 'Succeeded' -and
+            @($rows | Where-Object { $_.Status -eq 'Skipped' -and $null -eq $_.ExitCode -and $_.Detail -eq "not found in $ou or not a Linux computer" }).Count -eq 2 -and
+            $code -eq 1
+        ) $shown
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = @('LINUX01.CORP.EXAMPLE.COM', 'rocky01$'); SshPath = $fake })
+        $code = $LASTEXITCODE
+        $shown = "exit code $code`n" + ($rows | Format-List | Out-String -Width 400)
+        Test-That '-Computer: all found (DNS name in capitals, sAMAccountName): one row each, Succeeded, exit code 0' (
+            ($rows.Computer -join ',') -eq 'LINUX01,ROCKY01' -and @($rows | Where-Object Status -eq 'Succeeded').Count -eq 2 -and $code -eq 0
+        ) $shown
+        # Run with -File (a scheduled task): the table is printed, and the process exit code is 1.
+        $printed = & $exe -NoProfile -ExecutionPolicy Bypass -File $script -OU $ou -Computer linux0l -SshPath $fake 2>&1 | Out-String -Width 400
+        $code = $LASTEXITCODE
+        Test-That '-File: the table is printed and the exit code is 1' ($printed -match 'linux0l\s+Skipped\s+not found in' -and $code -eq 1) "exit code $code`n$printed"
+        $printed = & $exe -NoProfile -ExecutionPolicy Bypass -File $script -OU $ou -Computer linux01 -SshPath $fake 2>&1 | Out-String -Width 400
+        $code = $LASTEXITCODE
+        Test-That '-File: all succeeded, exit code 0' ($printed -match 'LINUX01\s+Succeeded' -and $code -eq 0) "exit code $code`n$printed"
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'nothere'; SshPath = $fake })
+        $code = $LASTEXITCODE
+        Test-That '-Computer: none found: the Skipped row, exit code 1' (
+            $rows.Count -eq 1 -and $rows[0].Computer -eq 'nothere' -and $rows[0].Status -eq 'Skipped' -and $code -eq 1
+        ) ("exit code $code`n" + ($rows | Format-List | Out-String -Width 400))
         # The stand-in prints what it got and exits 3: the row shows its last line.
         $env:LGP_FAKE_SSH = 'args'
         $linux = Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; User = 'jdoe'; SshPath = $fake }
@@ -156,6 +206,25 @@ class FakeSsh {
         $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
         Test-That 'a sudo refusal is explained' (
             $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed' -and $rows[0].ExitCode -eq 1 -and $rows[0].Detail -match '^sudo refused'
+        ) ($rows | Format-List | Out-String -Width 400)
+
+        # A changed host key has its own detail: -AcceptNewHostKey cannot help there.
+        $env:LGP_FAKE_SSH = 'changed'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake; AcceptNewHostKey = $true })
+        Test-That 'a changed host key: check the computer, then ssh-keygen -R; -AcceptNewHostKey not suggested' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (ssh)' -and $rows[0].ExitCode -eq 255 -and
+            $rows[0].Detail -eq 'host key changed: check the computer (it may not be the one you expect), then remove the old key with ssh-keygen -R linux01.corp.example.com' -and
+            $rows[0].Detail -notmatch 'AcceptNewHostKey'
+        ) ($rows | Format-List | Out-String -Width 400)
+        $env:LGP_FAKE_SSH = 'unknown'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
+        Test-That 'an unknown host key: connect once, or -AcceptNewHostKey' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (ssh)' -and $rows[0].Detail -eq 'unknown host key: connect once with ssh, or use -AcceptNewHostKey'
+        ) ($rows | Format-List | Out-String -Width 400)
+        $env:LGP_FAKE_SSH = 'refused'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
+        Test-That 'another ssh failure: its last line, as before' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (ssh)' -and $rows[0].Detail -eq 'ssh: connect to host linux01.corp.example.com port 22: Connection refused'
         ) ($rows | Format-List | Out-String -Width 400)
 
         $env:LGP_FAKE_SSH = 'sleep'

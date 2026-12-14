@@ -137,13 +137,26 @@ fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
 /// For the change watch only, in its own cache ([`WATCH_CCACHE`]): the
 /// computer's ticket already there when it stays valid for at least `min`
 /// more, so that a poll every few minutes does not ask the KDC each time;
-/// otherwise a new one. A refresh always gets a new one, in its own cache.
+/// otherwise a new one. klist cannot tell a ticket the domain refuses (the
+/// clock stepped): that one is [`new_watch_ccache`]'s to replace.
 pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result<String> {
     let ccache = ccache_name(sys, WATCH_CCACHE);
     match tgt_valid_for(sys, &ccache, &cfg.realm) {
         Some(left) if left >= min => Ok(ccache),
         _ => kinit(sys, cfg, WATCH_CCACHE),
     }
+}
+
+/// The watch's new ticket after the domain refused the one in [`WATCH_CCACHE`]:
+/// the cache goes first, so that a failed kinit leaves no refused ticket to reuse.
+pub fn new_watch_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
+    let path = sys.path(format!("{STATE_DIR}/{WATCH_CCACHE}"));
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| format!("cannot remove {}", path.display()));
+        }
+    }
+    kinit(sys, cfg, WATCH_CCACHE)
 }
 
 /// How much longer the TGT for `realm` in `ccache` is valid; `None` when there

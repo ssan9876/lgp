@@ -103,6 +103,19 @@ pub struct Rsop {
     /// the watch polls with: the two may see different GPOs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch_user_ticket: bool,
+    /// When [`Rsop::watch_fingerprint`] was read online, kept through offline
+    /// refreshes: the watch's logon baseline follows it, not [`Rsop::time`], so
+    /// an offline refresh is not taken for a new logon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_read_at: Option<String>,
+}
+
+impl Rsop {
+    /// [`Rsop::watch_read_at`], or this RSOP's own time when an earlier version
+    /// saved it without one.
+    pub fn watch_read(&self) -> &str {
+        self.watch_read_at.as_deref().unwrap_or(&self.time)
+    }
 }
 
 pub fn key_for(principal: &Principal) -> String {

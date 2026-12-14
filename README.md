@@ -95,6 +95,18 @@ On each Linux computer (its DNS must point at the domain controllers):
 sudo lgp join corp.example.com -U Administrator --ou "OU=Linux,DC=corp,DC=example,DC=com"
 ```
 
+A computer whose host name is short, as on cloud images (`/etc/hosts` maps
+`lgp-ubu24` to 127.0.1.1 or 127.0.0.1 without the domain), would refuse ssh with
+Kerberos: sshd accepts a ticket only for the name the host name resolves to
+(`GSSAPIStrictAcceptorCheck`, on by default), and the computer's keytab holds its FQDN.
+So join puts the FQDN first on the host's own line
+(`127.0.1.1 lgp-ubu24.corp.example.com lgp-ubu24`) and prints the line before and
+after. `GSSAPIStrictAcceptorCheck` stays on. `lgp leave` puts that line back byte for
+byte, unless it changed since (then it says so and leaves it). A host name that is an
+FQDN already, or one `/etc/hosts` does not name on a line of its own, is not touched.
+cloud-init with `manage_etc_hosts: true` writes `/etc/hosts` again at each boot: give
+it the FQDN there (`fqdn:` in the user data).
+
 Then create a GPO, link it to the OU, edit **Computer Configuration > Policies >
 Administrative Templates > Linux**, and run `sudo lgp update` (or wait for the
 background refresh). `lgp result` shows what applied.
@@ -258,7 +270,7 @@ refresh saved. It reads each object once per check, even when the computer and u
 share it, and several at once: the account, the domain and its OUs in one search, the
 site, the GPOs in one search (the numbers are below). It keeps the computer's Kerberos
 ticket in its own cache, `/var/lib/lgp/watch.ccache` (`kinit` only when it has less
-than 10 minutes left), and the naming contexts it found (`adcli info` and the rootDSE
+than 10 minutes left or the domain refused it, below), and the naming contexts it found (`adcli info` and the rootDSE
 again after a check failed, every hour, and when `domain_controller` in
 `/etc/lgp/lgp.toml` changes); it reads from the domain controller and site the last
 refresh used (the configured domain controller, if one is). It takes no refresh lock,
@@ -272,7 +284,16 @@ cached GPOs), the regular refresh tries again, not every check. A logon reads th
 user's GPOs with the user's own ticket, which may not see what the computer's sees (a
 GPO the user may not read): the first check after it takes what it reads as the
 starting point instead of refreshing. A check that fails (the domain controller is
-away) triggers nothing and is tried again at the next one. So an edit in GPMC reaches the Linux
+away) triggers nothing and is tried again at the next one. When the domain refuses
+the watch's ticket with a Kerberos error a new ticket cures (`Clock skew too great` or
+`Ticket not yet valid` after the computer's clock stepped, `Ticket expired`, a ticket
+cache it cannot use), the check removes `watch.ccache`, gets a new ticket and reads
+again at once. When checks keep failing for 3 intervals or 15 minutes, whichever is
+longer, the journal says so once, as a warning: `change watch: the last N checks could
+not read the domain, so changes in Group Policy are not seen until the next regular
+refresh (...)`, with the cause; and once, when a check works again, `change watch:
+reading the domain again after N failed checks`. Each failed check is logged at debug
+level only (`RUST_LOG=debug`). So an edit in GPMC reaches the Linux
 computers within about 7 minutes; the journal (`journalctl -u lgp`) says `change watch:
 Group Policy for this computer changed in the domain; refreshing it in N seconds`.
 Changes the check does not see, such as a GPO's security filtering or a group
@@ -315,21 +336,28 @@ release tarball), run on a Windows computer with RSAT:
 * `-OU` finds the Linux computers in the OU and below by `operatingSystem` (`lgp join`
   writes the distribution's name there, such as `Ubuntu` or `Rocky Linux`; every
   computer whose `operatingSystem` is set and does not start with `Windows` is taken),
-  narrowed with `-Computer`, and runs `ssh -- <host> sudo -n lgp update` on them, 10 at
+  narrowed with `-Computer` (a name, DNS host name or sAMAccountName, in any case), and
+  runs `ssh -- <host> sudo -n lgp update` on them, 10 at
   a time (`-ThrottleLimit`). It signs in with your Kerberos ticket and does not hand
   the ticket to the computer (`GSSAPIDelegateCredentials=no`: lgp update needs no
   credentials of yours). A computer whose `dNSHostName` is not a plain host name
   (letters, digits, dots and hyphens) is skipped, never passed to ssh. It shows one
   row per computer: `Computer`, `Status` (`Succeeded`, `Failed`, `Failed (ssh)`,
   `Failed (timeout; ssh stopped)` after `-TimeoutSeconds`, 300 by default, `Skipped
-  (invalid host name)`), `ExitCode` and a `Detail` line. A timeout stops `ssh.exe` on
+  (invalid host name)`, and `Skipped` with `not found in <OU> or not a Linux computer`
+  for a name in `-Computer` that found none), `ExitCode` and a `Detail` line. The
+  script exits with code 1 when a computer was skipped or failed, 0 when every one
+  succeeded, also run with `powershell -File` (a scheduled task). A timeout stops `ssh.exe` on
   your computer only: `lgp update` on the Linux computer may still finish (its journal
   says so). A job that fails gives its own `Failed` row; the others still run. `-Force` runs `lgp update
   --force` (every GPO downloaded again);
   `-User` signs in as another account; `-WhatIf` lists the computers and the commands
   without running them. ssh runs in batch mode, so a host key it does not know yet
   fails (`unknown host key`): connect once with `ssh <host>`, or pass
-  `-AcceptNewHostKey` to trust new keys (a changed key is still refused). Each Linux computer needs SSH with Kerberos
+  `-AcceptNewHostKey` to trust new keys. A changed key is still refused, also with
+  `-AcceptNewHostKey` (`host key changed`): it may mean another computer answers under
+  that name, so check the computer, then remove the old key with `ssh-keygen -R <host>`
+  in the account that runs the script. Each Linux computer needs SSH with Kerberos
   (`GSSAPIAuthentication yes` in `sshd_config`: Rocky and RHEL ship it on, Ubuntu and
   Debian off; *Linux > SSH Server > Additional sshd directives* can add the line), your
   account allowed to log in, and a
