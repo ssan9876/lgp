@@ -332,6 +332,66 @@ fn a_derivative_without_ubuntu_codename_is_not_applied() {
     assert!(r.warnings.is_empty() && h.file(APT_CONF).unwrap().contains("APT::Periodic::Unattended-Upgrade \"0\";\n"));
 }
 
+/// LMDE 6's os-release (trimmed).
+const LMDE_6: &str = "PRETTY_NAME=\"LMDE 6 (faye)\"\nNAME=\"LMDE\"\nVERSION_ID=\"6\"\nVERSION_CODENAME=faye\nID=linuxmint\nID_LIKE=debian\nDEBIAN_CODENAME=bookworm\n";
+
+/// Debian's derivatives (ID_LIKE=debian, not like Ubuntu) take Debian's origins
+/// literally, with DEBIAN_CODENAME: unattended-upgrade would read
+/// `${distro_codename}` as the derivative's (faye) and install nothing.
+#[test]
+fn debian_derivatives_name_their_debian_codename() {
+    for mode in ["security", "all"] {
+        let mut h = ubuntu();
+        h.distro = Distro::from_os_release(LMDE_6);
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{mode}: {:?}", r.detail);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let f = h.file(APT_CONF).unwrap();
+        let mut want = "Unattended-Upgrade::Origins-Pattern {\n\
+\t\"origin=Debian,codename=bookworm,label=Debian-Security\";\n\
+\t\"origin=Debian,codename=bookworm-security,label=Debian-Security\";\n"
+            .to_owned();
+        if mode == "all" {
+            want.push_str("\t\"origin=Debian,codename=bookworm,label=Debian\";\n\t\"origin=Debian,codename=bookworm-updates\";\n");
+        }
+        want.push_str("};\n");
+        assert!(f.ends_with(&format!("#clear Unattended-Upgrade::Origins-Pattern;\n{want}")), "{mode}: {f}");
+        assert!(!f.contains('$') && !f.contains("faye"), "{f}");
+    }
+}
+
+/// A Debian derivative without DEBIAN_CODENAME (Kali, Raspbian): a warning, the
+/// extension not reported OK, and nothing written, as for Ubuntu's derivatives.
+#[test]
+fn a_debian_derivative_without_debian_codename_is_not_applied() {
+    let mut h = ubuntu();
+    h.distro = Distro::from_os_release(LMDE_6);
+    enable(&mut h, "all");
+    h.run(&AutomaticUpdates);
+    assert!(h.file(APT_CONF).is_some());
+
+    h.distro = Distro::from_os_release("ID=kali\nID_LIKE=debian\nVERSION_ID=\"2024.4\"\nVERSION_CODENAME=kali-rolling\n");
+    for mode in ["security", "all"] {
+        enable(&mut h, mode);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::NotApplicable, "{mode}");
+        assert_eq!(r.detail.as_deref(), Some("cannot set the update origins: no DEBIAN_CODENAME in os-release"));
+        assert_eq!(
+            r.warnings,
+            ["\"kali\" is like Debian but its os-release has no DEBIAN_CODENAME: lgp cannot name Debian's update origins, so automatic updates are left to the distribution"]
+        );
+        assert!(h.file(APT_CONF).is_none() && h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "{mode}");
+        assert!(h.state.files.is_empty(), "{mode}");
+    }
+
+    // Download only names no origin: applied as everywhere.
+    enable(&mut h, "download");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(r.warnings.is_empty() && h.file(APT_CONF).unwrap().contains("APT::Periodic::Unattended-Upgrade \"0\";\n"));
+}
+
 /// AC6: the package missing is a warning naming it, and nothing is written.
 #[test]
 fn a_missing_package_is_a_warning_and_writes_nothing() {
