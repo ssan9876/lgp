@@ -52,7 +52,9 @@
 .PARAMETER AcceptNewHostKey
     Trusts the SSH host key of a computer this Windows account has not
     connected to before (StrictHostKeyChecking=accept-new); a changed key is
-    still refused. Without it, connect to each computer once with ssh first.
+    still refused ("host key changed": check the computer, then remove the old
+    key with ssh-keygen -R <host>). Without it, connect to each computer once
+    with ssh first.
 
 .PARAMETER ThrottleLimit
     How many computers refresh at the same time. Default: 10.
@@ -280,6 +282,11 @@ function ConvertTo-LgpResult {
     }
     elseif ($lines | Where-Object { $_ -match 'a password is required|not allowed to execute|not in the sudoers' }) {
         'sudo refused: give this account a sudo rule for lgp without a password'
+    }
+    elseif ($lines | Where-Object { $_ -match 'REMOTE HOST IDENTIFICATION HAS CHANGED|^Offending .* key in |Host key for .* has changed' }) {
+        # -AcceptNewHostKey cannot help (accept-new refuses a changed key by
+        # design), and a changed key may mean another computer answers.
+        "host key changed: check the computer (it may not be the one you expect), then remove the old key with ssh-keygen -R $($Plan.Host)"
     }
     elseif ($lines | Where-Object { $_ -match 'Host key verification failed' }) {
         'unknown host key: connect once with ssh, or use -AcceptNewHostKey'

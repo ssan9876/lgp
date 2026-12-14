@@ -5,7 +5,8 @@
     anything. Stub ActiveDirectory and GroupPolicy modules stand in for the
     real ones (the stub Set-GPRegistryValue fails if it runs). Then it runs
     the script with a stand-in for ssh.exe: the arguments ssh gets, invalid
-    host names skipped, a sudo refusal, and a computer that does not answer
+    host names skipped, a sudo refusal, a changed and an unknown host key,
+    another ssh failure, and a computer that does not answer
     (its ssh stopped). Takes about half a minute. Exits 1 on a failure.
 
 .EXAMPLE
@@ -109,6 +110,24 @@ class FakeSsh {
         switch (System.Environment.GetEnvironmentVariable("LGP_FAKE_SSH")) {
             case "args": System.Console.WriteLine("args: " + string.Join("|", args)); return 3;
             case "sudo": System.Console.Error.WriteLine("sudo: a password is required"); return 1;
+            case "changed":
+                // What Windows OpenSSH printed in the lab for a re-created VM (BUG-11).
+                System.Console.Error.WriteLine("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+                System.Console.Error.WriteLine("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @");
+                System.Console.Error.WriteLine("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+                System.Console.Error.WriteLine("IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!");
+                System.Console.Error.WriteLine("Add correct host key in C:\\Users\\svc-lgp/.ssh/known_hosts to get rid of this message.");
+                System.Console.Error.WriteLine("Offending ECDSA key in C:\\Users\\svc-lgp/.ssh/known_hosts:6");
+                System.Console.Error.WriteLine("Host key for linux01.corp.example.com has changed and you have requested strict checking.");
+                System.Console.Error.WriteLine("Host key verification failed.");
+                return 255;
+            case "unknown":
+                System.Console.Error.WriteLine("No ECDSA host key is known for linux01.corp.example.com and you have requested strict checking.");
+                System.Console.Error.WriteLine("Host key verification failed.");
+                return 255;
+            case "refused":
+                System.Console.Error.WriteLine("ssh: connect to host linux01.corp.example.com port 22: Connection refused");
+                return 255;
             case "sleep":
                 System.Threading.Thread.Sleep(20000);
                 System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("LGP_FAKE_MARKER"), "finished");
@@ -156,6 +175,25 @@ class FakeSsh {
         $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
         Test-That 'a sudo refusal is explained' (
             $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed' -and $rows[0].ExitCode -eq 1 -and $rows[0].Detail -match '^sudo refused'
+        ) ($rows | Format-List | Out-String -Width 400)
+
+        # A changed host key has its own detail: -AcceptNewHostKey cannot help there.
+        $env:LGP_FAKE_SSH = 'changed'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake; AcceptNewHostKey = $true })
+        Test-That 'a changed host key: check the computer, then ssh-keygen -R; -AcceptNewHostKey not suggested' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (ssh)' -and $rows[0].ExitCode -eq 255 -and
+            $rows[0].Detail -eq 'host key changed: check the computer (it may not be the one you expect), then remove the old key with ssh-keygen -R linux01.corp.example.com' -and
+            $rows[0].Detail -notmatch 'AcceptNewHostKey'
+        ) ($rows | Format-List | Out-String -Width 400)
+        $env:LGP_FAKE_SSH = 'unknown'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
+        Test-That 'an unknown host key: connect once, or -AcceptNewHostKey' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (ssh)' -and $rows[0].Detail -eq 'unknown host key: connect once with ssh, or use -AcceptNewHostKey'
+        ) ($rows | Format-List | Out-String -Width 400)
+        $env:LGP_FAKE_SSH = 'refused'
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; SshPath = $fake })
+        Test-That 'another ssh failure: its last line, as before' (
+            $rows.Count -eq 1 -and $rows[0].Status -eq 'Failed (ssh)' -and $rows[0].Detail -eq 'ssh: connect to host linux01.corp.example.com port 22: Connection refused'
         ) ($rows | Format-List | Out-String -Width 400)
 
         $env:LGP_FAKE_SSH = 'sleep'

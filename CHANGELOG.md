@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now removes `watch.ccache`, gets a new ticket and checks again at once. Checks that
   keep failing for 3 intervals or 15 minutes, whichever is longer, are logged once as a
   warning with the cause, and the first check that works again once at info level.
+- **Invoke-LgpUpdate.ps1, changed host key**: a computer whose SSH host key changed
+  (re-created, say) was reported as `unknown host key: connect once with ssh, or use
+  -AcceptNewHostKey`, also with `-AcceptNewHostKey`, which cannot help: it trusts new
+  keys only. Its row now says `host key changed: check the computer (it may not be the
+  one you expect), then remove the old key with ssh-keygen -R <host>`.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

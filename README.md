@@ -336,7 +336,10 @@ release tarball), run on a Windows computer with RSAT:
   `-User` signs in as another account; `-WhatIf` lists the computers and the commands
   without running them. ssh runs in batch mode, so a host key it does not know yet
   fails (`unknown host key`): connect once with `ssh <host>`, or pass
-  `-AcceptNewHostKey` to trust new keys (a changed key is still refused). Each Linux computer needs SSH with Kerberos
+  `-AcceptNewHostKey` to trust new keys. A changed key is still refused, also with
+  `-AcceptNewHostKey` (`host key changed`): it may mean another computer answers under
+  that name, so check the computer, then remove the old key with `ssh-keygen -R <host>`
+  in the account that runs the script. Each Linux computer needs SSH with Kerberos
   (`GSSAPIAuthentication yes` in `sshd_config`: Rocky and RHEL ship it on, Ubuntu and
   Debian off; *Linux > SSH Server > Additional sshd directives* can add the line), your
   account allowed to log in, and a
