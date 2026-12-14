@@ -23,7 +23,8 @@ const CUPSD: &str = "usr.sbin.cupsd";
 const RSYSLOGD: &str = "usr.sbin.rsyslogd";
 
 /// A Rocky 9 machine running SELinux in `enforcing` mode with `config`; `setenforce`
-/// changes the fake selinuxfs as the real one would.
+/// changes the fake selinuxfs as the real one would. It has a boot id, as lgp records
+/// the running mode with it; [`reboot`] gives it another.
 fn rocky(enforcing: bool, config: &str) -> Harness {
     let mut h = Harness::new();
     h.distro = Distro::from_os_release("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\"");
@@ -147,15 +148,20 @@ fn ac1_selinux_enforcing_on_a_permissive_system_and_back() {
     assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "0");
 }
 
+fn permissive_then_edited(config: &str, theirs: &str) -> Harness {
+    let mut h = rocky(true, config);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{theirs}\n"));
+    h.put(SELINUX_CONFIG, &edited);
+    h
+}
+
 /// AC1: a SELINUX= line someone changed after lgp set it is theirs: the revert takes
 /// out only lgp's mark, and SELinux goes back to the mode it ran in before lgp.
 #[test]
 fn ac1_a_line_changed_since_stays() {
-    let mut h = rocky(true, ROCKY_CONFIG);
-    permissive(&mut h);
-    h.run(&MacMode);
-    let edited = h.file(SELINUX_CONFIG).unwrap().replace("SELINUX=permissive", "SELINUX=permissive # until the app is fixed");
-    h.put(SELINUX_CONFIG, &edited);
+    let mut h = permissive_then_edited(ROCKY_CONFIG, "SELINUX=permissive # until the app is fixed");
     h.clear();
     let r = h.run(&MacMode);
     assert!(r.warnings.iter().any(|w| w.contains("changed since lgp set it")), "{r:?}");
@@ -170,11 +176,7 @@ fn ac1_a_line_changed_since_stays() {
 #[test]
 fn ac1_a_line_changed_while_the_policy_applies_is_replaced_and_put_back() {
     let theirs = "SELINUX=enforcing # on again until the audit";
-    let mut h = rocky(true, ROCKY_CONFIG);
-    permissive(&mut h);
-    h.run(&MacMode);
-    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{theirs}\n"));
-    h.put(SELINUX_CONFIG, &edited);
+    let mut h = permissive_then_edited(ROCKY_CONFIG, theirs);
     let r = h.run(&MacMode);
     assert_eq!(r.status, CseStatus::Ok, "{r:?}");
     assert!(r.warnings.is_empty(), "{r:?}");
@@ -202,14 +204,7 @@ fn ac1_a_line_changed_while_the_policy_applies_is_replaced_and_put_back() {
 #[test]
 fn ac1_a_hand_edit_to_the_other_plain_line_is_theirs() {
     let config = ROCKY_CONFIG.replace("SELINUX=enforcing", "SELINUX=enforcing # stock");
-    let hand_edit = |h: &Harness| {
-        let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", "\nSELINUX=enforcing\n");
-        h.put(SELINUX_CONFIG, &edited);
-    };
-    let mut h = rocky(true, &config);
-    permissive(&mut h);
-    h.run(&MacMode);
-    hand_edit(&h);
+    let mut h = permissive_then_edited(&config, "SELINUX=enforcing");
     let r = h.run(&MacMode);
     assert!(r.warnings.is_empty(), "{r:?}");
     assert_eq!(state(&h).selinux.unwrap().line.as_deref(), Some("SELINUX=enforcing"));
@@ -217,10 +212,7 @@ fn ac1_a_hand_edit_to_the_other_plain_line_is_theirs() {
     h.run(&MacMode);
     assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
 
-    let mut h = rocky(true, &config);
-    permissive(&mut h);
-    h.run(&MacMode);
-    hand_edit(&h);
+    let mut h = permissive_then_edited(&config, "SELINUX=enforcing");
     h.clear();
     let r = h.run(&MacMode);
     assert!(r.warnings.iter().any(|w| w.contains("that line stays")), "{r:?}");
@@ -228,17 +220,12 @@ fn ac1_a_hand_edit_to_the_other_plain_line_is_theirs() {
     assert_eq!(state(&h), MacState::default());
 }
 
-/// REV-mac-mode-2: a line changed by hand that already gives the policy's mode stays
-/// while the policy applies: lgp takes only its mark out, says so, and the line is
-/// no longer lgp's to put back.
+/// REV-mac-mode-2: a line changed by hand that already gives the policy's mode stays:
+/// lgp has nothing to set over it, so it takes out only its mark and keeps no record.
 #[test]
 fn ac1_a_changed_line_that_gives_the_policys_mode_stays() {
     let theirs = "SELINUX=permissive # until the app is fixed";
-    let mut h = rocky(true, ROCKY_CONFIG);
-    permissive(&mut h);
-    h.run(&MacMode);
-    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{theirs}\n"));
-    h.put(SELINUX_CONFIG, &edited);
+    let mut h = permissive_then_edited(ROCKY_CONFIG, theirs);
     let r = h.run(&MacMode);
     assert!(r.warnings.iter().any(|w| w.contains("that line stays")), "{r:?}");
     assert_eq!(r.changes, [format!("{SELINUX_CONFIG}: removed lgp's mark above {theirs}, a line changed by hand since lgp set it")]);
@@ -766,8 +753,8 @@ fn ac1_after_a_restart_the_revert_follows_the_restored_line() {
     assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
 }
 
-/// REV-mac-mode-1: a record from before lgp kept the boot is stale only when SELinux
-/// already runs the mode of the restored line; otherwise the revert still returns to it.
+/// REV-mac-mode-1: a record without a boot id cannot be dated, so it is dropped only
+/// when SELinux runs the restored line's mode; otherwise the revert returns to it.
 #[test]
 fn ac1_a_record_without_a_boot_id() {
     let legacy = |h: &mut Harness| {

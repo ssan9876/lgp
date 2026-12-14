@@ -191,16 +191,15 @@ fn parse_mode(s: &str) -> Option<bool> {
     }
 }
 
-/// This boot's id, or None when it cannot be read.
 fn boot_id(sys: &Sys) -> Option<String> {
     sys.read_string_opt(BOOT_ID).ok().flatten().map(|b| b.trim().to_owned()).filter(|b| !b.is_empty())
 }
 
-/// The running mode recorded in `st` while it still describes this boot, else None. A
-/// reboot starts SELinux in the mode of the config file, so a mode recorded in an
-/// earlier boot is no longer what SELinux ran in before lgp. A record from before lgp
-/// kept the boot is taken as stale only when SELinux already runs the mode the
-/// restored line (`named`) names, so that it never causes a surprise `setenforce`.
+/// The running mode recorded in `st` if it is this boot's, else None: a reboot starts
+/// SELinux in the config file's mode, so a mode recorded in another boot is not the one
+/// to put back. A record without a boot id cannot be dated, so it counts as another
+/// boot's only when SELinux runs the mode the restored line (`named`) names: dropping it
+/// then runs no `setenforce` the admin would not expect.
 fn recorded_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) -> Option<bool> {
     let mode = st.selinux_mode.as_deref().and_then(parse_mode)?;
     let this_boot = match st.selinux_boot.as_deref() {
@@ -210,14 +209,14 @@ fn recorded_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named
     this_boot.then_some(mode)
 }
 
-/// The running mode a revert puts back, from the record, this boot and the mode the
-/// restored `SELINUX=` line names: the recorded mode while it is this boot's
-/// ([`recorded_mode`]), else the line's mode, which the next boot starts in anyway.
+/// The running mode a revert puts back: the recorded one while it is this boot's, else
+/// the restored line's (`named`), which the next boot starts in anyway.
 fn put_back_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) -> Option<bool> {
     recorded_mode(st, boot, running, named).or(named)
 }
 
-/// Drops a recorded running mode that no longer describes this boot.
+/// Forgets a recorded running mode that is not this boot's, so that the next change lgp
+/// makes records the mode SELinux runs in this boot as the one to put back.
 fn drop_stale_mode(st: &mut MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) {
     if st.selinux_mode.is_some() && recorded_mode(st, boot, running, named).is_none() {
         forget_mode(st);
@@ -400,7 +399,9 @@ fn config_change(before: &str, after: &str) -> String {
     format!("{SELINUX_CONFIG}: {} (was {})", line(after), line(before))
 }
 
-/// Makes SELinux's mode `wanted`, or (None) puts back what lgp changed.
+/// Makes SELinux's mode `wanted`, or (None) puts back what lgp changed. A recorded
+/// running mode from another boot is dropped first ([`drop_stale_mode`]), as both ways
+/// would otherwise take it for the mode SELinux ran in before lgp.
 fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<()> {
     let text = match ctx.sys.read_opt(SELINUX_CONFIG)? {
         None => None,
@@ -434,7 +435,6 @@ fn selinux(ctx: &mut CseCtx, st: &mut MacState, wanted: Option<bool>) -> Result<
         return Ok(());
     };
 
-    // `changed`: someone changed lgp's line since lgp set it; `pristine` holds their line.
     let (pristine, ours) = restore_selinux_line(&text, st.selinux.as_ref());
     let changed = !ours;
     let named = selinux_line(&pristine).and_then(|r| line_mode(&pristine[r]));
@@ -545,13 +545,11 @@ fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (St
     Ok(())
 }
 
-/// What lgp says about a `SELINUX=` line someone changed since lgp set it, once per
-/// refresh: the one place that words what becomes of it. While the policy applies and
-/// needs another mode, lgp sets its line again over theirs and records theirs as the
-/// line to put back (`rec`, the record of that edit): only a change line, no warning.
-/// When the policy goes, or their line already gives the policy's mode, their line
-/// stays in `after` and is no longer lgp's: a warning, and a change line saying that
-/// only lgp's mark went. Returns the change line to report once the file is written.
+/// The change line for a `SELINUX=` line edited by hand over lgp's, worded in one place so
+/// that apply and revert tell the admin the same thing. With `rec` (lgp set its line over
+/// theirs and keeps theirs to put back) nothing of theirs is lost, so it is no warning.
+/// Without, their line stays in `after` and lgp gives up its claim to it, which the
+/// admin should hear: a warning too.
 fn changed_line(ctx: &mut CseCtx, rec: Option<&SelinuxRecord>, after: &str) -> String {
     if let Some(rec) = rec {
         return match &rec.line {
@@ -568,8 +566,7 @@ fn changed_line(ctx: &mut CseCtx, rec: Option<&SelinuxRecord>, after: &str) -> S
     }
 }
 
-/// `setenforce` back to the mode SELinux ran in before lgp, or, with no record of it
-/// from this boot, to the mode the restored line names (`named`): [`put_back_mode`].
+/// `setenforce` back to [`put_back_mode`].
 fn revert_running(ctx: &mut CseCtx, st: &MacState, running: Option<bool>, named: Option<bool>) -> Result<()> {
     let target = put_back_mode(st, boot_id(ctx.sys).as_deref(), running, named);
     if let (Some(now), Some(t)) = (running, target) {
@@ -600,9 +597,8 @@ fn disable_entry(name: &str) -> String {
     format!("{DISABLE_DIR}/{name}")
 }
 
-/// Whether the profile is disabled: apparmor_parser skips a profile whose entry in
-/// [`DISABLE_DIR`] it can read (access(R_OK), so a dangling symlink does not count), and
-/// loads it neither in complain mode nor as its file says.
+/// Whether apparmor_parser skips the profile ([`DISABLE_DIR`]). It tests the entry with
+/// access(R_OK), which follows a symlink as metadata does: a dangling one does not count.
 fn profile_disabled(sys: &Sys, name: &str) -> bool {
     std::fs::metadata(sys.path(disable_entry(name))).is_ok()
 }
@@ -674,13 +670,12 @@ enum Revert {
 }
 
 /// Puts the profiles in `wanted` in complain mode; the others lgp put there leave it
-/// first, through [`restore_profiles`].
+/// first, through [`restore_profiles`]. A disabled profile counts as not wanted, with a
+/// warning: apparmor_parser skips it, so complain mode could only be claimed, not made.
 fn apparmor(ctx: &mut CseCtx, st: &mut MacState, wanted: &[String]) -> Result<()> {
     if wanted.is_empty() && st.complain.is_empty() {
         return Ok(());
     }
-    // A disabled profile is left alone: apparmor_parser would skip it, so lgp neither
-    // puts it in complain mode nor keeps its own symlink for it.
     let mut enabled_profiles = Vec::new();
     for name in wanted {
         if profile_disabled(ctx.sys, name) {
@@ -752,8 +747,9 @@ fn complain(ctx: &mut CseCtx, st: &mut MacState, name: &str) -> Result<()> {
 /// Takes the profiles lgp put in complain mode, other than `keep`, out of it, as `how`
 /// says. Only symlinks recorded as lgp's and still the same file are removed; one
 /// removed or replaced by someone else is forgotten, and one still pointing to lgp's
-/// target but changed is left alone and named when it is forgotten. The record says a reload is due
-/// before the symlink goes, and stays until the reload is done. Returns the errors.
+/// target but changed is left alone and named when it is forgotten. The record says a
+/// reload is due before the symlink goes, and stays until the reload is done. A disabled
+/// profile gets no reload: apparmor_parser would skip it. Returns the errors.
 fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: Revert) -> Vec<String> {
     let mut failed = Vec::new();
     let mut held = Vec::new();
@@ -763,8 +759,9 @@ fn restore_profiles(ctx: &mut CseCtx, st: &mut MacState, keep: &[String], how: R
         let kept = keep.iter().any(|k| k == name);
         if rec.unrecognised || (present && !is_our_link(ctx.sys, &rec) && links_to_profile(ctx.sys, name)) {
             // Still lgp's target, but no longer lgp's file: it may be an admin's now, so
-            // it stays. The record stays while the profile is wanted, so that the revert,
-            // however much later, still tells the admin what keeps it in complain mode.
+            // it stays. The record stays while the profile is wanted (and not disabled), so
+            // that the revert, however much later, tells the admin what keeps it in
+            // complain mode.
             match (present, kept) {
                 (false, _) => forget(st, name),
                 (true, true) if !rec.unrecognised => {
