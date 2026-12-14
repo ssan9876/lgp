@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each must be new or a regular file, which is replaced whole; anything else there is
   refused and left as it is. As there, the directory a file goes into must not itself
   be a symlink (`--out` naming a symlink to a directory is refused).
+- **`lgp result --html <FILE>` writes where a plain write would.** It refused a writable
+  file in a directory the user cannot write ("cannot create a file in <dir>: Permission
+  denied"), and a legal file name over about 230 bytes ("File name too long"), because
+  its temp file is made next to the target and its name grew with the target's. The temp
+  name is now `.lgp-tmp.<pid>-<n>`, whatever the target's length, and when the directory
+  does not let lgp create it but the target is a regular file lgp may write, the file is
+  truncated and written in place (opened without following a symlink, and refused unless
+  it is a regular file). A failure names the target as well as the directory. The same
+  holds for `lgp admx --out`.
 
 ## [0.1.0-alpha.7] - 2026-12-12
 
