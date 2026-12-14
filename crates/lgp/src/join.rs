@@ -925,7 +925,8 @@ mod tests {
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { hosts: Some(edit.clone()), ..Default::default() });
         assert_eq!(st.cse_get::<JoinState>(OWNER).hosts, Some(edit));
-        let written: Vec<String> = walk(sys.path("/")).into_iter().filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("GSSAPIStrictAcceptorCheck"))).collect();
+        let written: Vec<String> =
+            walk(sys.path("/")).into_iter().filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("GSSAPIStrictAcceptorCheck"))).collect();
         assert!(written.is_empty(), "{written:?}");
     }
 
