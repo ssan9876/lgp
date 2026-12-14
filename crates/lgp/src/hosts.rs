@@ -106,7 +106,7 @@ mod tests {
         Some((new, edit.written, back))
     }
 
-    /// Ubuntu's cloud image (127.0.1.1) and Rocky's (127.0.0.1), tabs, no final
+    /// BUG-12 AC1, AC3: Ubuntu's cloud image (127.0.1.1) and Rocky's (127.0.0.1), tabs, no final
     /// newline, another case: the FQDN goes first on the host's own line, the
     /// rest byte for byte; leave gives back the file byte for byte.
     #[test]
@@ -130,7 +130,7 @@ mod tests {
         }
     }
 
-    /// No line for the host, the FQDN first already, the name only on another
+    /// BUG-12 AC2: no line for the host, the FQDN first already, the name only on another
     /// name's line, or only in a comment: nothing is changed.
     #[test]
     fn other_hosts_files_are_left_alone() {
@@ -147,7 +147,7 @@ mod tests {
         }
     }
 
-    /// Leave puts back only a line still as join wrote it.
+    /// BUG-12 AC3: leave puts back only a line still as join wrote it.
     #[test]
     fn a_line_changed_since_is_not_put_back() {
         let (new, edit) = with_fqdn_first("127.0.1.1 lgp-ubu24\n", "lgp-ubu24", FQDN).unwrap();
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(without_edit(&moved, &edit).unwrap(), "10.0.0.5 nas\n127.0.1.1 lgp-ubu24\n");
     }
 
-    /// The steps on a computer: the mode is kept, and a computer without
+    /// BUG-12 AC3: the steps on a computer: the mode is kept, and a computer without
     /// /etc/hosts is left alone.
     #[test]
     fn join_and_leave_steps_keep_the_file_mode() {

@@ -249,7 +249,8 @@ impl<'a> Engine<'a> {
     }
 
     /// One complete policy refresh for `principal`. `source` is `None` when
-    /// the domain is unreachable (`errors` then says why); cached GPOs are used.
+    /// the domain is unreachable (`errors` then says why); cached GPOs are used,
+    /// and the RSOP keeps the watch fingerprint of the last online read, and when.
     pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
         let scope = match principal {
             Principal::Machine => Scope::Machine,
@@ -297,8 +298,8 @@ impl<'a> Engine<'a> {
             Principal::Machine => self.cfg.map(|c| c.computer_account.clone()).unwrap_or_else(|| "local".into()),
             Principal::User { name, .. } => name.clone(),
         };
-        // Offline: the last one read online, and when, so that the watch still
-        // sees a change made while the domain was away, and nothing else.
+        // Offline: the last online read's, so that the watch still sees a
+        // change made while the domain was away, and nothing else.
         let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string();
         let (watch_fingerprint, watch_user_ticket, watch_read_at) = match gathered.fingerprint {
             Some(fp) => (Some(fp), gathered.user_ticket, Some(time.clone())),

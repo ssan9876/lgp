@@ -298,7 +298,9 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
 /// Brings what join set up up to this version on a computer joined by an
 /// earlier lgp, so an upgrade needs no leave and join: the daemon runs it at
 /// start, and the packages restart the daemon after an upgrade. Returns what
-/// changed; nothing when not joined or already current.
+/// changed; nothing when not joined or already current. The /etc/hosts line
+/// ([`resolve_to_fqdn`]) is join's alone: name resolution changes when the
+/// admin joins, not when a package upgrades.
 pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
     if Config::load(sys)?.is_none() {
         return Ok(Vec::new());
@@ -316,8 +318,8 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
 
 /// Join's step for Kerberos ssh: a short `hostname` resolves to the joined
 /// `fqdn` (see [`hosts`]); a host name that is an FQDN already needs nothing.
-/// Prints what it changed. A failure is said and does not stop the join: the
-/// computer is joined, only ssh with Kerberos would be refused.
+/// A failure is said and does not stop the join: the computer is joined, only
+/// ssh with Kerberos would be refused.
 fn resolve_to_fqdn(sys: &Sys, hostname: &str, fqdn: &str) -> Option<hosts::HostsEdit> {
     if hostname.is_empty() || hostname.contains('.') {
         return None;
@@ -905,7 +907,7 @@ mod tests {
     const CLOUD_HOSTS: &str = "127.0.0.1 localhost\n127.0.1.1 lgp-ubu24 lgp-ubu24\n\n::1 ip6-localhost ip6-loopback\n";
     const JOINED_FQDN: &str = "lgp-ubu24.corp.example.com";
 
-    /// BUG-12: join makes a short host name resolve to the joined FQDN on the
+    /// BUG-12 AC1, AC2, AC5: join makes a short host name resolve to the joined FQDN on the
     /// host's own /etc/hosts line, and records the line; a host name that is an
     /// FQDN already changes nothing. sshd's acceptor check is never touched.
     #[test]
@@ -921,7 +923,6 @@ mod tests {
             std::fs::read_to_string(sys.path(HOSTS)).unwrap(),
             "127.0.0.1 localhost\n127.0.1.1 lgp-ubu24.corp.example.com lgp-ubu24 lgp-ubu24\n\n::1 ip6-localhost ip6-loopback\n"
         );
-        // The record survives the state file.
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { hosts: Some(edit.clone()), ..Default::default() });
         assert_eq!(st.cse_get::<JoinState>(OWNER).hosts, Some(edit));
@@ -930,7 +931,6 @@ mod tests {
         assert!(written.is_empty(), "{written:?}");
     }
 
-    /// Every file under `dir`.
     fn walk(dir: std::path::PathBuf) -> Vec<String> {
         let mut out = Vec::new();
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -943,8 +943,9 @@ mod tests {
         out
     }
 
-    /// BUG-12: leave puts the line back byte for byte, with or without
-    /// --keep-policy; a line changed since is left as it is, and leave goes on.
+    /// BUG-12 AC3: leave puts the line back byte for byte, with or without
+    /// --keep-policy; a line other than the one join wrote belongs to its
+    /// author (cloud-init, the admin): kept, and leave goes on.
     #[test]
     fn leave_puts_the_hosts_line_back_exactly() {
         for args in [&REVERT, &KEEP_POLICY] {
@@ -967,7 +968,7 @@ mod tests {
         assert!(Config::load(&sys).unwrap().is_none(), "leave finished");
     }
 
-    /// BUG-12: a leave that must run again (policy left to revert) has put the
+    /// BUG-12 AC4: a leave that must run again (policy left to revert) has put the
     /// line back already and does not try it again.
     #[test]
     fn a_leave_run_again_puts_the_hosts_line_back_once() {

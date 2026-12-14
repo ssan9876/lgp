@@ -197,12 +197,12 @@ struct Found {
 impl Watched {
     /// Whether to refresh the principal whose RSOP is `key`, its directory now
     /// reading `polled`: when [`watch_due`] says so, and once per polled value.
+    /// After a logon's online read the first check only takes the baseline.
     fn should_refresh(&mut self, sys: &Sys, key: &str, polled: &str) -> bool {
         let saved = match rsop::load(sys, key).ok().flatten() {
             // The user's ticket may see other GPOs than the computer's (a GPO
-            // only the computer may read): the watch's own first read after
-            // that logon's online read is the baseline. An offline refresh
-            // keeps the online read's time, so it keeps the baseline too.
+            // only the computer may read), so the watch's own read is the
+            // baseline; an offline refresh keeps the online read's time, and so the baseline.
             Some(r) if r.watch_user_ticket => match self.baselines.get(key) {
                 Some((read, fp)) if read == r.watch_read() => Some(fp.clone()),
                 _ => {
@@ -394,7 +394,9 @@ pub fn kerberos_retry_cause(error: &str) -> Option<&'static str> {
 /// One check of the change watch, unless it is off (then nothing is read):
 /// `poll_with` connects and runs [`poll`] for the users; the users whose GPOs
 /// changed are made due after a random wait, and the computer, if it changed,
-/// is refreshed with `refresh` after one (`wait`).
+/// is refreshed with `refresh` after one (`wait`). A failed check is logged
+/// at debug, the next one retrying; checks that keep failing are said once
+/// at warn ([`failed_checks_to_warn`]), so a blind watch does not go unseen.
 pub fn watch_tick(
     sys: &Sys,
     shared: &Mutex<Watched>,
@@ -1402,16 +1404,13 @@ mod tests {
 
         tick(&sys, &shared, &src);
         let due = watched(&shared).due.keys().copied().collect();
-        // And quiet afterwards, edit or not.
         watched(&shared).due.clear();
         tick(&sys, &shared, &src);
         assert!(watched(&shared).due.is_empty(), "triggered twice for one edit");
         due
     }
 
-    /// REV-remote-refresh-1: a GPO edited while the domain was away is seen
-    /// when it is back, also when the user's policy was refreshed offline
-    /// meanwhile (an offline refresh is not a new logon baseline).
+    /// REV-remote-refresh-1: an offline refresh is not a new logon baseline.
     #[test]
     fn an_edit_made_while_the_domain_was_away_is_seen_after_an_offline_refresh() {
         let edit = |src: &mut Fixture| src.users.get_mut("jdoe").unwrap().gpos.get_mut("{B}").unwrap().version = 2;
@@ -1419,16 +1418,14 @@ mod tests {
         assert_eq!(due_after_an_offline_refresh(None, edit), [1500], "an offline background refresh");
     }
 
-    /// REV-remote-refresh-1: with nothing edited, an offline refresh makes
-    /// nobody due when the domain is back.
+    /// REV-remote-refresh-1: the baseline kept is not a change either.
     #[test]
     fn an_offline_refresh_alone_makes_nobody_due() {
         assert!(due_after_an_offline_refresh(Some("FILE:/tmp/krb5cc_1500"), |_| {}).is_empty());
         assert!(due_after_an_offline_refresh(None, |_| {}).is_empty());
     }
 
-    /// The computer the same way: an offline refresh keeps the last online
-    /// fingerprint, so an edit made while the domain was away refreshes it.
+    /// The computer's offline refresh keeps the last online fingerprint too.
     #[test]
     fn the_computer_sees_an_edit_made_while_the_domain_was_away() {
         let (_d, sys, _fake) = testing::sys();
