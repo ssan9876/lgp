@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leaves that user out, lists the file and the reason under Errors at the top of the
   report, warns on standard error, and writes the computer and the other users (exit 0).
   An unreadable computer result still fails the command.
+- **`lgp result --html <FILE>` can no longer be raced into replacing a device.** It
+  checked the target by path and then renamed over it by path, so a user who controls
+  a directory on the path could swap it for a symlink in between, and root's rename
+  replaced a device elsewhere with the report. lgp now opens the target's directory
+  once and checks, writes and renames in that open directory. The directory itself
+  must not be a symlink (`lgp result --html /tmp/link/report.html`, with `link` a
+  symlink, is refused; a symlink further up the path is followed as before).
 
 ## [0.1.0-alpha.7] - 2026-12-12
 

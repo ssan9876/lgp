@@ -15,10 +15,10 @@ use crate::cse::{CseResult, CseStatus};
 use crate::rsop::{self, Rsop};
 use crate::source::Principal;
 use crate::sys::Sys;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use lgp_core::gpo::Scope;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Facts about the report itself, not about a refresh.
 pub struct HostInfo {
@@ -93,79 +93,8 @@ pub fn write_report(out: &Path, report: &str, stdout: &mut dyn std::io::Write) -
         stdout.flush()?;
         return Ok(false);
     }
-    write_file(out, report.as_bytes())?;
+    crate::outfile::write(out, report.as_bytes(), "lgp writes the report only to a new or regular file (use --html - for standard output)")?;
     Ok(true)
-}
-
-/// Writes `content` to `out`, which must be missing or a regular file. Anything
-/// else at `out` (a symlink, directory, device, fifo or socket) is refused and
-/// left as it is: run as root, the rename below would otherwise turn
-/// `/dev/null` or the `/dev/stdout` symlink into a regular file.
-fn write_file(out: &Path, content: &[u8]) -> Result<()> {
-    match std::fs::symlink_metadata(out) {
-        Ok(m) if !m.file_type().is_file() => anyhow::bail!(
-            "{} is {}, not a regular file; lgp writes the report only to a new or regular file (use --html - for standard output)",
-            out.display(),
-            kind(&m.file_type())
-        ),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", out.display())),
-    }
-    replace_file(out, content)
-}
-
-fn kind(t: &std::fs::FileType) -> &'static str {
-    use std::os::unix::fs::FileTypeExt;
-    if t.is_symlink() {
-        "a symlink"
-    } else if t.is_dir() {
-        "a directory"
-    } else if t.is_char_device() || t.is_block_device() {
-        "a device"
-    } else if t.is_fifo() {
-        "a fifo"
-    } else if t.is_socket() {
-        "a socket"
-    } else {
-        "of an unknown type"
-    }
-}
-
-/// Writes a fresh temp file next to `out` and renames it over `out`. A failed
-/// write never leaves a truncated report. The temp file is created with
-/// O_EXCL, so a file or symlink planted under its name (`out` may be in a
-/// world-writable /tmp) is never written through.
-fn replace_file(out: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let dir = match out.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let name = out.file_name().with_context(|| format!("{} is not a file name", out.display()))?.to_string_lossy();
-    let (tmp, mut f) = create_temp(dir, &name)?;
-    let written = f
-        .write_all(content)
-        .and_then(|_| f.sync_all())
-        .with_context(|| format!("cannot write {}", tmp.display()))
-        .and_then(|_| std::fs::rename(&tmp, out).with_context(|| format!("cannot write {}", out.display())));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-fn create_temp(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    for n in 0..100 {
-        let tmp = dir.join(format!(".{name}.{}-{n}.lgp-tmp", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp) {
-            Ok(f) => return Ok((tmp, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("cannot create a file in {}", dir.display())),
-        }
-    }
-    anyhow::bail!("cannot create a temporary file in {}", dir.display())
 }
 
 /// HTML-escapes text for element content and double- or single-quoted attributes.
@@ -789,19 +718,6 @@ mod tests {
         let err = format!("{:#}", write_report(null, "<p>report</p>", &mut Vec::new()).unwrap_err());
         assert!(err.contains("/dev/null is a device, not a regular file"), "{err}");
         assert!(std::fs::symlink_metadata(null).unwrap().file_type().is_char_device());
-    }
-
-    #[test]
-    fn a_failed_write_removes_its_temp_file_and_leaves_the_target() {
-        let d = tempfile::tempdir().unwrap();
-        // Past the check, a directory at the target: the rename over it fails after the temp file is written.
-        let out = d.path().join("report.html");
-        std::fs::create_dir(&out).unwrap();
-        std::fs::write(out.join("keep"), "x").unwrap();
-        let err = format!("{:#}", replace_file(&out, b"<p>report</p>").unwrap_err());
-        assert!(err.contains(&format!("cannot write {}", out.display())), "{err}");
-        assert_eq!(entries(d.path()), ["report.html"]);
-        assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
     }
 
     /// The labels moved into shared helpers: the text report must read as before.
