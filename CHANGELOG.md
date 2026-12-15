@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   computer's section, that no computer result is saved; an unreadable computer result
   is listed under Errors at the top instead of failing the command. Without `--user`
   (also with `--all-users`) the computer's result is still required.
+- **`lgp admx --out <DIR>` refused through a symlink no longer leaves anything behind.**
+  With `--out` naming a symlink to a directory, the run was refused but had already
+  made `<lang>/` (`en-US/`) in the directory the symlink points to (as root, under
+  sudo); with `<DIR>/<lang>` a symlink, it wrote `LinuxGP.admx` and then refused
+  `LinuxGP.adml`, leaving half the templates. `--out` and the language folder are now
+  each opened (or made) from the directory above, never through a symlink, and both
+  targets are checked before anything is made or written: a refused run makes and
+  writes nothing. `--lang` must be a folder name (no `..`).
 - **Automatic Updates, a failed timer restart**: when the policy's run time changed or
   the policy was removed and `systemctl daemon-reload` or `systemctl try-restart` of
   `dnf-automatic.timer` (or `apt-daily.timer`, `apt-daily-upgrade.timer`) failed, that

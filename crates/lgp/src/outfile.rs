@@ -13,6 +13,10 @@
 //!   path again. A user who controls a directory on the path cannot swap it
 //!   between the check and the rename and so steer root's rename onto a device
 //!   elsewhere. The directory itself must not be a symlink (`O_NOFOLLOW`).
+//! - Several files below one directory ([`write_tree`], `lgp admx --out`):
+//!   each directory from that one down is opened (or made) from the one above
+//!   it, never through a symlink, and every target is checked before anything
+//!   is made or written, so a refusal leaves nothing behind.
 //! - The file is written whole: a fresh temp file (`O_EXCL|O_NOFOLLOW`, so a
 //!   file or symlink planted under its name is never written through), synced,
 //!   then renamed over the target. A failed write removes its temp file and
@@ -42,25 +46,98 @@ pub fn write(out: &Path, content: &[u8], refusal: &str) -> Result<()> {
     write_in(&dirfd, dir, name, out, content, refusal)
 }
 
+/// Writes each of `files` (a path of plain names below `dir`, with its content)
+/// as [`write`] does, making `dir` and the directories below it that are
+/// missing, as the module doc says.
+pub fn write_tree(dir: &Path, files: &[(&Path, &[u8])], refusal: &str) -> Result<()> {
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let files = files.iter().map(|(rel, content)| Ok((plain_names(rel)?, *content))).collect::<Result<Vec<_>>>()?;
+    let root = open_or_create_dir(dir)?;
+    for (names, _) in &files {
+        let (subdirs, name) = names.split_at(names.len() - 1);
+        if let Some((fd, at)) = descend(&root, dir, subdirs, false)? {
+            target_exists(&fd, name[0], &at.join(name[0]), refusal)?;
+        }
+    }
+    for (names, content) in &files {
+        let (subdirs, name) = names.split_at(names.len() - 1);
+        let Some((fd, at)) = descend(&root, dir, subdirs, true)? else { unreachable!("descend creates the directories it does not find") };
+        write_in(&fd, &at, name[0], &at.join(name[0]), content, refusal)?;
+    }
+    Ok(())
+}
+
+/// The names `rel` is made of; a `..`, `.` or root in it could lead out of the directory it is meant for.
+fn plain_names(rel: &Path) -> Result<Vec<&OsStr>> {
+    let names: Vec<&OsStr> = rel.components().map_while(|c| if let std::path::Component::Normal(n) = c { Some(n) } else { None }).collect();
+    if names.is_empty() || names.len() != rel.components().count() {
+        bail!("{} is not a path of plain names below the output directory", rel.display());
+    }
+    Ok(names)
+}
+
+/// Opens `dir` as [`open_dir`] does, first creating it and its missing parents
+/// if nothing is there: a symlink there, dangling or not, is refused, not created through.
+fn open_or_create_dir(dir: &Path) -> Result<OwnedFd> {
+    if matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create the directory {}", dir.display()))?;
+    }
+    open_dir(dir)
+}
+
+/// Opens `subdirs` one below the other from `root` (shown as `dir`), each
+/// without following a symlink. `create` makes the missing ones; without it, a
+/// missing one gives `None`.
+fn descend(root: &OwnedFd, dir: &Path, subdirs: &[&OsStr], create: bool) -> Result<Option<(OwnedFd, std::path::PathBuf)>> {
+    let mut fd = root.try_clone()?;
+    let mut path = dir.to_path_buf();
+    for name in subdirs {
+        path.push(name);
+        if create {
+            match mkdirat(&fd, name) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e).with_context(|| format!("cannot create the directory {}", path.display())),
+                _ => {}
+            }
+        } else if lstat_at(fd.as_raw_fd(), name).with_context(|| format!("cannot read {}", path.display()))?.is_none() {
+            return Ok(None);
+        }
+        fd = open_dir_in(fd.as_raw_fd(), name, &path)?;
+    }
+    Ok(Some((fd, path)))
+}
+
 /// Opens `dir` once, refusing a symlink as its last component.
 fn open_dir(dir: &Path) -> Result<OwnedFd> {
-    match openat(libc::AT_FDCWD, dir.as_os_str(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0) {
+    open_dir_in(libc::AT_FDCWD, dir.as_os_str(), dir)
+}
+
+/// Opens the directory `name` in `at` (shown as `shown`), refusing a symlink.
+fn open_dir_in(at: RawFd, name: &OsStr, shown: &Path) -> Result<OwnedFd> {
+    match openat(at, name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0) {
         Ok(fd) => Ok(fd),
         // A symlink fails with ENOTDIR (O_DIRECTORY) or ELOOP (O_NOFOLLOW); the lstat only picks the message.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink()) => {
-            bail!("{} is a symlink; lgp writes only into a directory named as it is, not through a symlink to one", dir.display())
+        Err(e)
+            if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+                && matches!(lstat_at(at, name), Ok(Some(m)) if m & libc::S_IFMT == libc::S_IFLNK) =>
+        {
+            bail!("{} is a symlink; lgp writes only into a directory named as it is, not through a symlink to one", shown.display())
         }
-        Err(e) => Err(e).with_context(|| format!("cannot open the directory {}", dir.display())),
+        Err(e) => Err(e).with_context(|| format!("cannot open the directory {}", shown.display())),
+    }
+}
+
+/// Whether `name` exists in `dirfd`; refused unless it is missing or a regular file.
+fn target_exists(dirfd: &OwnedFd, name: &OsStr, out: &Path, refusal: &str) -> Result<bool> {
+    match lstat_at(dirfd.as_raw_fd(), name).with_context(|| format!("cannot read {}", out.display()))? {
+        Some(mode) if mode & libc::S_IFMT != libc::S_IFREG => bail!("{} is {}, not a regular file; {refusal}", out.display(), kind(mode)),
+        found => Ok(found.is_some()),
     }
 }
 
 /// The rest of [`write`], in the directory already open as `dirfd` (shown as
 /// `dir`): nothing here resolves a path again.
 fn write_in(dirfd: &OwnedFd, dir: &Path, name: &OsStr, out: &Path, content: &[u8], refusal: &str) -> Result<()> {
-    let exists = match lstat_at(dirfd, name).with_context(|| format!("cannot read {}", out.display()))? {
-        Some(mode) if mode & libc::S_IFMT != libc::S_IFREG => bail!("{} is {}, not a regular file; {refusal}", out.display(), kind(mode)),
-        found => found.is_some(),
-    };
+    let exists = target_exists(dirfd, name, out, refusal)?;
     let (tmp, fd) = match create_temp(dirfd) {
         Ok(t) => t,
         // A directory lgp may not create files in, holding a file it may write: write it in place.
@@ -157,12 +234,12 @@ fn openat(dir: RawFd, name: &OsStr, flags: i32, mode: u32) -> io::Result<OwnedFd
 }
 
 /// The file type and mode of `name` in `dir`, not following a symlink; `None` if missing.
-fn lstat_at(dir: &OwnedFd, name: &OsStr) -> io::Result<Option<libc::mode_t>> {
+fn lstat_at(dir: RawFd, name: &OsStr) -> io::Result<Option<libc::mode_t>> {
     let n = cname(name)?;
     // SAFETY: zeroed is a valid `stat`; fstatat fills it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: valid fd, C string and out pointer.
-    match check(unsafe { libc::fstatat(dir.as_raw_fd(), n.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }) {
+    // SAFETY: valid fd (or AT_FDCWD), C string and out pointer.
+    match check(unsafe { libc::fstatat(dir, n.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }) {
         Ok(()) => Ok(Some(st.st_mode)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -181,6 +258,12 @@ fn renameat(dir: &OwnedFd, from: &CString, to: &OsStr) -> io::Result<()> {
     let to = cname(to)?;
     // SAFETY: valid fd and C strings.
     check(unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) })
+}
+
+fn mkdirat(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let n = cname(name)?;
+    // SAFETY: valid fd and C string.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), n.as_ptr(), 0o777) })
 }
 
 fn unlinkat(dir: &OwnedFd, name: &CString) -> io::Result<()> {
@@ -288,6 +371,23 @@ mod tests {
         std::fs::create_dir(real.join("sub")).unwrap();
         write(&out.join("report.html"), b"x", REFUSAL).unwrap();
         assert_eq!(std::fs::read_to_string(real.join("sub/report.html")).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_tree_refused_at_its_last_target_makes_and_writes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let c = std::ffi::CString::new(d.path().join("last").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let files: [(&Path, &[u8]); 3] = [(Path::new("first"), b"1"), (Path::new("a/b/second"), b"2"), (Path::new("last"), b"3")];
+        let err = format!("{:#}", write_tree(d.path(), &files, REFUSAL).unwrap_err());
+        assert!(err.contains(&format!("{} is a fifo", d.path().join("last").display())), "{err}");
+        assert_eq!(entries(d.path()), ["last"]);
+
+        std::fs::remove_file(d.path().join("last")).unwrap();
+        write_tree(&d.path().join("new"), &files, REFUSAL).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("new/a/b/second")).unwrap(), "2");
+        assert_eq!(entries(&d.path().join("new")), ["a", "first", "last"]);
     }
 
     /// A name near NAME_MAX (255): the temp name does not grow with it.
