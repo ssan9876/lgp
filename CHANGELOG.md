@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A blank or whitespace name is now a name that finds no computer: a `Skipped` row
   (`not found in <OU> or not a Linux computer`), exit code 1, and nothing else
   refreshed.
+- **Invoke-LgpUpdate.ps1 -Computer naming only missing computers**: besides their
+  `Skipped` rows, the script warned `No Linux computer found in <OU>`, also when the OU
+  has Linux computers, sending the admin to check operatingSystem attributes that were
+  fine. That warning now comes only when the OU itself has no Linux computer; when only
+  the names given are missing, their `Skipped` rows say so.
 - **ssh with Kerberos to a computer with a short host name**: on cloud images
   (`/etc/hosts` maps the short host name to 127.0.1.1 or 127.0.0.1 without the domain)
   sshd refused every Kerberos login after `lgp join` ("No key table entry found matching

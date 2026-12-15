@@ -43,6 +43,11 @@ try {
     Set-Content -Path (Join-Path $stubs 'ActiveDirectory\ActiveDirectory.psm1') -Value @'
 function Get-ADComputer {
     param($SearchBase, $SearchScope, $Filter, $Properties)
+    # An OU with no Linux computer, for the warning that says so.
+    if ($SearchBase -like 'OU=Windows,*') {
+        [pscustomobject]@{ Name = 'WIN11'; dNSHostName = 'win11.corp.example.com'; operatingSystem = 'Windows 11 Pro' }
+        return
+    }
     [pscustomobject]@{ Name = 'LINUX01'; dNSHostName = 'linux01.corp.example.com'; SamAccountName = 'LINUX01$'; operatingSystem = 'Ubuntu' }
     [pscustomobject]@{ Name = 'ROCKY01'; dNSHostName = 'rocky01.corp.example.com'; SamAccountName = 'ROCKY01$'; operatingSystem = 'Rocky Linux' }
     [pscustomobject]@{ Name = 'WIN11'; dNSHostName = 'win11.corp.example.com'; operatingSystem = 'Windows 11 Pro' }
@@ -91,8 +96,19 @@ function Set-GPRegistryValue {
     Test-That '-Computer keeps only the named computer' ($out -match 'rocky01' -and $out -notmatch 'linux01' -and $out -match 'sudo -n lgp update"') $out
     Test-That '-AcceptNewHostKey trusts a new key only' ($out -match 'StrictHostKeyChecking=accept-new') $out
 
+    # "No Linux computer found in <OU>" is for an OU that has none; when only
+    # the names given are missing, their Skipped rows say so (issue #28).
     $out = Invoke-Child -OU $ou -Computer nothere -WhatIf
-    Test-That 'no Linux computer: a warning' ($out -match 'No Linux computer found') $out
+    Test-That '-Computer naming only missing computers: their Skipped row, no "no Linux computer in the OU" warning' (
+        $out -match 'nothere\s+Skipped\s+not found in' -and $out -notmatch 'No Linux computer found'
+    ) $out
+    $winOu = 'OU=Windows,DC=corp,DC=example,DC=com'
+    $out = Invoke-Child -OU $winOu -WhatIf
+    Test-That 'an OU with no Linux computer: a warning that says so' ($out -match [regex]::Escape("No Linux computer found in $winOu")) $out
+    $out = Invoke-Child -OU $winOu -Computer linux01 -WhatIf
+    Test-That 'an OU with no Linux computer, with -Computer: the warning and the Skipped row' (
+        $out -match [regex]::Escape("No Linux computer found in $winOu") -and $out -match 'linux01\s+Skipped\s+not found in'
+    ) $out
 
     $out = Invoke-Child -Gpo 'Linux Baseline' -WhatIf
     Test-That '-Gpo -WhatIf names the GPO and the value, and writes nothing' (
@@ -185,7 +201,9 @@ class FakeSsh {
         # Run with -File (a scheduled task): the table is printed, and the process exit code is 1.
         $printed = & $exe -NoProfile -ExecutionPolicy Bypass -File $script -OU $ou -Computer linux0l -SshPath $fake 2>&1 | Out-String -Width 400
         $code = $LASTEXITCODE
-        Test-That '-File: the table is printed and the exit code is 1' ($printed -match 'linux0l\s+Skipped\s+not found in' -and $code -eq 1) "exit code $code`n$printed"
+        Test-That '-File: the table is printed and the exit code is 1, no "no Linux computer in the OU" warning' (
+            $printed -match 'linux0l\s+Skipped\s+not found in' -and $printed -notmatch 'No Linux computer found' -and $code -eq 1
+        ) "exit code $code`n$printed"
         $printed = & $exe -NoProfile -ExecutionPolicy Bypass -File $script -OU $ou -Computer linux01 -SshPath $fake 2>&1 | Out-String -Width 400
         $code = $LASTEXITCODE
         Test-That '-File: all succeeded, exit code 0' ($printed -match 'LINUX01\s+Succeeded' -and $code -eq 0) "exit code $code`n$printed"

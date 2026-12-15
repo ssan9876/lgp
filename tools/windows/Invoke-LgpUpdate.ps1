@@ -159,6 +159,9 @@ function Get-LgpComputer {
     Import-Module ActiveDirectory -ErrorAction Stop
     $found = @(Get-ADComputer -SearchBase $SearchBase -SearchScope Subtree -Filter * -Properties operatingSystem, dNSHostName |
             Where-Object { $_.operatingSystem -and $_.operatingSystem -notlike 'Windows*' })
+    # Counted before -Computer filters: "no Linux computer in the OU" must not
+    # be said when only the named ones are missing (their rows say that).
+    $inOU = $found.Count
     $missing = @()
     if ($ByName) {
         # -Computer $null arrives as $null, not as one name: [string] makes it ''.
@@ -166,7 +169,7 @@ function Get-LgpComputer {
         $found = @($found | Where-Object { $names = Get-LgpComputerName $_; @($Name | Where-Object { $names -contains $_ }).Count -gt 0 })
         $missing = @($Name | Where-Object { $n = $_; @($found | Where-Object { (Get-LgpComputerName $_) -contains $n }).Count -eq 0 })
     }
-    [pscustomobject]@{ Found = @($found | Sort-Object Name); Missing = $missing }
+    [pscustomobject]@{ Found = @($found | Sort-Object Name); Missing = $missing; InOU = $inOU }
 }
 
 # A DNS host name, nothing else: a value from the directory that started with
@@ -337,10 +340,10 @@ else {
     # One object per computer: PowerShell shows them as a table (Computer,
     # Status, ExitCode, Detail), and they can be piped on.
     $rows = @()
-    if ($search.Found.Count -eq 0) {
+    if ($search.InOU -eq 0) {
         Write-Warning "No Linux computer found in $OU (computers whose operatingSystem does not start with 'Windows')."
     }
-    else {
+    if ($search.Found.Count -gt 0) {
         $rows += @(Invoke-LgpOverSsh -Targets $search.Found -Login $User -Full $Force.IsPresent -NewKey $AcceptNewHostKey.IsPresent -Throttle $ThrottleLimit -Timeout $TimeoutSeconds -Ssh $SshPath)
     }
     $rows += @($search.Missing | ForEach-Object {
