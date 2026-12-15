@@ -173,6 +173,33 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
     st.save(sys)
 }
 
+/// Join's record as it starts: the computer's own keytab, SSSD and /etc/hosts
+/// line, as they were before the first attempt. A failed attempt may have
+/// written the keytab (adcli), enabled SSSD or edited the line; measured again,
+/// leave would keep the computer account's key and SSSD as the computer's own.
+/// Only a failed attempt leaves join's record without lgp.toml (see
+/// [`save_record`]), so its values are taken as they are; the first attempt
+/// measures them. Join saves this record before adcli runs: an attempt that
+/// fails after changing them still leaves it for the next.
+fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState> {
+    if st.cse.contains_key(OWNER) {
+        let earlier: JoinState = st.cse_get(OWNER);
+        return Ok(JoinState {
+            keytab_existed: earlier.keytab_existed,
+            sssd_was_enabled: earlier.sssd_was_enabled,
+            before: Some(before),
+            hosts: earlier.hosts,
+            ..Default::default()
+        });
+    }
+    Ok(JoinState {
+        keytab_existed: sys.exists("/etc/krb5.keytab"),
+        sssd_was_enabled: sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok(),
+        before: Some(before),
+        ..Default::default()
+    })
+}
+
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
     if from_stdin {
         let mut line = String::new();
@@ -226,12 +253,8 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let user = login_name(&args.user);
     let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
     let mut st = State::load(sys)?;
-    // Only a failed attempt leaves join's record without lgp.toml (see
-    // `save_record`); its /etc/hosts line is the computer's own, where this
-    // attempt may find the line edited already.
-    let earlier: JoinState = st.cse_get(OWNER);
-    let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), before: Some(before), hosts: earlier.hosts, ..Default::default() };
-    js.sssd_was_enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok();
+    let mut js = record_before_join(sys, &st, before)?;
+    save_record(sys, &mut st, &js)?;
 
     step(&format!("Creating computer account {computer}$"));
     let mut cmd = Cmd::new("adcli")
