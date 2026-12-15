@@ -164,13 +164,36 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<Before> {
 
 /// Saves join's record: what leave needs to undo it (`js`, and in `st` the files
 /// join manages with their backups). Join saves it with each edit of a system
-/// file (before the write, where join makes the edit itself), not only at the
-/// end: a join that fails after such an edit leaves the file edited, and the
-/// next attempt would take the edited file for the computer's own, which leave
-/// would then keep.
+/// file (before the write, where join makes the edit itself or runs adcli),
+/// not only at the end: a join that fails after such an edit leaves the file
+/// edited, and the next attempt would take the edited file for the computer's
+/// own, which leave would then keep.
 fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
     st.cse_set(OWNER, js);
     st.save(sys)
+}
+
+/// The keytab, SSSD and /etc/hosts line as they were before the first attempt.
+/// A failed attempt may have changed all three; measured again, leave would
+/// keep the computer account's key and SSSD as the computer's own. Only a
+/// failed attempt leaves join's record without lgp.toml, so its values win.
+fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState> {
+    if st.cse.contains_key(OWNER) {
+        let earlier: JoinState = st.cse_get(OWNER);
+        return Ok(JoinState {
+            keytab_existed: earlier.keytab_existed,
+            sssd_was_enabled: earlier.sssd_was_enabled,
+            before: Some(before),
+            hosts: earlier.hosts,
+            ..Default::default()
+        });
+    }
+    Ok(JoinState {
+        keytab_existed: sys.exists("/etc/krb5.keytab"),
+        sssd_was_enabled: sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok(),
+        before: Some(before),
+        ..Default::default()
+    })
 }
 
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
@@ -226,12 +249,8 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let user = login_name(&args.user);
     let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
     let mut st = State::load(sys)?;
-    // Only a failed attempt leaves join's record without lgp.toml (see
-    // `save_record`); its /etc/hosts line is the computer's own, where this
-    // attempt may find the line edited already.
-    let earlier: JoinState = st.cse_get(OWNER);
-    let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), before: Some(before), hosts: earlier.hosts, ..Default::default() };
-    js.sssd_was_enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok();
+    let mut js = record_before_join(sys, &st, before)?;
+    save_record(sys, &mut st, &js)?;
 
     step(&format!("Creating computer account {computer}$"));
     let mut cmd = Cmd::new("adcli")
@@ -1098,6 +1117,72 @@ mod tests {
         join(&sys, &join_args()).unwrap();
         let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
         assert_eq!(js.hosts.map(|e| e.original).as_deref(), Some("127.0.1.1 lgp-ubu24 lgp-ubu24"));
+    }
+
+    /// A computer with neither a keytab nor SSSD enabled before join: adcli
+    /// writes the computer account's key, and `systemctl enable sssd` enables it.
+    fn join_changes_keytab_and_sssd(sys: &Sys, fake: &testing::FakeRunner) {
+        let keytab = sys.path("/etc/krb5.keytab");
+        fake.on_run("adcli join", move || std::fs::write(&keytab, b"computer account key").unwrap());
+        fake.respond("systemctl is-enabled", 1, "");
+        let f = fake.clone();
+        fake.on_run("systemctl enable sssd", move || f.respond("systemctl is-enabled", 0, ""));
+    }
+
+    /// join-retry-record: the failed attempt wrote the keytab and enabled SSSD;
+    /// the retry must not take them for the computer's own, or leave would keep
+    /// the computer account's key and SSSD running.
+    #[test]
+    fn a_retry_after_a_join_failed_past_sssd_then_leave_removes_the_keytab_and_disables_sssd() {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        join_changes_keytab_and_sssd(&sys, &fake);
+        fake.respond("systemctl restart sssd", 1, "");
+        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(err.contains("systemctl restart sssd"), "{err}");
+        assert!(sys.exists("/etc/krb5.keytab") && fake.ran("systemctl enable sssd"), "the failed attempt got past both");
+        fake.respond("systemctl restart sssd", 0, "");
+        join(&sys, &join_args()).unwrap();
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        assert_eq!((js.keytab_existed, js.sssd_was_enabled), (false, false));
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
+        assert!(fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
+    }
+
+    /// join-retry-record: an attempt that fails after adcli but before join's
+    /// first file (here /etc/krb5.conf cannot be backed up) has its record on
+    /// disk already, so the retry keeps keytab_existed=false.
+    #[test]
+    fn a_join_that_failed_before_writing_its_files_has_recorded_the_keytab() {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        join_changes_keytab_and_sssd(&sys, &fake);
+        std::fs::create_dir_all(sys.path("/etc/krb5.conf")).unwrap();
+        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(err.contains("Is a directory"), "{err}");
+        assert!(sys.exists("/etc/krb5.keytab"), "adcli wrote the keytab");
+        let st = State::load(&sys).unwrap();
+        assert!(st.cse.contains_key(OWNER), "the failed attempt left no record: {:?}", st.cse);
+        assert!(!st.cse_get::<JoinState>(OWNER).keytab_existed);
+        std::fs::remove_dir(sys.path("/etc/krb5.conf")).unwrap();
+        join(&sys, &join_args()).unwrap();
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        assert!(!js.keytab_existed, "the retry took the failed attempt's keytab for the computer's own");
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
+    }
+
+    /// join-retry-record control: a keytab and SSSD the computer had before the
+    /// first attempt are its own, through a failed attempt, a retry and leave.
+    #[test]
+    fn a_keytab_and_sssd_from_before_the_first_attempt_stay_after_a_retry_and_leave() {
+        let (_d, sys, fake) = joinable();
+        sys.write_file("/etc/krb5.keytab", b"the admin's keytab", 0o600).unwrap();
+        fake.respond("systemctl is-enabled", 0, "");
+        failed_join_then_retry_then_leave(&sys);
+        assert!(sys.exists("/etc/krb5.keytab"), "leave removed a keytab the computer had before join");
+        assert!(!fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
     }
 
     /// BUG-12 AC4: a leave that must run again (policy left to revert) has put the

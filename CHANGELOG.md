@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saves its record (the files it manages with their backups, and the `/etc/hosts` line
   before it is written) as it goes, a later attempt keeps it, and leave restores the
   files as they were before the first attempt.
+- **`lgp leave` kept `/etc/krb5.keytab` and SSSD after a failed `lgp join`**: join
+  checked on every attempt whether `/etc/krb5.keytab` existed and SSSD was enabled. A
+  join that failed after `adcli` wrote the keytab, or after it enabled SSSD, made the next
+  attempt record both as the computer's own, so `lgp leave` kept the computer account's
+  key in `/etc/krb5.keytab` and left SSSD enabled. Join now records them before `adcli`
+  runs, a later attempt keeps that record, and leave removes the keytab and disables SSSD
+  unless the computer had them before the first attempt.
 - **SELinux mode after a restart and a policy change**: with SELinux mode set to
   Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart (which
   starts SELinux permissive, from lgp's line), then the policy switched to Enforcing, lgp
