@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` after a failed `lgp join`**: a join that failed after configuring Kerberos
+  and SSSD (the binary could not be installed, say) had already edited `/etc/hosts` and
+  written `/etc/krb5.conf` and `/etc/sssd/sssd.conf`, but recorded nothing. The next join
+  took those files as the computer's own, so `lgp leave` kept the FQDN on the host's
+  `/etc/hosts` line and put back join's `krb5.conf` instead of the original. Join now
+  saves its record (the files it manages with their backups, and the `/etc/hosts` line
+  before it is written) as it goes, a later attempt keeps it, and leave restores the
+  files as they were before the first attempt.
 - **Change watch after a clock step**: when the computer's clock stepped (a time sync
   correcting it by an hour, say), the change watch kept reusing its ticket
   (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
