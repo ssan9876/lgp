@@ -238,7 +238,6 @@ fn dnf_revert_does_not_restart_a_timer_that_is_not_enabled() {
     }
 }
 
-/// The systemctl commands run since command `n`.
 fn systemctl_since(h: &Harness, n: usize) -> Vec<String> {
     h.fake.commands()[n..].iter().filter(|c| c.starts_with("systemctl")).cloned().collect()
 }
