@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each opened (or made) from the directory above, never through a symlink, and both
   targets are checked before anything is made or written: a refused run makes and
   writes nothing. `--lang` must be a folder name (no `..`).
+- **`lgp result --html <FILE>` writes another user's writable file in a sticky
+  directory**, as a plain write does. In a shared folder such as `/tmp` (mode 1777)
+  holding a file another user owns and lets others write (mode 666), it failed with
+  "Operation not permitted": its temp file was made, but the sticky directory refused
+  the rename over the other user's file, and lgp fell back to writing in place only when
+  it could not make the temp file. It now also does so when the rename is refused: the
+  temp file is removed and the file truncated and written in place (opened without
+  following a symlink, and refused unless it is a regular file). The same holds for
+  `lgp admx --out`.
 - **Automatic Updates, a failed timer restart**: when the policy's run time changed or
   the policy was removed and `systemctl daemon-reload` or `systemctl try-restart` of
   `dnf-automatic.timer` (or `apt-daily.timer`, `apt-daily-upgrade.timer`) failed, that

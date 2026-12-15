@@ -22,10 +22,12 @@
 //!   then renamed over the target. A failed write removes its temp file and
 //!   leaves the target as it was. The temp name does not grow with the
 //!   target's, so any name the filesystem takes can be written.
-//! - When the directory does not let lgp create the temp file but the target
-//!   is a regular file lgp may write (a shared drop file in a folder it cannot
-//!   write), the target is truncated and written in place instead, as a plain
-//!   write would: not atomic, and refused unless the opened file is regular.
+//! - When the directory does not let lgp create the temp file or rename it over
+//!   the target, but the target is a regular file lgp may write (a shared drop
+//!   file in a folder it cannot write, or another user's in a sticky one such
+//!   as /tmp), the temp file is removed and the target truncated and written in
+//!   place instead, as a plain write would: not atomic, and refused unless the
+//!   opened file is regular.
 
 use anyhow::{bail, Context, Result};
 use std::ffi::{CString, OsStr};
@@ -137,33 +139,59 @@ fn target_exists(dirfd: &OwnedFd, name: &OsStr, out: &Path, refusal: &str) -> Re
 /// The rest of [`write`], in the directory already open as `dirfd` (shown as
 /// `dir`): nothing here resolves a path again.
 fn write_in(dirfd: &OwnedFd, dir: &Path, name: &OsStr, out: &Path, content: &[u8], refusal: &str) -> Result<()> {
-    let exists = target_exists(dirfd, name, out, refusal)?;
-    let (tmp, fd) = match create_temp(dirfd) {
-        Ok(t) => t,
-        // A directory lgp may not create files in, holding a file it may write: write it in place.
-        Err(e) if exists && matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) => {
-            return write_in_place(dirfd, name, out, content, refusal).map_err(|in_place| {
-                anyhow::anyhow!(
-                    "cannot write {}: cannot create a temporary file in {} ({e}), nor write it in place ({in_place:#})",
-                    out.display(),
-                    dir.display()
-                )
-            })
-        }
-        Err(e) => return Err(e).with_context(|| format!("cannot write {}: cannot create a temporary file in {}", out.display(), dir.display())),
-    };
-    replace_in(dirfd, &tmp, fd, name, out, content)
+    write_in_with(dirfd, dir, name, out, content, refusal, renameat)
 }
 
-/// Fills the temp file `tmp` (open as `fd`) in `dirfd` and renames it over `name`.
-fn replace_in(dirfd: &OwnedFd, tmp: &CString, fd: OwnedFd, name: &OsStr, out: &Path, content: &[u8]) -> Result<()> {
+/// [`write_in`] with the rename as a parameter, so a test can make it fail as
+/// a sticky directory does without a second user to own the target.
+fn write_in_with(
+    dirfd: &OwnedFd,
+    dir: &Path,
+    name: &OsStr,
+    out: &Path,
+    content: &[u8],
+    refusal: &str,
+    rename: impl Fn(&OwnedFd, &CString, &OsStr) -> io::Result<()>,
+) -> Result<()> {
+    let exists = target_exists(dirfd, name, out, refusal)?;
+    // The directory may refuse lgp the temp file (one it cannot write) or the
+    // rename over the target (another user's file in a sticky directory such
+    // as /tmp) where a plain write to the existing file still succeeds.
+    let in_place_instead = |e: io::Error, step: String| -> Result<()> {
+        if !(exists && matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS))) {
+            return Err(e).with_context(|| format!("cannot write {}: {step}", out.display()));
+        }
+        write_in_place(dirfd, name, out, content, refusal)
+            .map_err(|in_place| anyhow::anyhow!("cannot write {}: {step} ({e}), nor write it in place ({in_place:#})", out.display()))
+    };
+    let (tmp, fd) = match create_temp(dirfd) {
+        Ok(t) => t,
+        Err(e) => return in_place_instead(e, format!("cannot create a temporary file in {}", dir.display())),
+    };
+    let written = replace_in(dirfd, &tmp, fd, name, content, rename).with_context(|| format!("cannot write {}", out.display()))?;
+    written.or_else(|e| in_place_instead(e, format!("cannot rename a temporary file over it in {}", dir.display())))
+}
+
+/// Fills the temp file `tmp` (open as `fd`) in `dirfd` and renames it over
+/// `name`. The outer error is a failed write, the inner one a failed rename;
+/// either way the temp file is removed.
+fn replace_in(
+    dirfd: &OwnedFd,
+    tmp: &CString,
+    fd: OwnedFd,
+    name: &OsStr,
+    content: &[u8],
+    rename: impl Fn(&OwnedFd, &CString, &OsStr) -> io::Result<()>,
+) -> io::Result<io::Result<()>> {
     let mut f = std::fs::File::from(fd);
-    let written =
-        f.write_all(content).and_then(|_| f.sync_all()).and_then(|_| renameat(dirfd, tmp, name)).with_context(|| format!("cannot write {}", out.display()));
-    if written.is_err() {
+    let result = match f.write_all(content).and_then(|_| f.sync_all()) {
+        Ok(()) => Ok(rename(dirfd, tmp, name)),
+        Err(e) => Err(e),
+    };
+    if !matches!(result, Ok(Ok(()))) {
         let _ = unlinkat(dirfd, tmp);
     }
-    written
+    result
 }
 
 /// A new temp file in `dirfd`, `.lgp-tmp.<pid>-<n>`: its name does not grow
@@ -296,10 +324,73 @@ mod tests {
         std::fs::write(out.join("keep"), "x").unwrap();
         let dirfd = open(d.path());
         let (tmp, fd) = create_temp(&dirfd).unwrap();
-        let err = format!("{:#}", replace_in(&dirfd, &tmp, fd, OsStr::new("report.html"), &out, b"<p>report</p>").unwrap_err());
-        assert!(err.contains(&format!("cannot write {}", out.display())), "{err}");
+        assert!(replace_in(&dirfd, &tmp, fd, OsStr::new("report.html"), b"<p>report</p>", renameat).unwrap().is_err());
         assert_eq!(entries(d.path()), ["report.html"]);
         assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
+    }
+
+    /// The rename as a sticky directory refuses it over another user's file.
+    fn sticky_rename(_: &OwnedFd, _: &CString, _: &OsStr) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
+
+    /// Issue #31: in a sticky directory the temp file is made but the rename
+    /// over another user's writable file fails; a plain write succeeds, so lgp
+    /// writes it in place.
+    #[test]
+    fn a_refused_rename_over_a_regular_file_writes_it_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("shared.html");
+        std::fs::write(&out, "a longer old report").unwrap();
+        let ino = std::fs::metadata(&out).unwrap().ino();
+        write_in_with(&open(d.path()), d.path(), OsStr::new("shared.html"), &out, b"new", REFUSAL, sticky_rename).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&out).unwrap().ino(), ino, "written in place, not replaced");
+        assert_eq!(entries(d.path()), ["shared.html"], "no temp file left");
+
+        // A new file has nothing to write in place: the rename's error stands.
+        let new = d.path().join("new.html");
+        let err = format!("{:#}", write_in_with(&open(d.path()), d.path(), OsStr::new("new.html"), &new, b"x", REFUSAL, sticky_rename).unwrap_err());
+        assert!(err.contains(&format!("cannot write {}: cannot rename a temporary file over it in {}", new.display(), d.path().display())), "{err}");
+        assert_eq!(entries(d.path()), ["shared.html"]);
+    }
+
+    /// What is swapped in at the target while the rename fails, a symlink or a
+    /// fifo, is still refused by the in-place write, and no temp file is left.
+    #[test]
+    fn a_refused_rename_keeps_the_refusals() {
+        use std::os::unix::fs::FileTypeExt;
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let (link, fifo) = (d.path().join("link.html"), d.path().join("fifo.html"));
+        for out in [&link, &fifo] {
+            std::fs::write(out, "old").unwrap();
+        }
+        let swap = |out: &Path| {
+            let out = out.to_path_buf();
+            let victim = victim.clone();
+            move |_: &OwnedFd, _: &CString, _: &OsStr| -> io::Result<()> {
+                std::fs::remove_file(&out)?;
+                if out.ends_with("link.html") {
+                    std::os::unix::fs::symlink(&victim, &out)?;
+                } else {
+                    let c = CString::new(out.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+                    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                }
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+        };
+        for out in [&link, &fifo] {
+            let name = out.file_name().unwrap();
+            let err = format!("{:#}", write_in_with(&open(d.path()), d.path(), name, out, b"new", REFUSAL, swap(out)).unwrap_err());
+            assert!(err.contains("nor write it in place"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        assert_eq!(entries(d.path()), ["fifo.html", "link.html", "victim"], "no temp file left");
     }
 
     /// The race of REV-html-target-1: the directory is swapped for a symlink to
