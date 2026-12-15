@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Automatic Updates, a failed timer restart**: when the policy's run time changed or
+  the policy was removed and `systemctl daemon-reload` or `systemctl try-restart` of
+  `dnf-automatic.timer` (or `apt-daily.timer`, `apt-daily-upgrade.timer`) failed, that
+  refresh reported Error, but the next one ran no systemctl and reported OK, since the
+  timer drop-in was already written or removed: the running timer kept lgp's old time
+  until a reboot. The failure is now remembered and the reload and restart are tried
+  again at each refresh, reported Error, until they succeed.
 - **Change watch after a clock step**: when the computer's clock stepped (a time sync
   correcting it by an hour, say), the change watch kept reusing its ticket
   (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
