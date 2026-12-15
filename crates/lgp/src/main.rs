@@ -226,11 +226,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Command::Result { user, json, .. } => {
-            let principal = match user {
-                None => Principal::Machine,
-                Some(u) => Principal::User { name: u.clone(), ccache: None },
-            };
-            let r = rsop::load_required(&sys, &principal)?;
+            let r = rsop::load_required(&sys, user.as_deref())?;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -267,13 +263,12 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Admx { out, lang } => {
             let d = Definitions::builtin();
             let stem = admx::file_stem(d);
-            std::fs::create_dir_all(out.join(lang))?;
-            let admx_path = out.join(format!("{stem}.admx"));
-            let adml_path = out.join(lang).join(format!("{stem}.adml"));
+            let admx_name = PathBuf::from(format!("{stem}.admx"));
+            let adml_name = Path::new(lang).join(format!("{stem}.adml"));
             const REFUSAL: &str = "lgp writes the templates only to new or regular files";
-            outfile::write(&admx_path, admx::render_admx(d).as_bytes(), REFUSAL)?;
-            outfile::write(&adml_path, admx::render_adml(d).as_bytes(), REFUSAL)?;
-            println!("Wrote {} and {}", admx_path.display(), adml_path.display());
+            let (admx_text, adml_text) = (admx::render_admx(d), admx::render_adml(d));
+            outfile::write_tree(out, &[(&admx_name, admx_text.as_bytes()), (&adml_name, adml_text.as_bytes())], REFUSAL)?;
+            println!("Wrote {} and {}", out.join(&admx_name).display(), out.join(&adml_name).display());
             println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
             println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
         }
@@ -397,12 +392,48 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         refused(&f, &adml_name, "a fifo");
         assert!(std::fs::symlink_metadata(f.join(&adml_name)).unwrap().file_type().is_fifo());
+        assert!(!f.join(&admx_name).exists(), "half the templates written");
 
         let g = d.path().join("g");
         std::fs::create_dir_all(g.join(&adml_name)).unwrap();
         std::fs::write(g.join(&adml_name).join("keep"), "x").unwrap();
         refused(&g, &adml_name, "a directory");
         assert_eq!(std::fs::read_to_string(g.join(&adml_name).join("keep")).unwrap(), "x");
+    }
+
+    /// Issue #30: a refused `--out` made `<target>/en-US` through the symlink
+    /// first, and a symlinked `<out>/en-US` left LinuxGP.admx written.
+    #[test]
+    fn admx_out_through_a_symlink_makes_and_writes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let admx_cmd = |out: &Path, lang: &str| {
+            format!("{:#}", run(Cli::try_parse_from(["lgp", "admx", "--out", out.to_str().unwrap(), "--lang", lang]).unwrap()).unwrap_err())
+        };
+        let target = d.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = admx_cmd(&link, "en-US");
+        assert!(err.contains(&format!("{} is a symlink", link.display())), "{err}");
+        let dangling = d.path().join("dangling");
+        std::os::unix::fs::symlink(d.path().join("gone"), &dangling).unwrap();
+        let err = admx_cmd(&dangling, "en-US");
+        assert!(err.contains(&format!("{} is a symlink", dangling.display())), "{err}");
+        assert!(!d.path().join("gone").exists());
+
+        let out = d.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(&target, out.join("en-US")).unwrap();
+        let err = admx_cmd(&out, "en-US");
+        assert!(err.contains(&format!("{} is a symlink", out.join("en-US").display())), "{err}");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "only the en-US symlink");
+
+        let err = admx_cmd(&d.path().join("fresh"), "../escape");
+        assert!(err.contains("not a path of plain names"), "{err}");
+        assert!(!d.path().join("escape").exists() && !d.path().join("fresh").exists());
+
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "nothing made or written through a symlink");
     }
 
     #[test]
@@ -479,11 +510,24 @@ mod tests {
             assert_eq!(err(form), rsop::NOTHING_APPLIED, "{form:?}");
         }
 
-        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
         // A user's hint names the user: the computer's would send them to refresh the wrong principal.
-        let want = "no policy result is saved for user nosuchuser: run `sudo lgp update --user nosuchuser`, or log in as nosuchuser";
+        let missing = |user: &str| format!("no policy result is saved for user {user}: run `sudo lgp update --user {user}`, or log in as {user}");
+        let jdoe = |form: &[&'static str]| [form, &["--user", "jdoe"]].concat();
+        // No computer result either: --user is about the user, in every form.
         for form in forms {
-            assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), want, "{form:?}");
+            assert_eq!(err(&jdoe(form)), missing("jdoe"), "{form:?}");
+        }
+        rsop::save(&sys, "user-jdoe", &saved_rsop("jdoe", "user")).unwrap();
+        // A file, not `-`: the report goes to the real stdout, past the test harness's capture.
+        let out = dir.path().join("jdoe.html");
+        for form in [&[][..], &["--json"], &["--html", out.to_str().unwrap()]] {
+            assert_eq!(result(&[form, &["--user", "jdoe"]].concat()).unwrap(), 0, "{form:?}");
+        }
+        assert!(std::fs::read_to_string(&out).unwrap().contains(rsop::NOTHING_APPLIED));
+
+        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
+        for form in forms {
+            assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), missing("nosuchuser"), "{form:?}");
         }
         for form in [&[][..], &["--json"]] {
             assert_eq!(result(form).unwrap(), 0, "{form:?}");

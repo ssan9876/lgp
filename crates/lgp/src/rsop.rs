@@ -139,10 +139,16 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     }
 }
 
-/// `lgp result` decides here, for text, `--json` and `--html` alike, so all
-/// three give the same message and fail the same way when nothing is saved.
-pub fn load_required(sys: &Sys, principal: &Principal) -> Result<Rsop> {
-    load(sys, &key_for(principal))?.ok_or_else(|| anyhow!(nothing_saved(principal)))
+/// The one result `lgp result` cannot do without: `user`'s with `--user`, the
+/// computer's otherwise. Text, `--json` and `--html` all load it here, so all
+/// three give the same message and exit code when it is missing; the HTML
+/// report's other sections (the computer's beside a user's) are optional.
+pub fn load_required(sys: &Sys, user: Option<&str>) -> Result<Rsop> {
+    let principal = match user {
+        None => Principal::Machine,
+        Some(u) => Principal::User { name: u.to_owned(), ccache: None },
+    };
+    load(sys, &key_for(&principal))?.ok_or_else(|| anyhow!(nothing_saved(&principal)))
 }
 
 fn nothing_saved(principal: &Principal) -> String {

@@ -36,6 +36,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says enforcing (likewise `setenforce 1` against a config that says permissive). While
   lgp's own `SELINUX=` line is in force, the mode to put back is now the one the
   original line names, so the unlink leaves SELinux in that mode.
+- **`lgp result --html <FILE> --user <name>` on a computer with no saved computer
+  result** failed with "No policy has been applied yet. Run `sudo lgp update`." (exit 1),
+  while `lgp result --user <name>` and `--json` showed the user's result (exit 0), or,
+  with no user result either, named the user. One rule now holds for every form: `lgp
+  result` requires the result it is about, the user's with `--user` and the computer's
+  otherwise. With `--user`, the HTML report shows the user's result and, in place of the
+  computer's section, that no computer result is saved; an unreadable computer result
+  is listed under Errors at the top instead of failing the command. Without `--user`
+  (also with `--all-users`) the computer's result is still required.
+- **`lgp admx --out <DIR>` refused through a symlink no longer leaves anything behind.**
+  With `--out` naming a symlink to a directory, the run was refused but had already
+  made `<lang>/` (`en-US/`) in the directory the symlink points to (as root, under
+  sudo); with `<DIR>/<lang>` a symlink, it wrote `LinuxGP.admx` and then refused
+  `LinuxGP.adml`, leaving half the templates. `--out` and the language folder are now
+  each opened (or made) from the directory above, never through a symlink, and both
+  targets are checked before anything is made or written: a refused run makes and
+  writes nothing. `--lang` must be a folder name (no `..`).
+- **`lgp result --html <FILE>` writes another user's writable file in a sticky
+  directory**, as a plain write does. In a shared folder such as `/tmp` (mode 1777)
+  holding a file another user owns and lets others write (mode 666), it failed with
+  "Operation not permitted": its temp file was made, but the sticky directory refused
+  the rename over the other user's file, and lgp fell back to writing in place only when
+  it could not make the temp file. It now also does so when the rename is refused: the
+  temp file is removed and the file truncated and written in place (opened without
+  following a symlink, and refused unless it is a regular file). The same holds for
+  `lgp admx --out`.
 - **Automatic Updates, a failed timer restart**: when the policy's run time changed or
   the policy was removed and `systemctl daemon-reload` or `systemctl try-restart` of
   `dnf-automatic.timer` (or `apt-daily.timer`, `apt-daily-upgrade.timer`) failed, that
@@ -97,7 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed on that file and wrote nothing, not even the computer's section. It now
   leaves that user out, lists the file and the reason under Errors at the top of the
   report, warns on standard error, and writes the computer and the other users (exit 0).
-  An unreadable computer result still fails the command.
+  An unreadable computer result still fails the command (with `--all-users`; see above
+  for `--user`).
 - **`lgp result --html <FILE>` can no longer be raced into replacing a device.** It
   checked the target by path and then renamed over it by path, so a user who controls
   a directory on the path could swap it for a symlink in between, and root's rename
