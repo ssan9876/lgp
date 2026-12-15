@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SELinux mode after a restart and a policy change**: with SELinux mode set to
+  Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart (which
+  starts SELinux permissive, from lgp's line), then the policy switched to Enforcing, lgp
+  took that permissive start for the mode before lgp. Unlinking the policy in the same
+  boot then ran `setenforce 0`, leaving SELinux permissive while the config it put back
+  says enforcing (likewise `setenforce 1` against a config that says permissive). While
+  lgp's own `SELINUX=` line is in force, the mode to put back is now the one the
+  original line names, so the unlink leaves SELinux in that mode.
 - **Change watch after a clock step**: when the computer's clock stepped (a time sync
   correcting it by an hour, say), the change watch kept reusing its ticket
   (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
