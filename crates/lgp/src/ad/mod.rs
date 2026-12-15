@@ -138,12 +138,14 @@ fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
 /// computer's ticket already there when it stays valid for at least `min`
 /// more, so that a poll every few minutes does not ask the KDC each time;
 /// otherwise a new one. klist cannot tell a ticket the domain refuses (the
-/// clock stepped): that one is [`new_watch_ccache`]'s to replace.
-pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result<String> {
+/// clock stepped): that one is [`new_watch_ccache`]'s to replace. With the
+/// cache, whether its ticket was reused: only a reused ticket can be one the
+/// domain refuses for a clock that moved since it was got.
+pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result<(String, bool)> {
     let ccache = ccache_name(sys, WATCH_CCACHE);
     match tgt_valid_for(sys, &ccache, &cfg.realm) {
-        Some(left) if left >= min => Ok(ccache),
-        _ => kinit(sys, cfg, WATCH_CCACHE),
+        Some(left) if left >= min => Ok((ccache, true)),
+        _ => Ok((kinit(sys, cfg, WATCH_CCACHE)?, false)),
     }
 }
 
@@ -572,10 +574,11 @@ mod tests {
             let (_d, sys, fake) = crate::sys::testing::sys();
             fake.respond("klist -s", s_code, "");
             fake.respond("klist -c", 0, &listing);
-            let ccache = watch_ccache(&sys, &config(), ten).unwrap();
+            let (ccache, reused) = watch_ccache(&sys, &config(), ten).unwrap();
             // Its own cache, never the one refreshes use.
             assert!(ccache.ends_with("/var/lib/lgp/watch.ccache"), "{what}: {ccache}");
             assert_eq!(fake.ran("kinit"), kinit, "{what}: {:?}", fake.commands());
+            assert_eq!(reused, !kinit, "{what}");
             assert!(fake.commands().iter().all(|c| !c.contains("machine.ccache")), "{what}: {:?}", fake.commands());
             assert!(fake.cmds_of("klist -c").iter().all(|c| c.env.iter().any(|(k, v)| k == "LC_ALL" && v == "C")), "{what}");
         }
