@@ -238,6 +238,67 @@ fn dnf_revert_does_not_restart_a_timer_that_is_not_enabled() {
     }
 }
 
+/// The systemctl commands run since command `n`.
+fn systemctl_since(h: &Harness, n: usize) -> Vec<String> {
+    h.fake.commands()[n..].iter().filter(|c| c.starts_with("systemctl")).cloned().collect()
+}
+
+/// Issue #32: after a failed re-arm the drop-in is already gone, so only the
+/// recorded failure makes the next refreshes run systemctl again, until it
+/// works; the timer would otherwise keep lgp's time while reported OK.
+fn a_failed_restart_is_retried(mut h: Harness, restart: &str, retried: &[&str]) {
+    enable(&mut h, "security");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    h.fake.respond(restart, 1, "");
+    h.clear();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "{restart}");
+    assert!(h.state.files.is_empty(), "the drop-in is gone");
+    for (code, status) in [(1, CseStatus::Error), (0, CseStatus::Ok)] {
+        h.fake.respond(restart, code, "");
+        let n = h.fake.commands().len();
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, status, "{restart}: {:?}", r.detail);
+        assert_eq!(systemctl_since(&h, n), retried, "{restart}");
+    }
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert!(systemctl_since(&h, n).is_empty(), "{:?}", &h.fake.commands()[n..]);
+    assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+}
+
+#[test]
+fn dnf_a_failed_timer_restart_is_retried() {
+    a_failed_restart_is_retried(
+        rocky("enabled"),
+        "systemctl try-restart dnf-automatic.timer",
+        &[IS_ENABLED, "systemctl daemon-reload", "systemctl try-restart dnf-automatic.timer"],
+    );
+}
+
+/// Both apt timers on the retry: the state does not say whose drop-in changed.
+#[test]
+fn apt_a_failed_timer_restart_is_retried() {
+    a_failed_restart_is_retried(
+        ubuntu(),
+        "systemctl try-restart apt-daily-upgrade.timer",
+        &["systemctl daemon-reload", "systemctl try-restart apt-daily.timer", "systemctl try-restart apt-daily-upgrade.timer"],
+    );
+}
+
+/// A failed daemon-reload is retried the same way, before any restart.
+#[test]
+fn a_failed_daemon_reload_is_retried() {
+    let mut h = rocky("enabled");
+    enable(&mut h, "security");
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
+    assert_eq!(count(&h, "systemctl try-restart dnf-automatic.timer"), 0);
+    h.fake.respond("systemctl daemon-reload", 0, "");
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert_eq!(systemctl_since(&h, n), [IS_ENABLED, "systemctl daemon-reload", "systemctl try-restart dnf-automatic.timer"]);
+}
+
 /// "Off" stops a timer the admin enabled; revert enables it again.
 #[test]
 fn dnf_off_disables_the_timer_and_revert_enables_it() {
