@@ -164,23 +164,19 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<Before> {
 
 /// Saves join's record: what leave needs to undo it (`js`, and in `st` the files
 /// join manages with their backups). Join saves it with each edit of a system
-/// file (before the write, where join makes the edit itself), not only at the
-/// end: a join that fails after such an edit leaves the file edited, and the
-/// next attempt would take the edited file for the computer's own, which leave
-/// would then keep.
+/// file (before the write, where join makes the edit itself or runs adcli),
+/// not only at the end: a join that fails after such an edit leaves the file
+/// edited, and the next attempt would take the edited file for the computer's
+/// own, which leave would then keep.
 fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
     st.cse_set(OWNER, js);
     st.save(sys)
 }
 
-/// Join's record as it starts: the computer's own keytab, SSSD and /etc/hosts
-/// line, as they were before the first attempt. A failed attempt may have
-/// written the keytab (adcli), enabled SSSD or edited the line; measured again,
-/// leave would keep the computer account's key and SSSD as the computer's own.
-/// Only a failed attempt leaves join's record without lgp.toml (see
-/// [`save_record`]), so its values are taken as they are; the first attempt
-/// measures them. Join saves this record before adcli runs: an attempt that
-/// fails after changing them still leaves it for the next.
+/// The keytab, SSSD and /etc/hosts line as they were before the first attempt.
+/// A failed attempt may have changed all three; measured again, leave would
+/// keep the computer account's key and SSSD as the computer's own. Only a
+/// failed attempt leaves join's record without lgp.toml, so its values win.
 fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState> {
     if st.cse.contains_key(OWNER) {
         let earlier: JoinState = st.cse_get(OWNER);
