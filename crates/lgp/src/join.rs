@@ -1100,6 +1100,72 @@ mod tests {
         assert_eq!(js.hosts.map(|e| e.original).as_deref(), Some("127.0.1.1 lgp-ubu24 lgp-ubu24"));
     }
 
+    /// A computer with neither a keytab nor SSSD enabled before join: adcli
+    /// writes the computer account's key, and `systemctl enable sssd` enables it.
+    fn join_changes_keytab_and_sssd(sys: &Sys, fake: &testing::FakeRunner) {
+        let keytab = sys.path("/etc/krb5.keytab");
+        fake.on_run("adcli join", move || std::fs::write(&keytab, b"computer account key").unwrap());
+        fake.respond("systemctl is-enabled", 1, "");
+        let f = fake.clone();
+        fake.on_run("systemctl enable sssd", move || f.respond("systemctl is-enabled", 0, ""));
+    }
+
+    /// join-retry-record: the failed attempt wrote the keytab and enabled SSSD;
+    /// the retry must not take them for the computer's own, or leave would keep
+    /// the computer account's key and SSSD running.
+    #[test]
+    fn a_retry_after_a_join_failed_past_sssd_then_leave_removes_the_keytab_and_disables_sssd() {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        join_changes_keytab_and_sssd(&sys, &fake);
+        fake.respond("systemctl restart sssd", 1, "");
+        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(err.contains("systemctl restart sssd"), "{err}");
+        assert!(sys.exists("/etc/krb5.keytab") && fake.ran("systemctl enable sssd"), "the failed attempt got past both");
+        fake.respond("systemctl restart sssd", 0, "");
+        join(&sys, &join_args()).unwrap();
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        assert_eq!((js.keytab_existed, js.sssd_was_enabled), (false, false));
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
+        assert!(fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
+    }
+
+    /// join-retry-record: an attempt that fails after adcli but before join's
+    /// first file (here /etc/krb5.conf cannot be backed up) has its record on
+    /// disk already, so the retry keeps keytab_existed=false.
+    #[test]
+    fn a_join_that_failed_before_writing_its_files_has_recorded_the_keytab() {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        join_changes_keytab_and_sssd(&sys, &fake);
+        std::fs::create_dir_all(sys.path("/etc/krb5.conf")).unwrap();
+        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(err.contains("Is a directory"), "{err}");
+        assert!(sys.exists("/etc/krb5.keytab"), "adcli wrote the keytab");
+        let st = State::load(&sys).unwrap();
+        assert!(st.cse.contains_key(OWNER), "the failed attempt left no record: {:?}", st.cse);
+        assert!(!st.cse_get::<JoinState>(OWNER).keytab_existed);
+        std::fs::remove_dir(sys.path("/etc/krb5.conf")).unwrap();
+        join(&sys, &join_args()).unwrap();
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        assert!(!js.keytab_existed, "the retry took the failed attempt's keytab for the computer's own");
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
+    }
+
+    /// join-retry-record control: a keytab and SSSD the computer had before the
+    /// first attempt are its own, through a failed attempt, a retry and leave.
+    #[test]
+    fn a_keytab_and_sssd_from_before_the_first_attempt_stay_after_a_retry_and_leave() {
+        let (_d, sys, fake) = joinable();
+        sys.write_file("/etc/krb5.keytab", b"the admin's keytab", 0o600).unwrap();
+        fake.respond("systemctl is-enabled", 0, "");
+        failed_join_then_retry_then_leave(&sys);
+        assert!(sys.exists("/etc/krb5.keytab"), "leave removed a keytab the computer had before join");
+        assert!(!fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
+    }
+
     /// BUG-12 AC4: a leave that must run again (policy left to revert) has put the
     /// line back already and does not try it again.
     #[test]
