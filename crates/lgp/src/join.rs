@@ -162,6 +162,17 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<Before> {
     Ok(before)
 }
 
+/// Saves join's record: what leave needs to undo it (`js`, and in `st` the files
+/// join manages with their backups). Join saves it with each edit of a system
+/// file (before the write, where join makes the edit itself), not only at the
+/// end: a join that fails after such an edit leaves the file edited, and the
+/// next attempt would take the edited file for the computer's own, which leave
+/// would then keep.
+fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
+    st.cse_set(OWNER, js);
+    st.save(sys)
+}
+
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
     if from_stdin {
         let mut line = String::new();
@@ -215,7 +226,11 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let user = login_name(&args.user);
     let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
     let mut st = State::load(sys)?;
-    let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), before: Some(before), ..Default::default() };
+    // Only a failed attempt leaves join's record without lgp.toml (see
+    // `save_record`); its /etc/hosts line is the computer's own, where this
+    // attempt may find the line edited already.
+    let earlier: JoinState = st.cse_get(OWNER);
+    let mut js = JoinState { keytab_existed: sys.exists("/etc/krb5.keytab"), before: Some(before), hosts: earlier.hosts, ..Default::default() };
     js.sssd_was_enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok();
 
     step(&format!("Creating computer account {computer}$"));
@@ -242,7 +257,17 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         join_files(sys, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
-    js.hosts = resolve_to_fqdn(sys, &hostname, &fqdn);
+    // The backups are on disk now; without the record of them a later failure
+    // makes the next attempt back up join's own files as the originals.
+    save_record(sys, &mut st, &js)?;
+    let earlier = js.hosts.clone();
+    let written = resolve_to_fqdn(sys, &hostname, &fqdn, |edit| {
+        js.hosts = Some(edit.clone());
+        save_record(sys, &mut st, &js)
+    });
+    // Nothing written now: the line is as an earlier attempt edited it (its
+    // record holds the computer's own line), or it needed no edit.
+    js.hosts = written.or(earlier);
 
     install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?)?;
 
@@ -265,8 +290,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         network_timeout_secs: 20,
     }
     .save(sys)?;
-    st.cse_set(OWNER, &js);
-    st.save(sys)?;
+    save_record(sys, &mut st, &js)?;
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
     }
@@ -319,12 +343,22 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
 /// Join's step for Kerberos ssh: a short `hostname` resolves to the joined
 /// `fqdn` (see [`hosts`]); a host name that is an FQDN already needs nothing.
 /// A failure is said and does not stop the join: the computer is joined, only
-/// ssh with Kerberos would be refused.
-fn resolve_to_fqdn(sys: &Sys, hostname: &str, fqdn: &str) -> Option<hosts::HostsEdit> {
+/// ssh with Kerberos would be refused. The line is written only once `record`
+/// has kept the edit, so a join that fails afterwards still leaves leave the
+/// line to put back; an edit that cannot be recorded is not made.
+fn resolve_to_fqdn(sys: &Sys, hostname: &str, fqdn: &str, record: impl FnOnce(&hosts::HostsEdit) -> Result<()>) -> Option<hosts::HostsEdit> {
     if hostname.is_empty() || hostname.contains('.') {
         return None;
     }
-    match hosts::put_fqdn_first(sys, hostname, fqdn) {
+    let planned = sys.read_string_opt(HOSTS).map(|text| text.and_then(|h| hosts::with_fqdn_first(&h, hostname, fqdn)).map(|(_, edit)| edit));
+    let written = planned.and_then(|edit| match edit {
+        Some(edit) => {
+            record(&edit)?;
+            hosts::put_fqdn_first(sys, hostname, fqdn)
+        }
+        None => Ok(None),
+    });
+    match written {
         Ok(Some(edit)) => {
             println!("    {HOSTS}: {hostname} now resolves to {fqdn} (for Kerberos ssh): `{}` was `{}`", edit.written, edit.original);
             Some(edit)
@@ -914,10 +948,10 @@ mod tests {
     fn join_makes_a_short_host_name_resolve_to_the_fqdn() {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24.corp.example.com", JOINED_FQDN), None);
-        assert_eq!(resolve_to_fqdn(&sys, "", JOINED_FQDN), None);
+        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24.corp.example.com", JOINED_FQDN, |_| Ok(())), None);
+        assert_eq!(resolve_to_fqdn(&sys, "", JOINED_FQDN, |_| Ok(())), None);
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
-        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN).unwrap();
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(())).unwrap();
         assert_eq!(edit.original, "127.0.1.1 lgp-ubu24 lgp-ubu24");
         assert_eq!(
             std::fs::read_to_string(sys.path(HOSTS)).unwrap(),
@@ -929,6 +963,25 @@ mod tests {
         let written: Vec<String> =
             walk(sys.path("/")).into_iter().filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("GSSAPIStrictAcceptorCheck"))).collect();
         assert!(written.is_empty(), "{written:?}");
+    }
+
+    /// REV-watch-fixes-1: the edit is recorded while /etc/hosts is still the
+    /// computer's own, and an edit whose record cannot be saved is not made.
+    #[test]
+    fn the_hosts_edit_is_recorded_before_the_line_is_written() {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+        let mut seen = None;
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |e| {
+            seen = Some((e.clone(), std::fs::read_to_string(sys.path(HOSTS)).unwrap()));
+            Ok(())
+        });
+        assert_eq!(seen, Some((edit.unwrap(), CLOUD_HOSTS.to_owned())));
+
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| bail!("no space left on device")), None);
+        assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
     }
 
     fn walk(dir: std::path::PathBuf) -> Vec<String> {
@@ -951,7 +1004,7 @@ mod tests {
         for args in [&REVERT, &KEEP_POLICY] {
             let (_d, sys, _fake) = testing::sys();
             sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-            let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN);
+            let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(()));
             joined(&sys, &JoinState { pam: "manual".into(), hosts: edit, ..Default::default() });
             leave(&sys, args).unwrap();
             assert_eq!(std::fs::read(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS.as_bytes());
@@ -959,13 +1012,92 @@ mod tests {
         // cloud-init wrote the file again, with a line of its own.
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN);
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(()));
         let theirs = "127.0.1.1 lgp-ubu24.other.example lgp-ubu24\n";
         sys.write_file(HOSTS, theirs.as_bytes(), 0o644).unwrap();
         joined(&sys, &JoinState { pam: "manual".into(), hosts: edit, ..Default::default() });
         leave(&sys, &REVERT).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), theirs);
         assert!(Config::load(&sys).unwrap().is_none(), "leave finished");
+    }
+
+    /// A cloud VM named lgp-ubu24 with the tools join needs; `adcli info` finds dc1.
+    fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+        let (d, sys, fake) = testing::sys();
+        sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+        sys.write_file("/proc/sys/kernel/hostname", b"lgp-ubu24\n", 0o644).unwrap();
+        for program in ["adcli", "kinit", "ldapsearch", "smbclient", "sssd"] {
+            install(&sys, program);
+        }
+        fake.respond("adcli info", 0, "[domain]\ndomain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+        (d, sys, fake)
+    }
+
+    fn join_args() -> JoinArgs {
+        JoinArgs {
+            domain: "corp.example.com".into(),
+            user: "Administrator".into(),
+            ou: None,
+            computer_name: None,
+            dc: None,
+            password_stdin: true,
+            no_install: true,
+            fully_qualified_names: false,
+        }
+    }
+
+    /// Join fails after it has written its files and /etc/hosts (/usr/sbin/lgp is
+    /// a directory, so the binary cannot be installed); the admin removes the
+    /// directory and joins again, then leaves. Returns /etc/hosts as the failed
+    /// attempt left it.
+    fn failed_join_then_retry_then_leave(sys: &Sys) -> String {
+        let args = join_args();
+        std::fs::create_dir_all(sys.path(INSTALLED_BINARY)).unwrap();
+        let err = format!("{:#}", join(sys, &args).unwrap_err());
+        assert!(err.contains("cannot install /usr/sbin/lgp") && err.contains("Is a directory"), "{err}");
+        let hosts_after_failure = std::fs::read_to_string(sys.path(HOSTS)).unwrap();
+        std::fs::remove_dir(sys.path(INSTALLED_BINARY)).unwrap();
+        join(sys, &args).unwrap();
+        leave(sys, &REVERT).unwrap();
+        hosts_after_failure
+    }
+
+    /// REV-watch-fixes-1: the failed attempt's /etc/hosts edit is recorded, the
+    /// retry keeps that record, and leave puts the line back byte for byte.
+    #[test]
+    fn probe_rev_watch_fixes_1_failed_join_then_retry_then_leave_restores_hosts() {
+        let (_d, sys, _fake) = joinable();
+        let after_failure = failed_join_then_retry_then_leave(&sys);
+        assert!(after_failure.contains(&format!("127.0.1.1 {JOINED_FQDN} lgp-ubu24 lgp-ubu24\n")), "the failed join edited the line: {after_failure:?}");
+        assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS, "leave gives back /etc/hosts as before the first attempt");
+    }
+
+    /// REV-watch-fixes-1: the same for the files join manages: the retry keeps
+    /// the failed attempt's backups, so leave restores the computer's own
+    /// /etc/krb5.conf and removes the sssd.conf join created, not join's copies.
+    #[test]
+    fn a_failed_join_then_retry_then_leave_restores_krb5_conf() {
+        let (_d, sys, _fake) = joinable();
+        sys.write_file("/etc/krb5.conf", b"# the computer's own\n", 0o644).unwrap();
+        failed_join_then_retry_then_leave(&sys);
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "# the computer's own\n");
+        assert!(!sys.exists("/etc/sssd/sssd.conf"), "join created sssd.conf; leave must remove it");
+    }
+
+    /// REV-watch-fixes-1: an earlier attempt's record of a line that is not as it
+    /// wrote it (it failed before the write, or cloud-init wrote the file again)
+    /// gives way to the edit this attempt makes.
+    #[test]
+    fn a_retry_records_the_line_it_edits_itself() {
+        let (_d, sys, _fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        let stale = hosts::HostsEdit { original: "127.0.1.1 lgp-ubu24".into(), written: "127.0.1.1 lgp-ubu24.old.example lgp-ubu24".into() };
+        let mut st = State::default();
+        st.cse_set(OWNER, &JoinState { hosts: Some(stale), ..Default::default() });
+        st.save(&sys).unwrap();
+        join(&sys, &join_args()).unwrap();
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        assert_eq!(js.hosts.map(|e| e.original).as_deref(), Some("127.0.1.1 lgp-ubu24 lgp-ubu24"));
     }
 
     /// BUG-12 AC4: a leave that must run again (policy left to revert) has put the
@@ -976,7 +1108,7 @@ mod tests {
         joined_with_policy_state(&sys);
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
         let mut st = State::load(&sys).unwrap();
-        st.cse_set(OWNER, &JoinState { pam: "manual".into(), hosts: resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN), ..Default::default() });
+        st.cse_set(OWNER, &JoinState { pam: "manual".into(), hosts: resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(())), ..Default::default() });
         st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
         st.save(&sys).unwrap();
         leave(&sys, &REVERT).unwrap();

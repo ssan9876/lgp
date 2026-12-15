@@ -20,6 +20,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` after a failed `lgp join`**: a join that failed after configuring Kerberos
+  and SSSD (the binary could not be installed, say) had already edited `/etc/hosts` and
+  written `/etc/krb5.conf` and `/etc/sssd/sssd.conf`, but recorded nothing. The next join
+  took those files as the computer's own, so `lgp leave` kept the FQDN on the host's
+  `/etc/hosts` line and put back join's `krb5.conf` instead of the original. Join now
+  saves its record (the files it manages with their backups, and the `/etc/hosts` line
+  before it is written) as it goes, a later attempt keeps it, and leave restores the
+  files as they were before the first attempt.
+- **SELinux mode after a restart and a policy change**: with SELinux mode set to
+  Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart (which
+  starts SELinux permissive, from lgp's line), then the policy switched to Enforcing, lgp
+  took that permissive start for the mode before lgp. Unlinking the policy in the same
+  boot then ran `setenforce 0`, leaving SELinux permissive while the config it put back
+  says enforcing (likewise `setenforce 1` against a config that says permissive). While
+  lgp's own `SELINUX=` line is in force, the mode to put back is now the one the
+  original line names, so the unlink leaves SELinux in that mode.
 - **`lgp result --html <FILE> --user <name>` on a computer with no saved computer
   result** failed with "No policy has been applied yet. Run `sudo lgp update`." (exit 1),
   while `lgp result --user <name>` and `--json` showed the user's result (exit 0), or,
@@ -57,9 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   correcting it by an hour, say), the change watch kept reusing its ticket
   (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
   `Clock skew too great`, logged at debug level only, so GPO edits were not seen until
-  the next regular refresh. A check that the domain refuses with a Kerberos error a new
-  ticket cures (clock skew, ticket not yet valid or expired, an unusable ticket cache)
-  now removes `watch.ccache`, gets a new ticket and checks again at once. Checks that
+  the next regular refresh. A check whose reused ticket the domain refuses with a
+  Kerberos error a new ticket cures (clock skew, ticket not yet valid or expired, an
+  unusable ticket cache) now removes `watch.ccache`, gets a new ticket and checks again
+  at once. A check that had no ticket to reuse is not retried: when its own kinit fails
+  (the clock still wrong, say), it asks the domain controller once, not twice. Checks that
   keep failing for 3 intervals or 15 minutes, whichever is longer, are logged once as a
   warning with the cause, and the first check that works again once at info level.
 - **Invoke-LgpUpdate.ps1, changed host key**: a computer whose SSH host key changed
@@ -73,6 +91,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `not found in <OU> or not a Linux computer`. `-Computer` also takes a sAMAccountName
   (with or without its `$`). The script exits with code 1 when a computer was skipped
   or failed (0 when every one succeeded), also under `powershell -File`.
+- **Invoke-LgpUpdate.ps1 -Computer with a blank name**: `-Computer ''` (a name from an
+  empty CSV cell, say) was taken as no `-Computer` at all, and every Linux computer in
+  the OU was refreshed, while `-Computer '', 'nothere'` gave the blank name its own row.
+  A blank or whitespace name is now a name that finds no computer: a `Skipped` row
+  (`not found in <OU> or not a Linux computer`), exit code 1, and nothing else
+  refreshed.
+- **Invoke-LgpUpdate.ps1 -Computer naming only missing computers**: besides their
+  `Skipped` rows, the script warned `No Linux computer found in <OU>`, also when the OU
+  has Linux computers, sending the admin to check operatingSystem attributes that were
+  fine. That warning now comes only when the OU itself has no Linux computer; when only
+  the names given are missing, their `Skipped` rows say so.
 - **ssh with Kerberos to a computer with a short host name**: on cloud images
   (`/etc/hosts` maps the short host name to 127.0.1.1 or 127.0.0.1 without the domain)
   sshd refused every Kerberos login after `lgp join` ("No key table entry found matching
