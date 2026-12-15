@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saves its record (the files it manages with their backups, and the `/etc/hosts` line
   before it is written) as it goes, a later attempt keeps it, and leave restores the
   files as they were before the first attempt.
+- **SELinux mode after a restart and a policy change**: with SELinux mode set to
+  Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart (which
+  starts SELinux permissive, from lgp's line), then the policy switched to Enforcing, lgp
+  took that permissive start for the mode before lgp. Unlinking the policy in the same
+  boot then ran `setenforce 0`, leaving SELinux permissive while the config it put back
+  says enforcing (likewise `setenforce 1` against a config that says permissive). While
+  lgp's own `SELINUX=` line is in force, the mode to put back is now the one the
+  original line names, so the unlink leaves SELinux in that mode.
 - **Automatic Updates, a failed timer restart**: when the policy's run time changed or
   the policy was removed and `systemctl daemon-reload` or `systemctl try-restart` of
   `dnf-automatic.timer` (or `apt-daily.timer`, `apt-daily-upgrade.timer`) failed, that
