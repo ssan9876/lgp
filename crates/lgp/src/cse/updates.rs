@@ -55,6 +55,10 @@ struct UpdatesState {
     /// "disabled"...); empty while lgp has not changed it.
     #[serde(default)]
     timer_was: String,
+    /// A daemon-reload or timer restart failed: tried again at each refresh
+    /// until it succeeds, though no drop-in changes then (see [`reload_timers`]).
+    #[serde(default)]
+    reload_pending: bool,
 }
 
 pub struct AutomaticUpdates;
@@ -144,15 +148,27 @@ fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
 /// keeps the time it computed until it restarts (`try-restart`: only if it runs).
 /// `dropin_changed`: lgp wrote or removed a timer drop-in; `timers`: those to
 /// re-arm then. Both package families go through here, the revert included.
-fn reload_timers(ctx: &mut CseCtx, dropin_changed: bool, timers: &[&str]) -> Result<()> {
-    if !dropin_changed {
-        return Ok(());
+///
+/// Only the refresh that changes a drop-in sees the change, so a failure is
+/// kept in `st` and retried at every refresh until it succeeds: without that,
+/// the timer keeps lgp's old time while the extension reports OK. `retry`: all
+/// the timers that may hold lgp's time, since the state does not say which
+/// drop-in the failed refresh changed.
+fn reload_timers(ctx: &mut CseCtx, st: &mut UpdatesState, dropin_changed: bool, timers: &[&str], retry: &[&str]) -> Result<()> {
+    let timers = match (st.reload_pending, dropin_changed) {
+        (true, _) => retry,
+        (false, true) => timers,
+        (false, false) => return Ok(()),
+    };
+    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(|t| systemctl(ctx.sys, &["try-restart", t])));
+    let was = st.reload_pending;
+    st.reload_pending = result.is_err();
+    // Saved here because a caller returns on the error before saving its own
+    // state; only when it moves, so apt, which keeps no other state, adds none.
+    if st.reload_pending != was {
+        ctx.state.cse_set(ID, &*st);
     }
-    systemctl(ctx.sys, &["daemon-reload"])?;
-    for t in timers {
-        systemctl(ctx.sys, &["try-restart", t])?;
-    }
-    Ok(())
+    result
 }
 
 // ------------------------------------------------------------------ Debian, Ubuntu
@@ -183,12 +199,10 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
         }
     }
     let changed = ctx.sync_files_changed(&desired)?;
-    let timers: Vec<&str> = [(APT_DOWNLOAD_TIMER_DROPIN, "apt-daily.timer"), (APT_UPGRADE_TIMER_DROPIN, "apt-daily-upgrade.timer")]
-        .into_iter()
-        .filter(|(p, _)| changed.iter().any(|c| c == p))
-        .map(|(_, t)| t)
-        .collect();
-    reload_timers(ctx, !timers.is_empty(), &timers)?;
+    let all = [(APT_DOWNLOAD_TIMER_DROPIN, "apt-daily.timer"), (APT_UPGRADE_TIMER_DROPIN, "apt-daily-upgrade.timer")];
+    let timers: Vec<&str> = all.iter().filter(|(p, _)| changed.iter().any(|c| c == p)).map(|(_, t)| *t).collect();
+    let mut st: UpdatesState = ctx.state.cse_get(ID);
+    reload_timers(ctx, &mut st, !timers.is_empty(), &timers, &all.map(|(_, t)| t))?;
     Ok(unset.map_or(Outcome::Applied, Outcome::NotApplicable))
 }
 
@@ -292,13 +306,14 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     let changed = ctx.sync_files_changed(&desired)?;
     let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
     let mut st: UpdatesState = ctx.state.cse_get(ID);
-    if timer.is_none() && st.timer_was.is_empty() && !dropin_changed {
+    if timer.is_none() && st.timer_was.is_empty() && !dropin_changed && !st.reload_pending {
         return Ok(Outcome::Applied);
     }
     let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
     // Re-armed only when enabled: try-restart refuses a masked or missing unit,
     // and `enable --now` below starts a disabled one with the new drop-in.
-    reload_timers(ctx, dropin_changed, if now == "enabled" { &[DNF_TIMER] } else { &[] })?;
+    let timers: &[&str] = if now == "enabled" { &[DNF_TIMER] } else { &[] };
+    reload_timers(ctx, &mut st, dropin_changed, timers, timers)?;
     if timer.is_none() && st.timer_was.is_empty() {
         return Ok(Outcome::Applied);
     }
