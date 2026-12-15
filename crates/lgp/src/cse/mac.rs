@@ -53,8 +53,8 @@ const SELINUX_DISABLED: &str = "SELinux is disabled; enabling it needs a relabel
 pub struct MacState {
     /// The `SELINUX=` line lgp replaced in [`SELINUX_CONFIG`].
     pub selinux: Option<SelinuxRecord>,
-    /// SELinux's running mode (`enforcing`, `permissive`) before lgp first changed
-    /// SELinux: what a revert returns to, while it is still this boot
+    /// SELinux's mode (`enforcing`, `permissive`) before lgp first changed SELinux
+    /// ([`mode_before_lgp`]): what a revert returns to, while it is still this boot
     /// ([`put_back_mode`]).
     pub selinux_mode: Option<String>,
     /// The boot ([`BOOT_ID`]) `selinux_mode` was recorded in; only set with it. None in
@@ -216,10 +216,23 @@ fn put_back_mode(st: &MacState, boot: Option<&str>, running: Option<bool>, named
 }
 
 /// Forgets a recorded running mode that is not this boot's, so that the next change lgp
-/// makes records the mode SELinux runs in this boot as the one to put back.
+/// makes records the one to put back in this boot afresh ([`mode_before_lgp`]).
 fn drop_stale_mode(st: &mut MacState, boot: Option<&str>, running: Option<bool>, named: Option<bool>) {
     if st.selinux_mode.is_some() && recorded_mode(st, boot, running, named).is_none() {
         forget_mode(st);
+    }
+}
+
+/// The mode to record as SELinux's before lgp, at a change with no record from this boot.
+/// While lgp's own `SELINUX=` line is in force (`lgps_line`), the running mode may be
+/// the one that line booted into, lgp's doing rather than the admin's: taking it would
+/// make a later revert `setenforce` against the line it puts back. So it is the restored
+/// line's mode (`named`), which the next boot starts in anyway; else the running mode.
+fn mode_before_lgp(lgps_line: bool, named: Option<bool>, now: bool) -> Option<bool> {
+    if lgps_line {
+        named
+    } else {
+        Some(now)
     }
 }
 
@@ -474,6 +487,9 @@ fn selinux_apply(
     boot: Option<String>,
 ) -> Result<()> {
     let ((pristine, changed), (named, now, w)) = (restored, modes);
+    // A line edited by hand since lgp set it is the admin's: undoing lgp's edit then
+    // drops only lgp's mark, so a changed file alone does not mean lgp's line is in force.
+    let lgps_line = !changed && pristine != text;
     let (new_text, rec) = if named == Some(w) {
         (pristine, None)
     } else {
@@ -489,8 +505,10 @@ fn selinux_apply(
     }
     let before = st.clone();
     if st.selinux_mode.is_none() {
-        st.selinux_mode = Some(mode_name(now).to_owned());
-        st.selinux_boot = boot;
+        if let Some(m) = mode_before_lgp(lgps_line, named, now) {
+            st.selinux_mode = Some(mode_name(m).to_owned());
+            st.selinux_boot = boot;
+        }
     }
     if file {
         st.selinux = rec;
