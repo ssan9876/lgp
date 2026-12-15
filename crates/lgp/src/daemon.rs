@@ -333,16 +333,26 @@ const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
 /// controller changed.
 ///
 /// A reused ticket keeps the clock offset of the moment it was got, so after
-/// a clock step the domain refuses it until it ends: on an error a new ticket
-/// can cure ([`kerberos_retry_cause`]) the poll removes it, gets a new one and
-/// reads once more.
+/// a clock step the domain refuses it until it ends: when a read with a reused
+/// ticket fails with an error a new ticket can cure ([`kerberos_retry_cause`]),
+/// the poll removes it, gets a new one and reads once more.
 fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>) -> Result<Polled> {
     if logon_waits(sys) {
         return Ok(Polled::default());
     }
+    // Set once the read goes on with the cached ticket. A ticket kinit has just
+    // got, or failed to get, would meet the same clock again; and kinit's own
+    // error says "Clock skew too great" too, so the text alone cannot tell.
+    let reused = std::cell::Cell::new(false);
     let read = |new_ticket: bool| -> Result<Polled> {
         let cfg = crate::config::Config::require(sys)?;
-        let ccache = if new_ticket { crate::ad::new_watch_ccache(sys, &cfg)? } else { crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)? };
+        let ccache = if new_ticket {
+            crate::ad::new_watch_ccache(sys, &cfg)?
+        } else {
+            let (ccache, was_reused) = crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)?;
+            reused.set(was_reused);
+            ccache
+        };
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
         let found = match cached {
             Some(f) => f,
@@ -363,7 +373,7 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
     let mut result = read(false);
     if let Err(e) = &result {
         watched(shared).connection = None;
-        if let Some(cause) = kerberos_retry_cause(&format!("{e:#}")) {
+        if let Some(cause) = kerberos_retry_cause(&format!("{e:#}")).filter(|_| reused.get()) {
             log::debug!("change watch: {cause}; getting a new ticket and checking again");
             result = read(true);
             if result.is_err() {
@@ -376,7 +386,8 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
 
 /// What a new ticket can cure in a failed check of the change watch, for its
 /// log: `None` when the error is not a Kerberos one of those (the network,
-/// LDAP, the domain controller away). The one place that reads the error text.
+/// LDAP, the domain controller away). The one place that reads the error text;
+/// [`poll_domain`] retries on it only after a read with a reused ticket.
 pub fn kerberos_retry_cause(error: &str) -> Option<&'static str> {
     // MIT Kerberos messages (krb5 error tables), as ldapsearch prints them.
     const CAUSES: [(&str, &str); 6] = [
@@ -1480,7 +1491,8 @@ mod tests {
 
     /// BUG-13: the one reading of a failed check's error: Kerberos errors a new
     /// ticket can cure, and nothing else (kinit's own hint about the clock is
-    /// not one: the ticket it could not get is not reused).
+    /// not one). Whether a check retries depends on where it failed too:
+    /// [`kinit_failing_is_not_retried`].
     #[test]
     fn a_new_ticket_cures_only_kerberos_ticket_errors() {
         let cause = kerberos_retry_cause;
@@ -1531,6 +1543,32 @@ mod tests {
         assert_eq!(watched(&shared).failed_checks, 0);
         assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
         assert!(at(&lines, log::Level::Debug).iter().any(|l| l.contains("clock differs") && l.contains("getting a new ticket")), "{lines:?}");
+    }
+
+    /// REV-watch-fixes-2: with no ticket to reuse, a retry only repeats the
+    /// kinit the check just ran. kinit failing on the clock is one kinit per
+    /// check, no LDAP read and a failed check; a ticket kinit just got that the
+    /// domain refuses is not replaced either.
+    #[test]
+    fn kinit_failing_is_not_retried() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        fake.respond("klist -s", 1, "");
+        fake.respond("kinit", 1, "kinit: Clock skew too great while getting initial credentials");
+        let shared = Mutex::new(Watched::default());
+        let tick = || logged(|| watch_tick(&sys, &shared, &mut |users| poll_domain(&sys, &shared, users), &mut |_| {}, &mut || {}));
+        let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
+        let lines = tick();
+        assert_eq!((ran("kinit"), ran("ldapsearch"), ran("adcli")), (1, 0, 0), "{:?}", fake.commands());
+        assert_eq!(watched(&shared).failed_checks, 1);
+        assert!(!at(&lines, log::Level::Debug).iter().any(|l| l.contains("getting a new ticket")), "{lines:?}");
+
+        fake.respond("kinit", 0, "");
+        fake.respond(&computer, 254, SKEW);
+        fake.log.lock().unwrap().clear();
+        tick();
+        assert_eq!((ran("kinit"), ran(&computer)), (1, 1), "{:?}", fake.commands());
+        assert_eq!(watched(&shared).failed_checks, 2);
     }
 
     /// BUG-13: an error a new ticket cannot cure (the network) keeps the

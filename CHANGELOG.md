@@ -28,13 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saves its record (the files it manages with their backups, and the `/etc/hosts` line
   before it is written) as it goes, a later attempt keeps it, and leave restores the
   files as they were before the first attempt.
+- **Automatic Updates, a failed timer restart**: when the policy's run time changed or
+  the policy was removed and `systemctl daemon-reload` or `systemctl try-restart` of
+  `dnf-automatic.timer` (or `apt-daily.timer`, `apt-daily-upgrade.timer`) failed, that
+  refresh reported Error, but the next one ran no systemctl and reported OK, since the
+  timer drop-in was already written or removed: the running timer kept lgp's old time
+  until a reboot. The failure is now remembered and the reload and restart are tried
+  again at each refresh, reported Error, until they succeed.
 - **Change watch after a clock step**: when the computer's clock stepped (a time sync
   correcting it by an hour, say), the change watch kept reusing its ticket
   (`/var/lib/lgp/watch.ccache`, up to 10 hours) and every check failed with
   `Clock skew too great`, logged at debug level only, so GPO edits were not seen until
-  the next regular refresh. A check that the domain refuses with a Kerberos error a new
-  ticket cures (clock skew, ticket not yet valid or expired, an unusable ticket cache)
-  now removes `watch.ccache`, gets a new ticket and checks again at once. Checks that
+  the next regular refresh. A check whose reused ticket the domain refuses with a
+  Kerberos error a new ticket cures (clock skew, ticket not yet valid or expired, an
+  unusable ticket cache) now removes `watch.ccache`, gets a new ticket and checks again
+  at once. A check that had no ticket to reuse is not retried: when its own kinit fails
+  (the clock still wrong, say), it asks the domain controller once, not twice. Checks that
   keep failing for 3 intervals or 15 minutes, whichever is longer, are logged once as a
   warning with the cause, and the first check that works again once at info level.
 - **Invoke-LgpUpdate.ps1, changed host key**: a computer whose SSH host key changed
