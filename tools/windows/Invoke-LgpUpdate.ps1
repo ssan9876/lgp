@@ -45,7 +45,8 @@
     Only these computers of the OU (their name, DNS host name or
     sAMAccountName, with or without its "$"). A name that finds no Linux
     computer in the OU gets its own row: Skipped, "not found in <OU> or not a
-    Linux computer".
+    Linux computer". So does a blank name (an empty CSV cell): it never
+    stands for the whole OU.
 
 .PARAMETER Force
     Runs "lgp update --force": every GPO is downloaded again, like gpupdate /force.
@@ -149,13 +150,19 @@ function Get-LgpComputerName {
 # The Linux computers of the OU (only the ones -Computer names, if it is
 # given), and each name in -Computer that found none of them: it was not
 # refreshed, and gets its own row.
+# $ByName, not the truthiness of $Name, says whether -Computer was given:
+# -Computer '' (an empty CSV cell, say) is a one-element array that tests
+# false, and must not widen the run to the whole OU. A blank name is a name
+# that finds nothing, so it gets its Skipped row like any other.
 function Get-LgpComputer {
-    param([string]$SearchBase, [string[]]$Name)
+    param([string]$SearchBase, [string[]]$Name, [bool]$ByName)
     Import-Module ActiveDirectory -ErrorAction Stop
     $found = @(Get-ADComputer -SearchBase $SearchBase -SearchScope Subtree -Filter * -Properties operatingSystem, dNSHostName |
             Where-Object { $_.operatingSystem -and $_.operatingSystem -notlike 'Windows*' })
     $missing = @()
-    if ($Name) {
+    if ($ByName) {
+        # -Computer $null arrives as $null, not as one name: [string] makes it ''.
+        $Name = @($Name | ForEach-Object { [string]$_ })
         $found = @($found | Where-Object { $names = Get-LgpComputerName $_; @($Name | Where-Object { $names -contains $_ }).Count -gt 0 })
         $missing = @($Name | Where-Object { $n = $_; @($found | Where-Object { (Get-LgpComputerName $_) -contains $n }).Count -eq 0 })
     }
@@ -326,7 +333,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Gpo') {
     Update-LgpGpo -Name $Gpo
 }
 else {
-    $search = Get-LgpComputer -SearchBase $OU -Name $Computer
+    $search = Get-LgpComputer -SearchBase $OU -Name $Computer -ByName $PSBoundParameters.ContainsKey('Computer')
     # One object per computer: PowerShell shows them as a table (Computer,
     # Status, ExitCode, Detail), and they can be piped on.
     $rows = @()

@@ -194,6 +194,21 @@ class FakeSsh {
         Test-That '-Computer: none found: the Skipped row, exit code 1' (
             $rows.Count -eq 1 -and $rows[0].Computer -eq 'nothere' -and $rows[0].Status -eq 'Skipped' -and $code -eq 1
         ) ("exit code $code`n" + ($rows | Format-List | Out-String -Width 400))
+        # A blank name (an empty CSV cell) is a name that finds nothing, never
+        # "no -Computer": it must not refresh the whole OU (issue #27).
+        foreach ($blank in @('', ' ')) {
+            $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = $blank; SshPath = $fake })
+            $code = $LASTEXITCODE
+            Test-That "-Computer '$blank': one Skipped row, nothing refreshed, exit code 1" (
+                $rows.Count -eq 1 -and $rows[0].Computer -eq $blank -and $rows[0].Status -eq 'Skipped' -and
+                $rows[0].Detail -eq "not found in $ou or not a Linux computer" -and $code -eq 1
+            ) ("exit code $code`n" + ($rows | Format-List | Out-String -Width 400))
+        }
+        $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = @('', 'linux01'); SshPath = $fake })
+        $code = $LASTEXITCODE
+        Test-That "-Computer @('', 'linux01'): linux01 refreshed, the blank name Skipped, nothing else" (
+            ($rows.Computer -join ',') -eq 'LINUX01,' -and $rows[0].Status -eq 'Succeeded' -and $rows[1].Status -eq 'Skipped' -and $code -eq 1
+        ) ("exit code $code`n" + ($rows | Format-List | Out-String -Width 400))
         # The stand-in prints what it got and exits 3: the row shows its last line.
         $env:LGP_FAKE_SSH = 'args'
         $linux = Invoke-ChildRow @{ OU = $ou; Computer = 'linux01'; User = 'jdoe'; SshPath = $fake }

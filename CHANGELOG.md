@@ -40,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `not found in <OU> or not a Linux computer`. `-Computer` also takes a sAMAccountName
   (with or without its `$`). The script exits with code 1 when a computer was skipped
   or failed (0 when every one succeeded), also under `powershell -File`.
+- **Invoke-LgpUpdate.ps1 -Computer with a blank name**: `-Computer ''` (a name from an
+  empty CSV cell, say) was taken as no `-Computer` at all, and every Linux computer in
+  the OU was refreshed, while `-Computer '', 'nothere'` gave the blank name its own row.
+  A blank or whitespace name is now a name that finds no computer: a `Skipped` row
+  (`not found in <OU> or not a Linux computer`), exit code 1, and nothing else
+  refreshed.
 - **ssh with Kerberos to a computer with a short host name**: on cloud images
   (`/etc/hosts` maps the short host name to 127.0.1.1 or 127.0.0.1 without the domain)
   sshd refused every Kerberos login after `lgp join` ("No key table entry found matching
