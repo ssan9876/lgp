@@ -226,11 +226,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Command::Result { user, json, .. } => {
-            let principal = match user {
-                None => Principal::Machine,
-                Some(u) => Principal::User { name: u.clone(), ccache: None },
-            };
-            let r = rsop::load_required(&sys, &principal)?;
+            let r = rsop::load_required(&sys, user.as_deref())?;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -479,11 +475,24 @@ mod tests {
             assert_eq!(err(form), rsop::NOTHING_APPLIED, "{form:?}");
         }
 
-        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
         // A user's hint names the user: the computer's would send them to refresh the wrong principal.
-        let want = "no policy result is saved for user nosuchuser: run `sudo lgp update --user nosuchuser`, or log in as nosuchuser";
+        let missing = |user: &str| format!("no policy result is saved for user {user}: run `sudo lgp update --user {user}`, or log in as {user}");
+        let jdoe = |form: &[&'static str]| [form, &["--user", "jdoe"]].concat();
+        // No computer result either: --user is about the user, in every form.
         for form in forms {
-            assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), want, "{form:?}");
+            assert_eq!(err(&jdoe(form)), missing("jdoe"), "{form:?}");
+        }
+        rsop::save(&sys, "user-jdoe", &saved_rsop("jdoe", "user")).unwrap();
+        // A file, not `-`: the report goes to the real stdout, past the test harness's capture.
+        let out = dir.path().join("jdoe.html");
+        for form in [&[][..], &["--json"], &["--html", out.to_str().unwrap()]] {
+            assert_eq!(result(&[form, &["--user", "jdoe"]].concat()).unwrap(), 0, "{form:?}");
+        }
+        assert!(std::fs::read_to_string(&out).unwrap().contains(rsop::NOTHING_APPLIED));
+
+        rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
+        for form in forms {
+            assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), missing("nosuchuser"), "{form:?}");
         }
         for form in [&[][..], &["--json"]] {
             assert_eq!(result(form).unwrap(), 0, "{form:?}");

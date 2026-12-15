@@ -48,22 +48,28 @@ impl HostInfo {
 
 #[derive(Debug)]
 pub struct Collected {
-    /// The computer's RSOP first, then the users'.
+    /// The computer's RSOP first (missing with `--user` when none is saved), then the users'.
     pub rsops: Vec<Rsop>,
-    /// The saved user results `--all-users` could not read, each naming its file.
+    /// The saved results the report could not read, each naming its file.
     pub unreadable: Vec<String>,
 }
 
 /// The computer's RSOP first, then `user`'s, or with `all_users` every saved
-/// user RSOP by name. A missing or unreadable result for the computer or `user`
-/// fails as in `lgp result`; a user result `all_users` cannot read goes to
-/// [`Collected::unreadable`] instead, as the report is wanted most when something
-/// is broken.
+/// user RSOP by name. Only the result `lgp result` itself requires
+/// ([`rsop::load_required`]) fails the report; with `user`, a missing computer
+/// result is left out (the report says so in its place) and an unreadable one
+/// goes to [`Collected::unreadable`], as does a user result `all_users` cannot
+/// read: the report is wanted most when something is broken.
 pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collected> {
-    let mut out = Collected { rsops: vec![rsop::load_required(sys, &Principal::Machine)?], unreadable: Vec::new() };
-    if let Some(u) = user {
-        out.rsops.push(rsop::load_required(sys, &Principal::User { name: u.to_owned(), ccache: None })?);
+    let required = rsop::load_required(sys, user)?;
+    let mut out = Collected { rsops: Vec::new(), unreadable: Vec::new() };
+    if user.is_some() {
+        match rsop::load(sys, &rsop::key_for(&Principal::Machine)) {
+            Ok(computer) => out.rsops.extend(computer),
+            Err(e) => out.unreadable.push(format!("{e:#}")),
+        }
     }
+    out.rsops.push(required);
     if all_users {
         let mut keys = rsop::keys(sys)?;
         keys.sort();
@@ -110,7 +116,11 @@ pub fn esc(s: &str) -> String {
     o
 }
 
+/// `rsops` as [`Collected::rsops`]: when the first is not the computer's, none
+/// is saved, and a note takes the computer section's place so the report does
+/// not read as if this computer had no policy at all.
 pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> String {
+    let no_computer = rsops.first().is_none_or(|r| r.scope != Scope::Machine);
     let mut o = String::new();
     o.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
@@ -124,8 +134,11 @@ pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> St
     fact(&mut o, "Report generated", &host.generated);
     fact(&mut o, "lgp version", &host.version);
     o.push_str("</dl>\n");
-    if rsops.len() > 1 {
+    if rsops.len() + usize::from(no_computer) > 1 {
         o.push_str("<nav><ul>\n");
+        if no_computer {
+            let _ = writeln!(o, "<li><a href=\"#no-computer\">{} {}</a></li>", rsop::scope_label(Scope::Machine), esc(&host.computer));
+        }
         for (i, r) in rsops.iter().enumerate() {
             let _ = writeln!(o, "<li><a href=\"#rsop-{i}\">{} {}</a></li>", rsop::scope_label(r.scope), esc(&r.principal));
         }
@@ -136,6 +149,15 @@ pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> St
         error_list(&mut o, unreadable);
     }
     o.push_str("</header>\n<main>\n");
+    if no_computer {
+        let _ = writeln!(
+            o,
+            "<section class=\"rsop\" id=\"no-computer\">\n<h2><span class=\"scope\">{}</span> {}</h2>\n<p class=\"note\">{}</p>\n</section>",
+            rsop::scope_label(Scope::Machine),
+            esc(&host.computer),
+            esc(rsop::NOTHING_APPLIED)
+        );
+    }
     for (i, r) in rsops.iter().enumerate() {
         section(&mut o, i, r);
     }
@@ -772,6 +794,35 @@ mod tests {
         assert_eq!(collect(&sys, None, false).unwrap().rsops.len(), 1);
         let err = format!("{:#}", collect(&sys, Some("jdoe"), false).unwrap_err());
         assert!(err.contains("no policy result is saved for user jdoe"), "{err}");
+    }
+
+    /// With `--user`, only the user's result is required, as in the text report.
+    #[test]
+    fn collect_for_a_user_does_without_the_computer_result() {
+        let (_d, sys, _fake) = testing::sys();
+        rsop::save(&sys, "user-jdoe", &bare("user", "jdoe")).unwrap();
+        let c = collect(&sys, Some("jdoe"), false).unwrap();
+        assert_eq!(c.rsops.iter().map(|r| r.principal.as_str()).collect::<Vec<_>>(), ["jdoe"]);
+        assert!(c.unreadable.is_empty());
+        // --all-users is about the computer, so it still needs the computer's result.
+        assert_eq!(collect(&sys, None, true).unwrap_err().to_string(), rsop::NOTHING_APPLIED);
+
+        let machine = format!("{}/rsop/machine.json", crate::config::STATE_DIR);
+        sys.write_file(&machine, b"{", 0o644).unwrap();
+        let c = collect(&sys, Some("jdoe"), false).unwrap();
+        assert_eq!(c.rsops.len(), 1);
+        assert!(c.unreadable.len() == 1 && c.unreadable[0].contains(&machine), "{:?}", c.unreadable);
+    }
+
+    #[test]
+    fn a_missing_computer_result_is_noted_in_its_place() {
+        let html = render_html(&[bare("user", "jdoe")], &[], &host());
+        let note = html.find("<section class=\"rsop\" id=\"no-computer\">").expect("the note's section");
+        let want = format!("<span class=\"scope\">COMPUTER</span> linux01.corp.example.com</h2>\n<p class=\"note\">{}</p>", esc(rsop::NOTHING_APPLIED));
+        assert!(html[note..].contains(&want), "{html}");
+        assert!(note < html.find("<section class=\"rsop\" id=\"rsop-0\">").unwrap());
+        assert!(html.contains("<li><a href=\"#no-computer\">COMPUTER linux01.corp.example.com</a></li>"), "{html}");
+        assert!(!render_html(&[fixture()], &[], &host()).contains("no-computer"));
     }
 
     #[test]
