@@ -786,6 +786,74 @@ fn ac1_a_record_without_a_boot_id() {
     assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
 }
 
+/// REV-mac-mode-fixes-1: Permissive on an enforcing system, a restart (permissive, from
+/// lgp's line), then Enforcing: the mode to put back is the restored line's, not the
+/// permissive one lgp's line booted into, so the unlink in the same boot runs no
+/// `setenforce 0` against a config that says enforcing.
+#[test]
+fn probe_enforcing_after_restart_then_unlink_runs_no_setenforce_0() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "0");
+    h.enable("SelinuxMode", &[("Mode", Val::Str("enforcing"))]);
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"]);
+    assert_eq!(state(&h).selinux_mode.as_deref(), Some("enforcing"));
+    h.clear();
+    let r = h.run(&MacMode);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"], "the unlink ran setenforce");
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+    assert_eq!(state(&h), MacState::default());
+}
+
+/// REV-mac-mode-fixes-1: mirrored, Enforcing on a permissive system, a restart
+/// (enforcing, from lgp's line), then Permissive and the unlink: no `setenforce 1`
+/// against a config that says permissive.
+#[test]
+fn ac1_permissive_after_a_restart_then_unlink_runs_no_setenforce_1() {
+    let config = ROCKY_CONFIG.replace("SELINUX=enforcing", "SELINUX=permissive");
+    let mut h = rocky(false, &config);
+    h.enable("SelinuxMode", &[("Mode", Val::Str("enforcing"))]);
+    h.run(&MacMode);
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    permissive(&mut h);
+    h.run(&MacMode);
+    assert_eq!(state(&h).selinux_mode.as_deref(), Some("permissive"));
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 1", "setenforce 0"]);
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "0");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), config);
+}
+
+/// REV-mac-mode-fixes-1: with the admin's line in force (it says permissive, and the
+/// admin ran `setenforce 1` again after the restart) lgp did not set the running mode,
+/// so it is still the one recorded and put back.
+#[test]
+fn ac1_after_a_restart_with_the_admins_line_the_running_mode_is_put_back() {
+    let config = ROCKY_CONFIG.replace("SELINUX=enforcing", "SELINUX=permissive");
+    let mut h = rocky(true, &config);
+    permissive(&mut h);
+    h.run(&MacMode);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), config, "the admin's line already says permissive");
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    h.put(SELINUX_ENFORCE, "1");
+    h.run(&MacMode);
+    let st = state(&h);
+    assert_eq!((st.selinux_mode.as_deref(), st.selinux_boot.as_deref()), (Some("enforcing"), Some("22222222-2222-4222-8222-222222222222")));
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 0", "setenforce 1"]);
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), config);
+    assert_eq!(state(&h), MacState::default());
+}
+
 /// AC3/AC6: apparmor_parser missing when a profile leaves the list: lgp's symlink and
 /// record stay, with a warning, until a refresh can reload the profile.
 #[test]
