@@ -1,0 +1,1 @@
+2;3;12;57;WQL;root\LinuxGP;SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'debian';3;10;57;WQL;root\CIMv2;SELECT * FROM Win32_OperatingSystem WHERE ProductType = 1;
