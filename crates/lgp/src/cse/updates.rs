@@ -12,6 +12,13 @@
 //! `/etc/dnf/automatic.conf` is a managed copy built from the original, so
 //! releasing it restores the original byte for byte. lgp records the timer's
 //! enablement before it changed it, and puts that back.
+//!
+//! dnf5 (Fedora 41 and later) has no dnf-automatic package: dnf5-plugin-automatic
+//! reads its defaults from `/usr/share/dnf5/dnf5-plugins/automatic.conf` and
+//! overrides from `/etc/dnf/automatic.conf.d/*.conf`, and runs from
+//! dnf5-automatic.timer (dnf-automatic.timer is only an alias, which `systemctl
+//! enable` refuses). There lgp writes the same `[commands]` keys to its own
+//! drop-in `60-lgp.conf` and drives dnf5-automatic.timer.
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +37,11 @@ pub const APT_DOWNLOAD_TIMER_DROPIN: &str = "/etc/systemd/system/apt-daily.timer
 pub const DNF_AUTOMATIC_CONF: &str = "/etc/dnf/automatic.conf";
 pub const DNF_TIMER_DROPIN: &str = "/etc/systemd/system/dnf-automatic.timer.d/60-lgp.conf";
 const DNF_TIMER: &str = "dnf-automatic.timer";
+/// dnf5's automatic updates (Fedora 41 and later).
+const DNF5_PKG: &str = "dnf5-plugin-automatic";
+pub const DNF5_AUTOMATIC_DROPIN: &str = "/etc/dnf/automatic.conf.d/60-lgp.conf";
+pub const DNF5_TIMER_DROPIN: &str = "/etc/systemd/system/dnf5-automatic.timer.d/60-lgp.conf";
+const DNF5_TIMER: &str = "dnf5-automatic.timer";
 const ID: &str = "updates";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +71,9 @@ struct UpdatesState {
     /// until it succeeds, though no drop-in changes then (see [`reload_timers`]).
     #[serde(default)]
     reload_pending: bool,
+    /// lgp set up dnf5's automatic updates: the timer is dnf5-automatic.timer.
+    #[serde(default)]
+    dnf5: bool,
 }
 
 pub struct AutomaticUpdates;
@@ -287,12 +302,22 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     let mut desired = Vec::new();
     // Whether the timer must be enabled; `None`: as it was before lgp.
     let mut timer = None;
+    let mut st: UpdatesState = ctx.state.cse_get(ID);
     if let Some(w) = w {
-        if !ctx.distro.package_installed(ctx.sys, "dnf-automatic")? {
+        let dnf4 = ctx.distro.package_installed(ctx.sys, "dnf-automatic")?;
+        if !dnf4 && ctx.distro.package_installed(ctx.sys, DNF5_PKG)? {
+            st.dnf5 = true;
+            desired.push(DesiredFile::new(DNF5_AUTOMATIC_DROPIN, dnf5_conf(w), 0o644));
+            if let (Some(t), false) = (&w.time, w.mode == Mode::Off) {
+                desired.push(timer_dropin(DNF5_TIMER_DROPIN, t));
+            }
+            timer = Some(w.mode != Mode::Off);
+        } else if !dnf4 {
             if w.mode != Mode::Off {
                 ctx.warnings.push(missing("dnf-automatic"));
             }
         } else if let Some(original) = ctx.original(DNF_AUTOMATIC_CONF)? {
+            st.dnf5 = false;
             let conf = dnf_conf(&String::from_utf8_lossy(&original), w);
             desired.push(DesiredFile::new(DNF_AUTOMATIC_CONF, conf, super::time::mode_of(ctx.sys, DNF_AUTOMATIC_CONF)));
             if let (Some(t), false) = (&w.time, w.mode == Mode::Off) {
@@ -304,20 +329,20 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
         }
     }
     let changed = ctx.sync_files_changed(&desired)?;
-    let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
-    let mut st: UpdatesState = ctx.state.cse_get(ID);
+    let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN || p == DNF5_TIMER_DROPIN);
     if timer.is_none() && st.timer_was.is_empty() && !dropin_changed && !st.reload_pending {
         return Ok(Outcome::Applied);
     }
-    let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
+    let unit = if st.dnf5 { DNF5_TIMER } else { DNF_TIMER };
+    let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", unit]))?.stdout.trim().to_owned();
     // Re-armed only when enabled: try-restart refuses a masked or missing unit,
     // and `enable --now` below starts a disabled one with the new drop-in.
-    let timers: &[&str] = if now == "enabled" { &[DNF_TIMER] } else { &[] };
+    let timers: &[&str] = if now == "enabled" { &[unit] } else { &[] };
     reload_timers(ctx, &mut st, dropin_changed, timers, timers)?;
     if timer.is_none() && st.timer_was.is_empty() {
         return Ok(Outcome::Applied);
     }
-    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now) };
+    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, unit, timer, &now) };
     // Forgotten only once put back: a failed revert tries again next time.
     if timer.is_none() && result.is_ok() {
         st.timer_was.clear();
@@ -327,9 +352,10 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     Ok(Outcome::Applied)
 }
 
-/// Enables or disables dnf-automatic.timer as `timer` asks, recording the
-/// enablement lgp changed; with `timer` `None`, puts the recorded one back.
-fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str) -> Result<()> {
+/// Enables or disables `unit` (dnf-automatic.timer or dnf5-automatic.timer) as
+/// `timer` asks, recording the enablement lgp changed; with `timer` `None`, puts
+/// the recorded one back.
+fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, unit: &str, timer: Option<bool>, now: &str) -> Result<()> {
     let on = now == "enabled";
     let want = match timer {
         Some(w) => w,
@@ -343,16 +369,34 @@ fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: 
         st.timer_was = now.to_owned();
     }
     if want {
-        systemctl(ctx.sys, &["enable", "--now", DNF_TIMER])?;
-        ctx.changes.push(format!("enabled {DNF_TIMER}"));
+        systemctl(ctx.sys, &["enable", "--now", unit])?;
+        ctx.changes.push(format!("enabled {unit}"));
     } else {
-        systemctl(ctx.sys, &["disable", "--now", DNF_TIMER])?;
-        ctx.changes.push(format!("disabled {DNF_TIMER}"));
+        systemctl(ctx.sys, &["disable", "--now", unit])?;
+        ctx.changes.push(format!("disabled {unit}"));
     }
     Ok(())
 }
 
 fn dnf_conf(original: &str, w: &Wanted) -> String {
+    let keys = commands_keys(w);
+    let head = header("#", "automatic updates");
+    // Without lgp's header, should the original be the managed copy (a lost backup).
+    format!("{head}{}", set_ini_keys(original.strip_prefix(head.as_str()).unwrap_or(original), "commands", &keys))
+}
+
+/// lgp's drop-in for dnf5's automatic updates: only the keys it sets.
+fn dnf5_conf(w: &Wanted) -> String {
+    let mut s = header("#", "automatic updates");
+    s.push_str("[commands]\n");
+    for (k, v) in commands_keys(w) {
+        s.push_str(&format!("{k} = {v}\n"));
+    }
+    s
+}
+
+/// The `[commands]` keys of automatic.conf for `w` (dnf-automatic and dnf5 alike).
+fn commands_keys(w: &Wanted) -> Vec<(&'static str, String)> {
     let (upgrade_type, download, apply) = match w.mode {
         Mode::Off => ("default", "no", "no"),
         Mode::Download => ("default", "yes", "no"),
@@ -368,9 +412,7 @@ fn dnf_conf(original: &str, w: &Wanted) -> String {
     if let Some(t) = &w.reboot {
         keys.push(("reboot_command", format!("\"shutdown -r {t} 'Rebooting after applying package updates'\"")));
     }
-    let head = header("#", "automatic updates");
-    // Without lgp's header, should the original be the managed copy (a lost backup).
-    format!("{head}{}", set_ini_keys(original.strip_prefix(head.as_str()).unwrap_or(original), "commands", &keys))
+    keys
 }
 
 /// `text` with `keys` set in `[section]`: a line that sets one is replaced where

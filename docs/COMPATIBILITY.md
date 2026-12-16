@@ -300,7 +300,7 @@ can tell them apart; that naming is stable, the paths below may grow:
 | `/etc/security/pwquality.conf.d/90-lgp.conf` | Password quality | `cse/pwquality.rs` |
 | `/etc/dconf/db/local.d/90-lgp`, `/etc/dconf/db/local.d/locks/90-lgp` | Desktop (GNOME) | `cse/gnome.rs` |
 | `/etc/systemd/timesyncd.conf.d/60-lgp.conf`, chrony `lgp.sources` / `lgp.conf` | Time servers | `cse/time.rs` |
-| `/etc/apt/apt.conf.d/52lgp-unattended-upgrades`, `/etc/systemd/system/{apt-daily,apt-daily-upgrade,dnf-automatic}.timer.d/60-lgp.conf` | Automatic updates | `cse/updates.rs` |
+| `/etc/apt/apt.conf.d/52lgp-unattended-upgrades`, `/etc/dnf/automatic.conf.d/60-lgp.conf` (dnf5), `/etc/systemd/system/{apt-daily,apt-daily-upgrade,dnf-automatic,dnf5-automatic}.timer.d/60-lgp.conf` | Automatic updates | `cse/updates.rs` |
 | `/etc/systemd/journald.conf.d/60-lgp.conf` | System journal | `cse/journald.rs` |
 | nftables table `inet lgp` | Firewall | `cse/firewall.rs` |
 | `/etc/systemd/system/lgp-task-<name>-<hash>.{service,timer}` | Scheduled Tasks preferences | `cse/gpp/scheduled_tasks.rs` |

@@ -178,6 +178,46 @@ fn dnf_automatic_security_and_revert() {
     assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
 }
 
+/// dnf5 (Fedora 41 and later): no dnf-automatic package and no
+/// /etc/dnf/automatic.conf, but dnf5-plugin-automatic with its conf.d and
+/// dnf5-automatic.timer (dnf-automatic.timer is an alias `systemctl enable` refuses).
+#[test]
+fn dnf5_automatic_dropin_timer_and_revert() {
+    const IS_ENABLED5: &str = "systemctl is-enabled dnf5-automatic.timer";
+    let mut h = Harness::new();
+    h.distro = Distro::from_os_release("ID=fedora\nVERSION_ID=45");
+    h.fake.respond("rpm -q --quiet dnf-automatic", 1, "");
+    h.fake.respond(IS_ENABLED5, 1, "disabled\n");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(
+        h.file(DNF5_AUTOMATIC_DROPIN).unwrap(),
+        "# Managed by Linux Group Policy (lgp): automatic updates.\n\
+         # Changes made here are overwritten at the next policy refresh; change the GPO instead.\n\
+         [commands]\nupgrade_type = security\ndownload_updates = yes\napply_updates = yes\nreboot = when-needed\n\
+         reboot_command = \"shutdown -r 04:15 'Rebooting after applying package updates'\"\n"
+    );
+    assert!(h.file(DNF5_TIMER_DROPIN).unwrap().contains("OnCalendar=*-*-* 02:30:00\n"));
+    assert!(h.file(DNF_AUTOMATIC_CONF).is_none() && h.file(DNF_TIMER_DROPIN).is_none());
+    assert!(h.fake.ran("systemctl enable --now dnf5-automatic.timer"));
+    assert!(!h.fake.commands().iter().any(|c| c.contains("dnf-automatic.timer")), "{:?}", h.fake.commands());
+
+    // The next refresh changes nothing.
+    h.fake.respond(IS_ENABLED5, 0, "enabled\n");
+    let r = h.run(&AutomaticUpdates);
+    assert!(r.changes.is_empty(), "{:?}", r.changes);
+
+    h.clear();
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(h.file(DNF5_AUTOMATIC_DROPIN).is_none() && h.file(DNF5_TIMER_DROPIN).is_none());
+    assert_eq!(count(&h, "systemctl disable --now dnf5-automatic.timer"), 1);
+    assert!(h.state.files.is_empty());
+    assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+}
+
 /// AC5: a timer that was enabled before lgp stays enabled on revert.
 #[test]
 fn dnf_timer_enabled_before_lgp_stays() {
@@ -467,6 +507,7 @@ fn a_missing_package_is_a_warning_and_writes_nothing() {
 
     let mut h = rocky("disabled");
     h.fake.respond("rpm -q --quiet dnf-automatic", 1, "");
+    h.fake.respond("rpm -q --quiet dnf5-plugin-automatic", 1, "");
     enable(&mut h, "all");
     let r = h.run(&AutomaticUpdates);
     assert!(r.warnings[0].starts_with("dnf-automatic is not installed"), "{:?}", r.warnings);

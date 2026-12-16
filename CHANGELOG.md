@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minimum password age"), `PASS_MIN_DAYS` is not written, a minimum lgp recorded earlier
   is forgotten instead of put back, and the maximum applies as before. Found in the
   distribution lab (row 53).
+- **Automatic updates on Fedora 41 and later (dnf5)**: Fedora ships no dnf-automatic
+  package and no `/etc/dnf/automatic.conf` any more, so *Automatic updates* warned
+  "dnf-automatic is not installed" and changed nothing even with dnf5's plugin
+  installed (`dnf install dnf-automatic` installs `dnf5-plugin-automatic`). lgp now
+  recognises `dnf5-plugin-automatic`: it writes the same `[commands]` keys to its own
+  drop-in `/etc/dnf/automatic.conf.d/60-lgp.conf`, the run time to
+  `/etc/systemd/system/dnf5-automatic.timer.d/60-lgp.conf`, and enables, disables and
+  re-arms `dnf5-automatic.timer` (`dnf-automatic.timer` is only an alias there, which
+  `systemctl enable` refuses); unlinking removes both drop-ins and puts the timer back
+  as it was. Found in the distribution lab (rows 91-93).
 
 ## [0.1.0-alpha.8] - 2026-12-15
 
