@@ -1,0 +1,52 @@
+# cargo-deny policy, checked in CI on every push and pull request and once a day
+# (the "cargo deny" job in .github/workflows/ci.yml). Run it locally with
+# `cargo deny check`.
+
+[graph]
+# Check every feature, on every target the lockfile resolves for: stricter than
+# only the Linux targets lgp ships for, and cheap.
+all-features = true
+
+[advisories]
+# Every advisory kind in the RustSec database fails the check: vulnerabilities,
+# unmaintained and unsound crates, and yanked versions.
+yanked = "deny"
+# Each ignored advisory names its reason and the date to look at it again
+# (cargo-deny has no expiry field: the date is in the reason; past it, replace
+# the crate or renew the entry with a new reason).
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; replacing it (jiff or time) touches 10 lgp source files and is its own change. Review by 2027-03-15." },
+]
+
+[licenses]
+# lgp is distributed as MIT OR Apache-2.0, including as static binaries. Allow
+# only licenses that permit that, and only those the lockfile actually uses (an
+# allowed license no crate uses is reported, so this list stays exact).
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# The workspace's own crates are checked like any other (they are MIT OR
+# Apache-2.0).
+ignore = false
+
+[bans]
+# Two versions of one crate cost build time, not correctness: warn, don't fail.
+# As of 2026-12: syn 2 and 3, windows-sys 0.61 and 0.101, windows-link 0.2 and
+# 0.101, each pulled in by upstream crates mid-migration (the windows ones only
+# on Windows targets); nothing for lgp to change.
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own path dependency (lgp-core) has no version requirement.
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only: no other registry and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
