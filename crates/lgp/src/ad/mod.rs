@@ -223,12 +223,8 @@ impl Eq for DomainDcs {}
 /// The DNS name of the domain `dn` is in (its trailing `DC=` parts), when that
 /// is not the domain whose naming context is `default_nc`.
 fn other_domain(dn: &str, default_nc: &str) -> Option<String> {
-    let mut labels: Vec<&str> = dn
-        .split(',')
-        .rev()
-        .map(str::trim)
-        .map_while(|part| part.get(..3).filter(|k| k.eq_ignore_ascii_case("DC=")).map(|_| &part[3..]))
-        .collect();
+    let mut labels: Vec<&str> =
+        dn.split(',').rev().map(str::trim).map_while(|part| part.get(..3).filter(|k| k.eq_ignore_ascii_case("DC=")).map(|_| &part[3..])).collect();
     labels.reverse();
     let nc = labels.iter().map(|l| format!("DC={l}")).collect::<Vec<_>>().join(",");
     let own = default_nc.split(',').map(str::trim).collect::<Vec<_>>().join(",");
