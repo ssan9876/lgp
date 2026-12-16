@@ -72,12 +72,34 @@ fn compat_doc_ac1_names_every_subcommand_and_flag() {
     assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 3 does not name: {missing:#?}");
 }
 
+/// The exit-code table lists every code `Exit` (crates/lgp/src/exit.rs) has,
+/// names each reason in its code's row, and lists no other code.
 #[test]
 fn compat_doc_ac1_names_every_exit_code() {
+    use crate::Exit;
     let codes = section("### Exit codes");
-    for code in ["| 0 |", "| 1 |", "| 2 |"] {
-        assert!(codes.contains(code), "no row {code}");
+    for exit in Exit::ALL {
+        let start = format!("| {} |", exit.code());
+        let row = codes.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("no row {start}"));
+        assert!(row.contains(&format!("`{exit:?}`")), "row {start} does not name `{exit:?}`");
     }
+    for line in codes.lines().filter(|l| l.starts_with("| ") && !l.starts_with("| Code")) {
+        let code = line[2..].split(' ').next().unwrap();
+        if let Ok(code) = code.parse::<i32>() {
+            assert!(Exit::ALL.iter().any(|e| e.code() == code), "the table lists exit code {code}, which lgp does not use");
+        }
+    }
+}
+
+/// Section 4 names the schema of `lgp result --json` and every top-level
+/// field the schema declares (iface-cli-contract AC4).
+#[test]
+fn compat_doc_ac4_names_the_json_schema_and_its_fields() {
+    let json = section("## 4. Machine-readable output");
+    assert!(json.contains("[docs/schema/rsop.schema.json](schema/rsop.schema.json)"), "section 4 does not link the schema");
+    let schema: serde_json::Value = serde_json::from_str(include_str!("../../../docs/schema/rsop.schema.json")).unwrap();
+    let missing: Vec<&String> = schema["properties"].as_object().unwrap().keys().filter(|k| !json.contains(&format!("`{k}`"))).collect();
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 4 does not name: {missing:?}");
 }
 
 /// Every `.rs` file under `dir`.

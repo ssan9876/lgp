@@ -66,8 +66,34 @@ impl NativeSettings {
     }
 }
 
+/// The `schema_version` of `lgp result --json` (and of the saved results):
+/// docs/schema/rsop.schema.json describes this version. It changes only with a
+/// breaking change to the JSON; a field added in a minor release keeps it.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// The `schema_version` field: always [`SCHEMA_VERSION`] when written, and
+/// whatever a saved file holds is ignored when read, because a loaded result
+/// is printed in the shape this binary writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchemaVersion;
+
+impl Serialize for SchemaVersion {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_u32(SCHEMA_VERSION)
+    }
+}
+
+impl<'de> Deserialize<'de> for SchemaVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| SchemaVersion)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rsop {
+    /// First, so that a reader sees it before the rest.
+    #[serde(default)]
+    pub schema_version: SchemaVersion,
     pub scope: Scope,
     pub principal: String,
     pub principal_dn: Option<String>,

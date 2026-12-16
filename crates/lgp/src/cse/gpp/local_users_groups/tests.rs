@@ -177,6 +177,7 @@ fn unsupported_filter_skips_the_item_with_a_warning_in_lgp_result() {
     assert_eq!(outcome(&r, "auditors"), (ItemOutcome::Skipped, Some("unsupported targeting: FilterWmi".into())));
     assert!(r.warnings.iter().any(|w| w.contains("FilterWmi")), "{:?}", r.warnings);
     let rsop = crate::rsop::Rsop {
+        schema_version: crate::rsop::SchemaVersion,
         scope: Scope::Machine,
         principal: "LINUX01$".into(),
         principal_dn: None,

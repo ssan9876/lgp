@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`schema_version` in `lgp result --json`**: the JSON now starts with
+  `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
+  (JSON Schema draft 2020-12) describes it. The saved results in `/var/lib/lgp/rsop/`
+  carry the field too; a result saved by an earlier release prints it as well. The
+  version changes only with a breaking change to the JSON. Upgrade note: a script that
+  rejects unknown fields must accept `schema_version`.
+- **The command line is a tested contract**: every exit code comes from one definition
+  (`Exit`, `crates/lgp/src/exit.rs`), and golden files in `crates/lgp/tests/cli/` hold
+  the `--help` of every visible subcommand, so a flag cannot be removed or renamed by
+  accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
+
 ## [0.1.0-alpha.8] - 2026-12-15
 
 ### Changed

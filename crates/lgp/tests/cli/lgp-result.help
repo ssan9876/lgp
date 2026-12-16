@@ -1,0 +1,11 @@
+Show the result of the last refresh (like gpresult)
+
+Usage: lgp result [OPTIONS]
+
+Options:
+      --user <USER>  Show the user policy result for this user
+  -v, --verbose...   More output (-v info, -vv debug)
+      --json         Output JSON
+      --html <FILE>  Write a self-contained HTML report to FILE (`-` for stdout), like gpresult /h: the computer's result, plus --user's or --all-users'
+      --all-users    With --html: add every user's saved result
+  -h, --help         Print help
