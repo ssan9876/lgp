@@ -104,10 +104,11 @@ struct TimeState {
     /// The domain controllers adcli gave last: used while it finds none.
     #[serde(default)]
     dcs: Vec<String>,
-    /// Restarting or reloading the time service failed: try again at the next
-    /// refresh, even if no file changes.
-    #[serde(default)]
-    reload_pending: bool,
+    /// Why restarting or reloading the time service failed: tried again at the
+    /// next refresh, even if no file changes, and by `lgp leave` (see
+    /// [`crate::state::reload_pending`]).
+    #[serde(default, deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
+    reload_pending: Option<String>,
 }
 
 impl Cse for TimeSync {
@@ -174,8 +175,8 @@ impl Cse for TimeSync {
             }
         };
         let changed = ctx.sync_files_changed(&desired)?;
-        let reloaded = reload(ctx, &changed, st.reload_pending);
-        st.reload_pending = reloaded.is_err();
+        let reloaded = reload(ctx, &changed, st.reload_pending.is_some());
+        st.reload_pending = crate::state::reload_pending(&reloaded);
         ctx.state.cse_set(ID, &st);
         reloaded?;
         Ok(Outcome::Applied)
@@ -232,6 +233,16 @@ fn chrony_installed(sys: &Sys) -> Option<(&'static str, &'static str)> {
 
 fn active(sys: &Sys, unit: &str) -> Result<bool> {
     Ok(sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok())
+}
+
+/// Asked after a `try-restart` of `unit` failed: whether the unit is not there or
+/// masked, so nothing runs with lgp's old settings and the restart counts as done.
+/// Without it the failure is retried at every refresh and `lgp leave` never
+/// finishes (issue #43). systemd 259 answers `try-restart` of a missing unit with
+/// exit 5, "Unit ... not found.", and of a masked one with success; older ones may refuse it.
+pub(super) fn nothing_to_restart(sys: &Sys, unit: &str) -> Result<bool> {
+    let load = sys.query(Cmd::new("systemctl").args(["show", "-p", "LoadState", "--value", unit]))?;
+    Ok(matches!(load.stdout.trim(), "not-found" | "masked"))
 }
 
 /// The time service in use: chrony or systemd-timesyncd; when both are
@@ -372,7 +383,8 @@ fn text(bytes: Option<Vec<u8>>) -> String {
 }
 
 /// Makes the time service read the changed files; with `pending` (the last
-/// attempt failed), restarts the time services whatever changed.
+/// attempt failed), restarts the time services whatever changed. A unit that is
+/// not there or masked counts as restarted ([`nothing_to_restart`]).
 fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
     let chrony = chrony_installed(ctx.sys);
     let mut restart = BTreeSet::new();
@@ -405,7 +417,7 @@ fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
     }
     for unit in restart {
         let out = ctx.sys.exec(Cmd::new("systemctl").args(["try-restart", unit]))?;
-        if !out.ok() {
+        if !out.ok() && !nothing_to_restart(ctx.sys, unit)? {
             bail!("cannot restart {unit}: {}", out.error_text());
         }
     }

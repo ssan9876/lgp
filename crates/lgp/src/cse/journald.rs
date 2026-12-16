@@ -5,7 +5,7 @@
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use crate::sys::Cmd;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
 
@@ -16,9 +16,11 @@ pub struct Journald;
 
 #[derive(Default, Serialize, Deserialize)]
 struct JournaldState {
-    /// Restarting journald failed: try again at the next refresh.
-    #[serde(default)]
-    restart_pending: bool,
+    /// Why restarting journald failed: tried again at the next refresh and by
+    /// `lgp leave` (see [`crate::state::reload_pending`]). Saved as `restart_pending`
+    /// (a bool) before issue #43.
+    #[serde(default, alias = "restart_pending", deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
+    reload_pending: Option<String>,
 }
 
 impl Cse for Journald {
@@ -66,13 +68,12 @@ impl Cse for Journald {
             vec![DesiredFile::new(JOURNALD_DROPIN, format!("{}[Journal]\n{body}", header("#", "system journal")), 0o644)]
         };
         let changed = ctx.sync_files(&desired)?;
-        if changed || st.restart_pending {
+        if changed || st.reload_pending.is_some() {
             let out = ctx.sys.exec(Cmd::new("systemctl").args(["restart", "systemd-journald"]))?;
-            st.restart_pending = !out.ok();
+            let restarted = if out.ok() { Ok(()) } else { Err(anyhow!("cannot restart systemd-journald: {}", out.error_text())) };
+            st.reload_pending = crate::state::reload_pending(&restarted);
             ctx.state.cse_set(ID, &st);
-            if !out.ok() {
-                bail!("cannot restart systemd-journald: {}", out.error_text());
-            }
+            restarted?;
         }
         Ok(Outcome::Applied)
     }
@@ -121,6 +122,21 @@ mod tests {
         assert!(r.changes.is_empty());
         h.run(&Journald);
         assert_eq!(h.fake.commands().len(), 2, "retried once, then done");
+    }
+
+    /// Issue #43: a pending restart saved by an earlier lgp (`restart_pending: true`)
+    /// is still retried, and is now a record `lgp leave` keeps until it succeeds.
+    #[test]
+    fn a_restart_pending_from_before_is_retried() {
+        let mut h = Harness::new();
+        h.state.cse_set(ID, &serde_json::json!({"restart_pending": true}));
+        h.fake.respond("systemctl restart systemd-journald", 1, "busy");
+        assert_eq!(h.run(&Journald).status, CseStatus::Error);
+        assert!(crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+        h.fake.respond("systemctl restart systemd-journald", 0, "");
+        assert_eq!(h.run(&Journald).status, CseStatus::Ok);
+        assert_eq!(h.fake.commands().len(), 2);
+        assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
     }
 
     /// Enabled with every value left at the default: nothing to write.

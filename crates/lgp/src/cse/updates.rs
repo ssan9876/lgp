@@ -55,10 +55,11 @@ struct UpdatesState {
     /// "disabled"...); empty while lgp has not changed it.
     #[serde(default)]
     timer_was: String,
-    /// A daemon-reload or timer restart failed: tried again at each refresh
-    /// until it succeeds, though no drop-in changes then (see [`reload_timers`]).
-    #[serde(default)]
-    reload_pending: bool,
+    /// Why a daemon-reload or timer restart failed: tried again at each refresh
+    /// and by `lgp leave` until it succeeds, though no drop-in changes then (see
+    /// [`reload_timers`] and [`crate::state::reload_pending`]).
+    #[serde(default, deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
+    reload_pending: Option<String>,
 }
 
 pub struct AutomaticUpdates;
@@ -153,16 +154,20 @@ fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
 /// kept in `st` and retried at every refresh until it succeeds: without that,
 /// the timer keeps lgp's old time while the extension reports OK. `retry`: all
 /// the timers that may hold lgp's time, since the state does not say which
-/// drop-in the failed refresh changed.
+/// drop-in the failed refresh changed; one that is not there or masked counts
+/// as re-armed, or the retry would never end.
 fn reload_timers(ctx: &mut CseCtx, st: &mut UpdatesState, dropin_changed: bool, timers: &[&str], retry: &[&str]) -> Result<()> {
-    let timers = match (st.reload_pending, dropin_changed) {
+    let timers = match (st.reload_pending.is_some(), dropin_changed) {
         (true, _) => retry,
         (false, true) => timers,
         (false, false) => return Ok(()),
     };
-    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(|t| systemctl(ctx.sys, &["try-restart", t])));
-    let was = st.reload_pending;
-    st.reload_pending = result.is_err();
+    let try_restart = |t: &&str| match systemctl(ctx.sys, &["try-restart", t]) {
+        Err(e) if !super::time::nothing_to_restart(ctx.sys, t)? => Err(e),
+        _ => Ok(()),
+    };
+    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(try_restart));
+    let was = std::mem::replace(&mut st.reload_pending, crate::state::reload_pending(&result));
     // Saved here for apt, which returns on the error and keeps no other state:
     // only when it moves, so apt adds none. dnf saves `st` again after the timer.
     if st.reload_pending != was {
@@ -308,7 +313,7 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     let mut st: UpdatesState = ctx.state.cse_get(ID)?;
     let changed = ctx.sync_files_changed(&desired)?;
     let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
-    if timer.is_none() && st.timer_was.is_empty() && !dropin_changed && !st.reload_pending {
+    if timer.is_none() && st.timer_was.is_empty() && !dropin_changed && st.reload_pending.is_none() {
         return Ok(Outcome::Applied);
     }
     let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();

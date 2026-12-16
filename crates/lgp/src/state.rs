@@ -247,6 +247,31 @@ impl DesiredFile {
     }
 }
 
+/// A CSE's `reload_pending` after `reloaded`, the command that makes a service read
+/// the files lgp changed (a daemon-reload, a restart): `None` once it succeeded,
+/// else why it failed, tried again at every refresh and by `lgp leave`. Never
+/// empty, so that [`holds_records`] counts it: leave keeps the state that lets
+/// a second `lgp leave` retry it, and names it.
+pub fn reload_pending(reloaded: &Result<()>) -> Option<String> {
+    let why = format!("{:#}", reloaded.as_ref().err()?);
+    Some(if why.is_empty() { "the last reload failed".to_owned() } else { why })
+}
+
+/// Reads a `reload_pending` field: the reason, or the bool lgp saved before
+/// it kept the reason (issue #43). `true` is pending, with no reason known.
+pub fn read_reload_pending<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Before(bool),
+        Why(Option<String>),
+    }
+    Ok(match Saved::deserialize(d)? {
+        Saved::Before(pending) => pending.then(|| "an earlier reload or restart failed".to_owned()),
+        Saved::Why(why) => why.filter(|w| !w.is_empty()),
+    })
+}
+
 type Snapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
 
 fn read_with_mode(sys: &Sys, path: &str) -> Result<Option<(Vec<u8>, u32)>> {
@@ -672,5 +697,34 @@ mod tests {
         let mut ch = Vec::new();
         sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "1", 0o644)], &mut ch, None).unwrap();
         assert!(sync_files(&sys, &mut st, "two", &[DesiredFile::new("/etc/x", "2", 0o644)], &mut ch, None).is_err());
+    }
+
+    /// Issue #43: a pending reload is a record `lgp leave` keeps (its reason, never
+    /// empty), and the bool saved before it is still read.
+    #[test]
+    fn a_pending_reload_is_a_record() {
+        use serde_json::json;
+        #[derive(Default, Serialize, Deserialize)]
+        struct St {
+            #[serde(default, deserialize_with = "read_reload_pending", skip_serializing_if = "Option::is_none")]
+            reload_pending: Option<String>,
+        }
+        let failed: Result<()> = Err(anyhow::anyhow!("`systemctl try-restart x.timer` failed: no"));
+        assert_eq!(reload_pending(&failed).as_deref(), Some("`systemctl try-restart x.timer` failed: no"));
+        assert!(reload_pending(&Err(anyhow::anyhow!(""))).is_some_and(|w| !w.is_empty()));
+        assert_eq!(reload_pending(&Ok(())), None);
+
+        for (saved, pending) in [
+            (json!({"reload_pending": true}), true),
+            (json!({"reload_pending": "cannot restart chronyd: x"}), true),
+            (json!({"reload_pending": false}), false),
+            (json!({"reload_pending": ""}), false),
+            (json!({"reload_pending": null}), false),
+            (json!({}), false),
+        ] {
+            let st: St = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(st.reload_pending.is_some(), pending, "{saved}");
+            assert_eq!(holds_records(&serde_json::to_value(&st).unwrap()), pending, "{saved}");
+        }
     }
 }
