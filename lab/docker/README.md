@@ -6,6 +6,7 @@ A small test domain that starts in a few minutes, for when Hyper-V and Windows S
 | Container | Address | Role |
 |---|---|---|
 | `lgplab-dc01` | 172.30.50.10 | Samba 4.19 AD domain controller and DNS for `corp.example.com` (realm `CORP.EXAMPLE.COM`, NetBIOS `CORP`) |
+| `lgplab-dc02` | 172.30.50.11 | a second Samba DC, in site `Branch` (only with `--profile twodc`) |
 | `lgplab-ubu01` | 172.30.50.21 | Ubuntu 24.04 client |
 | `lgplab-rocky01` | 172.30.50.22 | Rocky Linux 9 client |
 
@@ -33,6 +34,61 @@ docker exec lgplab-dc01 /setup.sh            # OUs, the Linux Admins group, user
 `bin/` is mounted read-only at `/opt/lgp` in both clients and is not committed. To
 start over with a fresh domain and never-joined clients:
 `docker compose down && docker compose up -d`, then `/setup.sh` again.
+
+### Functional levels
+
+`LEVEL` sets the domain and forest functional level when the domain is provisioned:
+`2008_R2` (the default), `2012`, `2012_R2` or `2016`. One command per level, from a
+clean checkout (after `bin/lgp`):
+
+```bash
+LEVEL=2016 docker compose up -d --build      # or 2008_R2, 2012, 2012_R2
+docker exec lgplab-dc01 samba-tool domain level show
+```
+
+The level is read only when the domain is made: to change it, `docker compose down`
+first. Samba 4.19 (Ubuntu 24.04's) provisions at 2008_R2 or 2016 and raises the
+domain to 2012 and 2012_R2 (`samba-tool domain level raise`); every level above
+2008_R2 also needs `ad dc functional level` in smb.conf, which the entrypoint sets.
+
+### Two domain controllers
+
+`docker compose --profile twodc up -d --build` adds `lgplab-dc02`, which joins the
+domain as a DC (`samba-tool domain join ... DC`) in a new site `Branch`, at the same
+`LEVEL`. The clients ask dc01's DNS first and dc02's second. Before joining, dc02
+adds `Branch` to the site link `DEFAULTIPSITELINK` (with change notification and a
+15-minute interval): `samba-tool sites create` puts a new site in no site link, and
+a DC in such a site loses its replication partners at the first KCC run, so it
+never receives another change. Half a minute after it starts, dc02 also asks both
+KCCs to run: dc01 replicates from dc02 only once its KCC has made a connection
+for it, otherwise at its next run, up to 5 minutes later. Samba replicates the
+directory between DCs but **not SYSVOL**: as the Samba wiki says ("Rsync based SysVol
+replication workaround"), dc01 serves SYSVOL read-only over rsync and dc02 pulls it
+every minute, ACLs included (`docker exec lgplab-dc02 /sysvol-sync.sh` pulls at
+once). Make and edit GPOs on dc01 only: a change made on dc02's SYSVOL is overwritten.
+To put a client in `Branch`, map its address to the site on dc01:
+`docker exec lgplab-dc01 samba-tool sites subnet create 172.30.50.22/32 Branch`,
+and the others to the default site with subnets that do not contain it
+(`172.30.50.0/28`, `172.30.50.20/31`): Samba 4.19 does not prefer the longest
+matching subnet as Windows does, so with `172.30.50.0/24` in the default site
+rocky01 is placed there too.
+
+### The core rows, scripted
+
+`rows.sh <level>` starts the lab from scratch at that level, joins both clients and
+runs the core rows of docs/LAB.md on both (the join checks and rows 1-16), one
+`PASS` or `FAIL` line per row and client; `--two-dc` adds dc02 and the rows T1-T5b
+below; `--keep` leaves the lab running afterwards. It takes 5 to 7 minutes a level,
+about 10 with `--two-dc`, and exits 1 if a row failed.
+
+| Row | Checks |
+|---|---|
+| T1 | `adcli info` lists dc01 and dc02 and the client's site (ubu01 the default site, rocky01 `Branch`) |
+| T2 | `lgp result` shows the same site |
+| T3 | a GPO linked to the site `Branch` applies on rocky01 only |
+| T4 | a GPO made on dc01 reaches dc02: the directory by replication, SYSVOL by the rsync pull |
+| T5 | with dc01 stopped and the client's resolver asking dc02's DNS first, both clients refresh online from dc02 |
+| T5b | the same with the stopped dc01's DNS first: online from dc02, slowly (every lookup waits for dc01 first) |
 
 `setup.sh` creates the same objects as section 2 of docs/LAB.md:
 `OU=Linux` and `OU=Servers,OU=Linux` under `DC=corp,DC=example,DC=com`, the group
@@ -88,6 +144,7 @@ names. The files here:
 | `domain-motd.json` | a different message of the day (precedence tests) |
 | `hardening.json` | firewall, SSH AllowGroups for Linux Admins, install htop, disable cron |
 | `pkg.json` | install tree |
+| `env.json` | the system variable `LGP_TEST` = `hello world` and an HTTP proxy (row 15) |
 | `hello.sh`, `logon.sh` | a startup and a logon script that leave a file behind |
 
 ## Caveats

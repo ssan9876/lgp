@@ -7,7 +7,9 @@ afternoon for the first setup.
 
 **No Hyper-V? A Docker lab with Samba AD:** [lab/docker](../lab/docker/README.md) runs
 a Samba domain controller and the same two clients as containers, in minutes. It
-covers join, GPO processing and leave; GPMC itself still needs this lab.
+covers join, GPO processing and leave; GPMC itself still needs this lab. It runs at
+the domain functional levels 2008 R2, 2012, 2012 R2 and 2016, and with two domain
+controllers in two sites: see [7. Samba functional levels](#7-samba-functional-levels-docker-lab).
 
 Commands marked **Host** run in an elevated PowerShell on your PC, **DC** in an
 elevated PowerShell on the domain controller VM, **Linux** on a client VM.
@@ -530,3 +532,82 @@ cat /etc/os-release; lgp --version
 Add the GPO setup from GPMC (Settings report: right-click the GPO > Save Report).
 Check the files for anything private before attaching them; in this lab there is
 nothing secret except the passwords you chose, which lgp never logs.
+
+## 7. Samba functional levels (Docker lab)
+
+lgp 1.0 covers the older domain functional levels through Samba rather than Windows
+Server 2016-2022 VMs. The [Docker lab](../lab/docker/README.md) provisions Samba
+4.19.5 (Ubuntu 24.04's package) at a level set by `LEVEL`, and `lab/docker/rows.sh
+<level>` runs the core rows on Ubuntu 24.04 and Rocky Linux 9 clients from scratch:
+the join checks of section 4 (J) and rows 1-16 of section 5, done with `samba-tool`
+and the lab helpers instead of GPMC. Rows 17 and up need GPMC (preferences, security
+settings), packages, a desktop or Windows tools, and stay with the Windows lab.
+
+One command per level, from a clean checkout with `lab/docker/bin/lgp` in place
+(Linux, WSL or Git Bash; it takes the lab down and up again):
+
+```bash
+lab/docker/rows.sh 2012_R2          # 2008_R2, 2012, 2012_R2 or 2016; --two-dc adds dc02
+```
+
+Results of 2026-12-16 (lgp at commit 5923c11, Samba 4.19.5-Ubuntu, Ubuntu 24.04.5 and
+Rocky Linux 9.9 clients; each cell is both clients, `orchid run` ids in brackets):
+
+| Row | 2008 R2 [#429] | 2012 [#430] | 2012 R2 [#432] | 2016 [#433] |
+|---|---|---|---|---|
+| J: join, computer account in OU=Servers with `operatingSystem`, `id jdoe`, ssh with a password, services, `lgp result` online, the client's A record (SSSD) | PASS | PASS | PASS | PASS |
+| 1: sudo for Linux Admins | PASS | PASS | PASS | PASS |
+| 2: closer link wins (motd) | PASS | PASS | PASS | PASS |
+| 3: Enforced | PASS | PASS | PASS | PASS |
+| 4: Block Inheritance | PASS | PASS | PASS | PASS |
+| 5: security filtering | PASS | PASS | PASS | PASS |
+| 6: WMI filter | PASS | PASS | PASS | PASS |
+| 7: firewall, ssh from the other client | PASS | PASS | PASS | PASS |
+| 8: SSH AllowGroups | PASS | PASS | PASS | PASS |
+| 9: install htop (Rocky: EPEL); disable cron | PASS; cron n/a: not installed in the images | PASS; n/a | PASS; n/a | PASS; n/a |
+| 10: startup script, after a restart | PASS | PASS | PASS | PASS |
+| 11: logon script for jdoe | PASS | PASS | PASS | PASS |
+| 12: unlink: everything reverted | PASS | PASS | PASS | PASS |
+| 13: offline (network disconnected): motd from the cache | PASS | PASS | PASS | PASS |
+| 14: `update --force` downloads again | PASS | PASS | PASS | PASS |
+| 15: environment variable and proxy | PASS | PASS | PASS | PASS |
+| 16: `leave -U Administrator` | PASS | PASS | PASS | PASS |
+
+**Two domain controllers** (`rows.sh --two-dc 2016`, run #428): dc02 joined as a
+DC in a site `Branch`, rocky01's address in `Branch`, ubu01's in the default site.
+Every row above passes again with both DCs up (both clients), and:
+
+| Row | ubu01 (default site, dc01's) | rocky01 (site Branch, dc02's) |
+|---|---|---|
+| T1: `adcli info` lists both DCs and the client's site | PASS | PASS |
+| T2: `lgp result` shows that site | PASS (reads from dc01) | PASS (reads from dc02) |
+| T3: a GPO linked to the site `Branch` | PASS (not applied) | PASS (applied) |
+| T4: a GPO made on dc01 reaches dc02 (directory by DRS, SYSVOL by rsync) | PASS | PASS |
+| T5: dc01 stopped, the resolver asks dc02's DNS first: refresh online from dc02 | **FAIL**: `adcli info` timed out after lgp's 30 s, the refresh ran offline; bug `dc-down-slow-dns` | PASS (1 s) |
+| T5b: dc01 stopped, the resolver asks the stopped dc01's DNS first | PASS, but 173 s | PASS, but 145 s |
+
+T5 fails where the computer's own site has no DC left: `adcli info` took 15 to 35 s
+on ubu01 in these runs (about 1 s on rocky01, whose site DC is up), around lgp's
+30-second limit; most likely adcli waits for the site's stopped DC before it takes
+dc02. Why T5b passed on ubu01 although every lookup waits for the stopped DC first
+(hence two to three minutes) was not established: the timing sits on that limit. Behind Docker's own resolver (127.0.0.11), which asks the
+stopped DC first on every query, both clients ran offline: `rows.sh` points the
+clients' resolver at the DCs directly for T5 and T5b, as a host's resolver would be.
+
+What the Samba lab taught, beyond lgp:
+
+* Samba 4.19 provisions at 2008 R2 or 2016 only; 2012 and 2012 R2 are a
+  `samba-tool domain level raise` after provisioning. Every level above 2008 R2 also
+  needs `ad dc functional level` in smb.conf, on every DC.
+* Samba never replicates SYSVOL. The lab follows the Samba wiki: dc01 serves SYSVOL
+  read-only over rsync, dc02 pulls it every minute with its ACLs (xattrs), after
+  copying dc01's `idmap.ldb` at the join. A GPO edited on dc02 is overwritten.
+* `samba-tool sites create` puts the new site in no site link; a DC in it loses its
+  replication partners at the first KCC run. Add the site to `DEFAULTIPSITELINK`.
+* Samba 4.19 does not prefer the longest matching subnet: with `172.30.50.0/24` in
+  the default site, `172.30.50.22/32` in `Branch` lost. Keep subnets disjoint.
+* A DC must resolve the other DCs' `<guid>._msdcs` names through the domain's DNS, or
+  inbound replication fails with `WERR_FILE_NOT_FOUND`.
+* SSSD registers the client's A record (`dyndns_update`, on by default) about 5
+  minutes after it starts, not at the join; the PTR update fails without a reverse
+  zone, which the lab does not have.
