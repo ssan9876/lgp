@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it
+  printed "This distribution needs manual PAM setup", and until an admin edited PAM,
+  logons ran no user policy and no logon scripts (and on Arch no domain user could log
+  on). Each block of lgp's lines follows a `# lgp:` comment line, and `lgp leave` takes
+  out exactly those lines. On SUSE (Leap 15.6, Leap 16, Tumbleweed), join keeps `pam-config -a --sss
+  --mkhomedir` for SSSD and adds lgp's session lines (pam_env for the Environment
+  policy, the `lgp pam` hook) to every logon service's file that includes
+  `common-session` (`login`, `remote`, `sshd`, display managers; not account tools such as
+  `passwd` and `chfn`, which include it too). Where a service has only a
+  vendor file in `/usr/lib/pam.d`, join writes an `/etc/pam.d` copy, and leave deletes it.
+  They do not go in `common-session` because pam-config rewrites `common-session-pc` at
+  every run, dropping or merging lines it did not write. On Arch, join adds lgp's
+  session lines to `/etc/pam.d/system-login`, and pam_sss (auth, account, password,
+  session, each skipped for local users by pam_localuser, so root and local users log on
+  and use sudo with SSSD stopped or broken) and pam_mkhomedir to
+  `/etc/pam.d/system-auth`. lgp's lines added by hand, or edited, in the file or in
+  another file of the same logons, are left alone with a warning and never added twice;
+  a PAM file that is a link is named in a warning. A `pam-config` that fails stops the
+  join. Join adds lgp's lines after SSSD restarted and `lgp.toml` is written, so a join
+  that fails earlier leaves them out and one that fails while adding them can be left. The lgp service puts back lines that went missing and adds
+  them to a logon service installed since join, at each start. Joins made by an earlier
+  version keep their manual setup.
+
 ### Changed
 
 - **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
@@ -25,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
+  --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
+- **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship
+  `/usr/etc/nsswitch.conf` and no `/etc/nsswitch.conf`, and join edited only the latter,
+  so domain users did not resolve. Join now writes `/etc/nsswitch.conf` from the vendor
+  file with `sss`, and leave deletes it. `pam-config` is now one of the packages join installs on SUSE.
 - **Automatic Updates, a failing timer reload blocked turning updates off or on** (RHEL
   family, a regression in 0.1.0-alpha.8): since a failed `systemctl daemon-reload` or
   `systemctl try-restart dnf-automatic.timer` is retried at each refresh, the refresh

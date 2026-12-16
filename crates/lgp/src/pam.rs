@@ -14,7 +14,7 @@ use anyhow::Result;
 use std::os::unix::process::CommandExt;
 
 /// PAM services that are not a user logon (or are lgp's own `runuser`).
-const SKIP_SERVICES: &[&str] = &["sudo", "sudo-i", "su", "su-l", "runuser", "runuser-l", "cron", "crond", "atd", "systemd-user", "polkit-1"];
+pub(crate) const SKIP_SERVICES: &[&str] = &["sudo", "sudo-i", "su", "su-l", "runuser", "runuser-l", "cron", "crond", "atd", "systemd-user", "polkit-1"];
 
 pub fn lookup_user(sys: &Sys, name: &str) -> Result<Option<UserInfo>> {
     let out = sys.query(Cmd::new("getent").args(["passwd", name]))?;

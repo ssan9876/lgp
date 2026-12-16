@@ -1000,9 +1000,43 @@ or "AD enterprise root"); `lgp leave` removes them all.
 |---|---|---|---|
 | Debian, Ubuntu, Mint, ... | Debian 13, Ubuntu 24.04 | automatic | automatic (`pam-auth-update`) |
 | RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9 | automatic | automatic (`authselect` custom profile) |
-| SUSE, openSUSE | — | automatic | manual line in the session stack |
-| Arch and derivatives | — | automatic | manual line in the session stack |
+| SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
+| Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
+
+On SUSE and Arch, `lgp join` adds its PAM lines itself, each block after a comment
+line starting `# lgp:`, and `lgp leave` takes out exactly those lines:
+
+- **SUSE, openSUSE** (Leap 15.6, Leap 16, Tumbleweed): `pam-config -a --sss --mkhomedir`
+  for SSSD, and lgp's two session lines (pam_env for the Environment policy, the
+  `lgp pam` hook) at the end of the session stack of every service that includes
+  `common-session`: `/etc/pam.d/login`, `remote`, `sshd` and the display managers' files
+  (not su, sudo, cron and the other services `lgp pam` ignores, nor the account tools
+  `passwd`, `chfn`, `chsh`, `chage` and `chpasswd`). They do not go in
+  `common-session`: that file links to pam-config's `common-session-pc`, which pam-config
+  rewrites at every run, dropping or merging lines it did not write. Where a service has
+  only a vendor file (`/usr/lib/pam.d` on Tumbleweed and Leap 16), lgp writes an
+  `/etc/pam.d` copy of it with its lines; while joined, the daemon makes the copy again
+  when the vendor file changes, and `lgp leave` deletes it (an admin's edits keep it). A service
+  installed after join gets the lines at the next start of `lgp.service`. Leave runs
+  `pam-config -d` for what join turned on; a `pam-config` that fails stops the join, as
+  `authselect` does on RHEL. Without `/etc/nsswitch.conf` (Tumbleweed,
+  Leap 16), join writes one from `/usr/etc/nsswitch.conf` with `sss`, and leave deletes it.
+- **Arch**: lgp's two session lines at the end of `/etc/pam.d/system-login` (every logon:
+  login, sshd and display managers include it); in `/etc/pam.d/system-auth`, pam_sss first
+  in auth, account and password, each after a pam_localuser line that skips it for users
+  of `/etc/passwd` (root and local users never ask SSSD, so a stopped, broken or killed
+  SSSD cannot refuse their logon, su or sudo; a domain user's password change goes to
+  SSSD), and pam_mkhomedir and pam_sss last in session.
+
+A stack that already has lgp's lines added by hand, or lgp's lines edited, is left as it
+is with a warning; pam_sss added by hand on Arch, likewise. That counts in any file of the
+same logons: on Arch, lgp's hook by hand in `/etc/pam.d/sshd` keeps it out of
+`system-login`, so it never runs twice. A service file that is a link is not written
+through: lgp names it in a warning. Backups there (a name with a dot, such as
+`sshd.bak`, or ending in `~`) are not PAM files to lgp: it neither edits them nor
+lets them keep its lines out. If lgp's lines go missing, the next start of
+`lgp.service` puts them back and logs a warning.
 
 Automatic updates on an Ubuntu derivative (Linux Mint, Pop!_OS: `ID_LIKE=ubuntu`)
 install from Ubuntu's archive: lgp names Ubuntu's origins literally with the
