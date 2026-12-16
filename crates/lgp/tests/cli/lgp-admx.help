@@ -1,0 +1,22 @@
+Write the Linux ADMX/ADML templates for GPMC
+
+Copy LinuxGP.admx to \\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions\ and en-US\LinuxGP.adml to ...\PolicyDefinitions\en-US\ (create PolicyDefinitions by copying C:\Windows\PolicyDefinitions if your domain has no Central Store yet).
+
+Usage: lgp admx [OPTIONS]
+
+Options:
+      --out <OUT>
+          Output directory
+          
+          [default: admx]
+
+  -v, --verbose...
+          More output (-v info, -vv debug)
+
+      --lang <LANG>
+          Language folder for the ADML file
+          
+          [default: en-US]
+
+  -h, --help
+          Print help (see a summary with '-h')

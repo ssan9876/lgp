@@ -306,6 +306,7 @@ impl<'a> Engine<'a> {
             None => previous.as_ref().map(|p| (p.watch_fingerprint.clone(), p.watch_user_ticket, Some(p.watch_read().to_owned()))).unwrap_or_default(),
         };
         let rsop = Rsop {
+            schema_version: rsop::SchemaVersion,
             scope,
             principal: principal_name,
             principal_dn: gathered.dn,
@@ -906,6 +907,7 @@ mod tests {
 
         // A user's last logon applied "User GPO": the cache must keep it for offline logons.
         let user_rsop = Rsop {
+            schema_version: rsop::SchemaVersion,
             scope: Scope::User,
             principal: "jdoe".into(),
             principal_dn: None,

@@ -1,0 +1,17 @@
+Join this computer to an Active Directory domain
+
+Usage: lgp join [OPTIONS] <DOMAIN>
+
+Arguments:
+  <DOMAIN>  DNS name of the Active Directory domain, e.g. corp.example.com
+
+Options:
+  -U, --user <USER>                    Domain account allowed to join computers: user, DOMAIN\user or user@domain [default: Administrator]
+  -v, --verbose...                     More output (-v info, -vv debug)
+      --ou <OU>                        OU for the computer account, e.g. "OU=Linux,DC=corp,DC=example,DC=com"
+      --computer-name <COMPUTER_NAME>  Computer account name (default: the host name, upper case, 15 characters max)
+      --dc <DC>                        Use this domain controller instead of discovering one
+      --password-stdin                 Read the password from standard input (for automation)
+      --no-install                     Do not install required packages
+      --fully-qualified-names          Users log in as user@domain instead of user
+  -h, --help                           Print help
