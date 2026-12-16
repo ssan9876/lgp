@@ -33,6 +33,8 @@ impl Cse for Journald {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        // First: a record that does not read stops the extension before any change.
+        let mut st: JournaldState = ctx.state.cse_get(ID)?;
         let p = ctx.settings.policy("JournaldLimits");
         let mut keys: Vec<(&str, String)> = Vec::new();
         if p.enabled() {
@@ -64,7 +66,6 @@ impl Cse for Journald {
             vec![DesiredFile::new(JOURNALD_DROPIN, format!("{}[Journal]\n{body}", header("#", "system journal")), 0o644)]
         };
         let changed = ctx.sync_files(&desired)?;
-        let mut st: JournaldState = ctx.state.cse_get(ID)?;
         if changed || st.restart_pending {
             let out = ctx.sys.exec(Cmd::new("systemctl").args(["restart", "systemd-journald"]))?;
             st.restart_pending = !out.ok();
@@ -136,5 +137,20 @@ mod tests {
         let r = h.run(&Journald);
         assert_eq!(r.warnings, ["ignored Storage=\"bogus\""]);
         assert!(h.file(JOURNALD_DROPIN).unwrap().ends_with("[Journal]\nCompress=yes\nSystemKeepFree=2048M\n"));
+    }
+
+    /// iface-state-version: a record that does not read stops the extension
+    /// before any change: no drop-in written, no restart, the record kept.
+    #[test]
+    fn state_version_an_unreadable_record_changes_nothing() {
+        let mut h = Harness::new();
+        h.enable("JournaldLimits", &[("Storage", Val::Str("volatile"))]);
+        let newer = serde_json::json!({"restart_pending": {"a newer": "shape"}});
+        h.state.cse.insert(ID.into(), newer.clone());
+        let r = h.run(&Journald);
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(h.file(JOURNALD_DROPIN).is_none());
+        assert!(h.fake.commands().is_empty(), "{:?}", h.fake.commands());
+        assert_eq!(h.state.cse[ID], newer);
     }
 }

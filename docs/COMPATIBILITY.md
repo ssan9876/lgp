@@ -256,14 +256,25 @@ without one is format 0 (the 0.1.0 alphas). lgp reads every older format, migrat
 one format at a time, and writes the current one at its next save. A file of a format
 newer than the running lgp knows is refused: `lgp update`, `lgp leave`, `lgp join` and
 the daemon's refreshes stop before they change anything, with an error naming both
-formats, and leave the file byte for byte as it was. So a downgrade after an upgrade
-stops safely, and installing the newer lgp again continues. `lgp result` reads only the
+formats, and leave the file byte for byte as it was. So a downgrade, after an upgrade,
+to a release with format numbers stops safely, and installing the newer lgp again
+continues. The 0.1.0 alphas have no format check: one reads a format 1 file as its own
+(it ignores the field) and writes it back without one. `lgp result` reads only the
 result files and keeps working.
 
 An extension's record in `state.json` that does not read (written by a newer lgp, or
 damaged) is never taken for an empty one: that extension fails with an error in
-`lgp result`, does nothing, and its record is kept in the file unchanged; the other
-extensions apply. The same holds for `lgp join` and `lgp leave` and join's own record.
+`lgp result`, does nothing, and its record is kept in the file unchanged. The other
+extensions apply, except those that read that record too, which fail with it by
+design: Security Settings (Restricted Groups) reads the Local Users and Groups
+preferences' record (`gpp-groups`); Local Users and Groups, and Local Account Security
+offline, read the Security Settings record (`security`); Environment reads the
+Environment preferences' variables (`gpp-environment-vars`, and per user
+`gpp-environment-vars:<user>`); Desktop (GNOME) for the computer and for users share the
+record `gnome`. `lgp join` and `lgp leave` stop before they change anything on join's own
+record, and `lgp leave` on a Drive Maps record (`gpp-drives:<user>`). `lgp leave` keeps
+`state.json` and `lgp.toml` while a record could not be read, whatever it holds, and
+names it.
 
 **Caches** may be deleted, or found damaged, at any time: lgp treats a missing or
 damaged one as absent and the next refresh writes it again (until then `lgp result`

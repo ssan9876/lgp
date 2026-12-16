@@ -61,18 +61,51 @@ fn state_version_ac3_an_unreadable_record_fails_its_extension_alone() {
     assert!(rsop::render(&rsop::load(&sys, "machine").unwrap().unwrap(), false).contains("cannot read the record \"packages\""));
 }
 
+/// A computer the Automatic Updates extension takes the apt path on (without an
+/// os-release neither its apt nor its dnf path runs, and it reads no record).
+fn ubuntu(sys: &Sys, fake: &crate::sys::testing::FakeRunner) {
+    sys.write_file("/etc/os-release", b"ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n", 0o644).unwrap();
+    fake.respond("dpkg-query -W -f=${Status} unattended-upgrades", 0, "install ok installed");
+}
+
+/// The records of the fixture a computer refresh reads ("join" is join's and
+/// leave's: join::tests::state_version_ac1_join_reads_its_alpha8_record).
+const READ_BY_A_REFRESH: [&str; 9] = ["firewall", "gnome", "gpp-tasks", "journald", "packages", "services", "sysctl", "time", "updates"];
+
 /// AC1: every computer extension reads its record in the alpha's state.json (none
 /// fails on reading it, the alphas' `reload_pending` and `restart_pending` bools
-/// included), and the refresh saves it as format 1.
+/// included), and the refresh saves it as format 1. That each record is read at
+/// all is shown by making it unreadable in turn: its extension then fails on it.
 #[test]
 fn state_version_ac1_every_extension_reads_the_alpha8_records() {
-    let (_d, sys, _fake) = testing::sys();
+    let alpha: serde_json::Value = serde_json::from_slice(ALPHA8).unwrap();
+    let keys: Vec<&String> = alpha["cse"].as_object().unwrap().keys().filter(|k| *k != "join").collect();
+    assert_eq!(keys, READ_BY_A_REFRESH, "a record of the fixture is not checked here");
+    let base = crate::cse::gpp::scheduled_tasks::unit_base("backup");
+    assert_eq!(alpha["cse"]["gpp-tasks"]["items"].as_object().unwrap().values().next().unwrap()["record"]["base"], base.as_str());
+
+    let unread = |r: &Rsop| -> Vec<String> {
+        r.extensions.iter().filter_map(|x| x.detail.as_deref()).filter(|d| d.contains("cannot read the record")).map(str::to_owned).collect()
+    };
+    let (_d, sys, fake) = testing::sys();
+    ubuntu(&sys, &fake);
     sys.write_file(STATE_FILE, ALPHA8, 0o600).unwrap();
     let r = crate::update_machine(&sys, false).unwrap();
-    let unread: Vec<_> = r.extensions.iter().filter(|x| x.detail.as_deref().is_some_and(|d| d.contains("cannot read the record"))).collect();
-    assert!(unread.is_empty(), "{unread:?}");
+    assert!(unread(&r).is_empty(), "{:?}", unread(&r));
     let saved: serde_json::Value = serde_json::from_slice(&sys.read_opt(STATE_FILE).unwrap().unwrap()).unwrap();
     assert_eq!(saved["format"], 1);
+
+    for key in READ_BY_A_REFRESH {
+        let (_d, sys, fake) = testing::sys();
+        ubuntu(&sys, &fake);
+        let mut st = alpha.clone();
+        st["cse"][key] = serde_json::json!("a newer shape");
+        sys.write_file(STATE_FILE, st.to_string().as_bytes(), 0o600).unwrap();
+        let r = crate::update_machine(&sys, false).unwrap();
+        let failed = unread(&r);
+        assert!(failed.len() == 1 && failed[0].contains(&format!("\"{key}\"")), "{key}: {failed:?}");
+        assert_eq!(State::load(&sys).unwrap().cse[key], "a newer shape", "{key}");
+    }
 }
 
 /// AC4: the result files under /var/lib/lgp/rsop are a cache: a damaged one does

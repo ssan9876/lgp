@@ -262,6 +262,9 @@ pub fn run(cse: &dyn Cse, mut ctx: CseCtx) -> CseResult {
         Ok(Outcome::Applied) => (CseStatus::Ok, None),
         Ok(Outcome::NotApplicable(why)) => (CseStatus::NotApplicable, Some(why)),
         Err(e) => {
+            if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<state::UnreadableRecord>()) {
+                ctx.state.unreadable.insert(u.id.clone());
+            }
             log::error!("{}: {e:#}", cse.name());
             (CseStatus::Error, Some(format!("{e:#}")))
         }

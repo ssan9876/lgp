@@ -248,6 +248,9 @@ impl Cse for Gnome {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        // The record of what lgp created, read again below once files changed: an
+        // unreadable one stops the extension before any change.
+        ctx.state.cse_get::<Created>(CREATED_KEY)?;
         let s = ctx.settings;
         let mut db = Db::default();
 
@@ -749,6 +752,8 @@ impl Cse for GnomeUser {
         let Some(user) = ctx.user else {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
+        // As the computer's: an unreadable record stops it before any change.
+        ctx.state.cse_get::<Created>(CREATED_KEY)?;
         // uid 0: root, or (lgp leave) a user that cannot be resolved; leave still
         // removes the user's database, which the state names.
         if user.uid == 0 && !ctx.target.leaving {
@@ -1228,5 +1233,25 @@ mod tests {
         let mut w = Vec::new();
         db.without(&["/org/a/k".to_owned()].into(), &mut w);
         assert!(db.locks.is_empty() && w.len() == 1 && db.keyfile("t").contains("[org/b]\nn=2\n"));
+    }
+
+    /// iface-state-version: a record of what lgp created that does not read stops
+    /// the computer's and the user's extension before any change.
+    #[test]
+    fn state_version_an_unreadable_record_changes_nothing() {
+        let mut h = Harness::new();
+        install(&h.sys, "dconf");
+        h.enable("GnomeScreenLock", &[("IdleDelaySeconds", Val::Num(600))]);
+        let newer = serde_json::json!({"dirs": "a newer shape"});
+        h.state.cse.insert(CREATED_KEY.into(), newer.clone());
+        let r = h.run(&Gnome);
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(h.file(DB_FILE).is_none() && h.file(PROFILE).is_none());
+        assert!(h.fake.commands().is_empty(), "{:?}", h.fake.commands());
+        let user = crate::cse::UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let r = h.run_with(&GnomeUser, None, Some(&user));
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(h.state.files.is_empty(), "{:?}", h.state.files);
+        assert_eq!(h.state.cse[CREATED_KEY], newer);
     }
 }

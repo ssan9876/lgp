@@ -531,11 +531,20 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
 /// What policy is still applied after a full revert, one line each: files lgp
 /// still manages, CSE records, and preference items whose removal is pending,
 /// with the reason (a safety rail's refusal, or an error). Preference items
-/// applied "once" are memory, not changes, and are not listed.
-fn leftovers(st: &State) -> Vec<String> {
+/// applied "once" are memory, not changes, and are not listed. A record its
+/// extension could not read (`unreadable`) is listed whatever it holds: what it
+/// records was not reverted.
+fn leftovers(st: &State, unreadable: &BTreeSet<String>) -> Vec<String> {
     let mut out: Vec<String> = st.files.keys().map(|f| format!("{f} (still managed by lgp)")).collect();
     for (k, v) in &st.cse {
-        if k.as_str() == OWNER || crate::cse::gpp::is_runonce_key(k) || !state::holds_records(v) {
+        if k.as_str() == OWNER || crate::cse::gpp::is_runonce_key(k) {
+            continue;
+        }
+        if unreadable.contains(k) {
+            out.push(format!("{k} (its record could not be read, so nothing it records was reverted)"));
+            continue;
+        }
+        if !state::holds_records(v) {
             continue;
         }
         if let Some(why) = crate::cse::certs::pending_update(v).filter(|_| k == "trusted-roots") {
@@ -560,19 +569,30 @@ fn leftovers_warning(unfinished: &[String]) -> String {
     )
 }
 
-/// For `lgp leave`, before the revert: disconnects every drive lgp mapped and
-/// removes its home links, and removes every lgp scheduled task unit,
-/// preference items without removePolicy included (a plain refresh never
-/// removes those). Returns what it did and what it could not do.
-fn leave_preferences(sys: &Sys) -> Result<Vec<String>> {
-    use crate::cse::gpp::{drives, scheduled_tasks, Records};
+/// The drives lgp mapped, per user, for [`leave_preferences`]: read before leave
+/// stops anything, so that a record that does not read ends leave there.
+fn drive_records(sys: &Sys) -> Result<Vec<(String, Vec<crate::cse::gpp::drives::Record>)>> {
+    use crate::cse::gpp::{drives, Records};
     let st = State::load(sys)?;
-    let mut lines = Vec::new();
     let mut users: BTreeSet<String> = st.users_of("gpp-drives");
     users.extend(drives::runtime_users(sys));
+    let mut out = Vec::new();
     for name in users {
         let records: Records<drives::Record> = st.cse_get(&format!("gpp-drives:{name}"))?;
-        let records: Vec<drives::Record> = records.items.into_values().map(|r| r.record).collect();
+        out.push((name, records.items.into_values().map(|r| r.record).collect()));
+    }
+    Ok(out)
+}
+
+/// For `lgp leave`, before the revert: disconnects every drive lgp mapped
+/// (`drives`, from [`drive_records`]) and removes its home links, and removes
+/// every lgp scheduled task unit, preference items without removePolicy
+/// included (a plain refresh never removes those). Returns what it did and
+/// what it could not do.
+fn leave_preferences(sys: &Sys, drives: Vec<(String, Vec<crate::cse::gpp::drives::Record>)>) -> Vec<String> {
+    use crate::cse::gpp::{drives, scheduled_tasks};
+    let mut lines = Vec::new();
+    for (name, records) in drives {
         let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
         let (done, failed) = drives::leave(sys, &user, &records);
         lines.extend(done.into_iter().map(|d| format!("Drive Maps: {d}")));
@@ -582,7 +602,7 @@ fn leave_preferences(sys: &Sys) -> Result<Vec<String>> {
         Ok(done) => lines.extend(done.into_iter().map(|d| format!("Scheduled Tasks: {d}"))),
         Err(e) => lines.push(format!("Scheduled Tasks: FAILED: {e:#}")),
     }
-    Ok(lines)
+    lines
 }
 
 /// What `lgp leave` prints for the revert, one line each: every extension's error,
@@ -613,14 +633,18 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     // daemon is stopped with the lock held, so it is not in a refresh; a refresh
     // under way is waited for.
     let lock = crate::engine::lock(sys)?;
+    // Under the lock, before anything stops: a drive record that does not read ends leave here.
+    let drives = if args.keep_policy { Vec::new() } else { drive_records(sys)? };
     let _ = sys.exec(Cmd::new("systemctl").args(["stop", "lgp.service"]));
+    let mut unreadable = BTreeSet::new();
     if !args.keep_policy {
         step("Reverting Group Policy settings");
         // Leaving the domain leaves no domain-defined task running and no share
         // mounted, also those of preference items without removePolicy.
-        let mut lines = leave_preferences(sys)?;
+        let mut lines = leave_preferences(sys, drives);
         let engine = Engine::new(sys, Some(&cfg));
-        let mut results = engine.revert_all(Scope::Machine, None)?;
+        let (mut results, unread) = engine.revert(Scope::Machine, None)?;
+        unreadable.extend(unread);
         // User policy too (logon scripts): every user the state still holds something for.
         for name in users_with_state(&State::load(sys)?) {
             // A user SSSD cannot resolve gets a name-only fallback (uid 0 = unknown). Logon
@@ -629,7 +653,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
             // touch a user's files as uid 0: their records stay, and the leftovers check below
             // names them.
             let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
-            results.extend(engine.revert_all(Scope::User, Some(&user))?);
+            let (user_results, unread) = engine.revert(Scope::User, Some(&user))?;
+            results.extend(user_results);
+            unreadable.extend(unread);
         }
         for line in lines.drain(..) {
             println!("    {line}");
@@ -697,7 +723,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     // why (a preference removal a safety rail refused names the reason). Preference
     // items applied "once" are memory, not changes, and preference items without
     // "Remove this item when it is no longer applied" are never reverted: both stay.
-    let unfinished = leftovers(&st);
+    let unfinished = leftovers(&st, &unreadable);
     let retry = !args.keep_policy && !unfinished.is_empty();
     if !retry {
         st.cse.remove(OWNER);
@@ -1062,7 +1088,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(state::STATE_FILE, include_bytes!("../tests/fixtures/state/alpha8-state.json"), 0o600).unwrap();
         let js = readable_record(&sys).unwrap();
-        assert_eq!(js.pam, "pam-auth-update");
+        assert_eq!(js.pam, "debian");
         assert_eq!(js.before.unwrap().pam_profiles, ["unix"]);
         assert_eq!(js.hosts.unwrap().written, "127.0.1.1\tlinux01.corp.example.com linux01");
     }
@@ -1103,6 +1129,46 @@ mod tests {
         assert!(e.contains("\"join\""), "{e}");
         assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), saved);
         assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
+    }
+
+    /// iface-state-version: a drive record that does not read ends `lgp leave`
+    /// before it stops the service or disconnects any user's drive, with the
+    /// state as it was.
+    #[test]
+    fn state_version_leave_reads_drive_records_before_it_stops_anything() {
+        let (_d, sys, fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        let mut st = State::load(&sys).unwrap();
+        st.cse.insert("gpp-drives:adoe".into(), serde_json::json!({"items": {"{G}/{D}": {"a newer": "shape"}}}));
+        st.save(&sys).unwrap();
+        let drives = r#"{"user":"jdoe","uid":1500,"mounts":{"/media/jdoe/H":{"device":"//fs01/home/jdoe","session":"3"}}}"#;
+        sys.write_file("/run/lgp/drives/jdoe.json", drives.as_bytes(), 0o600).unwrap();
+        let saved = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
+        let e = format!("{:#}", leave(&sys, &REVERT).unwrap_err());
+        assert!(e.contains("\"gpp-drives:adoe\""), "{e}");
+        assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
+        assert!(sys.exists("/run/lgp/drives/jdoe.json"));
+        assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), saved);
+    }
+
+    /// iface-state-version: a record its extension could not read is not reverted,
+    /// whatever it holds (here only a number, which `holds_records` passes over):
+    /// leave keeps the state with it, and lgp.toml, and names it.
+    #[test]
+    fn state_version_leave_keeps_a_record_its_extension_could_not_read() {
+        let (_d, sys, _fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        let mut st = State::load(&sys).unwrap();
+        let unread = serde_json::json!({"restart_pending": 1});
+        assert!(!state::holds_records(&unread));
+        st.cse.insert("journald".into(), unread.clone());
+        st.save(&sys).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert!(sys.exists(state::STATE_FILE), "leave deleted the state with a record it could not read");
+        assert!(sys.exists(crate::config::CONFIG_PATH));
+        assert_eq!(State::load(&sys).unwrap().cse["journald"], unread);
+        let left = leftovers(&State::load(&sys).unwrap(), &BTreeSet::from(["journald".to_owned()]));
+        assert!(left.iter().any(|l| l.starts_with("journald (its record could not be read")), "{left:?}");
     }
 
     #[test]
@@ -1590,7 +1656,7 @@ mod tests {
         );
         st.cse_set("gpp-runonce", &serde_json::json!(["{X}"]));
         st.cse_set("retired", &serde_json::json!({"installed_by_lgp": ["htop"]}));
-        let left = leftovers(&st);
+        let left = leftovers(&st, &BTreeSet::new());
         assert_eq!(
             left,
             vec![
@@ -1624,7 +1690,7 @@ mod tests {
         assert!(!sys.exists(&anchor));
         assert!(sys.exists(state::STATE_FILE), "state.json was deleted while the bundle may still trust the root");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
-        let left = leftovers(&State::load(&sys).unwrap());
+        let left = leftovers(&State::load(&sys).unwrap(), &BTreeSet::new());
         assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
 
         // A second leave while the tool still fails: it runs it again, and keeps the
@@ -1637,7 +1703,7 @@ mod tests {
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted on the second leave");
         let st = State::load(&sys).unwrap();
         assert!(crate::cse::certs::pending_update(&st.cse["trusted-roots"]).is_some(), "the record was dropped");
-        let left = leftovers(&st);
+        let left = leftovers(&st, &BTreeSet::new());
         assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
 
         fake.respond("update-ca-certificates", 0, "");

@@ -654,3 +654,27 @@ fn ini_keys_and_times() {
         assert_eq!(hhmm(bad), None, "{bad}");
     }
 }
+
+/// iface-state-version: a record that does not read stops the extension before
+/// any change, on the apt and the dnf path: no file written, the record kept.
+#[test]
+fn state_version_an_unreadable_record_changes_nothing() {
+    let newer = serde_json::json!({"timer_was": ["a", "newer", "shape"]});
+    let mut h = ubuntu();
+    enable(&mut h, "all");
+    h.state.cse.insert(ID.into(), newer.clone());
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error, "{r:?}");
+    assert!(h.file(APT_CONF).is_none());
+    assert_eq!(h.state.cse[ID], newer);
+
+    let mut h = rocky("disabled");
+    enable(&mut h, "all");
+    h.state.cse.insert(ID.into(), newer.clone());
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error, "{r:?}");
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).as_deref(), Some(ROCKY_AUTOMATIC));
+    assert!(h.file(DNF_TIMER_DROPIN).is_none());
+    assert!(!h.fake.commands().iter().any(|c| c.starts_with("systemctl enable") || c.starts_with("systemctl daemon-reload")), "{:?}", h.fake.commands());
+    assert_eq!(h.state.cse[ID], newer);
+}

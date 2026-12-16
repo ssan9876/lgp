@@ -55,9 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and leave the file as it is (the daemon logs at start that a newer lgp wrote it, and to
   install that version or a newer one); installing the newer lgp again continues. The result files,
   the scripts manifests and the credential caches are caches a refresh writes again
-  ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#state-varliblgp)). Upgrade note: after
-  the first refresh on this release, an earlier alpha refuses the state instead of
-  reading it; to go back to one, remove `"format": 1,` from both files first.
+  ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#state-varliblgp)). Upgrade note: the
+  refusal protects downgrades to this release or a later one. An alpha has no format
+  check: it reads a format 1 file as its own (it ignores the field) and writes it back
+  without one, so going back to an alpha works as before, with no protection.
 
 ### Fixed
 
@@ -81,10 +82,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   undo", so the next refresh or `lgp leave` could forget packages lgp installed, services
   and kernel parameters to put back, and the like. That extension now fails with an
   error in `lgp result` naming the record, does nothing, and the record is kept in the
-  file unchanged; the other extensions apply. `lgp join` and `lgp leave` stop before
-  they change anything when join's own record does not read. A damaged
-  `join-before.json` stops `lgp join` instead of being measured again from what a failed
-  attempt left.
+  file unchanged. The other extensions apply, except those that read that record too,
+  which fail with it by design: Security Settings (Restricted Groups) with the Local
+  Users and Groups preferences' record, Local Users and Groups and (offline) Local
+  Account Security with the Security Settings record, Environment with the Environment
+  preferences' variables, and Desktop (GNOME) for the computer and for users with each
+  other's. `lgp join` and `lgp leave` stop before they change anything when join's own
+  record does not read, and `lgp leave` when a Drive Maps record does not; `lgp leave`
+  keeps `state.json` and `lgp.toml`, and names the record, while a record could not be
+  read, whatever it holds. A damaged `join-before.json` stops `lgp join` instead of
+  being measured again from what a failed attempt left.
 
 ## [0.1.0-alpha.8] - 2026-12-15
 

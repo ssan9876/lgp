@@ -108,7 +108,32 @@ pub struct State {
     /// first: removed with it when they are empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub made_dirs: BTreeMap<String, Vec<String>>,
+    /// The records an extension failed on because they did not read (filled by
+    /// [`crate::cse::run`] from [`UnreadableRecord`]; not saved): `lgp leave` counts
+    /// them as not reverted, whatever they hold.
+    #[serde(skip)]
+    pub unreadable: BTreeSet<String>,
 }
+
+/// A record in `state.json` that does not read as its owner's type ([`State::cse_get`]):
+/// typed, so that the engine and `lgp leave` know which record it is.
+#[derive(Debug)]
+pub struct UnreadableRecord {
+    pub id: String,
+    pub why: String,
+}
+
+impl std::fmt::Display for UnreadableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot read the record \"{}\" in {STATE_FILE} ({}): it was kept unchanged, and what needs it was not done (was it written by a newer lgp?)",
+            self.id, self.why
+        )
+    }
+}
+
+impl std::error::Error for UnreadableRecord {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedFile {
@@ -152,9 +177,7 @@ impl State {
         match self.cse.get(id) {
             // cse_set removes a record that serializes to null: null is no record.
             None | Some(Value::Null) => Ok(T::default()),
-            Some(v) => T::deserialize(v).map_err(|e| {
-                anyhow!("cannot read the record \"{id}\" in {STATE_FILE} ({e}): it was kept unchanged, and what needs it was not done (was it written by a newer lgp?)")
-            }),
+            Some(v) => T::deserialize(v).map_err(|e| UnreadableRecord { id: id.to_owned(), why: e.to_string() }.into()),
         }
     }
 
@@ -448,7 +471,7 @@ mod tests {
         let st = State::load(&sys).unwrap();
         // The fixture is what the alpha's serializer wrote: no format field, this layout.
         assert_eq!(serde_json::to_string_pretty(&st).unwrap(), ALPHA8.trim_end(), "the fixture is not as an alpha wrote it");
-        assert_eq!(st.files.len(), 8);
+        assert_eq!(st.files.len(), 9);
         assert_eq!(st.cse.len(), 10);
         assert_eq!(st.made_dirs.len(), 1);
 
