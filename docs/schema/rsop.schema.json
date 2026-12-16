@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lgp result --json",
+  "description": "The Resultant Set of Policy that `lgp result --json` and `lgp result --user <USER> --json` print (docs/COMPATIBILITY.md, section 4). It describes that output only: the saved files under /var/lib/lgp/rsop are lgp's state, and one saved by an earlier release may lack fields this schema requires. A minor release may add a property or an enum value; schema_version changes only with a breaking change. The strings in changes, warnings, detail and errors are messages for people: their wording is not stable.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "scope",
+    "principal",
+    "principal_dn",
+    "time",
+    "online",
+    "dc",
+    "site",
+    "link",
+    "applied",
+    "denied",
+    "extensions",
+    "settings",
+    "native",
+    "errors",
+    "dry_run"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "The version of this schema the output follows.",
+      "const": 1
+    },
+    "scope": {
+      "description": "Computer (machine) or user policy.",
+      "enum": ["machine", "user"]
+    },
+    "principal": {
+      "description": "The computer account (LINUX01$), or the user name.",
+      "type": "string"
+    },
+    "principal_dn": {
+      "description": "The principal's distinguished name.",
+      "type": ["string", "null"]
+    },
+    "principal_sid": {
+      "description": "The principal's SID. Omitted when unknown.",
+      "type": "string"
+    },
+    "sids": {
+      "description": "The SIDs of the principal's token. Omitted when empty.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "time": {
+      "description": "When the refresh ran: local time with its offset, YYYY-MM-DD HH:MM:SS +HH:MM.",
+      "type": "string"
+    },
+    "online": {
+      "description": "false: the domain was unreachable and cached GPOs were applied.",
+      "type": "boolean"
+    },
+    "dc": {
+      "description": "The domain controller the refresh read.",
+      "type": ["string", "null"]
+    },
+    "site": {
+      "description": "The computer's AD site.",
+      "type": ["string", "null"]
+    },
+    "link": {
+      "description": "The link to the domain controller; null offline.",
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/link" }]
+    },
+    "applied": {
+      "description": "The GPOs applied, in order of application: later ones win.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/applied_gpo" }
+    },
+    "denied": {
+      "description": "The GPOs that were not applied, and why.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/denied_gpo" }
+    },
+    "extensions": {
+      "description": "One entry per client-side extension. The order is not stable.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/extension" }
+    },
+    "settings": {
+      "description": "The Linux policies in effect.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/setting" }
+    },
+    "native": { "$ref": "#/$defs/native" },
+    "errors": {
+      "description": "Errors of the refresh (messages for people).",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "dry_run": {
+      "description": "Always false in a saved result: lgp update --dry-run saves nothing.",
+      "type": "boolean"
+    },
+    "watch_fingerprint": {
+      "description": "The change watch's own bookkeeping: not stable. Omitted when empty.",
+      "type": "string"
+    },
+    "watch_user_ticket": {
+      "description": "The change watch's own bookkeeping: not stable. Omitted when false.",
+      "type": "boolean"
+    },
+    "watch_read_at": {
+      "description": "The change watch's own bookkeeping: not stable. Omitted when empty.",
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "link": {
+      "type": "object",
+      "required": ["kbps", "slow", "threshold_kbps", "device"],
+      "properties": {
+        "kbps": {
+          "description": "The interface's speed in kbit/s; null when it cannot be read.",
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "slow": { "type": "boolean" },
+        "threshold_kbps": {
+          "description": "Below this the link is slow; 0 turns detection off.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "device": {
+          "description": "The network interface that routes to the domain controller.",
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "applied_gpo": {
+      "type": "object",
+      "required": ["guid", "name", "som", "enforced", "version"],
+      "properties": {
+        "guid": { "description": "{GUID}, or Local for Local Group Policy.", "type": "string" },
+        "name": { "type": "string" },
+        "som": { "description": "The distinguished name of the container the winning link is on.", "type": "string" },
+        "enforced": { "type": "boolean" },
+        "version": { "description": "The GPO's versionNumber.", "type": "integer", "minimum": 0 }
+      }
+    },
+    "denied_gpo": {
+      "type": "object",
+      "required": ["guid", "name", "som", "reason"],
+      "properties": {
+        "guid": { "type": "string" },
+        "name": { "type": "string" },
+        "som": { "type": "string" },
+        "reason": { "$ref": "#/$defs/deny_reason" }
+      }
+    },
+    "deny_reason": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["reason"],
+          "properties": {
+            "reason": {
+              "enum": ["link_disabled", "inheritance_blocked", "inaccessible", "scope_disabled", "empty", "security_filtering"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["reason", "detail"],
+          "properties": {
+            "reason": { "const": "wmi_filter" },
+            "detail": { "description": "Why the WMI filter denied the GPO (a message for people).", "type": "string" }
+          }
+        }
+      ]
+    },
+    "extension": {
+      "type": "object",
+      "required": ["id", "name", "status", "changes", "warnings", "detail"],
+      "properties": {
+        "id": { "description": "The extension's id, listed in docs/COMPATIBILITY.md section 4.", "type": "string" },
+        "name": { "type": "string" },
+        "status": { "enum": ["ok", "not_applicable", "error"] },
+        "changes": { "type": "array", "items": { "type": "string" } },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "detail": { "type": ["string", "null"] },
+        "items": {
+          "description": "Preference items and what happened to each. Omitted when empty.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/item" }
+        }
+      }
+    },
+    "item": {
+      "type": "object",
+      "required": ["gpo", "kind", "name", "outcome"],
+      "properties": {
+        "gpo": { "description": "The GPO's display name; empty for an item no GPO set.", "type": "string" },
+        "kind": { "description": "Local user, Local group, ... (as GPMC names it).", "type": "string" },
+        "name": { "type": "string" },
+        "outcome": { "enum": ["applied", "skipped", "failed", "removed"] },
+        "detail": { "description": "Omitted when empty.", "type": "string" }
+      }
+    },
+    "setting": {
+      "type": "object",
+      "required": ["id", "category", "name", "state", "values", "winning_gpo"],
+      "properties": {
+        "id": { "description": "The Linux policy's id (docs/COMPATIBILITY.md section 1).", "type": "string" },
+        "category": { "type": "string" },
+        "name": { "type": "string" },
+        "state": { "enum": ["NotConfigured", "Enabled", "Disabled"] },
+        "values": {
+          "description": "[label, value] pairs.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [{ "type": "string" }, { "type": "string" }],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "winning_gpo": { "type": "string" }
+      }
+    },
+    "native": {
+      "description": "The Windows Group Policy settings lgp honors.",
+      "type": "object",
+      "required": ["refresh_minutes", "refresh_offset_minutes", "background_refresh_disabled", "loopback_mode"],
+      "properties": {
+        "refresh_minutes": { "type": ["integer", "null"], "minimum": 0 },
+        "refresh_offset_minutes": { "type": ["integer", "null"], "minimum": 0 },
+        "background_refresh_disabled": { "type": "boolean" },
+        "loopback_mode": { "description": "1 Merge, 2 Replace.", "type": ["integer", "null"], "minimum": 0 },
+        "user_refresh_minutes": { "description": "Omitted when null.", "type": "integer", "minimum": 0 },
+        "user_refresh_offset_minutes": { "description": "Omitted when null.", "type": "integer", "minimum": 0 },
+        "user_refresh_disabled": { "description": "Omitted when false.", "type": "boolean" },
+        "slow_link_wwan": { "description": "Omitted when false.", "type": "boolean" },
+        "slow_link_allowed": {
+          "description": "Lowercase GUIDs of the Windows extensions allowed over a slow link. Omitted when empty.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "change_watch_minutes": { "description": "Omitted when null.", "type": "integer", "minimum": 0 },
+        "change_watch_disabled": { "description": "Omitted when false.", "type": "boolean" }
+      }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+List the Linux policies and where they are stored
+
+Usage: lgp policies [OPTIONS]
+
+Options:
+  -v, --verbose...  More output (-v info, -vv debug)
+  -h, --help        Print help

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`schema_version` in `lgp result --json`**: the JSON now starts with
+  `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
+  (JSON Schema draft 2020-12) describes it. The saved results in `/var/lib/lgp/rsop/`
+  carry the field too; a result saved by an earlier release prints it as well, and one
+  saved by a newer release (a higher `schema_version`) is refused (exit 1) rather than
+  printed as version 1. The version changes only with a breaking change to the JSON.
+  Upgrade note: a script that rejects unknown fields must accept `schema_version`.
+- **The command line is a tested contract**: every exit code comes from one definition
+  (`Exit`, `crates/lgp/src/exit.rs`), and golden files in `crates/lgp/tests/cli/` hold
+  the `--help` of every visible subcommand, so a flag cannot be removed or renamed by
+  accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
 - **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it
   printed "This distribution needs manual PAM setup", and until an admin edited PAM,
   logons ran no user policy and no logon scripts (and on Arch no domain user could log
@@ -77,6 +89,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A unit that is not there or masked has nothing to restart, so its failed
   restart no longer counts, at leave or at a refresh. State saved by earlier versions is
   still read.
+- **`lgp result --all-users --json` is a usage error (exit 2)**, as documented: the
+  parser waived `--all-users`' need for `--html` because `--html` conflicts with
+  `--json`, so the command printed the computer's JSON and exited 0, leaving out the
+  users it was asked for. `--all-users` has no JSON form; read each user's result with
+  `lgp result --user <USER> --json`.
+- **`lgp result --json | head -1` no longer panics**: when the reader closed the pipe,
+  lgp printed "failed printing to stdout: Broken pipe" and exited 101. `lgp result`,
+  `update`, `admx` and `policies` now stop printing quietly and exit with the command's
+  own code.
 
 ## [0.1.0-alpha.8] - 2026-12-15
 

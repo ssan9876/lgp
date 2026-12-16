@@ -6,7 +6,7 @@ use crate::cse::{CseResult, CseStatus};
 use crate::link::LinkInfo;
 use crate::source::Principal;
 use crate::sys::Sys;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use lgp_core::defs::{PolicyState, PolicySummary};
 use lgp_core::gpo::Scope;
 use lgp_core::resolve::{AppliedGpo, DeniedGpo};
@@ -66,8 +66,38 @@ impl NativeSettings {
     }
 }
 
+/// The `schema_version` of `lgp result --json` (and of the saved results):
+/// docs/schema/rsop.schema.json describes this version. It changes only with a
+/// breaking change to the JSON; a field added in a minor release keeps it.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// The `schema_version` field: always [`SCHEMA_VERSION`] when written. Read,
+/// an older version (or none: 0.1.0-alpha.8) is printed as this one, because
+/// a loaded result takes the shape this binary writes; a newer one is refused,
+/// as its fields might mean what this binary cannot tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchemaVersion;
+
+impl Serialize for SchemaVersion {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_u32(SCHEMA_VERSION)
+    }
+}
+
+impl<'de> Deserialize<'de> for SchemaVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        match u64::deserialize(d)? {
+            v if v > u64::from(SCHEMA_VERSION) => Err(serde::de::Error::custom(newer(v))),
+            _ => Ok(SchemaVersion),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rsop {
+    /// First, so that a reader sees it before the rest.
+    #[serde(default)]
+    pub schema_version: SchemaVersion,
     pub scope: Scope,
     pub principal: String,
     pub principal_dn: Option<String>,
@@ -132,11 +162,23 @@ fn path(key: &str) -> String {
     format!("{STATE_DIR}/rsop/{key}.json")
 }
 
+fn newer(version: u64) -> String {
+    format!("it was written by a newer lgp (schema_version {version}; this lgp reads up to {SCHEMA_VERSION}): upgrade lgp, or refresh to replace it")
+}
+
 pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
-    match sys.read_opt(path(key))? {
-        None => Ok(None),
-        Some(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", path(key)))?)),
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: Option<u64>,
     }
+    let Some(b) = sys.read_opt(path(key))? else { return Ok(None) };
+    // Checked first, so that a newer result is not reported as corrupt.
+    if let Ok(Version { schema_version: Some(v) }) = serde_json::from_slice(&b) {
+        if v > u64::from(SCHEMA_VERSION) {
+            bail!("{}: {}", path(key), newer(v));
+        }
+    }
+    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", path(key)))?))
 }
 
 /// The one result `lgp result` cannot do without: `user`'s with `--user`, the
