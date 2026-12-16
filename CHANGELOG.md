@@ -90,10 +90,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but
   cached it under the AD version, so later refreshes kept applying the old settings
   until the GPO was edited again or `lgp update --force` ran. The copy is now downloaded
-  again at each refresh until both versions agree; the warning says so. When SYSVOL does
-  not answer that download, the cached copy is applied, so the refresh stays online as
-  it did before, and the refresh's errors (`lgp result`) say why; any other failure
-  stands, and the cached copy stays in place until the new one replaces it.
+  again at each refresh until both versions agree; the warning says so. When that
+  download cannot reach SYSVOL (no connection, a network status such as
+  `NT_STATUS_IO_TIMEOUT`, or no answer in time), the cached copy is applied and the
+  refresh stays online as it did before, but the run counts as failed: the reason is in
+  the refresh's errors (`lgp result`), `lgp update` exits 1 and `Invoke-LgpUpdate.ps1`
+  reports `Failed` for that computer, although its policy was applied. Any other failure
+  (a refused logon, an access denied, a GPO folder deleted, a Kerberos failure) takes the
+  refresh offline, as before. The cached copy stays in place until the new one replaces
+  it, and one left aside by an interrupted download is put back.
 - **The change watch reads from another domain controller when the last refresh's is
   away** (several domain controllers): it read only from the domain controller of the
   last computer refresh, so after that one stopped every check failed, and changes went

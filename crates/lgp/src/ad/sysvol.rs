@@ -37,6 +37,29 @@ pub fn gpo_cache_dir(guid: &str) -> String {
     format!("{CACHE_DIR}/gpo/{guid}")
 }
 
+/// Where a download puts the GPO's cached copy aside while the new one takes
+/// its name.
+fn aside_dir(guid: &str) -> String {
+    format!("{CACHE_DIR}/gpo/.{guid}.old")
+}
+
+/// The GPO's folder in the cache, put back first when lgp stopped between
+/// putting the cached copy aside and moving the new one in (the folder gone,
+/// the copy aside): otherwise that GPO would have no cached copy at all.
+pub fn cached_dir(sys: &Sys, guid: &str) -> PathBuf {
+    let dir = sys.path(gpo_cache_dir(guid));
+    if plain_guid(guid) && !dir.exists() {
+        let aside = sys.path(aside_dir(guid));
+        if aside.is_dir() {
+            match std::fs::rename(&aside, &dir) {
+                Ok(()) => log::warn!("put back the cached copy of GPO {guid}, left aside by an interrupted download"),
+                Err(e) => log::warn!("cannot put back the cached copy of GPO {guid} from {}: {e}", aside.display()),
+            }
+        }
+    }
+    dir
+}
+
 /// Whether `guid` is `{...}` of letters, digits and dashes: a GPO's cn comes
 /// from AD, and as a folder name a `/` or `..` in it would lead out of the cache.
 /// A GPO of another domain of the forest is keyed `{GUID}@DOMAIN` (a DNS name
@@ -50,8 +73,9 @@ fn plain_guid(key: &str) -> bool {
         && guid.strip_prefix('{').and_then(|g| g.strip_suffix('}')).is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-/// A download that failed on the way to the domain controller (smbclient
-/// did not run, or SYSVOL did not answer): the next refresh may well succeed.
+/// A download that failed on the way to the domain controller (no connection,
+/// or no answer in time): the next refresh may well succeed. A refused logon,
+/// a denied or deleted folder, or a Kerberos failure is no such failure.
 #[derive(Debug)]
 struct Unreachable(String);
 
@@ -72,8 +96,7 @@ impl<'a> Sysvol<'a> {
         if !plain_guid(&gpo.guid) {
             bail!("refusing GPO {:?} ({}): its name is not a GUID, so it cannot name a folder in the GPO cache", gpo.guid, gpo.name());
         }
-        let logical = gpo_cache_dir(&gpo.guid);
-        let dir = self.sys.path(&logical);
+        let dir = cached_dir(self.sys, &gpo.guid);
         let marker = dir.join(VERSION_MARKER);
         let marked = || std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(gpo.version.to_string().as_str());
         // A copy taken while SYSVOL on that domain controller was behind (or
@@ -111,24 +134,25 @@ impl<'a> Sysvol<'a> {
             }
         }
         let script = format!("prompt OFF; recurse ON; lcd \"{}\"; cd \"{}\"; mget *", tmp.display(), rel);
-        let out = self
-            .sys
-            .query(
-                Cmd::new("smbclient")
-                    .arg(format!("//{}/{}", self.server, share))
-                    .args(SMB_SECURITY)
-                    .args(["-t", &self.timeout_secs.to_string(), "-c", &script])
-                    .env("KRB5CCNAME", &self.ccache)
-                    .timeout_secs(self.timeout_secs * 6 + 30),
-            )
-            .map_err(|e| Unreachable(format!("{e:#}")))?;
+        let out = self.sys.query(
+            Cmd::new("smbclient")
+                .arg(format!("//{}/{}", self.server, share))
+                .args(SMB_SECURITY)
+                .args(["-t", &self.timeout_secs.to_string(), "-c", &script])
+                .env("KRB5CCNAME", &self.ccache)
+                .timeout_secs(self.timeout_secs * 6 + 30),
+        )?;
         if !out.ok() || out.stdout.contains("NT_STATUS_") || out.stderr.contains("NT_STATUS_") {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(Unreachable(format!("cannot download GPO {} ({}) from SYSVOL on {}: {}", gpo.name(), gpo.guid, self.server, out.error_text())).into());
+            let why = format!("cannot download GPO {} ({}) from SYSVOL on {}: {}", gpo.name(), gpo.guid, self.server, out.error_text());
+            if unreachable(&out) {
+                return Err(Unreachable(why).into());
+            }
+            bail!(why);
         }
         std::fs::write(tmp.join(VERSION_MARKER), gpo.version.to_string())?;
         // The old copy keeps its place until the new one has taken its name.
-        let old = self.sys.path(format!("{CACHE_DIR}/gpo/.{}.old", gpo.guid));
+        let old = self.sys.path(aside_dir(&gpo.guid));
         let _ = std::fs::remove_dir_all(&old);
         let kept = std::fs::rename(&dir, &old).is_ok();
         if let Err(e) = std::fs::rename(&tmp, &dir) {
@@ -156,6 +180,24 @@ impl<'a> Sysvol<'a> {
         }
         Ok(dir)
     }
+}
+
+/// Whether smbclient failed to reach the server: no TCP connection (its
+/// "Connection to ... failed", before any logon), a network status, or no
+/// answer before lgp's timeout.
+fn unreachable(out: &crate::sys::CmdOut) -> bool {
+    const NETWORK: [&str; 6] = [
+        "NT_STATUS_IO_TIMEOUT",
+        "NT_STATUS_HOST_UNREACHABLE",
+        "NT_STATUS_NETWORK_UNREACHABLE",
+        "NT_STATUS_CONNECTION_REFUSED",
+        "NT_STATUS_CONNECTION_RESET",
+        "NT_STATUS_CONNECTION_DISCONNECTED",
+    ];
+    let text = format!("{}\n{}", out.stdout, out.stderr);
+    (out.code == 124 && text.contains("smbclient timed out after"))
+        || NETWORK.iter().any(|s| text.contains(s))
+        || text.lines().any(|l| l.contains("Connection to ") && l.contains(" failed"))
 }
 
 /// The version in a GPO folder's GPT.INI (`[General] Version`); `None` when
@@ -273,34 +315,95 @@ mod tests {
         let mut warnings = vec![];
         let dir = sv.sync(&gpo, &mut warnings).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        fake.respond("smbclient", 1, "");
-        assert_eq!(sv.sync(&gpo, &mut warnings).unwrap(), dir, "the cached copy");
-        assert_eq!(fake.cmds_of("smbclient").len(), 2, "it was tried");
-        assert!(dir.join("GPT.INI").exists());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("cannot download GPO") && warnings[0].contains("applying the cached copy taken while SYSVOL had version 4"),
-            "{warnings:?}"
-        );
+        // SYSVOL not reached: no connection, a network status, lgp's timeout.
+        let unreachable = [
+            (1, "do_connect: Connection to dc02.corp.example.com failed (Error NT_STATUS_IO_TIMEOUT)"),
+            (1, "do_connect: Connection to dc02.corp.example.com failed (Error NT_STATUS_UNSUCCESSFUL)"),
+            (1, "do_connect: Connection to dc02.corp.example.com failed (Error NT_STATUS_HOST_UNREACHABLE)"),
+            (1, "Connection to dc02.corp.example.com failed (Error NT_STATUS_NETWORK_UNREACHABLE)"),
+            (1, "do_connect: Connection to dc02.corp.example.com failed (Error NT_STATUS_CONNECTION_REFUSED)"),
+            (1, "session setup failed: NT_STATUS_CONNECTION_RESET"),
+            (1, "getting file \\Machine\\Registry.pol: NT_STATUS_CONNECTION_DISCONNECTED"),
+            (124, "\nsmbclient timed out after 60s"),
+        ];
+        for (n, (code, said)) in unreachable.into_iter().enumerate() {
+            fake.respond("smbclient", code, said);
+            assert_eq!(sv.sync(&gpo, &mut warnings).unwrap(), dir, "the cached copy: {said}");
+            assert!(dir.join("GPT.INI").exists());
+            assert_eq!(warnings.len(), n + 1, "{warnings:?}");
+            assert!(
+                warnings[n].contains("cannot download GPO") && warnings[n].contains("applying the cached copy taken while SYSVOL had version 4"),
+                "{warnings:?}"
+            );
+        }
+        assert_eq!(fake.cmds_of("smbclient").len(), 1 + unreachable.len(), "each was tried");
+        let warned = warnings.len();
         sv.force = true;
         assert!(sv.sync(&gpo, &mut vec![]).is_err(), "--force wants a new copy");
         sv.force = false;
         assert!(sv.sync(&Gpo { version: 6, ..gpo.clone() }, &mut vec![]).is_err(), "no copy of version 6");
 
+        // SYSVOL reached, and it refused: the logon, the folder (denied, or
+        // the GPO deleted), Kerberos; or smbclient failed with nothing said.
+        for (code, said) in [
+            (1, "session setup failed: NT_STATUS_LOGON_FAILURE"),
+            (1, "tree connect failed: NT_STATUS_ACCESS_DENIED"),
+            (0, "cd \\corp.example.com\\Policies\\{G}\\: NT_STATUS_OBJECT_NAME_NOT_FOUND"),
+            (1, "gensec_spnego_client_negTokenInit_step: Could not find a suitable mechtype in NEG_TOKEN_INIT\nsession setup failed: NT_STATUS_INVALID_PARAMETER"),
+            (1, ""),
+        ] {
+            fake.respond("smbclient", code, said);
+            let err = sv.sync(&gpo, &mut warnings).unwrap_err();
+            assert!(format!("{err:#}").contains("cannot download GPO"), "{said}: {err:#}");
+        }
         // Failures that do not clear by themselves: a path smbclient is not
         // given, and one that is no UNC path.
         for path in [r"\\corp.example.com\SysVol\corp.example.com\Policies\{G};x", r"\\corp.example.com"] {
             let err = sv.sync(&Gpo { file_sys_path: path.into(), ..gpo.clone() }, &mut warnings).unwrap_err();
             assert!(!format!("{err:#}").contains("cannot download"), "{err:#}");
         }
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.len(), warned, "{warnings:?}");
+        fake.respond("smbclient", 1, unreachable[0].1);
         // The cached copy went while SYSVOL did not answer: nothing to apply.
         let gone = dir.clone();
         fake.on_run("smbclient", move || {
             let _ = std::fs::remove_dir_all(&gone);
         });
         assert!(sv.sync(&gpo, &mut warnings).is_err(), "the cached copy is gone");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.len(), warned, "{warnings:?}");
+    }
+
+    /// lgp stopped between putting the cached copy aside and moving the new
+    /// one in: the copy is put back, for the refresh online and offline,
+    /// rather than the GPO having no cached copy.
+    #[test]
+    fn a_copy_left_aside_is_put_back() {
+        let (_d, sys, fake, gpo) = sysvol_behind();
+        let gpo = Gpo { version: 4, ..gpo };
+        let sv = Sysvol { sys: &sys, server: "dc02.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
+        let dir = sv.sync(&gpo, &mut vec![]).unwrap();
+        let aside = sys.path(aside_dir(&gpo.guid));
+        for _ in 0..2 {
+            std::fs::rename(&dir, &aside).unwrap();
+            // SYSVOL refuses: a download would fail.
+            fake.respond("smbclient", 1, "session setup failed: NT_STATUS_LOGON_FAILURE");
+            assert_eq!(sv.sync(&gpo, &mut vec![]).unwrap(), dir);
+            assert!(dir.join("GPT.INI").exists() && !aside.exists());
+            assert_eq!(fake.cmds_of("smbclient").len(), 1, "the copy put back is of the version: not downloaded");
+            // Offline: the engine's cached copy.
+            std::fs::rename(&dir, &aside).unwrap();
+            assert_eq!(cached_dir(&sys, &gpo.guid), dir);
+            assert!(dir.join(VERSION_MARKER).exists() && !aside.exists());
+        }
+        // A folder in its place is kept; nothing named outside the cache is moved.
+        std::fs::create_dir_all(&aside).unwrap();
+        assert_eq!(cached_dir(&sys, &gpo.guid), dir);
+        assert!(aside.exists() && dir.join("GPT.INI").exists());
+        for made in ["{X}", ".{X}", "../x.old"] {
+            std::fs::create_dir_all(sys.path(format!("{CACHE_DIR}/gpo/{made}"))).unwrap();
+        }
+        assert_eq!(cached_dir(&sys, "{X}/../../x"), sys.path(gpo_cache_dir("{X}/../../x")));
+        assert!(sys.path(format!("{CACHE_DIR}/x.old")).is_dir() && !sys.path(format!("{CACHE_DIR}/x")).exists());
     }
 
     /// A download that cannot take the cached copy's name leaves that copy in

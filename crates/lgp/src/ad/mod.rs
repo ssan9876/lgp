@@ -1175,7 +1175,7 @@ mod tests {
         let gpo = Gpo { file_sys_path: format!(r"\\x\SysVol\x\Policies\{}", other.guid), ..other.clone() };
         let dir = refresh.fetch_gpo(&gpo).unwrap();
         std::fs::write(dir.join("GPT.INI"), "[General]\r\nVersion=4\r\n").unwrap();
-        fake.respond(&format!("smbclient //{OTHER_DC}/"), 1, "");
+        fake.respond(&format!("smbclient //{OTHER_DC}/"), 1, &format!("do_connect: Connection to {OTHER_DC} failed (Error NT_STATUS_HOST_UNREACHABLE)"));
         assert_eq!(refresh.fetch_gpo(&gpo).unwrap(), dir);
         let warnings = refresh.take_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
