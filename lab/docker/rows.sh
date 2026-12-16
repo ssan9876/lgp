@@ -45,6 +45,7 @@ check() {
 sync_dcs() {
   [ "$TWO_DC" = 1 ] && docker exec lgplab-dc02 true 2>/dev/null && docker exec lgplab-dc01 true 2>/dev/null || return 0
   local nc
+  docker exec lgplab-dc02 samba-tool drs kcc dc01 -U Administrator --password="$P" >/dev/null 2>&1
   for nc in "$B" "CN=Configuration,$B"; do
     docker exec lgplab-dc02 samba-tool drs replicate dc02 dc01 "$nc" -U Administrator --password="$P" >/dev/null 2>&1
     docker exec lgplab-dc02 samba-tool drs replicate dc01 dc02 "$nc" -U Administrator --password="$P" >/dev/null 2>&1

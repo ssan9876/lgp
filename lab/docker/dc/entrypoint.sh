@@ -61,6 +61,9 @@ fi
 if [ "${ROLE:-provision}" = join ]; then
   # Samba does not replicate SYSVOL: pull dc01's copy every minute (rsync, as the Samba wiki says).
   ( while sleep 60; do /sysvol-sync.sh >/dev/null 2>&1 || echo "sysvol-sync failed"; done ) &
+  # dc01 replicates from this DC only once its KCC has made a connection for it, at
+  # its next run (every 5 minutes): ask both KCCs to run once this DC answers.
+  ( sleep 30; for d in dc02 dc01; do samba-tool drs kcc "$d" -U Administrator --password="$ADMIN_PASS" >/dev/null 2>&1; done ) &
 else
   # Serve SYSVOL (and idmap.ldb, for a joining DC) to the other DC, read-only.
   printf 'sysvol:%s\n' "$ADMIN_PASS" > /etc/rsyncd.secrets; chmod 600 /etc/rsyncd.secrets

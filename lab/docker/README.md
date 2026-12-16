@@ -59,7 +59,9 @@ domain as a DC (`samba-tool domain join ... DC`) in a new site `Branch`, at the 
 adds `Branch` to the site link `DEFAULTIPSITELINK` (with change notification and a
 15-minute interval): `samba-tool sites create` puts a new site in no site link, and
 a DC in such a site loses its replication partners at the first KCC run, so it
-never receives another change. Samba replicates the
+never receives another change. Half a minute after it starts, dc02 also asks both
+KCCs to run: dc01 replicates from dc02 only once its KCC has made a connection
+for it, otherwise at its next run, up to 5 minutes later. Samba replicates the
 directory between DCs but **not SYSVOL**: as the Samba wiki says ("Rsync based SysVol
 replication workaround"), dc01 serves SYSVOL read-only over rsync and dc02 pulls it
 every minute, ACLs included (`docker exec lgplab-dc02 /sysvol-sync.sh` pulls at
