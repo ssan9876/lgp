@@ -1082,6 +1082,13 @@ realm during `apt install`; `lgp join` installs it without asking. Run `sudo lgp
 before removing the package: removal only stops and disables the service (logins keep
 working). It does not run the computer shutdown scripts, then or at the next shutdown.
 
+Upgrade by installing the newer package over the older one (`sudo apt install
+./lgp_<new>.deb`, `sudo dnf upgrade ./lgp-<new>.rpm`): the running service restarts on
+the new binary, and a refresh the older lgp is still running finishes before the new lgp
+starts one. Going back to 0.1.0-alpha.8 works the same way (`apt install
+--allow-downgrades`, `dnf downgrade`), without the format check of later releases; both
+were tested on Ubuntu 24.04 and Rocky Linux 9 ([docs/LAB.md](docs/LAB.md#upgrades)).
+
 A computer joined with the tarball moves to the package by installing it: the running
 service restarts on the package's `/usr/sbin/lgp`. The unit files that join wrote to
 `/etc/systemd/system` (same text) stay in front of the package's until `lgp leave`.

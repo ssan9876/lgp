@@ -570,14 +570,85 @@ row 4 (fixes in CHANGELOG.md).
    now reads such a GPO, and downloads it, from a DC of the GPO's domain, as Windows
    does, when that domain is one of the forest's (its crossRef in
    `CN=Partitions,CN=Configuration,...`; a link naming any other domain is ignored with
-   a warning, once for each connection). Such a GPO is cached as `{GUID}@DOMAIN`, apart from the own domain's
-   GPO of the same GUID. When the child's DC is new, DCA may answer NXDOMAIN for
+   a warning, once for each connection). Such a GPO is cached as `{GUID}@DOMAIN`, apart
+   from the own domain's GPO of the same GUID. When the child's DC is new, DCA may answer NXDOMAIN for
    `_ldap._tcp.child.lgpmulti.test` for up to 15 minutes (it cached the answer from
    before DCC registered): `Clear-DnsServerCache` on DCA, or wait.
 6. A computer account deleted while a DC is off lives on there: a join through that DC
    reuses it, and replication deletes it again a moment later ("Client 'MDC-CLI$' not
    found in Kerberos database"; `lgp leave` and join again). This is AD's, not lgp's;
    delete accounts with every DC up.
+
+### Upgrades
+
+From the released 0.1.0-alpha.8 packages to a package built from main at `9669a6a`,
+on 2026-12-16, against Windows Server 2025 as in the matrix above (Proxmox cloud images,
+1 GB of RAM, `OU=lgp-test`). The branch's package was built as version
+`0.1.0-alpha.8.main` (`packaging/build.sh 0.1.0-alpha.8.main ...`), which dpkg and rpm
+sort after `0.1.0~alpha.8`, so `apt` and `dnf` treat it as an upgrade; `lgp --version`
+still says 0.1.0-alpha.8, the Cargo version. Sixteen GPOs linked to the clients' OU set
+every extension that keeps state: sudo and MOTD, SSH (password logins, `AllowGroups`),
+the firewall, *Install packages* (`tree`, *Uninstall when removed*), *Services that must
+not run* (`cron`, `crond`), a startup script, environment variables, Local Users and
+Groups (row 18's Administrators item, group `lgptest` removed with the GPO, user
+`svc-test`), Scheduled Tasks (a daily task removed with the GPO and an Immediate Task),
+Environment, Files and Folders preferences (one item of each removed with the GPO, one
+tattooed), Security Settings (password length, complexity, lockout, maximum age,
+history), Restricted Groups (Administrators = `LGP Linux Admins`, `lgp-jdoe`, the
+image's `lgpadmin`), time servers (domain controllers), automatic updates, journald,
+SELinux permissive (Rocky), AppArmor complain for cupsd (Ubuntu) and a trusted root
+imported into a GPO. Each step compared every file under `/etc`, `/usr/local`,
+`/var/lib/lgp`, `/srv`, `/opt` and the lgp package's paths (type, mode, owner, SHA-256),
+the package list, unit states, the nftables ruleset and the SELinux and AppArmor modes
+before and after it.
+
+| Step | Ubuntu 24.04.5 | Rocky Linux 9.9 |
+|---|---|---|
+| U1: alpha.8 `.deb`/`.rpm` installed, joined, the 16 GPOs applied; a second `lgp update` changes nothing | PASS | PASS |
+| U2a: upgrade window: an alpha.8 `lgp -v update` holding `/run/lgp.lock`, stopped with `kill -STOP`; `apt install ./lgp_0.1.0-alpha.8.main-1_amd64.deb` / `dnf upgrade ./lgp-0.1.0-alpha.8.main-1.x86_64.rpm`; then a new `lgp -v update` and a new `lgp update` | PASS (1) | PASS (1) |
+| U2b: after the upgrade `/run/lgp.lock` and `/run/lgp-refresh.lock` are `0600 root`; the daemon runs the new `/usr/sbin/lgp` | PASS | PASS |
+| U2c: `state.json` gains `"format": 1` with nothing lost: the same 24 / 20 managed files, 16 / 17 extension records and 8 / 5 made-directory lists, every record equal | PASS (2) | PASS (2) |
+| U2d: the first refresh by the new lgp changes no file, package, unit, firewall rule or mode | PASS | PASS |
+| U2e: unlinking the GPOs one by one, an `lgp update` after each: every refresh exit 0, and the system ends as it was right after the join, but for what stays by design (3) | PASS | PASS |
+| U3a: GPOs linked again; downgrade to alpha.8 (`apt install --allow-downgrades ./lgp_0.1.0-alpha.8-1_amd64.deb`, `dnf downgrade ./lgp-0.1.0-alpha.8-1.x86_64.rpm`): the service restarts on alpha.8, which reads the format 1 `state.json`, refreshes and changes nothing, and writes the file back without `format` | PASS (4) | PASS (4) |
+| U3b: upgrade again: `state.json` and every file, package and unit as before the downgrade | PASS | PASS |
+| U4a: `apt remove lgp` / `dnf remove lgp` while joined: the "still joined" warning, units disabled and gone, `/usr/sbin/lgp` gone; `/etc/lgp`, `/var/lib/lgp`, `/var/cache/lgp` and every applied setting kept; SSSD running, `id lgp-jdoe` resolves | PASS | PASS, but bug #36 (5) |
+| U4b: `apt purge lgp`: removes nothing more (no package conffiles); rpm has no purge | PASS | n/a |
+| U4c: reinstall the package: the hint to re-enable the service, `lgp.service` disabled; `lgp leave`: every policy reverted, the computer account deleted, the system as before the join but for what stays by design (3) and what the packages added | PASS (6) | PASS (7) |
+
+1. The service's restart by the package (`try-restart --no-block`, so `apt` and `dnf`
+   returned in 3 to 8 s) ran the new `lgp update` (`ExecStartPre`), which took the new lock
+   and logged `waiting for lgp process <pid>, an older lgp, to release /run/lgp.lock`; the
+   old process's program then read `/usr/sbin/lgp (deleted)`. The two `lgp update` started
+   by hand waited behind it on `/run/lgp-refresh.lock`. 20 seconds later nothing had
+   ended; after `kill -CONT` the old refresh ended first (exit 0), then the service's,
+   then the two by hand, one after the other (exit 0 each). A plain `lgp update` logs at
+   warning level, so its wait is silent: the line shows with `-v` (the lab set
+   `RUST_LOG=info` in systemd's environment to see it from the service).
+2. The only difference: `false` values of the time and automatic-update records'
+   `reload_pending` are no longer written (the field is now a reason, absent when no
+   reload is pending), and the automatic-update record gains `"dnf5": false` on Rocky.
+3. As the rows of section 5 say: the tattooed preference items (Files' `/etc/acme/*.conf`,
+   Folders' `/var/lib/Acme/cache`, `ACME_HOME` in `/etc/lgp/environment` and its
+   `environment.d`, `profile.d` and `system.conf.d` files, the Immediate Task's unit, the
+   user `svc-test`). On Ubuntu `/etc/ssl/certs` keeps two dangling links per removed
+   trusted root, because `update-ca-certificates` without `--fresh` leaves them: bug #44,
+   the same in alpha.8.
+4. alpha.8 does as COMPATIBILITY.md says: no format check, the field ignored and dropped
+   at the next save. It also drops record fields it does not know: the automatic-update
+   record's `dnf5` (false on Rocky 9, so the next upgrade reads the same default; on a
+   dnf5 system, Fedora 41 and later, not tested). No protection, but nothing lost on
+   these two clients.
+5. dnf also removed the 35 packages the lgp package had pulled in (adcli, sssd, sssd-ad,
+   krb5-workstation, samba-client, oddjob-mkhomedir, nftables, ...): bug #36. SSSD kept
+   running from sssd-common, which stayed. Reinstalling the package installed them again,
+   and `lgp leave` then worked.
+6. `krb5-user` and the MIT Kerberos alternatives stay (join installed them), and
+   `/etc/krb5.conf` is krb5-config's own file, which join backed up and leave restored.
+7. The Rocky 9 cloud image has no authselect profile before the join; leave selects
+   `minimal` (`restore_authselect` in `crates/lgp/src/pam_setup.rs`), so `/etc/pam.d/system-auth`
+   and its siblings and `/etc/nsswitch.conf` become authselect's links, with a local-only
+   stack.
 
 ## 6. When something fails
 
