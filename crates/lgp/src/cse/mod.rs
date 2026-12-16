@@ -255,7 +255,8 @@ pub fn all() -> Vec<Box<dyn Cse>> {
     ]
 }
 
-/// Runs one CSE and turns its outcome into a report line.
+/// Runs one CSE and turns its outcome into a report line. A record it failed on
+/// because it did not read goes into `State::unreadable`, for `lgp leave`.
 pub fn run(cse: &dyn Cse, mut ctx: CseCtx) -> CseResult {
     let outcome = cse.apply(&mut ctx);
     let (status, detail) = match outcome {
