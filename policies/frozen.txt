@@ -1,0 +1,139 @@
+# The names GPOs store for the Linux policies, frozen for lgp 1.x (docs/COMPATIBILITY.md,
+# section 1). Generated from policies/linux.yaml; the admx_freeze tests in
+# crates/lgp-core/src/frozen_tests.rs fail when linux.yaml no longer matches this file.
+#
+# A new policy, element or enum value is a minor change: add the line the test prints.
+# Changing or removing a line breaks every GPO that stores the old name: that is a
+# major-version change, made only by editing this file by hand.
+#
+# Columns: <policy>[.<element>]  <class>  <key under @root>  <value name, or list subkey>
+# <type>  [<enum values>]. Types: state (DWORD 1 Enabled, 0 Disabled), boolean and decimal
+# (DWORD), text and enum (REG_SZ), multitext (REG_MULTI_SZ), list (subkey with Item1,
+# Item2, ...), list-named (subkey with one value per name).
+@namespace  LinuxGP.Policies
+@prefix  linuxgp
+@root  Software\Policies\LinuxGP
+SshPermitRootLogin                     Machine  SSH            SshPermitRootLogin                     state
+SshPermitRootLogin.Mode                Machine  SSH            SshPermitRootLogin_Mode                enum        no,prohibit-password,yes
+SshPasswordAuthentication              Machine  SSH            SshPasswordAuthentication              state
+SshAllowGroups                         Machine  SSH            SshAllowGroups                         state
+SshAllowGroups.Groups                  Machine  SSH            SshAllowGroups_Groups                  list
+SshMaxAuthTries                        Machine  SSH            SshMaxAuthTries                        state
+SshMaxAuthTries.Tries                  Machine  SSH            SshMaxAuthTries_Tries                  decimal
+SshX11Forwarding                       Machine  SSH            SshX11Forwarding                       state
+SshIdleTimeout                         Machine  SSH            SshIdleTimeout                         state
+SshIdleTimeout.IntervalSeconds         Machine  SSH            SshIdleTimeout_IntervalSeconds         decimal
+SshIdleTimeout.CountMax                Machine  SSH            SshIdleTimeout_CountMax                decimal
+SshBanner                              Machine  SSH            SshBanner                              state
+SshBanner.Text                         Machine  SSH            SshBanner_Text                         multitext
+SshCustomDirectives                    Machine  SSH            SshCustomDirectives                    state
+SshCustomDirectives.Lines              Machine  SSH            SshCustomDirectives_Lines              list
+SudoAdmins                             Machine  Sudo           SudoAdmins                             state
+SudoAdmins.Groups                      Machine  Sudo           SudoAdmins_Groups                      list
+SudoAdmins.Users                       Machine  Sudo           SudoAdmins_Users                       list
+SudoAdmins.NoPassword                  Machine  Sudo           SudoAdmins_NoPassword                  boolean
+SudoRules                              Machine  Sudo           SudoRules                              state
+SudoRules.Rules                        Machine  Sudo           SudoRules_Rules                        list
+LogonRestrict                          Machine  Logon          LogonRestrict                          state
+LogonRestrict.AllowGroups              Machine  Logon          LogonRestrict_AllowGroups              list
+LogonRestrict.AllowUsers               Machine  Logon          LogonRestrict_AllowUsers               list
+LogonRestrict.DenyGroups               Machine  Logon          LogonRestrict_DenyGroups               list
+LogonBanner                            Machine  Messages       LogonBanner                            state
+LogonBanner.Text                       Machine  Messages       LogonBanner_Text                       multitext
+Motd                                   Machine  Messages       Motd                                   state
+Motd.Text                              Machine  Messages       Motd_Text                              multitext
+SysctlSettings                         Machine  Kernel         SysctlSettings                         state
+SysctlSettings.Parameters              Machine  Kernel         SysctlSettings_Parameters              list-named
+BlockedKernelModules                   Machine  Kernel         BlockedKernelModules                   state
+BlockedKernelModules.Modules           Machine  Kernel         BlockedKernelModules_Modules           list
+BlockUsbStorage                        Machine  Kernel         BlockUsbStorage                        state
+SoftwareInstall                        Machine  Software       SoftwareInstall                        state
+SoftwareInstall.Packages               Machine  Software       SoftwareInstall_Packages               list
+SoftwareInstall.UninstallWhenRemoved   Machine  Software       SoftwareInstall_UninstallWhenRemoved   boolean
+SoftwareRemove                         Machine  Software       SoftwareRemove                         state
+SoftwareRemove.Packages                Machine  Software       SoftwareRemove_Packages                list
+ServicesEnable                         Machine  Services       ServicesEnable                         state
+ServicesEnable.Units                   Machine  Services       ServicesEnable_Units                   list
+ServicesDisable                        Machine  Services       ServicesDisable                        state
+ServicesDisable.Units                  Machine  Services       ServicesDisable_Units                  list
+ServicesMask                           Machine  Services       ServicesMask                           state
+ServicesMask.Units                     Machine  Services       ServicesMask_Units                     list
+FirewallEnable                         Machine  Firewall       FirewallEnable                         state
+FirewallEnable.DefaultInbound          Machine  Firewall       FirewallEnable_DefaultInbound          enum        drop,accept
+FirewallEnable.AllowPing               Machine  Firewall       FirewallEnable_AllowPing               boolean
+FirewallEnable.AlwaysAllowSsh          Machine  Firewall       FirewallEnable_AlwaysAllowSsh          boolean
+FirewallAllowTcp                       Machine  Firewall       FirewallAllowTcp                       state
+FirewallAllowTcp.Rules                 Machine  Firewall       FirewallAllowTcp_Rules                 list
+FirewallAllowUdp                       Machine  Firewall       FirewallAllowUdp                       state
+FirewallAllowUdp.Rules                 Machine  Firewall       FirewallAllowUdp_Rules                 list
+EnvironmentVariables                   Machine  Environment    EnvironmentVariables                   state
+EnvironmentVariables.Variables         Machine  Environment    EnvironmentVariables_Variables         list-named
+Proxy                                  Machine  Environment    Proxy                                  state
+Proxy.HttpProxy                        Machine  Environment    Proxy_HttpProxy                        text
+Proxy.HttpsProxy                       Machine  Environment    Proxy_HttpsProxy                       text
+Proxy.NoProxy                          Machine  Environment    Proxy_NoProxy                          text
+UserEnvironmentVariables               User     Environment    UserEnvironmentVariables               state
+UserEnvironmentVariables.Variables     User     Environment    UserEnvironmentVariables_Variables     list-named
+PasswordQuality                        Machine  Security       PasswordQuality                        state
+PasswordQuality.MinLength              Machine  Security       PasswordQuality_MinLength              decimal
+PasswordQuality.MinClasses             Machine  Security       PasswordQuality_MinClasses             decimal
+PasswordQuality.MaxRepeat              Machine  Security       PasswordQuality_MaxRepeat              decimal
+PasswordQuality.DictionaryCheck        Machine  Security       PasswordQuality_DictionaryCheck        boolean
+PasswordQuality.EnforceForRoot         Machine  Security       PasswordQuality_EnforceForRoot         boolean
+PasswordAgeExistingAccounts            Machine  Security       PasswordAgeExistingAccounts            state
+SelinuxMode                            Machine  Security       SelinuxMode                            state
+SelinuxMode.Mode                       Machine  Security       SelinuxMode_Mode                       enum        enforcing,permissive
+AppArmorComplainProfiles               Machine  Security       AppArmorComplainProfiles               state
+AppArmorComplainProfiles.Profiles      Machine  Security       AppArmorComplainProfiles_Profiles      list
+EnterpriseRoots                        Machine  Certificates   EnterpriseRoots                        state
+SmartcardNtAuth                        Machine  Certificates   SmartcardNtAuth                        state
+GnomeScreenLock                        Machine  Desktop\GNOME  GnomeScreenLock                        state
+GnomeScreenLock.IdleDelaySeconds       Machine  Desktop\GNOME  GnomeScreenLock_IdleDelaySeconds       decimal
+GnomeScreenLock.LockDelaySeconds       Machine  Desktop\GNOME  GnomeScreenLock_LockDelaySeconds       decimal
+GnomeSettings                          Machine  Desktop\GNOME  GnomeSettings                          state
+GnomeSettings.Settings                 Machine  Desktop\GNOME  GnomeSettings_Settings                 list-named
+GnomeSettings.Lock                     Machine  Desktop\GNOME  GnomeSettings_Lock                     boolean
+UserGnomeWallpaper                     User     Desktop\GNOME  UserGnomeWallpaper                     state
+UserGnomeWallpaper.Picture             User     Desktop\GNOME  UserGnomeWallpaper_Picture             text
+UserGnomeWallpaper.Style               User     Desktop\GNOME  UserGnomeWallpaper_Style               enum        zoom,scaled,stretched,centered,wallpaper,spanned
+UserGnomeWallpaper.Lock                User     Desktop\GNOME  UserGnomeWallpaper_Lock                boolean
+UserGnomeScreenSaver                   User     Desktop\GNOME  UserGnomeScreenSaver                   state
+UserGnomeScreenSaver.IdleDelaySeconds  User     Desktop\GNOME  UserGnomeScreenSaver_IdleDelaySeconds  decimal
+UserGnomeScreenSaver.Lock              User     Desktop\GNOME  UserGnomeScreenSaver_Lock              boolean
+UserGnomeScreenLock                    User     Desktop\GNOME  UserGnomeScreenLock                    state
+UserGnomeScreenLock.LockDelaySeconds   User     Desktop\GNOME  UserGnomeScreenLock_LockDelaySeconds   decimal
+UserGnomeScreenLock.Lock               User     Desktop\GNOME  UserGnomeScreenLock_Lock               boolean
+UserGnomeFavoriteApps                  User     Desktop\GNOME  UserGnomeFavoriteApps                  state
+UserGnomeFavoriteApps.Apps             User     Desktop\GNOME  UserGnomeFavoriteApps_Apps             list
+UserGnomeFavoriteApps.Lock             User     Desktop\GNOME  UserGnomeFavoriteApps_Lock             boolean
+UserGnomeProxy                         User     Desktop\GNOME  UserGnomeProxy                         state
+UserGnomeProxy.Mode                    User     Desktop\GNOME  UserGnomeProxy_Mode                    enum        manual,auto,none
+UserGnomeProxy.HttpProxy               User     Desktop\GNOME  UserGnomeProxy_HttpProxy               text
+UserGnomeProxy.HttpsProxy              User     Desktop\GNOME  UserGnomeProxy_HttpsProxy              text
+UserGnomeProxy.AutoConfigUrl           User     Desktop\GNOME  UserGnomeProxy_AutoConfigUrl           text
+UserGnomeProxy.IgnoreHosts             User     Desktop\GNOME  UserGnomeProxy_IgnoreHosts             text
+UserGnomeProxy.Lock                    User     Desktop\GNOME  UserGnomeProxy_Lock                    boolean
+UserGnomeSettings                      User     Desktop\GNOME  UserGnomeSettings                      state
+UserGnomeSettings.Settings             User     Desktop\GNOME  UserGnomeSettings_Settings             list-named
+UserGnomeSettings.Lock                 User     Desktop\GNOME  UserGnomeSettings_Lock                 boolean
+TimeServers                            Machine  System         TimeServers                            state
+TimeServers.Source                     Machine  System         TimeServers_Source                     enum        dcs,list
+TimeServers.Servers                    Machine  System         TimeServers_Servers                    list
+TimeServers.KeepDistributionServers    Machine  System         TimeServers_KeepDistributionServers    boolean
+AutomaticUpdates                       Machine  System         AutomaticUpdates                       state
+AutomaticUpdates.Mode                  Machine  System         AutomaticUpdates_Mode                  enum        off,download,security,all
+AutomaticUpdates.Time                  Machine  System         AutomaticUpdates_Time                  text
+AutomaticUpdates.Reboot                Machine  System         AutomaticUpdates_Reboot                enum        never,when-needed
+AutomaticUpdates.RebootTime            Machine  System         AutomaticUpdates_RebootTime            text
+JournaldLimits                         Machine  System         JournaldLimits                         state
+JournaldLimits.Storage                 Machine  System         JournaldLimits_Storage                 enum        default,auto,persistent,volatile
+JournaldLimits.MaxUseMB                Machine  System         JournaldLimits_MaxUseMB                decimal
+JournaldLimits.KeepFreeMB              Machine  System         JournaldLimits_KeepFreeMB              decimal
+JournaldLimits.MaxRetentionDays        Machine  System         JournaldLimits_MaxRetentionDays        decimal
+JournaldLimits.ForwardToSyslog         Machine  System         JournaldLimits_ForwardToSyslog         enum        default,yes,no
+JournaldLimits.Compress                Machine  System         JournaldLimits_Compress                enum        default,yes,no
+UserPolicyRefresh                      Machine  GroupPolicy    UserPolicyRefresh                      state
+UserPolicyRefresh.IntervalMinutes      Machine  GroupPolicy    UserPolicyRefresh_IntervalMinutes      decimal
+UserPolicyRefresh.OffsetMinutes        Machine  GroupPolicy    UserPolicyRefresh_OffsetMinutes        decimal
+ChangeWatch                            Machine  GroupPolicy    ChangeWatch                            state
+ChangeWatch.IntervalMinutes            Machine  GroupPolicy    ChangeWatch_IntervalMinutes            decimal

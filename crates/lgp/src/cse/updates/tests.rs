@@ -298,6 +298,128 @@ fn a_failed_daemon_reload_is_retried() {
     assert_eq!(systemctl_since(&h, n), [IS_ENABLED, "systemctl daemon-reload", "systemctl try-restart dnf-automatic.timer"]);
 }
 
+fn pending(h: &Harness) -> bool {
+    h.state.cse_get::<UpdatesState>(ID).reload_pending
+}
+
+/// Issue #42: a failing re-arm never blocks "Off": `disable --now` runs on the
+/// first refresh. A timer being disabled is not restarted (nothing to re-arm),
+/// so a failing try-restart is not even run; a failing daemon-reload is kept
+/// and reported Error at each refresh until it succeeds.
+#[test]
+fn dnf_off_disables_the_timer_though_the_reload_fails() {
+    for failing in ["systemctl try-restart dnf-automatic.timer", "systemctl daemon-reload"] {
+        let mut h = rocky("enabled");
+        enable(&mut h, "security");
+        assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+        h.fake.respond(failing, 1, "");
+        enable(&mut h, "off");
+        let n = h.fake.commands().len();
+        let r = h.run(&AutomaticUpdates);
+        let ran = systemctl_since(&h, n);
+        assert!(ran.iter().any(|c| c == "systemctl disable --now dnf-automatic.timer"), "{failing}: {ran:?}");
+        assert!(!ran.iter().any(|c| c.starts_with("systemctl try-restart")), "{failing}: nothing to re-arm: {ran:?}");
+        assert_eq!(h.state.cse_get::<UpdatesState>(ID).timer_was, "enabled", "{failing}");
+        h.fake.respond(IS_ENABLED, 1, "disabled\n");
+        if failing.ends_with("try-restart dnf-automatic.timer") {
+            assert_eq!(r.status, CseStatus::Ok, "{failing}: {:?}", r.detail);
+            assert!(!pending(&h), "{failing}");
+            continue;
+        }
+        assert_eq!(r.status, CseStatus::Error, "{failing}");
+        assert!(r.detail.as_deref().unwrap_or_default().contains("daemon-reload"), "{:?}", r.detail);
+        assert!(pending(&h));
+        let n = h.fake.commands().len();
+        assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "still failing");
+        assert_eq!(systemctl_since(&h, n), [IS_ENABLED, "systemctl daemon-reload"]);
+        h.fake.respond(failing, 0, "");
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(!pending(&h));
+        assert_eq!(count(&h, "systemctl disable --now dnf-automatic.timer"), 1);
+    }
+}
+
+/// Issue #42: a first apply whose daemon-reload fails still enables the timer;
+/// the reload, then the re-arm of the now enabled timer, are retried.
+#[test]
+fn dnf_first_apply_enables_the_timer_though_daemon_reload_fails() {
+    let mut h = rocky("disabled");
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error);
+    assert!(h.fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", h.fake.commands());
+    assert!(r.changes.iter().any(|c| c == "enabled dnf-automatic.timer"), "{:?}", r.changes);
+    let st: UpdatesState = h.state.cse_get(ID);
+    assert_eq!((st.timer_was.as_str(), st.reload_pending), ("disabled", true));
+
+    h.fake.respond(IS_ENABLED, 0, "enabled\n");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "still failing");
+    h.fake.respond("systemctl daemon-reload", 0, "");
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert_eq!(systemctl_since(&h, n), [IS_ENABLED, "systemctl daemon-reload", "systemctl try-restart dnf-automatic.timer"]);
+    assert_eq!(count(&h, "systemctl enable --now dnf-automatic.timer"), 1);
+    assert!(!pending(&h));
+
+    // Both failing: both reported.
+    let mut h = rocky("disabled");
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    h.fake.respond("systemctl enable --now dnf-automatic.timer", 1, "");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error);
+    let detail = r.detail.unwrap_or_default();
+    assert!(detail.contains("enable --now") && detail.contains("daemon-reload"), "{detail}");
+    assert!(pending(&h));
+}
+
+/// Issue #42: the revert's disable of the timer lgp enabled runs though the
+/// reload that drops lgp's run time fails, and the reload is retried.
+#[test]
+fn dnf_revert_disables_the_timer_though_daemon_reload_fails() {
+    let mut h = rocky("disabled");
+    enable(&mut h, "security");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    h.fake.respond(IS_ENABLED, 0, "enabled\n");
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    h.clear();
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
+    let ran = systemctl_since(&h, n);
+    assert!(ran.iter().any(|c| c == "systemctl disable --now dnf-automatic.timer"), "{ran:?}");
+    assert!(!ran.iter().any(|c| c.starts_with("systemctl try-restart")), "{ran:?}");
+    assert!(h.state.files.is_empty());
+    let st: UpdatesState = h.state.cse_get(ID);
+    assert_eq!((st.timer_was.as_str(), st.reload_pending), ("", true), "put back; the reload still owed");
+
+    h.fake.respond(IS_ENABLED, 1, "disabled\n");
+    h.fake.respond("systemctl daemon-reload", 0, "");
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert_eq!(systemctl_since(&h, n), [IS_ENABLED, "systemctl daemon-reload"]);
+    assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+}
+
+/// Issue #42, apt: "Off" is written on the first refresh though the reload
+/// fails (nothing follows the reload there), and Error is reported until it works.
+#[test]
+fn apt_off_is_written_though_the_reload_fails() {
+    let mut h = ubuntu();
+    enable(&mut h, "security");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    enable(&mut h, "off");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
+    assert!(h.file(APT_CONF).unwrap().contains("APT::Periodic::Unattended-Upgrade \"0\";\n"));
+    assert!(h.file(APT_UPGRADE_TIMER_DROPIN).is_none());
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "still failing");
+    h.fake.respond("systemctl daemon-reload", 0, "");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert!(!pending(&h));
+}
+
 /// "Off" stops a timer the admin enabled; revert enables it again.
 #[test]
 fn dnf_off_disables_the_timer_and_revert_enables_it() {
