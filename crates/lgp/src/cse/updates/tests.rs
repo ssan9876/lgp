@@ -362,6 +362,17 @@ fn dnf_first_apply_enables_the_timer_though_daemon_reload_fails() {
     assert_eq!(systemctl_since(&h, n), [IS_ENABLED, "systemctl daemon-reload", "systemctl try-restart dnf-automatic.timer"]);
     assert_eq!(count(&h, "systemctl enable --now dnf-automatic.timer"), 1);
     assert!(!pending(&h));
+
+    // Both failing: both reported.
+    let mut h = rocky("disabled");
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    h.fake.respond("systemctl enable --now dnf-automatic.timer", 1, "");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error);
+    let detail = r.detail.unwrap_or_default();
+    assert!(detail.contains("enable --now") && detail.contains("daemon-reload"), "{detail}");
+    assert!(pending(&h));
 }
 
 /// Issue #42: the revert's disable of the timer lgp enabled runs though the

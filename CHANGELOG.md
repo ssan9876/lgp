@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Automatic Updates, a failing timer reload blocked turning updates off or on** (RHEL
+  family, a regression in 0.1.0-alpha.8): since a failed `systemctl daemon-reload` or
+  `systemctl try-restart dnf-automatic.timer` is retried at each refresh, the refresh
+  stopped at that failure before enabling or disabling the timer, so while it kept
+  failing, *Off* never ran `systemctl disable --now dnf-automatic.timer` (dnf-automatic
+  kept installing updates the policy turned off), a first apply never enabled the timer,
+  and removing the policy never put the timer back as it was. The timer is now enabled or
+  disabled whatever the reload did, the failure is still retried and reported Error until
+  it succeeds, and a timer being disabled is no longer restarted first.
+
 ## [0.1.0-alpha.8] - 2026-12-15
 
 ### Changed
