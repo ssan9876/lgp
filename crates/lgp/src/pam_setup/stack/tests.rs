@@ -112,7 +112,7 @@ fn arch_stock_stack_gets_lgps_lines_once_and_leave_restores_it() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     let paths: Vec<&str> = out.edited.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(paths, ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"]);
-    assert_eq!(saved, [out.edited.clone()], "recorded once, before the writes");
+    assert_eq!(saved, std::slice::from_ref(&out.edited), "recorded once, before the writes");
 
     // system-login: exactly lgp's two lines, last in the session stack (after pam_systemd).
     assert_eq!(read(&sys, "/etc/pam.d/system-login").unwrap(), format!("{ARCH_SYSTEM_LOGIN}{}", hook_block()));
@@ -358,7 +358,7 @@ fn missing_lines_are_put_back_with_a_warning() {
     let (again, saved) = run(&sys, Family::Arch, &out.edited);
     assert_eq!(again.warnings, ["lgp's lines were missing from /etc/pam.d/system-login: put back"]);
     assert_eq!(again.changes, ["put lgp's lines back in /etc/pam.d/system-login"]);
-    assert_eq!(saved, [out.edited.clone()]);
+    assert_eq!(saved, std::slice::from_ref(&out.edited));
     assert_eq!(find(&read(&sys, "/etc/pam.d/system-login").unwrap(), Kind::Hook), Found::Present);
 
     let (_d, sys, _fake) = testing::sys();

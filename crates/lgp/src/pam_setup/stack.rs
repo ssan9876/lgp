@@ -130,7 +130,7 @@ fn scan<'a>(lines: &[&'a str], kind: Kind) -> Scan<'a> {
         i += 1;
         while let Some(l) = lines.get(i) {
             let words: Vec<&str> = l.split_whitespace().collect();
-            if !allowed.iter().any(|a| *a == words) || block.contains(&words) {
+            if !allowed.contains(&words) || block.contains(&words) {
                 break;
             }
             mine[i] = true;
