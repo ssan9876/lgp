@@ -493,6 +493,8 @@ impl<'a> Engine<'a> {
     /// One complete policy refresh for `principal`. `source` is `None` when
     /// the domain is unreachable (`errors` then says why); cached GPOs are used,
     /// and the RSOP keeps the watch fingerprint of the last online read, and when.
+    /// What the source took in its stride (a cached GPO copy applied because
+    /// SYSVOL did not answer) joins `errors`, so the RSOP shows it.
     pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
         let scope = match principal {
             Principal::Machine => Scope::Machine,

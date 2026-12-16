@@ -246,6 +246,19 @@ mod tests {
         assert_eq!(downloads(), 3);
     }
 
+    /// SYSVOL serves version 4 of GPO {G}, whose AD object is version 5.
+    fn sysvol_behind() -> (tempfile::TempDir, Sys, crate::sys::testing::FakeRunner, Gpo) {
+        let (d, sys, fake) = crate::sys::testing::sys();
+        let tmp = sys.path(format!("{CACHE_DIR}/gpo/.{{G}}.download"));
+        fake.on_run("smbclient", move || {
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(tmp.join("GPT.INI"), "[General]\r\nVersion=4\r\n").unwrap();
+        });
+        let gpo =
+            Gpo { guid: "{G}".into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{G}".into(), version: 5, ..Default::default() };
+        (d, sys, fake, gpo)
+    }
+
     /// The copy taken while SYSVOL was behind is downloaded again at each
     /// refresh; when that download fails (the domain controller went away),
     /// the cached copy is applied, as before it was downloaded again, rather
@@ -255,14 +268,7 @@ mod tests {
     /// stands.
     #[test]
     fn a_failed_download_again_keeps_the_cached_copy() {
-        let (_d, sys, fake) = crate::sys::testing::sys();
-        let tmp = sys.path(format!("{CACHE_DIR}/gpo/.{{G}}.download"));
-        fake.on_run("smbclient", move || {
-            std::fs::create_dir_all(&tmp).unwrap();
-            std::fs::write(tmp.join("GPT.INI"), "[General]\r\nVersion=4\r\n").unwrap();
-        });
-        let gpo =
-            Gpo { guid: "{G}".into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{G}".into(), version: 5, ..Default::default() };
+        let (_d, sys, fake, gpo) = sysvol_behind();
         let mut sv = Sysvol { sys: &sys, server: "dc02.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
         let mut warnings = vec![];
         let dir = sv.sync(&gpo, &mut warnings).unwrap();
@@ -301,14 +307,7 @@ mod tests {
     /// place (and the failure stands).
     #[test]
     fn a_failed_move_keeps_the_old_copy() {
-        let (_d, sys, fake) = crate::sys::testing::sys();
-        let tmp = sys.path(format!("{CACHE_DIR}/gpo/.{{G}}.download"));
-        fake.on_run("smbclient", move || {
-            std::fs::create_dir_all(&tmp).unwrap();
-            std::fs::write(tmp.join("GPT.INI"), "[General]\r\nVersion=4\r\n").unwrap();
-        });
-        let gpo =
-            Gpo { guid: "{G}".into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{G}".into(), version: 5, ..Default::default() };
+        let (_d, sys, _fake, gpo) = sysvol_behind();
         let sv = Sysvol { sys: &sys, server: "dc02.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
         let dir = sv.sync(&gpo, &mut vec![]).unwrap();
         // The old copy cannot be put aside (a file has its name), so the new
