@@ -3,6 +3,7 @@
 //! `*.help` files beside this one are the golden `--help` texts that
 //! crates/lgp/src/cli_contract_tests.rs compares (AC2).
 
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -67,4 +68,43 @@ fn ac1_result_json_exits_0_and_prints_the_schema_version() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.starts_with("{\n  \"schema_version\": 1,\n"), "{stdout}");
     assert!(stdout.contains("\"principal\": \"LINUX01$\""), "{stdout}");
+}
+
+/// The write end of a pipe whose reader has already gone, as when
+/// `lgp result --json | head -1` has read its line.
+fn closed_pipe() -> OwnedFd {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe(2) writes.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: pipe(2) returned two open descriptors that nothing else owns.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    drop(read);
+    write
+}
+
+/// A reader that closes the pipe is not an error: lgp stops printing and exits
+/// with the command's own code, where `println!` panicked and exited 101.
+#[test]
+fn ac1_a_closed_stdout_is_a_quiet_exit_with_the_commands_code() {
+    let root = tempfile::tempdir().unwrap();
+    save_machine_result(root.path());
+    let r = root.path().to_str().unwrap();
+    for (args, want) in [
+        (&["--root", r, "result", "--json"][..], 0),
+        (&["--root", r, "result"], 0),
+        (&["policies"], 0),
+        (&["--help"], 0),
+        (&["--root", r, "result", "--user", "jdoe", "--json"], 1),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_lgp"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(closed_pipe()))
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("run lgp");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(want), "lgp {args:?}: {stderr}");
+        assert!(!stderr.contains("panicked") && !stderr.contains("Broken pipe"), "lgp {args:?}: {stderr}");
+    }
 }
