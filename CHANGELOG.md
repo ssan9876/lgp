@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Password ages on Fedora 45 (shadow-utils 4.20)**: its `chage` has no `-m` and keeps no
+  minimum password age, so with *Apply password age policy to existing local accounts*
+  enabled every refresh failed with an ERROR on `chage -m 1 -M 60 <user>` (the Default
+  Domain Policy's minimum age of 1 day is enough), and the maximum age never reached
+  existing accounts either. lgp now asks `chage --help` when a minimum is set: where `-m`
+  is missing, *Minimum password age* is reported as skipped ("this system keeps no
+  minimum password age"), `PASS_MIN_DAYS` is not written, a minimum lgp recorded earlier
+  is forgotten instead of put back, and the maximum applies as before. Found in the
+  distribution lab (row 53).
+
 ## [0.1.0-alpha.8] - 2026-12-15
 
 ### Changed

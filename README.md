@@ -730,7 +730,7 @@ controllers), and **Restricted Groups** ([below](#restricted-groups)).
 | Minimum password length | pwquality `minlen` |
 | Password must meet complexity requirements | pwquality `minclass = 3` (pwquality also refuses the user name) |
 | Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts); 0 = never (`99999`). Existing accounts: see below |
-| Minimum password age | `PASS_MIN_DAYS` (new accounts) |
+| Minimum password age | `PASS_MIN_DAYS` (new accounts); skipped where shadow-utils keeps no minimum (`chage` without `-m`, shadow-utils 4.20 on Fedora 45) |
 | Enforce password history | pam_pwhistory `remember` |
 | Account lockout threshold | pam_faillock `deny`, local accounts only |
 | Reset account lockout counter after | pam_faillock `fail_interval` |

@@ -4,7 +4,7 @@
 //! | Setting | Linux |
 //! |---|---|
 //! | Minimum password length, complexity | pwquality `minlen`, `minclass = 3` (written by [`crate::cse::pwquality`]) |
-//! | Maximum / minimum password age | `PASS_MAX_DAYS` / `PASS_MIN_DAYS` in `/etc/login.defs` (new accounts); `chage -M` / `-m` for existing local accounts only with the Linux policy "Apply password age policy to existing local accounts" |
+//! | Maximum / minimum password age | `PASS_MAX_DAYS` / `PASS_MIN_DAYS` in `/etc/login.defs` (new accounts); `chage -M` / `-m` for existing local accounts only with the Linux policy "Apply password age policy to existing local accounts"; no minimum where chage has no `-m` (shadow-utils 4.20) |
 //! | Enforce password history | pam_pwhistory `remember` |
 //! | Lockout threshold, reset counter after, lockout duration | pam_faillock `deny`, `fail_interval`, `unlock_time` |
 //! | Allow Administrator account lockout | without it, `admin_group` (sudo or wheel) is never locked |
@@ -108,10 +108,11 @@ pub fn apply(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes)
     note(notes, "PasswordHistorySize", ItemOutcome::Applied, "0: no history".into());
     note(notes, "LockoutBadCount", ItemOutcome::Applied, "0: accounts are never locked out".into());
     pwquality_notes(ctx, p, notes);
-    if let Err(e) = login_defs(ctx, p, st, notes) {
+    let min_kept = min_age_kept(ctx, p, st);
+    if let Err(e) = login_defs(ctx, p, st, notes, min_kept) {
         errors.push(format!("{LOGIN_DEFS}: {e:#}"));
     }
-    if let Err(e) = aging(ctx, p, st, notes) {
+    if let Err(e) = aging(ctx, p, st, notes, min_kept) {
         errors.push(format!("password ages: {e:#}"));
     }
     if let Err(e) = pam(ctx, p, st, notes) {
@@ -205,10 +206,29 @@ pub fn set_defs_line(text: &str, key: &str, line: Option<&str>) -> String {
     lines.join("\n") + "\n"
 }
 
+/// Whether this system keeps a minimum password age. shadow-utils 4.20 (Fedora 45)
+/// has none: its chage has no `-m` (`--mindays`), `passwd -n` is gone and useradd
+/// leaves the field empty whatever `PASS_MIN_DAYS` says. Asked (`chage --help`) only
+/// when a minimum is set or lgp has one to put back; true when it cannot tell.
+fn min_age_kept(ctx: &CseCtx, p: &Policy, st: &SecState) -> bool {
+    let needed = p.min_age.is_some() || st.login_defs.contains_key("PASS_MIN_DAYS") || st.aging.values().any(|a| a.min.is_some());
+    if !needed || !ctx.sys.have("chage") {
+        return true;
+    }
+    match ctx.sys.exec(Cmd::new("chage").arg("--help")) {
+        Ok(out) => {
+            let usage = format!("{}{}", out.stdout, out.stderr);
+            !usage.contains("--maxdays") || usage.contains("--mindays")
+        }
+        Err(_) => true,
+    }
+}
+
 /// `PASS_MAX_DAYS` and `PASS_MIN_DAYS`, edited in place; the line each had before
-/// is kept in the state and put back when the setting goes.
-fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Result<()> {
-    let wanted = [("PASS_MAX_DAYS", p.max_age), ("PASS_MIN_DAYS", p.min_age)];
+/// is kept in the state and put back when the setting goes. `PASS_MIN_DAYS` only
+/// where the system keeps a minimum age (`min_kept`).
+fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool) -> Result<()> {
+    let wanted = [("PASS_MAX_DAYS", p.max_age), ("PASS_MIN_DAYS", p.min_age.filter(|_| min_kept))];
     let Some(original) = ctx.sys.read_string_opt(LOGIN_DEFS)? else {
         st.login_defs.clear();
         for (key, v) in wanted {
@@ -317,16 +337,27 @@ pub const EXISTING_ACCOUNTS_POLICY: &str = "PasswordAgeExistingAccounts";
 /// [`EXISTING_ACCOUNTS_POLICY`] enabled: accounts with a uid from UID_MIN to UID_MAX
 /// (never root or a system account) and a password. The maximum skips accounts whose
 /// password never expires, and those it would expire within PASS_WARN_AGE days. Each
-/// account's previous values are recorded and put back when the setting goes.
-fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> Result<()> {
+/// account's previous values are recorded and put back when the setting goes. Where
+/// the system keeps no minimum age (`min_kept` false) the minimum is skipped and a
+/// recorded one is forgotten.
+fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool) -> Result<()> {
     let existing = ctx.settings.policy(EXISTING_ACCOUNTS_POLICY).enabled();
-    let (want_min, want_max) = if existing { (p.min_age, p.max_age) } else { (None, None) };
+    let (want_min, want_max) = if existing { (p.min_age.filter(|_| min_kept), p.max_age) } else { (None, None) };
     let new_only = "existing local accounts are unchanged (the Linux policy \"Apply password age policy to existing local accounts\" changes them)";
     if let Some(m) = p.max_age {
         note(notes, "MaximumPasswordAge", ItemOutcome::Applied, format!("{}: PASS_MAX_DAYS {m} for new accounts; {new_only}", days(m)));
     }
     if let Some(m) = p.min_age {
-        note(notes, "MinimumPasswordAge", ItemOutcome::Applied, format!("{m} days: PASS_MIN_DAYS {m} for new accounts; {new_only}"));
+        if min_kept {
+            note(notes, "MinimumPasswordAge", ItemOutcome::Applied, format!("{m} days: PASS_MIN_DAYS {m} for new accounts; {new_only}"));
+        } else {
+            note(
+                notes,
+                "MinimumPasswordAge",
+                ItemOutcome::Skipped,
+                format!("{m} days: this system keeps no minimum password age (its chage has no -m, as in shadow-utils 4.20)"),
+            );
+        }
     }
     if want_max.is_none() && want_min.is_none() && st.aging.is_empty() {
         return Ok(());
@@ -360,7 +391,8 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes) -> 
             }
             Some(_) => {}
             None => {
-                if let Some(before) = rec.min.take().filter(|b| *b != a.min) {
+                // Without a minimum age on this system there is nothing to put back.
+                if let Some(before) = rec.min.take().filter(|b| min_kept && *b != a.min) {
                     args.extend(["-m".into(), if before.is_empty() { "-1".into() } else { before }]);
                 }
             }

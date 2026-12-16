@@ -175,7 +175,52 @@ fn shadow(h: &Harness, rows: &[(&str, &str, i64, &str, &str)]) {
 }
 
 fn chage_runs(h: &Harness) -> Vec<String> {
-    h.fake.commands().into_iter().filter(|c| c.starts_with("chage")).collect()
+    h.fake.commands().into_iter().filter(|c| c.starts_with("chage") && c != "chage --help").collect()
+}
+
+/// shadow-utils 4.20's `chage --help` (Fedora 45): no `-m, --mindays`.
+const CHAGE_HELP_NO_MIN: &str = "Usage: chage [options] LOGIN\n\nOptions:\n  -d, --lastday LAST_DAY        set date of last password change to LAST_DAY\n  \
+     -E, --expiredate EXPIRE_DATE  set account expiration date to EXPIRE_DATE\n  -l, --list                    show account aging information\n  \
+     -M, --maxdays MAX_DAYS        set maximum number of days before password\n                                change to MAX_DAYS\n  \
+     -W, --warndays WARN_DAYS      set expiration warning days to WARN_DAYS\n";
+
+#[test]
+fn no_minimum_password_age_where_chage_has_no_m() {
+    let mut h = Harness::new();
+    install(&h.sys, "chage");
+    h.put(LOGIN_DEFS, LOGIN_DEFS_TEXT);
+    h.put("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/bash\n");
+    let t = today();
+    shadow(&h, &[("alice", "$y$a", t - 10, "", "90")]);
+    h.enable(account::EXISTING_ACCOUNTS_POLICY, &[]);
+    gpo(&mut h, "Default Domain Policy", &template("MaximumPasswordAge = 60\nMinimumPasswordAge = 1\n"));
+
+    // Before the upgrade: chage has -m (the fake's empty help names no options).
+    h.run(&SecuritySettings);
+    assert_eq!(chage_runs(&h), ["chage -m 1 -M 60 -- alice"]);
+    assert!(h.file(LOGIN_DEFS).unwrap().contains("PASS_MIN_DAYS\t1\n"));
+
+    // shadow-utils 4.20: the maximum still applies; the minimum is skipped, not an
+    // error at every refresh, and what lgp recorded for it is forgotten.
+    shadow(&h, &[("alice", "$y$a", t - 10, "", "60")]);
+    h.fake.respond("chage --help", 0, CHAGE_HELP_NO_MIN);
+    let r = h.run(&SecuritySettings);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    assert_eq!(chage_runs(&h).len(), 1, "no chage -m: {:?}", h.fake.commands());
+    let min = item(&r, "Minimum password age");
+    assert_eq!(min.outcome, ItemOutcome::Skipped);
+    assert!(min.detail.as_deref().unwrap().contains("keeps no minimum password age"), "{min:?}");
+    assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied);
+    let defs = h.file(LOGIN_DEFS).unwrap();
+    assert!(defs.contains("PASS_MAX_DAYS\t60\n") && defs.contains("PASS_MIN_DAYS\t0\n"), "PASS_MIN_DAYS put back: {defs}");
+    assert_eq!(h.state.cse_get::<SecState>(ID).aging["alice"], account::Aging { min: None, max: Some("90".into()) });
+
+    // Unlinked: the maximum goes back, with no chage -m.
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(chage_runs(&h)[1..], ["chage -M 90 -- alice"]);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), LOGIN_DEFS_TEXT);
+    assert!(!h.state.cse.contains_key(ID), "{:?}", h.state.cse.get(ID));
 }
 
 #[test]
