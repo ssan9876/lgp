@@ -1403,7 +1403,7 @@ mod tests {
         join_changes_keytab_and_sssd(&sys, &fake);
         std::fs::create_dir_all(sys.path("/etc/krb5.conf")).unwrap();
         let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
-        assert!(err.contains("Is a directory"), "{err}");
+        assert!(err.contains("/etc/krb5.conf is not a regular file"), "{err}");
         assert!(sys.exists("/etc/krb5.keytab"), "adcli wrote the keytab");
         let st = State::load(&sys).unwrap();
         assert!(st.cse.contains_key(OWNER), "the failed attempt left no record: {:?}", st.cse);

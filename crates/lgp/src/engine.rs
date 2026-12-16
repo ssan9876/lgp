@@ -121,13 +121,19 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let file = open_lock(&p)?;
+    let mut file = open_lock(&p)?;
     let start = std::time::Instant::now();
     loop {
         let flags = if timeout.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
         // SAFETY: flock on a file descriptor we own for the lifetime of the guard.
         if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
-            return Ok(RefreshLock { _file: file });
+            // The lock counts only on the file the path names now: another lgp may
+            // have replaced an old readable one (open_lock) while this one waited.
+            if same_file(&file, &p) {
+                return Ok(RefreshLock { _file: file });
+            }
+            file = open_lock(&p)?;
+            continue;
         }
         let err = std::io::Error::last_os_error();
         match timeout {
@@ -140,15 +146,42 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
 
 /// Opens the lock file, root's alone (0600): `flock` needs only an open file,
 /// so with the umask's 0644 any user could open it read-only, hold the lock,
-/// and stop every refresh. A file an older lgp made 0644 is made 0600 here.
+/// and stop every refresh. A file an older lgp left readable by others is not
+/// fixed with a chmod (a user who opened it already keeps holding its lock):
+/// it is unlinked and a new one made (`O_EXCL|O_NOFOLLOW`), so a lock on the
+/// old one no longer counts.
 fn open_lock(p: &std::path::Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file =
-        std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(p).with_context(|| format!("cannot open {}", p.display()))?;
-    if file.metadata().with_context(|| format!("cannot read {}", p.display()))?.permissions().mode() & 0o077 != 0 {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot set the mode of {}", p.display()))?;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    for _ in 0..10 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot create {}", p.display())),
+        }
+        let file = match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot open {}", p.display())),
+        };
+        let m = file.metadata().with_context(|| format!("cannot read {}", p.display()))?;
+        if m.is_file() && m.mode() & 0o077 == 0 {
+            return Ok(file);
+        }
+        // Only if the name still is the file just looked at (another lgp may have replaced it).
+        if std::fs::symlink_metadata(p).is_ok_and(|now| (now.dev(), now.ino()) == (m.dev(), m.ino())) {
+            match std::fs::remove_file(p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("cannot remove {}", p.display())),
+                _ => {}
+            }
+        }
     }
-    Ok(file)
+    anyhow::bail!("cannot make {}: it keeps being replaced", p.display())
+}
+
+/// Whether `file` is still the one `p` names.
+fn same_file(file: &std::fs::File, p: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((file.metadata(), std::fs::metadata(p)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 /// Deletes the cached GPOs (`/var/cache/lgp/gpo/<GUID>`) that no stored RSOP refers
@@ -621,10 +654,20 @@ mod tests {
         let mode = || std::fs::metadata(sys.path("/run/lgp.lock")).unwrap().permissions().mode() & 0o777;
         drop(lock(&sys).unwrap());
         assert_eq!(mode(), 0o600);
-        // A lock file an older lgp left readable is made private when next taken.
+        // A lock file an older lgp left readable, which a user opened and locked
+        // already (review of e5595a3: a chmod left their lock in force): replaced
+        // by a new one, so their lock no longer counts.
         std::fs::set_permissions(sys.path("/run/lgp.lock"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
+        let theirs = std::fs::File::open(sys.path("/run/lgp.lock")).unwrap();
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(theirs.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let held = lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap();
         assert_eq!(mode(), 0o600);
+        assert!(same_file(&held._file, &sys.path("/run/lgp.lock")) && !same_file(&theirs, &sys.path("/run/lgp.lock")));
+        // And the new lock excludes the next refresh as before.
+        assert!(lock_within(&sys, Some(std::time::Duration::from_millis(300))).is_err());
+        drop(held);
+        drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
     }
 
     fn fixture<'a>(sys: &'a Sys, snap: Snapshot, wmi: HashMap<String, (String, String)>, fail: bool) -> Fixture<'a> {

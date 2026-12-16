@@ -274,13 +274,38 @@ pub fn read_reload_pending<'de, D: serde::Deserializer<'de>>(d: D) -> std::resul
 
 type Snapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
 
+/// The most a managed file (or its backup) may hold when lgp reads it.
+pub const MAX_MANAGED: u64 = 16 << 20;
+
+/// A managed file's content and mode, read through one descriptor: not
+/// through a symlink, not blocking on a fifo, a regular file only, and at
+/// most [`MAX_MANAGED`] bytes. A user owns their environment file
+/// (`/etc/lgp/user-environment/<uid>.sh`); a whole-file read let them make root
+/// allocate whatever size they gave it (`truncate -s 1G`: 2.1 GB at the peak).
 fn read_with_mode(sys: &Sys, path: &str) -> Result<Option<(Vec<u8>, u32)>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let real = sys.path(path);
-    match std::fs::metadata(&real) {
-        Ok(m) => Ok(Some((std::fs::read(&real)?, m.permissions().mode() & 0o7777))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("cannot stat {}", real.display())),
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(&real) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("{} is a symlink; lgp manages only regular files", real.display()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", real.display())),
+    };
+    let m = file.metadata().with_context(|| format!("cannot stat {}", real.display()))?;
+    let too_big = || anyhow!("{} is larger than {} MiB, more than lgp reads of a file it manages", real.display(), MAX_MANAGED >> 20);
+    if !m.is_file() {
+        bail!("{} is not a regular file; lgp manages only regular files", real.display());
     }
+    if m.len() > MAX_MANAGED {
+        return Err(too_big());
+    }
+    let mut content = Vec::new();
+    file.take(MAX_MANAGED + 1).read_to_end(&mut content).with_context(|| format!("cannot read {}", real.display()))?;
+    if content.len() as u64 > MAX_MANAGED {
+        return Err(too_big());
+    }
+    Ok(Some((content, m.permissions().mode() & 0o7777)))
 }
 
 fn backup_path(path: &str) -> String {
@@ -572,6 +597,42 @@ mod tests {
 
         st.save(&sys).unwrap();
         assert_eq!(State::load(&sys).unwrap().cse["packages"], newer);
+    }
+
+    /// harden-root-writes AC2 (review of e5595a3): a managed file was read whole
+    /// by path, so a user's own environment file made sparse at 1 GB made root
+    /// allocate 2.1 GB. Now it is read bounded through one descriptor: too big,
+    /// a symlink or a fifo fails the sync (quickly) and changes nothing.
+    #[test]
+    fn a_managed_file_is_read_bounded_and_only_when_regular() {
+        let (_d, sys, _) = testing::sys();
+        let path = "/etc/lgp/user-environment/1500.sh";
+        let want = [DesiredFile::new(path, "export A='1'\n", 0o600)];
+        let mut st = State::default();
+        let mut ch = Vec::new();
+        sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap();
+
+        let real = sys.path(path);
+        std::fs::File::options().write(true).open(&real).unwrap().set_len(1 << 30).unwrap();
+        let started = std::time::Instant::now();
+        let err = format!("{:#}", sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap_err());
+        assert!(err.contains("is larger than 16 MiB"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(std::fs::metadata(&real).unwrap().len(), 1 << 30, "left as it was");
+
+        std::fs::remove_file(&real).unwrap();
+        std::fs::write(sys.path("/etc/lgp/other"), "x").unwrap();
+        std::os::unix::fs::symlink(sys.path("/etc/lgp/other"), &real).unwrap();
+        let err = format!("{:#}", sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap_err());
+        assert!(err.contains("is a symlink"), "{err}");
+
+        std::fs::remove_file(&real).unwrap();
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str())).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let err = format!("{:#}", sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap_err());
+        assert!(err.contains("is not a regular file"), "{err}");
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/lgp/other")).unwrap(), "x");
     }
 
     #[test]

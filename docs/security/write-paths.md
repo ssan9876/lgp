@@ -14,7 +14,7 @@ here saying why it does not.
 | Helper | For | What it guarantees |
 |---|---|---|
 | `sys::write_atomic`, `Sys::write_file` (crates/lgp/src/sys.rs) | lgp's own files and every fixed system path | A temp file `.<name>.lgp-tmp` next to the target, made new (`O_EXCL\|O_NOFOLLOW`) after whatever had that name is unlinked, written, synced, chmodded through its fd, renamed over the target; the SELinux label of the file it replaces is copied. A failed write or rename removes the temp file and leaves the target as it was. The rename replaces a symlink at the target rather than following it. Parents are made with `create_dir_all` and resolved by path: **only for directories no one but root can write to.** |
-| `state::sync_files` (crates/lgp/src/state.rs) | policy-managed files (what a CSE wants to exist) | `write_atomic` for the file and its backup under `/var/lib/lgp/backup`; every touched file restored from a snapshot when a step or the validator fails. Reads the current file by path (`std::fs::read`, follows a symlink): same root-only-directory assumption. |
+| `state::sync_files` (crates/lgp/src/state.rs) | policy-managed files (what a CSE wants to exist) | `write_atomic` for the file and its backup under `/var/lib/lgp/backup`; every touched file restored from a snapshot when a step or the validator fails. Reads the current file and its backup through one descriptor (`O_NOFOLLOW\|O_NONBLOCK`): a regular file of at most 16 MiB (`MAX_MANAGED`), else the sync fails and changes nothing. The directories are resolved by path: same root-only-directory assumption. |
 | `outfile::write`, `outfile::write_tree` (crates/lgp/src/outfile.rs) | paths named on the command line (`lgp result --html FILE`, `lgp admx --out DIR`) | The directory is opened once (`O_NOFOLLOW`, after a trailing `/` or `/.` is taken off); the check, temp file (`O_EXCL\|O_NOFOLLOW`) and rename happen in that open directory; the target must be missing or a regular file; a refused rename falls back to an in-place write of a regular file only. |
 | `cse::gpp::fsops::Fs` (crates/lgp/src/cse/gpp/fsops.rs) | GPP Files, Folders, Shortcuts: paths from SYSVOL, with `%`-variables | Path rules (never `/etc/passwd`, `/etc/sudoers.d`, `/usr`, ...), links resolved and only root's followed (Computer Configuration), then a walk of every component with `O_NOFOLLOW`; in folders others can write to only new files (`O_EXCL`), or root's own entries in a sticky root folder; user scope runs on a thread with the user's fsuid/fsgid; bounded reads, `O_NONBLOCK`, a time limit. |
 | `drives::prepare_mountpoint`, `drives::make_link` (crates/lgp/src/cse/gpp/drives.rs) | Drive Maps: `/media/<user>/<name>` and the `~/<name>` link | `/media` and `/media/<user>` must be root's and writable only by root; the mount point is made there and given to the user with `lchown`; the home link is made with `symlinkat` in the home folder opened `O_NOFOLLOW`, never following what is there. Names pass `folder_name` (no `/`, no leading `.`). |
@@ -29,7 +29,7 @@ marked *safe* rests on.
 
 | Path | Who controls it | lgp assumes | Verdict |
 |---|---|---|---|
-| `lgp admx --out DIR` (main.rs → `outfile::write_tree`) | the invoking user (often under sudo), and whoever can write the directories on the way (`/tmp`) | nothing: every check is on an open directory | **fixed here** (issue #46): `--out link/` and `link/.` were followed. Probe: `lgp admx --out link/` (`link/.`, `./link/`, `link//./`) now refused, target empty |
+| `lgp admx --out DIR` (main.rs → `outfile::write_tree`) | the invoking user (often under sudo), and whoever can write the directories on the way (`/tmp`) | the directories above the one named, and a trailing `..`, are resolved by path when it is opened, so they are trusted (a symlink there is followed, as the user typed it); the named directory itself is never a symlink, and everything after the open (check, temp file, rename) happens in it | **fixed here** (issue #46): `--out link/` and `link/.` were followed. Probe: `lgp admx --out link/` (`link/.`, `./link/`, `link//./`) now refused, target empty |
 | `lgp result --html FILE` (rsop_html.rs → `outfile::write`) | as above | as above | safe; `link/./report.html` and `link//report.html` refused (test `a_symlinked_directory_is_refused`) |
 
 ### GPP items with paths from SYSVOL
@@ -52,7 +52,7 @@ marked *safe* rests on.
 | `/var/lib/lgp/scripts/{machine,user/<name>}/<phase>/<n>-<base>` (scripts.rs, `sync_files`) | user name (characters outside `[A-Za-z0-9._@-]` become `_`), script name (last component, prefixed `NNN-`) | safe: a script name cannot leave its phase folder. A user named `..` would share the machine's folder, but no account can have that name (AD refuses all-dot names, useradd too) |
 | `/var/lib/lgp/rsop/user-<name>.json` (rsop.rs) | user name, sanitized, prefixed `user-` | safe |
 | `/run/lgp/sessions/<id>`, `<id>.closing` (sessions.rs: write, `rename`, remove) | `XDG_SESSION_ID` from the PAM environment (the user's) | safe: only `[A-Za-z0-9]{1,64}` and only an id logind knows as this user's |
-| `/etc/lgp/user-environment/<uid>.sh` (gpp/environment.rs, `sync_files`, `lchown` to the user) | uid | file owned by the user in root's folder, so the user cannot swap the name; read only when a small regular file. One filed finding: the size check and the whole-file read in `sync_files` are separate, a race (task user-env-file-unbounded-read) |
+| `/etc/lgp/user-environment/<uid>.sh` (gpp/environment.rs, `sync_files`, `lchown` to the user) | uid | file owned by the user in root's folder, so the user cannot swap the name; read only when a small regular file. **Fixed here**: `sync_files` read it whole by path, with no size check, twice per user refresh; a user who made it sparse at 1 GB made root peak at 2.1 GB. Now read bounded through one descriptor (test `a_managed_file_is_read_bounded_and_only_when_regular`) |
 | `/etc/lgp/dconf/lgp-user-<uid>.d/...`, `/run/dconf/user/<uid>` (gnome.rs) | uid | safe |
 | Trusted root certificates `<anchor dir>/<thumbprint>.crt` (certs.rs) | hex thumbprint | safe |
 | chrony `sourcedir`/`confdir` files (time.rs, `sync_files`) | the directories `chrony.conf` names (root's file) | safe when those are root's; a directory a service account owns was the reason to harden `write_atomic`'s temp file |
@@ -78,12 +78,14 @@ authselect's), `/etc/pam.d/*` and the Debian/SUSE profiles (`pam_setup`, `stack.
 
 | Site | What it does | Why it may |
 |---|---|---|
-| engine.rs `open_lock` (`/run/lgp.lock`) | creates and `flock`s the refresh lock | **fixed here**: it was made 0644 (the umask's), so any user could open it, hold the lock, and stop every refresh (probe below). Now 0600, and an older 0644 one is made 0600 |
+| engine.rs `open_lock` (`/run/lgp.lock`) | creates and `flock`s the refresh lock | **fixed here**: it was made 0644 (the umask's), so any user could open it, hold the lock, and stop every refresh (probe below). Now made 0600 (`O_EXCL\|O_NOFOLLOW`); one others can read is unlinked and made again rather than chmodded, so a lock a user took on it already no longer counts, and a lock is kept only on the file the path names after it is taken |
 | engine.rs `LogonPending` (`/run/lgp/logon-pending/<pid>`) | empty marker file, removed on drop | root's folder; content does not matter |
 | engine.rs `prune_gpo_cache` | `remove_dir_all` of `/var/cache/lgp/gpo/<entry>` | root's folder; `remove_dir_all` does not follow links |
 | join.rs `install_binary` (`/usr/sbin/lgp`) | installs the running binary on tarball installs | **moved onto `write_atomic`**: `std::fs::copy` over it failed with "Text file busy" while the service ran it (probe below), and a copy cut short left a broken binary |
 | join.rs leave: `remove_file`/`remove_dir_all` of lgp's own state and cache, `/var/lib/sss/{mc,db}/*` | clears SSSD's caches | `/var/lib/sss/db` may belong to the `sssd` account; `unlink` never follows a link, and only entries read as regular files are removed |
 | ad/mod.rs `kinit` | `set_permissions` 0600 on `/var/lib/lgp/*.ccache` | root's folder |
+| ad/mod.rs `new_watch_ccache` | `remove_file` of `/var/lib/lgp/watch.ccache` before a new `kinit` | root's folder; `unlink` never follows a link |
+| `Sys::remove_file`, `Sys::create_dir_all` (sys.rs), e.g. join.rs leave: `/etc/krb5.keytab`, `/etc/lgp/lgp.toml`, `/etc/lgp/environment`, `/etc/lgp` | path-based remove (missing is fine) and `create_dir_all`, both honoring dry-run | root's folders: an unlink removes the name, never a link's target; folders are made with the umask (see Assumptions) |
 | ssh.rs `ensure_privsep_dir` | makes `/run/sshd` 0755 | root's folder |
 | gnome.rs `compile` | opens the old compiled database for writing to zero its header after `dconf compile` replaced it | root's folder; only when the inode changed |
 | mac.rs `make_link` | AppArmor force-complain symlink | root's folder |
@@ -117,6 +119,11 @@ No `cp`, `mv`, `install`, `tee` or `sed -i` is run.
   `su nobody -c "flock -x -n R/run/lgp.lock sleep 8"` held it, and root's next
   `lgp --root R update` was still waiting when `timeout 5` killed it (exit 124). After
   the fix: `-rw-------`, nobody's flock "Permission denied", root's update exit 0.
+  With an old 0644 lock that `nobody` had already locked: root's update exits 0 at
+  once, and the lock file is a new `-rw-------` one.
+- **User environment file** (found by the review of this task): `truncate -s 1G` on
+  the user's own `/etc/lgp/user-environment/<uid>.sh` made root's refresh peak at
+  2.1 GB; now the sync fails at once with "larger than 16 MiB".
 - **`lgp admx --out link/`** (issue #46): before, both templates landed in the symlink's
   target (exit 0, run #254); after, `link`, `link/`, `link/.`, `./link/` and `link//./`
   are refused (exit 1) and the target stays empty; `--out real/` still writes.
@@ -125,5 +132,6 @@ No `cp`, `mv`, `install`, `tee` or `sed -i` is run.
 - Unit tests for each fix (named in the rows above, and
   `write_atomic_never_writes_through_its_temp_name`,
   `write_atomic_leaves_no_temp_file_when_it_fails`, `the_refresh_lock_is_root_only`,
+  `a_managed_file_is_read_bounded_and_only_when_regular`,
   `ac3_join_copies_the_binary_only_on_tarball_installs`,
   `admx_out_through_a_symlink_makes_and_writes_nothing`).
