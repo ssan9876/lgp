@@ -42,7 +42,13 @@ impl<'a> Sysvol<'a> {
         let logical = gpo_cache_dir(&gpo.guid);
         let dir = self.sys.path(&logical);
         let marker = dir.join(VERSION_MARKER);
-        if !self.force && std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(gpo.version.to_string().as_str()) {
+        // A copy taken while SYSVOL on that domain controller was behind (or
+        // ahead of) AD is not the version its marker names: it is downloaded
+        // again, until SYSVOL has caught up, rather than kept for good.
+        if !self.force
+            && std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(gpo.version.to_string().as_str())
+            && gpt_version(&dir).is_none_or(|v| v == gpo.version)
+        {
             return Ok(dir);
         }
         let (share, rel) = parse_unc(&gpo.file_sys_path)?;
@@ -72,16 +78,29 @@ impl<'a> Sysvol<'a> {
         std::fs::rename(&tmp, &dir).with_context(|| format!("cannot move download into {}", dir.display()))?;
 
         // GPT.INI holds the version SYSVOL has; a mismatch means replication
-        // between domain controllers has not finished yet.
-        if let Some(v) = find_case_insensitive(&dir, "GPT.INI").and_then(|p| std::fs::read(p).ok()).map(|b| Ini::from_bytes(&b)) {
-            if let Some(sv) = v.get("General", "Version").and_then(|s| s.parse::<u32>().ok()) {
-                if sv != gpo.version {
-                    log::warn!("GPO {} is version {} in AD but {} in SYSVOL on {}: replication in progress", gpo.name(), gpo.version, sv, self.server);
-                }
+        // between domain controllers has not finished yet. As Windows does
+        // (since Server 2003), the copy is applied all the same; the next
+        // refresh downloads it again.
+        if let Some(sv) = gpt_version(&dir) {
+            if sv != gpo.version {
+                log::warn!(
+                    "GPO {} is version {} in AD but {} in SYSVOL on {}: replication in progress; applying the SYSVOL copy, downloaded again at the next refresh",
+                    gpo.name(),
+                    gpo.version,
+                    sv,
+                    self.server
+                );
             }
         }
         Ok(dir)
     }
+}
+
+/// The version in a GPO folder's GPT.INI (`[General] Version`); `None` when
+/// there is no GPT.INI or it names none.
+fn gpt_version(dir: &std::path::Path) -> Option<u32> {
+    let ini = Ini::from_bytes(&std::fs::read(find_case_insensitive(dir, "GPT.INI")?).ok()?);
+    ini.get("General", "Version").and_then(|s| s.trim().parse::<u32>().ok())
 }
 
 /// SYSVOL is case-insensitive; a Linux copy is not. Finds `rel` (e.g.
@@ -124,6 +143,45 @@ mod tests {
         let cmds = fake.commands();
         assert_eq!(cmds.len(), 1, "{cmds:?}");
         assert!(cmds[0].starts_with("smbclient //dc01.corp.example.com/SysVol --use-kerberos=required --option=client signing=required -t 5 "), "{}", cmds[0]);
+    }
+
+    /// docs/LAB.md "Several domain controllers", row 2: the domain controller's
+    /// AD had version 5 while its SYSVOL still had 4. That copy is applied (as
+    /// Windows does), but not kept as version 5: once SYSVOL has caught up, the
+    /// next refresh downloads it again; a consistent copy is then reused.
+    #[test]
+    fn a_copy_taken_while_sysvol_was_behind_is_downloaded_again() {
+        use std::sync::{Arc, Mutex};
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let on_dc = Arc::new(Mutex::new(4u32));
+        let (tmp, served) = (sys.path(format!("{CACHE_DIR}/gpo/.{{G}}.download")), on_dc.clone());
+        fake.on_run("smbclient", move || {
+            std::fs::create_dir_all(tmp.join("Machine")).unwrap();
+            std::fs::write(tmp.join("gpt.ini"), format!("[General]\r\nVersion={}\r\n", served.lock().unwrap())).unwrap();
+            std::fs::write(tmp.join("Machine/Registry.pol"), format!("v{}", served.lock().unwrap())).unwrap();
+        });
+        let gpo =
+            Gpo { guid: "{G}".into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{G}".into(), version: 5, ..Default::default() };
+        let sv = Sysvol { sys: &sys, server: "dc02.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
+        let downloads = || fake.cmds_of("smbclient").len();
+
+        let dir = sv.sync(&gpo).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("Machine/Registry.pol")).unwrap(), "v4", "the SYSVOL copy is applied");
+        assert_eq!(downloads(), 1);
+        // SYSVOL still behind: downloaded again (no other copy to apply).
+        sv.sync(&gpo).unwrap();
+        assert_eq!(downloads(), 2);
+        // Caught up: downloaded once more, then reused.
+        *on_dc.lock().unwrap() = 5;
+        let dir = sv.sync(&gpo).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("Machine/Registry.pol")).unwrap(), "v5");
+        assert_eq!(downloads(), 3);
+        sv.sync(&gpo).unwrap();
+        assert_eq!(downloads(), 3, "a consistent copy is reused");
+        // A GPO folder without a GPT.INI version is reused as before.
+        std::fs::remove_file(dir.join("gpt.ini")).unwrap();
+        sv.sync(&gpo).unwrap();
+        assert_eq!(downloads(), 3);
     }
 
     #[test]

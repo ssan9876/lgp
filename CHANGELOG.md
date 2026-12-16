@@ -74,6 +74,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A GPO copied while SYSVOL replication was behind is downloaded again** (several
+  domain controllers): when the domain controller's `gpt.ini` had another version than
+  its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but
+  cached it under the AD version, so later refreshes kept applying the old settings
+  until the GPO was edited again or `lgp update --force` ran. The copy is now downloaded
+  again at each refresh until both versions agree; the warning says so.
+- **The change watch reads from another domain controller when the last refresh's is
+  away** (several domain controllers): it read only from the domain controller of the
+  last computer refresh, so after that one stopped every check failed, and changes went
+  unseen until the next regular refresh (up to two hours). It now reads from the domain
+  controller a new discovery finds, with the refresh's site, until the next computer
+  refresh, and says so once in the journal.
 - **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
   --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
 - **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship

@@ -216,6 +216,10 @@ struct Found {
     conn: crate::ad::Connection,
     at: Instant,
     configured_dc: Option<String>,
+    /// The last computer refresh's domain controller, by that refresh's time,
+    /// when it did not answer the watch: polls read from `conn` instead until
+    /// a new refresh (or a new discovery).
+    refresh_dc_down: Option<(String, String)>,
 }
 
 impl Watched {
@@ -354,7 +358,10 @@ const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
 /// controller and site of the last computer refresh (so that both read the
 /// same SOMs) unless one is configured, with the naming contexts it found,
 /// found again after a failed poll, every hour, or when the configured domain
-/// controller changed.
+/// controller changed. When the refresh's domain controller does not answer
+/// (stopped, unreachable), it reads from the one a new discovery finds, with
+/// the refresh's site, until the next computer refresh; so a domain
+/// controller that goes away does not leave the watch blind until then.
 ///
 /// A reused ticket keeps the clock offset of the moment it was got, so after
 /// a clock step the domain refuses it until it ends: when a read with a reused
@@ -378,20 +385,56 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
             ccache
         };
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
+        let discover = || -> Result<Found> {
+            Ok(Found {
+                conn: crate::ad::AdSource::discover(sys, &cfg, &ccache)?,
+                at: Instant::now(),
+                configured_dc: cfg.domain_controller.clone(),
+                refresh_dc_down: None,
+            })
+        };
         let found = match cached {
             Some(f) => f,
             None if logon_waits(sys) => return Ok(Polled::default()),
-            None => Found { conn: crate::ad::AdSource::discover(sys, &cfg, &ccache)?, at: Instant::now(), configured_dc: cfg.domain_controller.clone() },
+            None => discover()?,
         };
         let mut at = found.conn.clone();
+        // The last computer refresh's domain controller, unless it did not answer.
+        let mut refresh_dc = None;
         if let Some(r) = rsop::load(sys, "machine").ok().flatten().filter(|r| r.online) {
             if cfg.domain_controller.is_none() {
-                at.dc = r.dc.unwrap_or(at.dc);
+                refresh_dc = r.dc.map(|dc| (dc, r.time.clone())).filter(|down| found.refresh_dc_down.as_ref() != Some(down));
             }
             at.site = r.site;
         }
-        let polled = poll(sys, &crate::ad::AdSource::with_connection(sys, &cfg, at, ccache, false), users)?;
-        watched(shared).connection = Some(found);
+        let read_at = |conn: crate::ad::Connection| poll(sys, &crate::ad::AdSource::with_connection(sys, &cfg, conn, ccache.clone(), false), users);
+        let Some((dc, time)) = refresh_dc else {
+            let polled = read_at(at)?;
+            watched(shared).connection = Some(found);
+            return Ok(polled);
+        };
+        let error = match read_at(crate::ad::Connection { dc: dc.clone(), ..at.clone() }) {
+            Ok(polled) => {
+                watched(shared).connection = Some(found);
+                return Ok(polled);
+            }
+            // A ticket the domain refuses: the caller's new one, not another domain controller.
+            Err(e) if kerberos_retry_cause(&format!("{e:#}")).is_some() || logon_waits(sys) => return Err(e),
+            Err(e) => e,
+        };
+        // That domain controller is away (stopped, unreachable): the one a
+        // discovery finds now, if another, until the next computer refresh
+        // finds one itself, as a refresh would.
+        let again = discover()?;
+        if again.conn.dc.eq_ignore_ascii_case(&dc) {
+            return Err(error);
+        }
+        log::info!(
+            "change watch: {dc}, the domain controller of the last refresh, does not answer ({error:#}); reading from {} until the next refresh",
+            again.conn.dc
+        );
+        let polled = read_at(crate::ad::Connection { site: at.site.clone(), ..again.conn.clone() })?;
+        watched(shared).connection = Some(Found { refresh_dc_down: Some((dc, time)), ..again });
         Ok(polled)
     };
     let mut result = read(false);
@@ -1209,20 +1252,64 @@ mod tests {
         assert!(fake.commands().iter().all(|c| !c.contains("machine.ccache")), "the refreshes' cache untouched");
         assert!(fake.commands().iter().any(|c| c.contains("-b CN=HQ,CN=Sites,CN=Configuration")), "the refresh's site");
         assert!(!fake.commands().iter().any(|c| c.contains("CN=Branch")));
-        // The domain controller fails: found again at the next poll.
+        // The domain controller fails (and dc9, which a discovery then finds,
+        // knows no LINUX01): found again at the next poll.
         fake.respond(&computer, 1, "");
         assert!(poll_domain(&sys, &shared, &none).is_err());
         assert!(watched(&shared).connection.is_none());
+        assert_eq!(ran("adcli info"), 2);
         fake.respond(&computer, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
         assert!(poll_domain(&sys, &shared, &none).is_ok());
-        assert_eq!(ran("adcli info"), 2);
+        assert_eq!(ran("adcli info"), 3);
         // An hour later: found again.
         let hour_ago = Instant::now().checked_sub(WATCH_REDISCOVER).unwrap();
         watched(&shared).connection.as_mut().unwrap().at = hour_ago;
         assert!(poll_domain(&sys, &shared, &none).is_ok());
-        assert_eq!(ran("adcli info"), 3);
+        assert_eq!(ran("adcli info"), 4);
         assert!(poll_domain(&sys, &shared, &none).is_ok());
-        assert_eq!(ran("adcli info"), 3);
+        assert_eq!(ran("adcli info"), 4);
+    }
+
+    /// docs/LAB.md "Several domain controllers", row 3: the last computer
+    /// refresh read from dc1, which then stopped. The watch reads from the
+    /// domain controller a discovery finds (dc9), with the refresh's site,
+    /// without trying dc1 at each poll, until a computer refresh names
+    /// another; a discovery that finds dc1 again fails the poll.
+    #[test]
+    fn the_poll_reads_from_another_domain_controller_when_the_refreshs_is_away() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let on = |dc: &str| computer.replace("ldap://dc1.", &format!("ldap://{dc}."));
+        fake.respond(&computer, 255, "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)");
+        fake.respond(&on("dc9"), 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        let shared = Mutex::new(Watched::default());
+        let none = BTreeMap::new();
+        let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
+
+        assert!(poll_domain(&sys, &shared, &none).unwrap().machine.is_some());
+        assert_eq!((ran(&computer), ran(&on("dc9"))), (1, 1), "{:?}", fake.commands());
+        assert!(
+            fake.commands().iter().any(|c| c.contains("ldap://dc9.") && c.contains("-b CN=HQ,CN=Sites,CN=Configuration")),
+            "the refresh's site, read from dc9: {:?}",
+            fake.commands()
+        );
+        // The next polls go to dc9 at once.
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!((ran(&computer), ran(&on("dc9")), ran("adcli info")), (1, 3, 2), "{:?}", fake.commands());
+
+        // A computer refresh from dc2: the watch follows it.
+        refresh_machine_from(&sys, &Fixture::new(&sys, Snapshot { dc: "dc2.corp.example.com".into(), site: Some("HQ".into()), ..domain() }));
+        fake.respond(&on("dc2"), 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        fake.log.lock().unwrap().clear();
+        assert!(poll_domain(&sys, &shared, &none).is_ok());
+        assert_eq!((ran(&on("dc2")), ran(&on("dc9"))), (1, 0), "{:?}", fake.commands());
+
+        // The refresh's domain controller is the one discovery finds: no other to read from.
+        fake.respond(&on("dc2"), 255, "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)");
+        fake.respond("adcli info", 0, "domain-controller = dc2.corp.example.com\ncomputer-site = HQ\n");
+        assert!(poll_domain(&sys, &shared, &none).is_err());
+        assert!(watched(&shared).connection.is_none());
     }
 
     /// A domain controller configured in lgp.toml wins, and a new one there
