@@ -45,7 +45,7 @@ Security filtering, WMI filters                                         sshd, su
   settings and screen
   lock, Group Policy (the user refresh interval and the change watch), and System:
   time servers (chrony or systemd-timesyncd: up to four domain controllers of the
-  domain, the one in the computer's site first, or a list), automatic updates (unattended-upgrades or dnf-automatic:
+  domain, the one in the computer's site first, or a list), automatic updates (unattended-upgrades, dnf-automatic, or dnf5's automatic plugin on Fedora 41 and later:
   off, download only, security or all updates, run and restart times) and the
   system journal (journald storage, size, retention); and in User Configuration, per
   user: GNOME wallpaper, screen saver, screen lock, favorite applications, network
@@ -730,7 +730,7 @@ controllers), and **Restricted Groups** ([below](#restricted-groups)).
 | Minimum password length | pwquality `minlen` |
 | Password must meet complexity requirements | pwquality `minclass = 3` (pwquality also refuses the user name) |
 | Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts); 0 = never (`99999`). Existing accounts: see below |
-| Minimum password age | `PASS_MIN_DAYS` (new accounts) |
+| Minimum password age | `PASS_MIN_DAYS` (new accounts); skipped where shadow-utils keeps no minimum (`chage` without `-m`, shadow-utils 4.20 on Fedora 45) |
 | Enforce password history | pam_pwhistory `remember` |
 | Account lockout threshold | pam_faillock `deny`, local accounts only |
 | Reset account lockout counter after | pam_faillock `fail_interval` |
@@ -998,8 +998,8 @@ or "AD enterprise root"); `lgp leave` removes them all.
 
 | Family | Tested as | Join | PAM hook (user policy, logon scripts) |
 |---|---|---|---|
-| Debian, Ubuntu, Mint, ... | Debian 13, Ubuntu 24.04 | automatic | automatic (`pam-auth-update`) |
-| RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9 | automatic | automatic (`authselect` custom profile) |
+| Debian, Ubuntu, Mint, ... | Debian 12 and 13, Ubuntu 22.04 and 24.04 | automatic | automatic (`pam-auth-update`) |
+| RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9, AlmaLinux 10, Fedora 45 | automatic | automatic (`authselect` custom profile) |
 | SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
 | Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
@@ -1053,6 +1053,10 @@ updates gets a warning, lgp leaves automatic updates to the distribution, and
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
 Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
 (Ubuntu 24.04 and Rocky Linux 9 clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
+Ubuntu 22.04, Debian 12, AlmaLinux 10 and Fedora 45 ran the lab's core rows against
+Windows Server 2025; the per-row results, with the two open issues (an environment
+`PATH` lost over ssh on Ubuntu 22.04, and `dnf remove lgp` taking SSSD with it), are in
+the [distribution matrix](docs/LAB.md#distribution-matrix).
 
 ## Installing
 

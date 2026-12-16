@@ -178,6 +178,42 @@ fn dnf_automatic_security_and_revert() {
     assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
 }
 
+/// dnf5 (Fedora 41 and later): no dnf-automatic package and no
+/// /etc/dnf/automatic.conf, but dnf5-plugin-automatic with its conf.d and
+/// dnf5-automatic.timer (dnf-automatic.timer is an alias `systemctl enable` refuses).
+#[test]
+fn dnf5_automatic_dropin_timer_and_revert() {
+    let mut h = fedora("disabled");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(
+        h.file(DNF5_AUTOMATIC_DROPIN).unwrap(),
+        "# Managed by Linux Group Policy (lgp): automatic updates.\n\
+         # Changes made here are overwritten at the next policy refresh; change the GPO instead.\n\
+         [commands]\nupgrade_type = security\ndownload_updates = yes\napply_updates = yes\nreboot = when-needed\n\
+         reboot_command = \"shutdown -r 04:15 'Rebooting after applying package updates'\"\n"
+    );
+    assert!(h.file(DNF5_TIMER_DROPIN).unwrap().contains("OnCalendar=*-*-* 02:30:00\n"));
+    assert!(h.file(DNF_AUTOMATIC_CONF).is_none() && h.file(DNF_TIMER_DROPIN).is_none());
+    assert!(h.fake.ran("systemctl enable --now dnf5-automatic.timer"));
+    assert!(!h.fake.commands().iter().any(|c| c.contains("dnf-automatic.timer")), "{:?}", h.fake.commands());
+
+    // The next refresh changes nothing.
+    h.fake.respond(IS_ENABLED5, 0, "enabled\n");
+    let r = h.run(&AutomaticUpdates);
+    assert!(r.changes.is_empty(), "{:?}", r.changes);
+
+    h.clear();
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(h.file(DNF5_AUTOMATIC_DROPIN).is_none() && h.file(DNF5_TIMER_DROPIN).is_none());
+    assert_eq!(count(&h, "systemctl disable --now dnf5-automatic.timer"), 1);
+    assert!(h.state.files.is_empty());
+    assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+}
+
 /// AC5: a timer that was enabled before lgp stays enabled on revert.
 #[test]
 fn dnf_timer_enabled_before_lgp_stays() {
@@ -410,6 +446,69 @@ fn dnf_revert_disables_the_timer_though_daemon_reload_fails() {
     assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
 }
 
+const IS_ENABLED5: &str = "systemctl is-enabled dnf5-automatic.timer";
+
+/// Fedora 41+ with dnf5-plugin-automatic and dnf5-automatic.timer `timer`.
+fn fedora(timer: &str) -> Harness {
+    let mut h = Harness::new();
+    h.distro = Distro::from_os_release("ID=fedora\nVERSION_ID=45");
+    h.fake.respond("rpm -q --quiet dnf-automatic", 1, "");
+    h.fake.respond(IS_ENABLED5, if timer == "enabled" { 0 } else { 1 }, &format!("{timer}\n"));
+    h
+}
+
+/// dnf5 follows the dnf rules (issues #42, #43): a failing daemon-reload never
+/// blocks enabling or disabling dnf5-automatic.timer, it is kept as pending,
+/// reported Error and retried until it works; a timer being disabled is not
+/// re-armed; a failed re-arm of a timer that is masked or gone counts as done.
+#[test]
+fn dnf5_timer_follows_the_reload_failure_rules() {
+    // First apply: the reload fails, the timer is enabled anyway.
+    let mut h = fedora("disabled");
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    enable(&mut h, "security");
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error);
+    assert!(h.fake.ran("systemctl enable --now dnf5-automatic.timer"), "{:?}", h.fake.commands());
+    let st: UpdatesState = h.state.cse_get(ID).unwrap();
+    assert_eq!((st.timer_was.as_str(), st.reload_pending.is_some(), st.dnf5), ("disabled", true, true));
+    h.fake.respond(IS_ENABLED5, 0, "enabled\n");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "still failing");
+    h.fake.respond("systemctl daemon-reload", 0, "");
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert_eq!(systemctl_since(&h, n), [IS_ENABLED5, "systemctl daemon-reload", "systemctl try-restart dnf5-automatic.timer"]);
+    assert!(!pending(&h));
+
+    // Off while the reload fails: disabled at once, not re-armed, the reload retried.
+    h.fake.respond("systemctl daemon-reload", 1, "");
+    enable(&mut h, "off");
+    let n = h.fake.commands().len();
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
+    let ran = systemctl_since(&h, n);
+    assert!(ran.iter().any(|c| c == "systemctl disable --now dnf5-automatic.timer"), "{ran:?}");
+    assert!(!ran.iter().any(|c| c.starts_with("systemctl try-restart")), "{ran:?}");
+    assert!(pending(&h));
+    h.fake.respond(IS_ENABLED5, 1, "disabled\n");
+    h.fake.respond("systemctl daemon-reload", 0, "");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    assert!(!pending(&h));
+    assert!(!h.fake.commands().iter().any(|c| c.contains(" dnf-automatic.timer")), "never the alias: {:?}", h.fake.commands());
+
+    // A timer enabled before lgp, masked meanwhile: the failed re-arm at revert counts as done.
+    let mut h = fedora("enabled");
+    enable(&mut h, "security");
+    assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
+    h.fake.respond("systemctl try-restart dnf5-automatic.timer", 1, "");
+    h.fake.respond("systemctl show -p LoadState --value dnf5-automatic.timer", 0, "masked\n");
+    h.clear();
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(h.file(DNF5_TIMER_DROPIN).is_none());
+    assert!(!pending(&h));
+    assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+}
+
 /// Issue #42, apt: "Off" is written on the first refresh though the reload
 /// fails (nothing follows the reload there), and Error is reported until it works.
 #[test]
@@ -597,6 +696,7 @@ fn a_missing_package_is_a_warning_and_writes_nothing() {
 
     let mut h = rocky("disabled");
     h.fake.respond("rpm -q --quiet dnf-automatic", 1, "");
+    h.fake.respond("rpm -q --quiet dnf5-plugin-automatic", 1, "");
     enable(&mut h, "all");
     let r = h.run(&AutomaticUpdates);
     assert!(r.warnings[0].starts_with("dnf-automatic is not installed"), "{:?}", r.warnings);

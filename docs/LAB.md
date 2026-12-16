@@ -444,6 +444,78 @@ Things worth watching closely because they are guesses until tested:
   9's dnf-automatic reads `reboot` and `reboot_command`, and that unattended-upgrades
   honors `#clear` across files (row 91: three origins, not six).
 
+### Distribution matrix
+
+The core rows run on 2026-12-16 against Windows Server 2025 (domain and forest level
+2025), from Proxmox cloud images with 1 GB of RAM: OU=Linux was `OU=lgp-test`, "Linux
+Base" was `lgp-test Base`, "Domain MOTD" was `lgp-test Parent` (linked to `OU=lgp-test`,
+which the clients' OU inherits from), and the domain ends in `.local` (systemd-resolved
+routing as in section 3). PASS means the row's *Expected* column held; FAIL names its
+bug; n/a says why the row does not apply. lgp commits: Ubuntu 22.04 and Debian 12 ran
+`8972141` (0.1.0-alpha.8); AlmaLinux 10 and Fedora 45 ran `4afce8f` up to row 44,
+`f3f29b6` for rows 50-58, 70 and 112-117, and `e858d00` for rows 87-94, 16 and 17.
+
+| Row | Ubuntu 22.04 | Debian 12 | AlmaLinux 10.3 | Fedora 45 |
+|---|---|---|---|---|
+| 4 Join, `lgp result` | PASS | PASS | PASS | PASS |
+| 4 `lgp doctor` | n/a: lgp has no `doctor` subcommand | n/a | n/a | n/a |
+| 1-4 sudo, MOTD, Enforced, Block Inheritance | PASS | PASS | PASS | PASS |
+| 5 Security filtering | PASS | PASS | PASS | PASS |
+| 6 WMI filter (`ID`) | PASS | PASS | PASS | PASS |
+| 7 Firewall | PASS | PASS | PASS | PASS |
+| 8 SSH groups | PASS | PASS | PASS (1) | PASS |
+| 9 Install packages, services | PASS (2) | PASS (3) | PASS | PASS (3) |
+| 10-11 Startup and logon scripts | PASS | PASS | PASS | PASS |
+| 12 Unlink | PASS | PASS | PASS | PASS |
+| 13-14 Offline, `--force` | PASS | PASS | PASS | PASS |
+| 15 Environment | PASS | PASS | PASS | PASS |
+| 18, 20 Local Users and Groups | PASS | PASS | PASS | PASS |
+| 29, 31, 33 Scheduled Tasks | PASS | PASS | PASS | PASS |
+| 39 Environment preferences | FAIL: bug #28 (4) | PASS | PASS | PASS |
+| 42-44 Files, Folders | PASS | PASS | PASS | PASS |
+| 50-55 Account Policies | PASS | PASS | PASS | PASS (5) |
+| 57-58 Restricted Groups | PASS | PASS | PASS | PASS |
+| 70 Background user refresh | PASS (6) | PASS (6) | PASS (6) | PASS (6) |
+| 87 Time servers (88 too) | PASS | PASS | PASS | PASS |
+| 91-93 Automatic updates | PASS | PASS | PASS | PASS (7) |
+| 94 System journal | PASS | PASS | PASS | PASS |
+| 112 SELinux mode | n/a: no SELinux (lgp warns, changes nothing) | n/a: as Ubuntu | PASS | PASS |
+| 113 AppArmor complain mode | PASS | PASS | n/a: no AppArmor (lgp warns, changes nothing) | n/a: as Alma |
+| 114-117 Trusted root certificates | PASS | PASS | PASS | PASS |
+| 24, 16 `lgp leave` | PASS (8) | PASS (8) | PASS (8) | PASS (8) |
+| 17 Package removal | PASS | PASS | FAIL: bug #36 (9) | FAIL: bug #36 (9) |
+
+1. AlmaLinux's cloud-init user is not in `wheel` (its sudo comes from
+   `/etc/sudoers.d/90-cloud-init-users`), so the row's own warning applies: add the local
+   admin to `wheel` before restricting SSH to `sudo`/`wheel`, or it is locked out.
+2. Ubuntu 22.04 ships htop already; the rest of the row (cron disabled, put back) held.
+3. Debian 12's and Fedora 45's cloud images have no cron: install `cron` / `cronie`
+   first. On every client the second service name (`cron` or `crond`) warns that the
+   unit does not exist, as expected.
+4. Over ssh on Ubuntu 22.04 the GPO's `PATH` is lost: Debian-family `/etc/pam.d/sshd`
+   reads `/etc/environment` (pam_env) after `common-session`, and Ubuntu's sets `PATH`.
+   `ACME_HOME`, `systemd-run` and `su -` are right. Debian 12's `/etc/environment` sets
+   no `PATH`, so it passes.
+5. Fedora 45's shadow-utils 4.20 has no minimum password age (`chage -m`, `passwd -n`
+   are gone): with *Apply password age policy to existing local accounts* each refresh
+   failed on `chage -m` until `f3f29b6`, which reports the minimum as skipped and
+   applies the maximum.
+6. lgp's user environment reaches login shells (`bash -l`, an interactive ssh session),
+   as the README says; `ssh host 'echo $ACME_MODE'` runs no login shell and shows
+   nothing.
+7. Fedora 41 and later have dnf5: no dnf-automatic package or `/etc/dnf/automatic.conf`.
+   Before `e858d00` lgp warned "dnf-automatic is not installed" and changed nothing; it
+   now writes `/etc/dnf/automatic.conf.d/60-lgp.conf` and drives `dnf5-automatic.timer`.
+8. `lgp-admins` stays and jdoe stays in `sudo`/`wheel` (row 24). `/etc/pam.d` differs
+   from before the join only by what packages added (libpam-sss and libpam-pwquality
+   enabled their pam-auth-update profiles when the lgp package pulled them in; `ksu`,
+   `crond`). cloud-init rewrites `/etc/hosts` at each boot on these images, so leave
+   warns that the join's line "was changed since" and leaves the file, which already
+   matches the one from before the join.
+9. `dnf remove lgp` also removes sssd, adcli and the other packages the lgp package
+   pulled in (dnf's `clean_requirements_on_remove`), so the domain user's ssh login
+   fails; the warning, the local admin's login and the re-enable hint on reinstall held.
+
 ## 6. When something fails
 
 Collect this and open an issue (https://github.com/ssan9876/lgp/issues, "Bug report"):
