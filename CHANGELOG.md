@@ -7,14 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it
+  printed "This distribution needs manual PAM setup", and until an admin edited PAM,
+  logons ran no user policy and no logon scripts (and on Arch no domain user could log
+  on). Each block of lgp's lines follows a `# lgp:` comment line, and `lgp leave` takes
+  out exactly those lines. On SUSE (Leap 15.6, Leap 16, Tumbleweed), join keeps `pam-config -a --sss
+  --mkhomedir` for SSSD and adds lgp's session lines (pam_env for the Environment
+  policy, the `lgp pam` hook) to every logon service's file that includes
+  `common-session` (`login`, `remote`, `sshd`, display managers; not account tools such as
+  `passwd` and `chfn`, which include it too). Where a service has only a
+  vendor file in `/usr/lib/pam.d`, join writes an `/etc/pam.d` copy, and leave deletes it.
+  They do not go in `common-session` because pam-config rewrites `common-session-pc` at
+  every run, dropping or merging lines it did not write. On Arch, join adds lgp's
+  session lines to `/etc/pam.d/system-login`, and pam_sss (auth, account, password,
+  session, each skipped for local users by pam_localuser, so root and local users log on
+  and use sudo with SSSD stopped or broken) and pam_mkhomedir to
+  `/etc/pam.d/system-auth`. lgp's lines added by hand, or edited, in the file or in
+  another file of the same logons, are left alone with a warning and never added twice;
+  a PAM file that is a link is named in a warning. A `pam-config` that fails stops the
+  join. Join adds lgp's lines after SSSD restarted and `lgp.toml` is written, so a join
+  that fails earlier leaves them out and one that fails while adding them can be left. The lgp service puts back lines that went missing and adds
+  them to a logon service installed since join, at each start. Joins made by an earlier
+  version keep their manual setup.
+
 ### Changed
 
+- **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
+  names are frozen; no policy id, element, registry key, value name or enum value was
+  renamed, so GPOs edited with an alpha release keep working unchanged.
+  `policies/frozen.txt` lists the names GPOs store (key, value names, list subkeys,
+  types, enum values), and a test fails when `policies/linux.yaml` no longer matches it,
+  saying whether the change is minor (a new name) or major (a renamed or removed one).
+- **The category Linux > Local Account Security is now Linux > Security** in GPMC, in
+  `lgp result` and in the `category` of `lgp result --json`: it holds SELinux, AppArmor
+  and the certificate policies, which are not about local accounts. Only the display
+  name changed (the category id `Linux_Security` and every stored name stay), so GPOs
+  are unaffected. Upgrade note: copy the new `admx/en-US/LinuxGP.adml` to the Central
+  Store; a script that matched the category text `Linux > Local Account Security` in the
+  JSON should match `Linux > Security`.
 - **`/var/lib/lgp/state.json` and `/var/lib/lgp/join-before.json` carry a format
   number** (`"format": 1`). A file without one (every alpha) is read as before and written
   as format 1 at the next refresh. A file of a newer format than the running lgp knows (a
   downgrade after an upgrade) is refused: `lgp update`, `lgp leave`, `lgp join` and the
   daemon's refreshes stop before they change anything, with an error naming both formats,
-  and leave the file as it is; installing the newer lgp again continues. The result files,
+  and leave the file as it is (the daemon logs at start that a newer lgp wrote it, and to
+  install that version or a newer one); installing the newer lgp again continues. The result files,
   the scripts manifests and the credential caches are caches a refresh writes again
   ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#state-varliblgp)). Upgrade note: after
   the first refresh on this release, an earlier alpha refuses the state instead of
@@ -22,6 +61,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
+  --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
+- **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship
+  `/usr/etc/nsswitch.conf` and no `/etc/nsswitch.conf`, and join edited only the latter,
+  so domain users did not resolve. Join now writes `/etc/nsswitch.conf` from the vendor
+  file with `sss`, and leave deletes it. `pam-config` is now one of the packages join installs on SUSE.
+- **Automatic Updates, a failing timer reload blocked turning updates off or on** (RHEL
+  family, a regression in 0.1.0-alpha.8): since a failed `systemctl daemon-reload` or
+  `systemctl try-restart dnf-automatic.timer` is retried at each refresh, the refresh
+  stopped at that failure before enabling or disabling the timer, so while it kept
+  failing, *Off* never ran `systemctl disable --now dnf-automatic.timer` (dnf-automatic
+  kept installing updates the policy turned off), a first apply never enabled the timer,
+  and removing the policy never put the timer back as it was. The timer is now enabled or
+  disabled whatever the reload did, the failure is still retried and reported Error until
+  it succeeds, and a timer being disabled is no longer restarted first.
 - **An extension's record in `state.json` that does not read is no longer taken for an
   empty one.** lgp read such a record (written by a newer lgp, or damaged) as "nothing to
   undo", so the next refresh or `lgp leave` could forget packages lgp installed, services

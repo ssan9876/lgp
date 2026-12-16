@@ -20,7 +20,7 @@ use super::{header, Cse, CseCtx, Outcome};
 use crate::distro::{Distro, Family};
 use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
 
@@ -163,8 +163,8 @@ fn reload_timers(ctx: &mut CseCtx, st: &mut UpdatesState, dropin_changed: bool, 
     let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(|t| systemctl(ctx.sys, &["try-restart", t])));
     let was = st.reload_pending;
     st.reload_pending = result.is_err();
-    // Saved here because a caller returns on the error before saving its own
-    // state; only when it moves, so apt, which keeps no other state, adds none.
+    // Saved here for apt, which returns on the error and keeps no other state:
+    // only when it moves, so apt adds none. dnf saves `st` again after the timer.
     if st.reload_pending != was {
         ctx.state.cse_set(ID, &*st);
     }
@@ -310,32 +310,48 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
         return Ok(Outcome::Applied);
     }
     let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", DNF_TIMER]))?.stdout.trim().to_owned();
-    // Re-armed only when enabled: try-restart refuses a masked or missing unit,
-    // and `enable --now` below starts a disabled one with the new drop-in.
-    let timers: &[&str] = if now == "enabled" { &[DNF_TIMER] } else { &[] };
-    reload_timers(ctx, &mut st, dropin_changed, timers, timers)?;
-    if timer.is_none() && st.timer_was.is_empty() {
-        return Ok(Outcome::Applied);
+    let on = now == "enabled";
+    // lgp sets the timer's enablement, or puts it back, on a unit that exists.
+    let managed = timer.is_some() || !st.timer_was.is_empty();
+    let manage = managed && !(now.is_empty() || now == "not-found");
+    let want = if manage { wanted_enablement(&st, timer, on) } else { on };
+    // Re-armed only when enabled and staying so: try-restart refuses a masked
+    // or missing unit, `enable --now` below starts a disabled one with the new
+    // drop-in, and `disable --now` stops it, leaving nothing to re-arm.
+    let timers: &[&str] = if on && want { &[DNF_TIMER] } else { &[] };
+    // Issue #42: a failed reload, retried at every refresh, must not keep the
+    // policy from enabling or disabling the timer: kept, and reported after.
+    let reloaded = reload_timers(ctx, &mut st, dropin_changed, timers, timers);
+    let result = if manage { set_timer(ctx, &mut st, timer, &now) } else { Ok(()) };
+    if managed {
+        // Forgotten only once put back: a failed revert tries again next time.
+        if timer.is_none() && result.is_ok() {
+            st.timer_was.clear();
+        }
+        ctx.state.cse_set(ID, &st);
     }
-    let result = if now.is_empty() || now == "not-found" { Ok(()) } else { set_timer(ctx, &mut st, timer, &now) };
-    // Forgotten only once put back: a failed revert tries again next time.
-    if timer.is_none() && result.is_ok() {
-        st.timer_was.clear();
+    match (reloaded, result) {
+        (Err(reload), Err(set)) => bail!("{set:#}; {reload:#}"),
+        (reloaded, result) => reloaded.and(result)?,
     }
-    ctx.state.cse_set(ID, &st);
-    result?;
     Ok(Outcome::Applied)
+}
+
+/// Whether dnf-automatic.timer must be enabled: as `timer` asks; with `timer`
+/// `None`, as recorded before lgp changed it, or as it is (`on`).
+fn wanted_enablement(st: &UpdatesState, timer: Option<bool>, on: bool) -> bool {
+    match timer {
+        Some(w) => w,
+        None if !st.timer_was.is_empty() => st.timer_was == "enabled",
+        None => on,
+    }
 }
 
 /// Enables or disables dnf-automatic.timer as `timer` asks, recording the
 /// enablement lgp changed; with `timer` `None`, puts the recorded one back.
 fn set_timer(ctx: &mut CseCtx, st: &mut UpdatesState, timer: Option<bool>, now: &str) -> Result<()> {
     let on = now == "enabled";
-    let want = match timer {
-        Some(w) => w,
-        None if !st.timer_was.is_empty() => st.timer_was == "enabled",
-        None => on,
-    };
+    let want = wanted_enablement(st, timer, on);
     if want == on {
         return Ok(());
     }

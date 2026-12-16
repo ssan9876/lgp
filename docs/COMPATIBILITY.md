@@ -42,7 +42,7 @@ frozen:
   `HKCU` (User Configuration).
 * The category tree: `Linux` and its children SSH Server, Privileges (sudo), Logon,
   Messages and Banners, Kernel and Devices, Software, Services, Firewall, Environment,
-  Local Account Security, Desktop (GNOME), Group Policy, System (category ids
+  Security, Desktop (GNOME), Group Policy, System (category ids
   `Linux_<Area>` in `linux.yaml`).
 * Under `<root>\<key>`: the value `<PolicyId>` is DWORD 1 (Enabled) or 0 (Disabled); absent
   means Not Configured. Each element is the value `<PolicyId>_<ElementId>`; a list element
@@ -51,6 +51,13 @@ frozen:
 * Value types: boolean is DWORD 1 or 0; decimal is DWORD; text is REG_SZ; multitext is
   REG_MULTI_SZ; enum is REG_SZ holding the item's value (the strings listed below, not
   its position).
+
+`policies/frozen.txt` lists every stored name of the table below: each policy and element
+with its class, key, value name (or list subkey), type and enum values. The tests
+`cargo test -p lgp-core admx_freeze` fail when `linux.yaml` no longer matches it, naming
+each policy and whether the change is minor (a new policy, element or enum value: add the
+line the test prints) or major (a name renamed or removed, a key, class or type changed:
+only a major release may do that, by editing the file by hand).
 
 The 46 policies as of 0.1.0-alpha.8:
 
@@ -83,12 +90,12 @@ The 46 policies as of 0.1.0-alpha.8:
 | `EnvironmentVariables` | HKLM | Linux > Environment | `Environment` | `EnvironmentVariables_Variables` (list, name/value) |
 | `Proxy` | HKLM | Linux > Environment | `Environment` | `Proxy_HttpProxy` (text)<br>`Proxy_HttpsProxy` (text)<br>`Proxy_NoProxy` (text) |
 | `UserEnvironmentVariables` | HKCU | Linux > Environment | `Environment` | `UserEnvironmentVariables_Variables` (list, name/value) |
-| `PasswordQuality` | HKLM | Linux > Local Account Security | `Security` | `PasswordQuality_MinLength` (decimal)<br>`PasswordQuality_MinClasses` (decimal)<br>`PasswordQuality_MaxRepeat` (decimal)<br>`PasswordQuality_DictionaryCheck` (boolean)<br>`PasswordQuality_EnforceForRoot` (boolean) |
-| `PasswordAgeExistingAccounts` | HKLM | Linux > Local Account Security | `Security` | none |
-| `SelinuxMode` | HKLM | Linux > Local Account Security | `Security` | `SelinuxMode_Mode` (enum: `enforcing`, `permissive`) |
-| `AppArmorComplainProfiles` | HKLM | Linux > Local Account Security | `Security` | `AppArmorComplainProfiles_Profiles` (list) |
-| `EnterpriseRoots` | HKLM | Linux > Local Account Security | `Certificates` | none |
-| `SmartcardNtAuth` | HKLM | Linux > Local Account Security | `Certificates` | none |
+| `PasswordQuality` | HKLM | Linux > Security | `Security` | `PasswordQuality_MinLength` (decimal)<br>`PasswordQuality_MinClasses` (decimal)<br>`PasswordQuality_MaxRepeat` (decimal)<br>`PasswordQuality_DictionaryCheck` (boolean)<br>`PasswordQuality_EnforceForRoot` (boolean) |
+| `PasswordAgeExistingAccounts` | HKLM | Linux > Security | `Security` | none |
+| `SelinuxMode` | HKLM | Linux > Security | `Security` | `SelinuxMode_Mode` (enum: `enforcing`, `permissive`) |
+| `AppArmorComplainProfiles` | HKLM | Linux > Security | `Security` | `AppArmorComplainProfiles_Profiles` (list) |
+| `EnterpriseRoots` | HKLM | Linux > Security | `Certificates` | none |
+| `SmartcardNtAuth` | HKLM | Linux > Security | `Certificates` | none |
 | `GnomeScreenLock` | HKLM | Linux > Desktop (GNOME) | `Desktop\GNOME` | `GnomeScreenLock_IdleDelaySeconds` (decimal)<br>`GnomeScreenLock_LockDelaySeconds` (decimal) |
 | `GnomeSettings` | HKLM | Linux > Desktop (GNOME) | `Desktop\GNOME` | `GnomeSettings_Settings` (list, name/value)<br>`GnomeSettings_Lock` (boolean) |
 | `UserGnomeWallpaper` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeWallpaper_Picture` (text)<br>`UserGnomeWallpaper_Style` (enum: `zoom`, `scaled`, `stretched`, `centered`, `wallpaper`, `spanned`)<br>`UserGnomeWallpaper_Lock` (boolean) |
@@ -293,7 +300,17 @@ The session hook, in `crates/lgp/src/units.rs`:
 
 Installed by `lgp join`: on the Debian family as the pam-auth-update profile
 `/usr/share/pam-configs/lgp`; on the Red Hat family in the authselect custom profile
-`/etc/authselect/custom/lgp`; elsewhere the admin adds the lines (`pam_setup.rs`). The
+`/etc/authselect/custom/lgp`; on SUSE in each logon service's file in `/etc/pam.d` that
+includes `common-session` (an `/etc/pam.d` copy of a service only in `/usr/lib/pam.d`);
+on Arch in `/etc/pam.d/system-login`, with the SSSD lines (pam_localuser, pam_sss,
+pam_mkhomedir) in `/etc/pam.d/system-auth`; elsewhere the admin adds the lines
+(`pam_setup.rs`, `pam_setup/stack.rs`). On SUSE and Arch each block follows a marker line,
+by which `lgp leave` finds what to take out, also of an earlier release's join:
+
+* `# lgp: user policy, environment, logon and logoff scripts (added by lgp join, removed by lgp leave)`
+* `# lgp: SSSD logons and home directories (added by lgp join, removed by lgp leave)`
+
+The list of files is in `state.json` (join's record). The
 account lockout and password history policies add the pam-auth-update profiles
 `lgp-faillock`, `lgp-faillock-authsucc`, `lgp-faillock-authfail` and `lgp-pwhistory`, or the
 authselect features `with-faillock` and `with-pwhistory`, while they apply.

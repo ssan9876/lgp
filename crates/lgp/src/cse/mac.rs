@@ -1,4 +1,4 @@
-//! Mandatory access control mode (Linux > Local Account Security): SELinux's
+//! Mandatory access control mode (Linux > Security): SELinux's
 //! global mode, and AppArmor profiles in complain mode.
 //!
 //! | Policy | Linux |

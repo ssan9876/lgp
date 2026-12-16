@@ -181,6 +181,9 @@ fn compat_doc_ac1_names_paths_units_and_pam_lines() {
         units::DEBIAN_PAM_PROFILE_PATH,
         units::PAM_LINE,
         units::PAM_ENV_LINE,
+        // What leave finds lgp's SUSE and Arch lines by.
+        crate::pam_setup::stack::HOOK_MARKER,
+        crate::pam_setup::stack::SSSD_MARKER,
     ] {
         assert!(DOC.contains(p), "docs/COMPATIBILITY.md does not name {p}");
     }
