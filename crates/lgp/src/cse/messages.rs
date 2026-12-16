@@ -58,4 +58,30 @@ mod tests {
         assert_eq!(h.file("/etc/issue").unwrap(), "Ubuntu \\n \\l\n");
         assert!(h.file("/etc/motd").is_none());
     }
+
+    /// Fedora ships `/etc/issue -> ../usr/lib/issue` (and issue.net): the
+    /// banner replaces the links with files, the Motd in the same refresh
+    /// applies, and removing the policy restores the text, not the vendor file.
+    #[test]
+    fn symlinked_issue_files_as_on_fedora_are_replaced() {
+        let mut h = Harness::new();
+        h.put("/usr/lib/issue", "\\S\nKernel \\r on \\m\n");
+        h.put("/usr/lib/issue.net", "\\S\n");
+        for f in ["issue", "issue.net"] {
+            std::fs::create_dir_all(h.sys.path("/etc")).unwrap();
+            std::os::unix::fs::symlink(format!("../usr/lib/{f}"), h.sys.path(format!("/etc/{f}"))).unwrap();
+        }
+        h.enable("LogonBanner", &[("Text", Val::Lines(&["AUTHORIZED USE ONLY"]))]);
+        h.enable("Motd", &[("Text", Val::Lines(&["Welcome"]))]);
+        let r = h.run(&Messages);
+        assert_eq!(r.status, crate::cse::CseStatus::Ok, "{r:?}");
+        assert_eq!(h.file("/etc/issue").unwrap(), "AUTHORIZED USE ONLY\n\n");
+        assert_eq!(h.file("/etc/motd").unwrap(), "Welcome\n");
+        assert!(std::fs::symlink_metadata(h.sys.path("/etc/issue")).unwrap().is_file());
+        assert_eq!(h.file("/usr/lib/issue").unwrap(), "\\S\nKernel \\r on \\m\n", "the vendor file is untouched");
+        h.clear();
+        h.run(&Messages);
+        assert_eq!(h.file("/etc/issue").unwrap(), "\\S\nKernel \\r on \\m\n");
+        assert_eq!(h.file("/etc/issue.net").unwrap(), "\\S\n");
+    }
 }

@@ -85,6 +85,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Any local user could stop every policy refresh**: the refresh lock `/run/lgp.lock`
+  was made readable by all (0644), and `flock` needs only a file opened for reading, so
+  a user who held the lock (`flock /run/lgp.lock sleep infinity`) made the service's
+  computer refreshes and `lgp update` wait for ever and logons give up on user policy.
+  The lock is now `/run/lgp-refresh.lock`, root's alone (0600), and never deleted or
+  replaced, so every lgp locks the same file. The old `/run/lgp.lock` is still taken
+  after it, so an older lgp's daemon running during the upgrade and the new lgp never
+  refresh at once (the wait is logged with the older lgp's pid); a lock on it is ignored
+  unless `/proc/locks` lists an older lgp running as root as its holder (a user who
+  opened it before the upgrade, also one who then started a set-uid program, or a holder
+  the kernel does not list on two checks in a row), and it is made 0600. Not yet checked
+  in the lab: that the logon hook may take the new lock on Rocky with SELinux enforcing.
+- **Any local user could make a refresh run out of memory**: lgp read the files it
+  manages whole, and the user's own environment file
+  (`/etc/lgp/user-environment/<uid>.sh`, User Configuration > Preferences > Environment)
+  was read twice per user refresh with no size check, so `truncate -s 1G` on it made
+  root's refresh take 2.1 GB. A managed file is now read through one descriptor: a regular
+  file of at most 16 MiB, never from a fifo; anything else fails that file's extension
+  with an error and changes nothing. A symlink root put there is followed and replaced by
+  the file, as before (Fedora's `/etc/issue -> ../usr/lib/issue`).
+- **`lgp admx --out link/` wrote the templates through the symlink** (issue #46): with
+  a trailing `/` or `/.` (as shell completion writes a symlink to a directory) the
+  symlink was followed, and under sudo its owner chose where root wrote. A directory
+  named with a trailing `/` or `/.` is now checked as the symlink it is and refused; the
+  same goes for `lgp result --html link/./report.html`.
+- **A GPO whose name in AD is not a GUID is refused** before anything is downloaded: its
+  `cn` named the cache folder as it was, so a `/` and `..` in it made, filled and
+  replaced folders outside `/var/cache/lgp/gpo` as root.
+- **lgp's own file writes never write through their temporary file**: the temporary
+  file next to a file lgp replaces (`.<name>.lgp-tmp`) was opened following a symlink
+  and blocking on a fifo left under its name. It is now created new after whatever had
+  its name is removed, and removed again when the write fails.
+- **`lgp join` on a tarball install replaces `/usr/sbin/lgp` with a new file** instead of
+  copying over it: the copy failed with "Text file busy" while the service ran the old
+  binary, and a copy cut short left a broken one.
 - **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
   --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
 - **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship
