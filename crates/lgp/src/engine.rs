@@ -105,9 +105,22 @@ pub fn logon_pending(sys: &Sys) -> bool {
     dir.flatten().any(|e| e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < LOGON_PENDING_STALE))
 }
 
+/// The refresh lock. `flock` needs only an open file, so the lock must be one
+/// no other user can open: made 0600 in a folder only root can write to, and
+/// never unlinked or replaced, so every lgp locks the same file.
+pub const LOCK: &str = "/run/lgp/refresh.lock";
+/// The lock of lgp 0.1.0-alpha.8 and earlier, made 0644, so any user could
+/// hold it and stop every refresh. Still taken after [`LOCK`], so an older lgp
+/// running during an upgrade (its daemon until the restart) and this one never
+/// refresh at once; a lock on it that root does not hold is ignored.
+pub const OLD_LOCK: &str = "/run/lgp.lock";
+
 /// Serializes refreshes (daemon, `lgp update`, PAM) with an exclusive flock.
+#[derive(Debug)]
 pub struct RefreshLock {
     _file: std::fs::File,
+    /// [`OLD_LOCK`], when this lgp holds it too.
+    _old: Option<std::fs::File>,
 }
 
 pub fn lock(sys: &Sys) -> Result<RefreshLock> {
@@ -117,71 +130,163 @@ pub fn lock(sys: &Sys) -> Result<RefreshLock> {
 /// Like [`lock`], but gives up after `timeout` (used at login, which must not
 /// wait behind a long machine refresh).
 pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<RefreshLock> {
-    let p = sys.path("/run/lgp.lock");
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut file = open_lock(&p)?;
     let start = std::time::Instant::now();
+    let busy = || -> Result<()> {
+        match timeout {
+            Some(t) if start.elapsed() >= t => anyhow::bail!("another policy refresh is still running"),
+            _ => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(())
+            }
+        }
+    };
+    let p = sys.path(LOCK);
+    let file = open_lock(&p)?;
     loop {
         let flags = if timeout.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
-        // SAFETY: flock on a file descriptor we own for the lifetime of the guard.
-        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
-            // The lock counts only on the file the path names now: another lgp may
-            // have replaced an old readable one (open_lock) while this one waited.
-            if same_file(&file, &p) {
-                return Ok(RefreshLock { _file: file });
-            }
-            file = open_lock(&p)?;
-            continue;
+        if flock(&file, flags).with_context(|| format!("cannot lock {}", p.display()))? {
+            break;
         }
-        let err = std::io::Error::last_os_error();
-        match timeout {
-            Some(t) if err.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < t => std::thread::sleep(std::time::Duration::from_millis(200)),
-            Some(_) if err.kind() == std::io::ErrorKind::WouldBlock => anyhow::bail!("another policy refresh is still running"),
-            _ => anyhow::bail!("cannot lock {}: {err}", p.display()),
+        busy()?;
+    }
+    let old_path = sys.path(OLD_LOCK);
+    let Some(old) = open_old_lock(&old_path)? else { return Ok(RefreshLock { _file: file, _old: None }) };
+    loop {
+        if flock(&old, libc::LOCK_EX | libc::LOCK_NB).with_context(|| format!("cannot lock {}", old_path.display()))? {
+            return Ok(RefreshLock { _file: file, _old: Some(old) });
         }
+        // `None`: released since the try, or not listed; try again.
+        if old_lock_held_by_root(&old) == Some(false) {
+            log::warn!("{} is locked by a process that is not root's; ignored (an older lgp made it readable by every user)", old_path.display());
+            return Ok(RefreshLock { _file: file, _old: None });
+        }
+        busy()?;
     }
 }
 
-/// Opens the lock file, root's alone (0600): `flock` needs only an open file,
-/// so with the umask's 0644 any user could open it read-only, hold the lock,
-/// and stop every refresh. A file an older lgp left readable by others is not
-/// fixed with a chmod (a user who opened it already keeps holding its lock):
-/// it is unlinked and a new one made (`O_EXCL|O_NOFOLLOW`), so a lock on the
-/// old one no longer counts.
+/// `flock` with `flags`: `Ok(false)` when another holds it (`LOCK_NB`).
+fn flock(file: &std::fs::File, flags: i32) -> std::io::Result<bool> {
+    // SAFETY: flock on a file descriptor we own for the lifetime of the guard.
+    if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+/// The uid whose lock on [`OLD_LOCK`] is waited for: root (lgp's own), in
+/// tests whoever runs them, or the uid a test sets to play another user.
+fn lock_owner_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = LOCK_TRUSTED_FOR_TESTS.with(|t| t.get()) {
+        return uid;
+    }
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the uid a holder of the old lock must have to be waited for.
+    static LOCK_TRUSTED_FOR_TESTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Opens [`LOCK`], making it (0600, `O_EXCL|O_NOFOLLOW`) the first time. Its
+/// folder must be one only root can write to, and the file root's and private:
+/// anything else is an error, never fixed by replacing the file, which another
+/// lgp may hold.
 fn open_lock(p: &std::path::Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    for _ in 0..10 {
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p) {
-            Ok(file) => return Ok(file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("cannot create {}", p.display())),
-        }
-        let file = match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("cannot open {}", p.display())),
-        };
-        let m = file.metadata().with_context(|| format!("cannot read {}", p.display()))?;
-        if m.is_file() && m.mode() & 0o077 == 0 {
-            return Ok(file);
-        }
-        // Only if the name still is the file just looked at (another lgp may have replaced it).
-        if std::fs::symlink_metadata(p).is_ok_and(|now| (now.dev(), now.ino()) == (m.dev(), m.ino())) {
-            match std::fs::remove_file(p) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("cannot remove {}", p.display())),
-                _ => {}
-            }
-        }
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    let dir = p.parent().context("the lock has no folder")?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let d = std::fs::symlink_metadata(dir).with_context(|| format!("cannot read {}", dir.display()))?;
+    if !d.is_dir() || d.uid() != owner || d.mode() & 0o002 != 0 || (d.mode() & 0o020 != 0 && d.gid() != 0) {
+        anyhow::bail!("{} must be a folder that only root can write to, for the refresh lock", dir.display());
     }
-    anyhow::bail!("cannot make {}: it keeps being replaced", p.display())
+    let file = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+            .with_context(|| format!("cannot open {}", p.display()))?,
+        Err(e) => return Err(e).with_context(|| format!("cannot create {}", p.display())),
+    };
+    let m = file.metadata().with_context(|| format!("cannot read {}", p.display()))?;
+    if !m.is_file() || m.uid() != owner || m.mode() & 0o077 != 0 {
+        anyhow::bail!("{} must be a file only root can open (mode 0600); remove it and try again", p.display());
+    }
+    Ok(file)
 }
 
-/// Whether `file` is still the one `p` names.
-fn same_file(file: &std::fs::File, p: &std::path::Path) -> bool {
+/// Opens [`OLD_LOCK`] (made 0600 when missing, so an older lgp started later
+/// still sees this one's lock), and takes away the read bits an older lgp gave
+/// it, so no user opens it from now on. `None` when it is not a regular file.
+fn open_old_lock(p: &std::path::Path) -> Result<Option<std::fs::File>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = match std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)
+    {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", p.display())),
+    };
+    let m = file.metadata().with_context(|| format!("cannot read {}", p.display()))?;
+    if !m.is_file() {
+        return Ok(None);
+    }
+    if m.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot set the mode of {}", p.display()))?;
+    }
+    Ok(Some(file))
+}
+
+/// Whether a holder of `file`'s flock, as `/proc/locks` lists it, runs as root
+/// (an older lgp). `Some(false)`: only other users hold it, or holders whose
+/// process is gone; `None`: no holder listed (released since).
+fn old_lock_held_by_root(file: &std::fs::File) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
-    matches!((file.metadata(), std::fs::metadata(p)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    let m = file.metadata().ok()?;
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    let holders = flock_holders(&locks, dev_major(m.dev()), dev_minor(m.dev()), m.ino());
+    if holders.is_empty() {
+        return None;
+    }
+    let owner = lock_owner_uid();
+    Some(holders.iter().any(|pid| euid_of(*pid) == Some(owner)))
+}
+
+/// The pids holding a flock on inode `ino` of device `major:minor`, from `/proc/locks`
+/// (`1: FLOCK  ADVISORY  WRITE 1234 08:01:5678 0 EOF`; waiters, `->`, are not holders).
+fn flock_holders(locks: &str, major: u64, minor: u64, ino: u64) -> Vec<u32> {
+    let id = format!("{major:02x}:{minor:02x}:{ino}");
+    locks
+        .lines()
+        .filter(|l| !l.contains("->"))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(1) == Some(&"FLOCK") && f.get(5) == Some(&id.as_str())).then(|| f.get(4)?.parse().ok()).flatten()
+        })
+        .collect()
+}
+
+fn dev_major(dev: u64) -> u64 {
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)
+}
+
+fn dev_minor(dev: u64) -> u64 {
+    (dev & 0xff) | ((dev >> 12) & !0xff)
+}
+
+/// The effective uid of process `pid`, from `/proc/<pid>/status`.
+fn euid_of(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Deletes the cached GPOs (`/var/cache/lgp/gpo/<GUID>`) that no stored RSOP refers
@@ -649,25 +754,53 @@ mod tests {
     /// (run in WSL: `nobody` held it, root's `lgp update` waited past its timeout).
     #[test]
     fn the_refresh_lock_is_root_only() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let (_d, sys, _) = testing::sys();
-        let mode = || std::fs::metadata(sys.path("/run/lgp.lock")).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &str| std::fs::metadata(sys.path(p)).unwrap().permissions().mode() & 0o777;
+        let ino = |p: &str| std::fs::metadata(sys.path(p)).unwrap().ino();
         drop(lock(&sys).unwrap());
-        assert_eq!(mode(), 0o600);
-        // A lock file an older lgp left readable, which a user opened and locked
-        // already (review of e5595a3: a chmod left their lock in force): replaced
-        // by a new one, so their lock no longer counts.
-        std::fs::set_permissions(sys.path("/run/lgp.lock"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let theirs = std::fs::File::open(sys.path("/run/lgp.lock")).unwrap();
-        // SAFETY: flock on a descriptor this test owns.
-        assert_eq!(unsafe { libc::flock(theirs.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!((mode(LOCK), mode(OLD_LOCK)), (0o600, 0o600));
+        let first = ino(LOCK);
+
+        // Two refreshes of this lgp share one lock file, which is never replaced
+        // (review of de67f9b: replacing it let two processes lock two files).
         let held = lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap();
-        assert_eq!(mode(), 0o600);
-        assert!(same_file(&held._file, &sys.path("/run/lgp.lock")) && !same_file(&theirs, &sys.path("/run/lgp.lock")));
-        // And the new lock excludes the next refresh as before.
-        assert!(lock_within(&sys, Some(std::time::Duration::from_millis(300))).is_err());
+        assert!(lock_within(&sys, Some(std::time::Duration::from_millis(300))).unwrap_err().to_string().contains("still running"));
         drop(held);
         drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
+        assert_eq!(ino(LOCK), first);
+
+        // An older lgp holds the old lock (its daemon during an upgrade): a refresh waits for it.
+        let older = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
+        assert!(flock(&older, libc::LOCK_EX | libc::LOCK_NB).unwrap());
+        assert!(lock_within(&sys, Some(std::time::Duration::from_millis(500))).unwrap_err().to_string().contains("still running"));
+        drop(older);
+        drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
+
+        // A user holds the old 0644 lock (opened before the upgrade): ignored,
+        // and the old lock is no longer readable by others. The test's own uid
+        // plays the user: the uid waited for is set to another one.
+        std::fs::set_permissions(sys.path(OLD_LOCK), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let theirs = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
+        assert!(flock(&theirs, libc::LOCK_EX | libc::LOCK_NB).unwrap());
+        LOCK_TRUSTED_FOR_TESTS.with(|t| t.set(Some(lock_owner_uid().wrapping_add(1))));
+        let held = lock_within(&sys, Some(std::time::Duration::from_secs(2)));
+        LOCK_TRUSTED_FOR_TESTS.with(|t| t.set(None));
+        let held = held.unwrap();
+        assert!(held._old.is_none());
+        assert_eq!(mode(OLD_LOCK), 0o600);
+        assert_eq!(ino(LOCK), first);
+        drop((held, theirs));
+    }
+
+    /// `/proc/locks` lines: holders of a flock on the inode, not its waiters nor POSIX locks.
+    #[test]
+    fn flock_holders_are_read_from_proc_locks() {
+        let locks = "1: FLOCK  ADVISORY  WRITE 1234 08:01:5678 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 99 08:01:5678 0 EOF\n2: POSIX  ADVISORY  WRITE 7 08:01:5678 0 EOF\n3: FLOCK  ADVISORY  WRITE 55 08:01:9999 0 EOF\n4: FLOCK  ADVISORY  WRITE 66 103:02:5678 0 EOF\n";
+        assert_eq!(flock_holders(locks, 8, 1, 5678), [1234]);
+        assert_eq!(flock_holders(locks, 0x103, 2, 5678), [66]);
+        assert!(flock_holders(locks, 8, 1, 1).is_empty());
+        assert_eq!((dev_major(0x801), dev_minor(0x801)), (8, 1));
     }
 
     fn fixture<'a>(sys: &'a Sys, snap: Snapshot, wmi: HashMap<String, (String, String)>, fail: bool) -> Fixture<'a> {

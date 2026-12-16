@@ -278,18 +278,21 @@ type Snapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
 pub const MAX_MANAGED: u64 = 16 << 20;
 
 /// A managed file's content and mode, read through one descriptor: not
-/// through a symlink, not blocking on a fifo, a regular file only, and at
-/// most [`MAX_MANAGED`] bytes. A user owns their environment file
-/// (`/etc/lgp/user-environment/<uid>.sh`); a whole-file read let them make root
-/// allocate whatever size they gave it (`truncate -s 1G`: 2.1 GB at the peak).
+/// blocking on a fifo, a regular file only, and at most [`MAX_MANAGED`]
+/// bytes. A user owns their environment file (`/etc/lgp/user-environment/<uid>.sh`);
+/// a whole-file read let them make root allocate whatever size they gave it
+/// (`truncate -s 1G`: 2.1 GB at the peak). A symlink is followed: managed
+/// paths are in folders only root can write to, so only root put it there
+/// (Fedora's `/etc/issue -> ../usr/lib/issue`), and writing the file replaces
+/// the link with a regular file. That holds for the environment file too: its
+/// user owns the file, not its name in lgp's folder, so cannot swap it for a link.
 fn read_with_mode(sys: &Sys, path: &str) -> Result<Option<(Vec<u8>, u32)>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let real = sys.path(path);
-    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(&real) {
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(&real) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("{} is a symlink; lgp manages only regular files", real.display()),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", real.display())),
     };
     let m = file.metadata().with_context(|| format!("cannot stat {}", real.display()))?;
@@ -601,8 +604,8 @@ mod tests {
 
     /// harden-root-writes AC2 (review of e5595a3): a managed file was read whole
     /// by path, so a user's own environment file made sparse at 1 GB made root
-    /// allocate 2.1 GB. Now it is read bounded through one descriptor: too big,
-    /// a symlink or a fifo fails the sync (quickly) and changes nothing.
+    /// allocate 2.1 GB. Now it is read bounded through one descriptor: too big
+    /// or a fifo fails the sync (quickly) and changes nothing.
     #[test]
     fn a_managed_file_is_read_bounded_and_only_when_regular() {
         let (_d, sys, _) = testing::sys();
@@ -622,9 +625,11 @@ mod tests {
 
         std::fs::remove_file(&real).unwrap();
         std::fs::write(sys.path("/etc/lgp/other"), "x").unwrap();
+        // A symlink root put there is read through, and replaced by the file (review of de67f9b).
         std::os::unix::fs::symlink(sys.path("/etc/lgp/other"), &real).unwrap();
-        let err = format!("{:#}", sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap_err());
-        assert!(err.contains("is a symlink"), "{err}");
+        sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap();
+        assert!(std::fs::symlink_metadata(&real).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "export A='1'\n");
 
         std::fs::remove_file(&real).unwrap();
         let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str())).unwrap();

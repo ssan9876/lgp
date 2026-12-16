@@ -321,8 +321,8 @@ reports a damaged result file, and `lgp scripts` a damaged manifest).
 |---|---|
 | `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version) |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
-| `/run/lgp.lock` | The refresh lock (`flock`) |
-| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |
+| `/run/lgp/refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
+| `/run/lgp/` | `refresh.lock`, `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |
 
 The cache may be deleted at any time: the next refresh downloads again. The layout of
 `/var/cache/lgp` and `/run/lgp` is not stable.

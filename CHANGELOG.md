@@ -89,16 +89,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was made readable by all (0644), and `flock` needs only a file opened for reading, so
   a user who held the lock (`flock /run/lgp.lock sleep infinity`) made the service's
   computer refreshes and `lgp update` wait for ever and logons give up on user policy.
-  The lock file is now root's alone (0600). One an earlier lgp made readable is deleted
-  and made again the next time the lock is taken, not chmodded, so a lock a user took on
-  the old file before the upgrade no longer holds refreshes off.
+  The lock is now `/run/lgp/refresh.lock`, root's alone (0600) in a folder only root
+  can write to, and never deleted or replaced, so every lgp locks the same file. The old
+  `/run/lgp.lock` is still taken after it, so an older lgp's daemon running during the
+  upgrade and the new lgp never refresh at once; a lock on it held by a process that is
+  not root's (a user who opened it before the upgrade) is ignored, and it is made 0600.
 - **Any local user could make a refresh run out of memory**: lgp read the files it
   manages whole, and the user's own environment file
   (`/etc/lgp/user-environment/<uid>.sh`, User Configuration > Preferences > Environment)
   was read twice per user refresh with no size check, so `truncate -s 1G` on it made
   root's refresh take 2.1 GB. A managed file is now read through one descriptor: a regular
-  file of at most 16 MiB, never through a symlink or from a fifo; anything else fails
-  that file's extension with an error and changes nothing.
+  file of at most 16 MiB, never from a fifo; anything else fails that file's extension
+  with an error and changes nothing. A symlink root put there is followed and replaced by
+  the file, as before (Fedora's `/etc/issue -> ../usr/lib/issue`).
 - **`lgp admx --out link/` wrote the templates through the symlink** (issue #46): with
   a trailing `/` or `/.` (as shell completion writes a symlink to a directory) the
   symlink was followed, and under sudo its owner chose where root wrote. A directory
