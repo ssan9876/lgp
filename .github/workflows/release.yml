@@ -9,13 +9,24 @@ name: Release
 # commands. No key or secret is involved beyond GITHUB_TOKEN and the job's OIDC
 # token. Only the sign job can mint that token (harden-signing AC3, pinned by
 # crates/lgp/src/release_doc_tests.rs); the publish job, which can write to the
-# repository, cannot. Third-party actions are pinned by commit.
+# repository, cannot. Every action the sign and publish jobs run is pinned by
+# commit; elsewhere, third-party actions are.
+#
+# A signature says which tag the release workflow ran for, not who pushed it:
+# protect v* tags with a repository ruleset (Settings > Rules > Rulesets: target
+# tags matching v*, restrict creation, update and deletion to maintainers) so no
+# one else can start a signed release.
 on:
   push:
     tags: ["v*"]
 
 permissions:
   contents: read
+
+# One release run per tag at a time, never cancelled half-published.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -131,13 +142,13 @@ jobs:
     needs: [build, packages]
     runs-on: ubuntu-latest
     # The only job with id-token: write (harden-signing AC3). It has no write
-    # access to the repository, and its third-party action is pinned by commit.
+    # access to the repository, and every action it runs is pinned by commit.
     permissions:
       contents: read
       id-token: write # the OIDC token Sigstore's short-lived certificates are issued for
       attestations: write # store the provenance with the repository's attestations
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lgp-*
           path: dist
@@ -172,9 +183,10 @@ jobs:
             --certificate-identity-regexp "^https://github\.com/$REPO/\.github/workflows/release\.yml@refs/tags/v" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
           for f in *.tar.gz *.deb *.rpm SHA256SUMS; do
-            gh attestation verify "$f" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml"
+            gh attestation verify "$f" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF"
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lgp-checksums
           path: |
@@ -189,14 +201,26 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lgp-*
           path: dist
           merge-multiple: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
       - name: Check the files against the signed SHA256SUMS
+        # Verifying needs no id-token. The signature must be this workflow's for this
+        # tag, every file is in the list with its hash, and the list names nothing else.
         working-directory: dist
-        run: sha256sum -c SHA256SUMS
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$REPO/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          sha256sum --strict -c SHA256SUMS
+          diff <(printf '%s\n' *.tar.gz *.deb *.rpm | sort) <(sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS | sort)
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |

@@ -1097,11 +1097,16 @@ signature only verifies if it was made by `.github/workflows/release.yml` in thi
 repository, running for a release tag on GitHub's runners.
 
 Every file of a release (tarballs, packages, `SHA256SUMS`) has build provenance, which
-the [GitHub CLI](https://cli.github.com/) checks:
+the [GitHub CLI](https://cli.github.com/) checks. Use gh 2.102.0 or later: older
+versions matched `--signer-workflow` against only the start of the signer's identity
+([GHSA-wjmr-j3rp-mh2g](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g)),
+and `--source-ref` needs 2.68.0. Name the release's tag in `--source-ref`, so that a
+file built by the workflow for a branch, or for another tag, does not pass:
 
 ```bash
 gh attestation verify lgp_0.1.0-alpha.9-1_amd64.deb --repo ssan9876/lgp \
-  --signer-workflow ssan9876/lgp/.github/workflows/release.yml
+  --signer-workflow ssan9876/lgp/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0-alpha.9
 ```
 
 Without the GitHub CLI, check `SHA256SUMS` with [cosign](https://github.com/sigstore/cosign)
