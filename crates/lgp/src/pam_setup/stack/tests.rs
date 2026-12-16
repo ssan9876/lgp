@@ -386,6 +386,19 @@ fn a_service_installed_after_join_gets_the_lines() {
     assert!(saved.is_empty() && lost.changes.is_empty());
 }
 
+/// AC5: README's Supported distributions table says "automatic" for SUSE and Arch,
+/// with the files lgp edits.
+#[test]
+fn readme_says_suse_and_arch_are_automatic() {
+    let readme = include_str!("../../../../../README.md");
+    let row = |start: &str| readme.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no row {start}"));
+    assert_eq!(row("| SUSE, openSUSE |"), "| SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |");
+    assert_eq!(row("| Arch and derivatives |"), "| Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |");
+    // "each block after a comment line starting `# lgp:`"
+    assert!(readme.contains("a comment\nline starting `# lgp:`"));
+    assert!(HOOK_MARKER.starts_with("# lgp: ") && SSSD_MARKER.starts_with("# lgp: "));
+}
+
 /// Lines go in and come out byte for byte also in a file without a final newline;
 /// a file without a session stack is left alone.
 #[test]
