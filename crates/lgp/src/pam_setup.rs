@@ -373,7 +373,9 @@ pub fn debian_profile_presence(sys: &Sys, profile: &str) -> Result<Presence> {
 }
 
 /// Enables SSSD, home directory creation and the lgp session hook in PAM, the
-/// way each distribution expects. Returns how it was done, for [`restore`].
+/// way each distribution expects. Returns how it was done, for [`restore`]. On
+/// SUSE and Arch lgp's own lines come after, from [`edit_stack`], once join has
+/// recorded what it edits.
 pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
     match distro.family {
         Family::Debian => {
