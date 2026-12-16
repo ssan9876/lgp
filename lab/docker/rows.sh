@@ -76,8 +76,11 @@ for c in "${CLIENTS[@]}"; do
   echo "$c: $(on "$c" '. /etc/os-release; echo $PRETTY_NAME')"
 done
 if [ "$TWO_DC" = 1 ]; then
-  # rocky01 in site Branch (dc02's), ubu01 in the default site.
-  dc samba-tool sites subnet create 172.30.50.0/24 Default-First-Site-Name >/dev/null
+  # rocky01 in site Branch (dc02's), the rest in the default site. Disjoint subnets:
+  # Samba 4.19 does not prefer the longest match as Windows does, so a /24 for the
+  # default site would win over rocky01's /32.
+  dc samba-tool sites subnet create 172.30.50.0/28 Default-First-Site-Name >/dev/null
+  dc samba-tool sites subnet create 172.30.50.20/31 Default-First-Site-Name >/dev/null
   dc samba-tool sites subnet create 172.30.50.22/32 Branch >/dev/null
 fi
 
@@ -230,12 +233,19 @@ if [ "$TWO_DC" = 1 ]; then
        docker exec lgplab-dc02 samba-tool gpo show '$DC2GPO' -H /var/lib/samba/private/sam.ldb"; then
     report T4 dc02 PASS "GPO from dc01 replicated (directory and SYSVOL)"
   else report T4 dc02 FAIL "GPO from dc01 replicated (directory and SYSVOL)"; fi
-  # dc01 away: both clients refresh from dc02.
+  # dc01 away: both clients refresh from dc02. The clients ask the DNS servers
+  # themselves here, as a host does: Docker's resolver (127.0.0.11) asks the stopped
+  # dc01 first on every query, which no real resolver does (see docs/LAB.md, 7).
+  sync_dcs
   docker stop lgplab-dc01 >/dev/null
-  upd
-  for c in "${CLIENTS[@]}"; do
-    check T5 "$c" "dc01 stopped: refresh online from dc02, Linux Base 2 applied" \
-      "lgp result | grep -q '(from dc02' && $APPLIED | grep -q 'Linux Base 2' || { lgp result | sed -n '1,12p;/^Errors/,\$p'; false; }"
+  for order in "172.30.50.11 172.30.50.10" "172.30.50.10 172.30.50.11"; do
+    row=T5; [ "${order%% *}" = 172.30.50.10 ] && row=T5b
+    both "cp /etc/resolv.conf /var/tmp/resolv.docker; { echo 'search corp.example.com'; for n in $order; do echo nameserver \$n; done; } > /etc/resolv.conf
+          s=\$(date +%s); lgp update >/dev/null 2>&1; echo \$(( \$(date +%s) - s )) > /var/tmp/upd.secs; cat /var/tmp/resolv.docker > /etc/resolv.conf"
+    for c in "${CLIENTS[@]}"; do
+      check "$row" "$c" "dc01 stopped, DNS $order: refresh online from dc02 ($(on "$c" 'cat /var/tmp/upd.secs')s)" \
+        "lgp result | grep -q '(from dc02' && $APPLIED | grep -q 'Linux Base 2' || { lgp result | sed -n '1,12p;/^Errors/,\$p'; false; }"
+    done
   done
   docker start lgplab-dc01 >/dev/null
   wait_for 120 "docker logs --since 2m lgplab-dc01 2>&1 | grep -q 'samba version .* started'"

@@ -65,15 +65,19 @@ replication workaround"), dc01 serves SYSVOL read-only over rsync and dc02 pulls
 every minute, ACLs included (`docker exec lgplab-dc02 /sysvol-sync.sh` pulls at
 once). Make and edit GPOs on dc01 only: a change made on dc02's SYSVOL is overwritten.
 To put a client in `Branch`, map its address to the site on dc01:
-`docker exec lgplab-dc01 samba-tool sites subnet create 172.30.50.22/32 Branch`
-(and `172.30.50.0/24 Default-First-Site-Name` for the others).
+`docker exec lgplab-dc01 samba-tool sites subnet create 172.30.50.22/32 Branch`,
+and the others to the default site with subnets that do not contain it
+(`172.30.50.0/28`, `172.30.50.20/31`): Samba 4.19 does not prefer the longest
+matching subnet as Windows does, so with `172.30.50.0/24` in the default site
+rocky01 is placed there too.
 
 ### The core rows, scripted
 
 `rows.sh <level>` starts the lab from scratch at that level, joins both clients and
 runs the core rows of docs/LAB.md on both (the join checks and rows 1-16), one
-`PASS` or `FAIL` line per row and client; `--two-dc` adds dc02 and the rows T1-T5
-below; `--keep` leaves the lab running afterwards. It takes about N minutes a level.
+`PASS` or `FAIL` line per row and client; `--two-dc` adds dc02 and the rows T1-T5b
+below; `--keep` leaves the lab running afterwards. It takes 5 to 7 minutes a level,
+about 10 with `--two-dc`, and exits 1 if a row failed.
 
 | Row | Checks |
 |---|---|
@@ -81,7 +85,8 @@ below; `--keep` leaves the lab running afterwards. It takes about N minutes a le
 | T2 | `lgp result` shows the same site |
 | T3 | a GPO linked to the site `Branch` applies on rocky01 only |
 | T4 | a GPO made on dc01 reaches dc02: the directory by replication, SYSVOL by the rsync pull |
-| T5 | with dc01 stopped, both clients refresh online from dc02 |
+| T5 | with dc01 stopped and the client's resolver asking dc02's DNS first, both clients refresh online from dc02 |
+| T5b | the same with the stopped dc01's DNS first: online from dc02, slowly (every lookup waits for dc01 first) |
 
 `setup.sh` creates the same objects as section 2 of docs/LAB.md:
 `OU=Linux` and `OU=Servers,OU=Linux` under `DC=corp,DC=example,DC=com`, the group

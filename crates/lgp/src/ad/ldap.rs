@@ -61,11 +61,33 @@ impl<'a> Ldap<'a> {
         match out.code {
             0 => ldif::parse(&out.stdout),
             32 => Ok(Vec::new()), // noSuchObject
-            _ => bail!("LDAP search of {base} on {} failed: {}", self.server, out.error_text()),
+            _ => {
+                // The empty base is the rootDSE, the first thing read from a DC.
+                let what = if base.is_empty() { "the rootDSE" } else { base };
+                bail!("LDAP search of {what} on {} failed: {}", self.server, out.error_text())
+            }
         }
     }
 
     pub fn base(&self, dn: &str, attrs: &[&str]) -> Result<Option<Entry>> {
         Ok(self.search(dn, Scope::Base, "(objectClass=*)", attrs)?.into_iter().next())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seen in the two-DC Samba lab with the first DC stopped: "LDAP search of
+    /// on dc02... failed", the rootDSE's empty base printed as nothing.
+    #[test]
+    fn a_failed_search_names_what_it_read() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        fake.respond("ldapsearch", 255, "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)");
+        let ldap = Ldap { sys: &sys, server: "dc02.corp.example.com".into(), ccache: "FILE:/x".into(), timeout_secs: 5 };
+        let e = format!("{:#}", ldap.base("", &["defaultNamingContext"]).unwrap_err());
+        assert!(e.starts_with("LDAP search of the rootDSE on dc02.corp.example.com failed: "), "{e}");
+        let e = format!("{:#}", ldap.base("OU=Linux,DC=corp,DC=example,DC=com", &["gPLink"]).unwrap_err());
+        assert!(e.starts_with("LDAP search of OU=Linux,DC=corp,DC=example,DC=com on dc02.corp.example.com failed: "), "{e}");
     }
 }
