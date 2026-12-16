@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and removing the policy never put the timer back as it was. The timer is now enabled or
   disabled whatever the reload did, the failure is still retried and reported Error until
   it succeeds, and a timer being disabled is no longer restarted first.
+- **Invoke-LgpUpdate.ps1 -Computer with an empty list**: `-Computer @()` (from an empty
+  CSV, say) refreshed nothing, printed nothing and exited 0, so a scheduled task looked
+  successful. It now gives what `-Computer ''` and `-Computer $null` give: one `Skipped` row
+  with a blank `Computer`, and exit code 1. It never refreshes the whole OU.
+  `docs/COMPATIBILITY.md` now lists the script's output properties in order and its exit
+  codes in a table, and `Test-InvokeLgpUpdate.ps1` holds a golden list of the parameter
+  sets, parameters, output properties and `Status` values, so a rename fails it (under
+  PowerShell 7 and Windows PowerShell 5.1).
 
 ## [0.1.0-alpha.8] - 2026-12-15
 
