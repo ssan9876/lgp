@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "lgp result --json",
-  "description": "The Resultant Set of Policy that `lgp result --json` and `lgp result --user <USER> --json` print, and that /var/lib/lgp/rsop/<key>.json holds (docs/COMPATIBILITY.md, section 4). A minor release may add a property or an enum value; schema_version changes only with a breaking change. The strings in changes, warnings, detail and errors are messages for people: their wording is not stable.",
+  "description": "The Resultant Set of Policy that `lgp result --json` and `lgp result --user <USER> --json` print (docs/COMPATIBILITY.md, section 4). It describes that output only: the saved files under /var/lib/lgp/rsop are lgp's state, and one saved by an earlier release may lack fields this schema requires. A minor release may add a property or an enum value; schema_version changes only with a breaking change. The strings in changes, warnings, detail and errors are messages for people: their wording is not stable.",
   "type": "object",
   "required": [
     "schema_version",

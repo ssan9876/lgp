@@ -116,6 +116,77 @@ pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `text` without its `#[cfg(test)]` modules (a `mod x;` line, or an inline
+/// `mod x { ... }` to its closing brace); each removed line stays as an empty
+/// one, so line numbers still match. A test module can sit at the top of a
+/// file (`cse/updates.rs`), so cutting at the first one would drop real code.
+pub(crate) fn non_test_code(text: &str) -> String {
+    const MARK: &str = "#[cfg(test)]\n";
+    let text = text.replace("\r\n", "\n");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(MARK) {
+        let after = &rest[i + MARK.len()..];
+        let item = after.trim_start_matches([' ', '\t']);
+        let decl = item.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ");
+        let line_end = decl.find('\n').unwrap_or(decl.len());
+        let end = if !decl.starts_with("mod ") {
+            out.push_str(&rest[..i + MARK.len()]);
+            rest = after;
+            continue;
+        } else if decl[..line_end].trim_end().ends_with(';') {
+            line_end
+        } else {
+            let open = decl.find('{').expect("an inline test module");
+            open + closing_brace(&decl[open..]) + 1
+        };
+        out.push_str(&rest[..i]);
+        let skipped_to = rest.len() - decl.len() + end;
+        out.extend(rest[i..skipped_to].chars().filter(|&c| c == '\n'));
+        rest = &rest[skipped_to..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The byte offset of the `}` that closes the `{` that `code` starts with,
+/// past braces in strings, character literals and comments.
+fn closing_brace(code: &str) -> usize {
+    let b = code.as_bytes();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < b.len() {
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => i += code[i..].find('\n').unwrap_or(code.len() - i),
+            b'/' if b.get(i + 1) == Some(&b'*') => i += code[i..].find("*/").map_or(code.len() - i, |e| e + 1),
+            b'r' if matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) => {
+                let hashes = code[i + 1..].bytes().take_while(|&c| c == b'#').count();
+                let close = format!("\"{}", "#".repeat(hashes));
+                let start = i + 2 + hashes;
+                i = start + code[start..].find(&close).unwrap_or(code.len() - start) + close.len() - 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            // A character literal ('{', '\''); a lifetime ('a) has no closing quote.
+            b'\'' if b.get(i + 1) == Some(&b'\\') => i += code[i + 3..].find('\'').map_or(0, |e| e + 3),
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            _ => {}
+        }
+        i += 1;
+    }
+    panic!("no closing brace for an inline test module")
+}
+
 /// A plain file name such as `machine.ccache`.
 fn is_file_name(v: &str) -> bool {
     v.contains('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
@@ -134,8 +205,8 @@ fn state_paths() -> BTreeSet<String> {
         if name.ends_with("tests.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-        let code = text.find("#[cfg(test)]\nmod ").map_or(text.as_str(), |i| &text[..i]);
+        let code = non_test_code(&std::fs::read_to_string(&file).unwrap());
+        let code = code.as_str();
         for marker in ["\"/var/lib/lgp/", "{STATE_DIR}/"] {
             for (i, _) in code.match_indices(marker) {
                 let rest = &code[i + marker.len()..];

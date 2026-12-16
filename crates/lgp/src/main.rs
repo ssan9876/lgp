@@ -36,8 +36,16 @@ use lgp_core::defs::{Definitions, Element};
 use rsop::Rsop;
 use source::Principal;
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use sys::Sys;
+
+/// `println!` to [`exit::Stdout`], so that a reader closing the pipe does not panic.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        writeln!(exit::Stdout, $($arg)*)?
+    };
+}
 
 #[derive(Parser)]
 #[command(name = "lgp", version, about = "Linux Group Policy: join Linux to Active Directory and apply GPOs like Windows does")]
@@ -188,8 +196,9 @@ fn user_refresh(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, yield_to:
     }
 }
 
-fn print_rsop(r: &Rsop, verbose: bool) {
-    print!("{}", rsop::render(r, verbose));
+fn print_rsop(r: &Rsop, verbose: bool) -> Result<()> {
+    write!(exit::Stdout, "{}", rsop::render(r, verbose))?;
+    Ok(())
 }
 
 /// What `lgp result [--user USER] --json` prints: the saved result as
@@ -223,7 +232,7 @@ fn run(cli: Cli) -> Result<Exit> {
                     update_user(&sys, &info, None, 3600)?
                 }
             };
-            print_rsop(&r, cli.verbose > 0);
+            print_rsop(&r, cli.verbose > 0)?;
             let failed = !r.errors.is_empty() || r.extensions.iter().any(|x| x.status == cse::CseStatus::Error);
             return Ok(if failed { Exit::RefreshErrors } else { Exit::Success });
         }
@@ -233,12 +242,12 @@ fn run(cli: Cli) -> Result<Exit> {
                 eprintln!("lgp: warning: left out of the report: {note}");
             }
             let report = rsop_html::render_html(&c.rsops, &c.unreadable, &rsop_html::HostInfo::read(&sys)?);
-            if rsop_html::write_report(out, &report, &mut std::io::stdout())? {
-                println!("Wrote {}", out.display());
+            if rsop_html::write_report(out, &report, &mut exit::Stdout)? {
+                out!("Wrote {}", out.display());
             }
         }
-        Command::Result { user, json: true, .. } => println!("{}", result_json(&sys, user.as_deref())?),
-        Command::Result { user, .. } => print_rsop(&rsop::load_required(&sys, user.as_deref())?, true),
+        Command::Result { user, json: true, .. } => out!("{}", result_json(&sys, user.as_deref())?),
+        Command::Result { user, .. } => print_rsop(&rsop::load_required(&sys, user.as_deref())?, true)?,
         Command::Daemon => {
             require_root(&cli)?;
             daemon::run(&sys)?;
@@ -274,9 +283,9 @@ fn run(cli: Cli) -> Result<Exit> {
             const REFUSAL: &str = "lgp writes the templates only to new or regular files";
             let (admx_text, adml_text) = (admx::render_admx(d), admx::render_adml(d));
             outfile::write_tree(out, &[(&admx_name, admx_text.as_bytes()), (&adml_name, adml_text.as_bytes())], REFUSAL)?;
-            println!("Wrote {} and {}", out.join(&admx_name).display(), out.join(&adml_name).display());
-            println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
-            println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
+            out!("Wrote {} and {}", out.join(&admx_name).display(), out.join(&adml_name).display());
+            out!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
+            out!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
         }
         Command::Policies => {
             let d = Definitions::builtin();
@@ -285,8 +294,8 @@ fn run(cli: Cli) -> Result<Exit> {
                     lgp_core::defs::PolicyClass::User => ("User", "HKCU"),
                     _ => ("Computer", "HKLM"),
                 };
-                println!("{tree} Configuration > {} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
-                println!("    {hive}\\{}  {}", d.policy_key(p), p.id);
+                out!("{tree} Configuration > {} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
+                out!("    {hive}\\{}  {}", d.policy_key(p), p.id);
                 for e in &p.elements {
                     let kind = match e {
                         Element::Boolean { .. } => "checkbox",
@@ -297,7 +306,7 @@ fn run(cli: Cli) -> Result<Exit> {
                         Element::List { explicit_value: true, .. } => "name/value list",
                         Element::List { .. } => "list",
                     };
-                    println!("      {} ({kind})", e.label().trim_end_matches(':'));
+                    out!("      {} ({kind})", e.label().trim_end_matches(':'));
                 }
             }
         }

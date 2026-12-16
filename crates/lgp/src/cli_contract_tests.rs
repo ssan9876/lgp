@@ -7,7 +7,7 @@
 //! deliberate change rewrites the golden files: `LGP_BLESS=1 cargo test -p lgp
 //! cli_contract`, then review the diff.
 
-use crate::compat_doc_tests::rust_files;
+use crate::compat_doc_tests::{non_test_code, rust_files};
 use crate::{Cli, Exit};
 use clap::{CommandFactory, Parser};
 use std::path::{Path, PathBuf};
@@ -148,6 +148,13 @@ fn cli_contract_ac1_scan_finds_bare_exit_codes() {
     for fine in ["Exit::Failed.exit()", "exit.exit(),", "// std::process::exit(1)", "let exit = Exit::Usage;"] {
         assert!(bare_exits(fine).is_empty(), "{fine}");
     }
+    // A `mod tests;` at the top of a file (cse/updates.rs) hides none of the code after it.
+    let top = "#[cfg(test)]\nmod tests;\n\nfn main() {\n    std::process::exit(1);\n}\n";
+    assert_eq!(bare_exits(&non_test_code(top)), ["5: std::process::exit(1);"]);
+    // An inline test module is skipped to its closing brace, past braces in strings,
+    // characters and comments; the code after it is scanned.
+    let inline = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {\n        let _ = (\"}\", '}', r#\"}\"#); // }\n        std::process::exit(3);\n    }\n}\nfn b() { std::process::exit(2) }\n";
+    assert_eq!(bare_exits(&non_test_code(inline)), ["9: fn b() { std::process::exit(2) }"]);
 }
 
 #[test]
@@ -168,9 +175,7 @@ fn cli_contract_ac1_every_exit_code_comes_from_exit_rs() {
         if name.ends_with("tests.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-        let code = text.find("#[cfg(test)]\nmod ").map_or(text.as_str(), |i| &text[..i]);
-        let hits = bare_exits(code);
+        let hits = bare_exits(&non_test_code(&std::fs::read_to_string(&file).unwrap()));
         if file.ends_with("lgp/src/exit.rs") {
             in_exit_rs = hits.len();
         } else {

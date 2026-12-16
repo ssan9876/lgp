@@ -495,19 +495,29 @@ fn ac3_the_validator_rejects_a_renamed_removed_or_mistyped_field() {
 }
 
 /// A result saved before `schema_version` existed (0.1.0-alpha.8), or with
-/// another one, prints this binary's version: it is read into this binary's shape.
+/// this version, prints this binary's version; one saved by a newer lgp is
+/// refused rather than printed as version 1, which it might not match.
 #[test]
-fn ac3_a_saved_result_prints_this_binarys_schema_version() {
+fn ac3_a_saved_result_prints_this_binarys_schema_version_and_a_newer_one_is_refused() {
     let (_d, sys, _fake) = sys::testing::sys();
     let path = format!("{}/rsop/machine.json", config::STATE_DIR);
-    let mut old = serde_json::to_value(every_field(Scope::Machine)).unwrap();
-    old.as_object_mut().unwrap().remove("schema_version");
-    let mut newer = old.clone();
-    newer["schema_version"] = Value::from(99);
-    for saved in [old, newer] {
-        sys.write_file(&path, serde_json::to_string(&saved).unwrap().as_bytes(), 0o644).unwrap();
-        let doc = parse("old", &crate::result_json(&sys, None).unwrap());
-        assert_eq!(doc["schema_version"], Value::from(rsop::SCHEMA_VERSION));
-        Validator::new().check("an alpha.8 result", &doc);
+    let save = |doc: &Value| sys.write_file(&path, serde_json::to_string(doc).unwrap().as_bytes(), 0o644).unwrap();
+    let mut alpha8 = serde_json::to_value(every_field(Scope::Machine)).unwrap();
+    alpha8.as_object_mut().unwrap().remove("schema_version");
+    let mut current = alpha8.clone();
+    current["schema_version"] = Value::from(rsop::SCHEMA_VERSION);
+    for (what, saved) in [("an alpha.8 result", &alpha8), ("a version 1 result", &current)] {
+        save(saved);
+        let doc = parse(what, &crate::result_json(&sys, None).unwrap());
+        assert_eq!(doc["schema_version"], Value::from(rsop::SCHEMA_VERSION), "{what}");
+        Validator::new().check(what, &doc);
     }
+
+    let mut newer = alpha8.clone();
+    newer["schema_version"] = Value::from(rsop::SCHEMA_VERSION + 1);
+    save(&newer);
+    let err = format!("{:#}", crate::result_json(&sys, None).expect_err("a newer result must be refused"));
+    assert!(err.starts_with("/var/lib/lgp/rsop/machine.json: it was written by a newer lgp (schema_version 2; this lgp reads up to 1)"), "{err}");
+    // Deserialized without `rsop::load`'s check, it is refused too.
+    assert!(serde_json::from_value::<Rsop>(newer).is_err());
 }

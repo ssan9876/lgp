@@ -2,7 +2,7 @@
 //! fails on a `process::exit` anywhere else. Reasons share codes because the
 //! code is the stable interface; moving a condition to another code breaks scripts.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 /// Why lgp exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +39,31 @@ impl Exit {
         }
     }
 
-    /// Flushes first: `process::exit` drops what standard output still buffers.
+    /// `process::exit` flushes standard output itself (and ignores a closed pipe there).
     pub fn exit(self) -> ! {
-        let _ = std::io::stdout().flush();
         std::process::exit(self.code())
+    }
+}
+
+/// Standard output for what a command prints. A reader that went away
+/// (`lgp result --json | head -1`) is not an error: the rest of the output is
+/// dropped and the command ends with its own exit code, where `println!` would
+/// panic and exit 101.
+pub struct Stdout;
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        reader_gone_is_ok(io::stdout().write(buf), buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        reader_gone_is_ok(io::stdout().flush(), ())
+    }
+}
+
+fn reader_gone_is_ok<T>(r: io::Result<T>, dropped: T) -> io::Result<T> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(dropped),
+        r => r,
     }
 }
