@@ -143,12 +143,12 @@ Defined with clap in `crates/lgp/src/main.rs` (`Cli`, `Command`) and
 
 | Command | Arguments and flags |
 |---|---|
-| `lgp` (global, before or after the subcommand) | `-v`/`--verbose` (repeatable: `-v` info, `-vv` debug), `--root <DIR>` (hidden, for tests; not stable), `-h`/`--help`, `-V`/`--version` |
-| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <DN>`, `--computer-name <NAME>`, `--dc <HOST>`, `--password-stdin`, `--no-install`, `--fully-qualified-names` |
+| `lgp` (global, before or after the subcommand) | `-v`/`--verbose` (repeatable: `-v` info, `-vv` debug), `--root <ROOT>` (a directory; hidden, for tests; not stable), `-h`/`--help`, `-V`/`--version` |
+| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>`, `--password-stdin`, `--no-install`, `--fully-qualified-names` |
 | `lgp leave` | `-U`/`--user <USER>`, `--password-stdin`, `--keep-policy` |
 | `lgp update` | `--force`, `--user <USER>`, `--dry-run` |
-| `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user`) |
-| `lgp admx` | `--out <DIR>` (default `admx`), `--lang <LANG>` (default `en-US`) |
+| `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user` or `--json`) |
+| `lgp admx` | `--out <OUT>` (a directory, default `admx`), `--lang <LANG>` (default `en-US`) |
 | `lgp policies` | none |
 | `lgp daemon` (hidden) | none. Run by `lgp.service`. |
 | `lgp scripts` (hidden) | `<PHASE>`: `startup`, `shutdown`, `logon`, `logoff`; `--user <USER>` (needed for `logon` and `logoff`). Run by `lgp-scripts.service` and by `lgp pam`. |
@@ -162,33 +162,68 @@ wrote.
 Root: `join`, `leave`, `update`, `daemon` and `scripts` refuse to run unless the
 effective user is root. `result`, `admx` and `policies` run as any user.
 
+The `--help` text of `lgp` and of every visible subcommand is kept in golden files,
+`crates/lgp/tests/cli/<command>.help`, and `crates/lgp/src/cli_contract_tests.rs` fails
+when the parser prints anything else, so a flag cannot be removed or renamed by
+accident. A deliberate change rewrites them (`LGP_BLESS=1 cargo test -p lgp
+cli_contract`) and is reviewed in the diff. The wording of the help is not stable
+([Not stable](#not-stable)); the subcommands and flags it lists are.
+
 ### Exit codes
 
-Set in `main()` and `run()` in `crates/lgp/src/main.rs`.
+Defined in one place, the enum `Exit` in `crates/lgp/src/exit.rs`; `main()` exits only
+through it, and a test fails on a `process::exit` or a numeric `exit(` anywhere else.
+The second column names the `Exit` reasons that give each code. The code is the stable
+interface: a reason may be added under an existing code in a minor release, and giving
+an existing condition another code is a breaking change ([Semver rules](#semver-rules)).
 
-| Code | Meaning |
-|---|---|
-| 0 | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
-| 1 | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
-| 2 | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`). |
+| Code | `Exit` | Meaning |
+|---|---|---|
+| 0 | `Success` | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
+| 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
+| 2 | `Usage` | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`, `--all-users` with `--json`). |
 
 `lgp pam` always exits 0, so that it never fails a session; its errors go to the
 journal. `lgp scripts` exits 0 when a script fails (each failure is logged, and later
 scripts still run, as on Windows); it exits 1 only when it cannot run the phase.
 
+A reader that closes standard output early (`lgp result --json | head -1`) is no
+error: `lgp result`, `update`, `admx` and `policies` stop printing and exit with the
+command's own code, with nothing on standard error. `lgp join` and `lgp leave` print
+progress that is not covered yet.
+
 ## 4. Machine-readable output
 
 `lgp result --json` (and `--user <USER> --json`) prints the saved Resultant Set of Policy,
-the struct `Rsop` in `crates/lgp/src/rsop.rs`, as pretty-printed JSON. It is the same JSON
-that `/var/lib/lgp/rsop/<key>.json` holds ([section 5](#5-files-and-paths)). No other
-command has a machine-readable output; the text of `lgp update`, `lgp result` and
-`lgp policies` is for people ([Not stable](#not-stable)).
+the struct `Rsop` in `crates/lgp/src/rsop.rs`, as pretty-printed JSON. It reads the result from
+`/var/lib/lgp/rsop/<key>.json` ([section 5](#5-files-and-paths)), but that file is
+state, not the interface: one saved by an earlier release may lack fields, and the
+command prints it in this release's shape. Scripts read the command. No other
+command has a machine-readable output (`--all-users` has no JSON form: it needs
+`--html`); the text of `lgp update`, `lgp result` and `lgp policies` is for people
+([Not stable](#not-stable)).
+
+Schemas, one per `--json` output (JSON Schema draft 2020-12):
+
+| Output | Schema | `schema_version` |
+|---|---|---|
+| `lgp result --json`, `lgp result --user <USER> --json` | [docs/schema/rsop.schema.json](schema/rsop.schema.json) | 1 |
+
+`schema_version` is the first field of the output. It changes only with a breaking
+change to the JSON (a major release); a field or enum value added in a minor release
+keeps it. The published schema leaves additional properties open for that reason, so a
+script validating with it keeps working across minor releases.
+`crates/lgp/src/json_schema_tests.rs` validates real output against it: from the
+engine's test harness (online, offline, a user, and every saved result `--all-users`
+reads) and from a fixture with every field and enum value. It fails when the output has
+a field the schema does not declare, or the schema declares one the output never has.
 
 Fields of the top-level object (a field marked *omitted* is left out when empty, false
 or null):
 
 | Field | Type | Meaning |
 |---|---|---|
+| `schema_version` | integer | The schema version, 1 (added after 0.1.0-alpha.8). A result saved by an earlier release is printed with this release's version; one saved by a newer release (a higher version) is refused with exit 1. |
 | `scope` | `"machine"` or `"user"` | |
 | `principal` | string | `LINUX01$`, or the user name |
 | `principal_dn` | string or null | Distinguished name |
@@ -357,9 +392,12 @@ lgp also edits files it does not own (`/etc/hosts`, `/etc/krb5.conf`,
 ## 6. Invoke-LgpUpdate.ps1
 
 `tools/windows/Invoke-LgpUpdate.ps1`, shipped in the repository and the release tarball;
-tested by `tools/windows/Test-InvokeLgpUpdate.ps1`.
+tested by `tools/windows/Test-InvokeLgpUpdate.ps1` under PowerShell 7 and Windows
+PowerShell 5.1. That script holds the golden list of the parameter sets, parameters, output
+properties and `Status` values below, and fails when the script or this section differs.
 
-Parameters (two parameter sets, `Gpo` the default):
+Parameters (two parameter sets, `Gpo` the default; a parameter from the other set, or a
+value out of range, is a parameter error):
 
 | Parameter | Set | Type | Meaning |
 |---|---|---|---|
@@ -374,13 +412,29 @@ Parameters (two parameter sets, `Gpo` the default):
 | `-SshPath` | OU (hidden) | string | Path of `ssh.exe`, for the tests; not stable |
 | `-WhatIf`, `-Confirm` | both | | `SupportsShouldProcess` |
 
-Output: with `-Gpo`, one object with `Gpo`, `ComputerVersion`, `RefreshRequest`, `Note`;
-with `-OU`, one object per computer with `Computer`, `Status`, `ExitCode`, `Detail`.
-`Status` is `Succeeded`, `Failed`, `Failed (ssh)`, `Failed (timeout; ssh stopped)`,
-`Skipped (invalid host name)` or `Skipped`. The `Detail` text is not stable.
+Output, properties in this order:
 
-Exit code with `-OU`: 0 when every computer succeeded, 1 when one was skipped or failed
-(also under `powershell -File`). With `-Gpo`: 0, or a terminating error.
+* `-Gpo`: one object with `Gpo`, `ComputerVersion`, `RefreshRequest`, `Note`.
+  `RefreshRequest` is the time written, UTC, `yyyy-MM-ddTHH:mm:ssZ`.
+* `-OU`: one object per computer with `Computer`, `Status`, `ExitCode`, `Detail`.
+  `ExitCode` is the ssh exit code (`lgp update`'s, or 255 from ssh), or empty when ssh did
+  not run or was stopped.
+  `Status` is `Succeeded`, `Failed`, `Failed (ssh)`, `Failed (timeout; ssh stopped)`,
+  `Skipped (invalid host name)` or `Skipped`. A `-Computer` name that finds no Linux
+  computer in the OU gets a `Skipped` row; so do a blank name, `$null` and an empty list
+  (`-Computer @()`): one `Skipped` row with a blank `Computer`, never the whole OU.
+  With `-WhatIf`, only the rows of skipped computers are output.
+
+The `Detail` and `Note` texts are not stable.
+
+| Exit code | When |
+|---|---|
+| 0 | `-OU`: every computer succeeded (with `-WhatIf`: none was skipped). `-Gpo`: the GPO was touched |
+| 1 | `-OU`: a computer was skipped or failed. `-Gpo`: a terminating error (the GPO not found, no right to edit it, no GroupPolicy module). Either: a parameter error |
+
+This is the process's exit code under `powershell -File` (a scheduled task, say). At a
+prompt or in another script, `-OU` sets `$LASTEXITCODE` to 1 when a computer was skipped
+or failed.
 
 ## 7. WMI namespace root\LinuxGP
 
@@ -423,7 +477,7 @@ patch-level change only if it fixes a bug against this document.
 | Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range |
 | Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
 | Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
-| `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value |
+| `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value. Each raises `schema_version` and changes the schema in `docs/schema/`. |
 | State files (`/var/lib/lgp`) | | Add a file, or a field lgp ignores when absent; raise a versioned file's `format` with a migration from every earlier one | Drop the reading of an older format. Every 1.x release reads the state of every earlier 1.x (and of the last alpha, migrated on first run) and refuses a state written by a newer format rather than misread it. |
 | Configuration (`/etc/lgp`) | | Add an optional key | Rename or remove a key; change a default's meaning |
 | Units, PAM lines, binary path | Change a unit's ordering or timeouts | Add a unit or a PAM line | Rename a unit or move `/usr/sbin/lgp`; change a PAM line so that an earlier join's line stops working |
@@ -442,6 +496,8 @@ These may change in any release, without a major version:
 * The human-readable output of every command: `lgp update`, `lgp result` (text),
   `lgp policies`, `lgp join`, `lgp leave`, `lgp admx`, their wording, layout and order.
   Scripts should read `lgp result --json` and the exit code instead.
+* The wording and layout of `--help` (the subcommands and flags it lists are stable;
+  its golden files change with any wording).
 * The HTML report of `lgp result --html`: its layout, sections, CSS and wording.
 * Log and journal lines (`journalctl -u lgp`), their wording and levels.
 * Error messages, including the `lgp: ` messages on standard error and the strings in

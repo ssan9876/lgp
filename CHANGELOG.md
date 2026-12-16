@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`schema_version` in `lgp result --json`**: the JSON now starts with
+  `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
+  (JSON Schema draft 2020-12) describes it. The saved results in `/var/lib/lgp/rsop/`
+  carry the field too; a result saved by an earlier release prints it as well, and one
+  saved by a newer release (a higher `schema_version`) is refused (exit 1) rather than
+  printed as version 1. The version changes only with a breaking change to the JSON.
+  Upgrade note: a script that rejects unknown fields must accept `schema_version`.
+- **The command line is a tested contract**: every exit code comes from one definition
+  (`Exit`, `crates/lgp/src/exit.rs`), and golden files in `crates/lgp/tests/cli/` hold
+  the `--help` of every visible subcommand, so a flag cannot be removed or renamed by
+  accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
 - **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it
   printed "This distribution needs manual PAM setup", and until an admin edited PAM,
   logons ran no user policy and no logon scripts (and on Arch no domain user could log
@@ -77,6 +89,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and removing the policy never put the timer back as it was. The timer is now enabled or
   disabled whatever the reload did, the failure is still retried and reported Error until
   it succeeds, and a timer being disabled is no longer restarted first.
+- **Invoke-LgpUpdate.ps1 -Computer with an empty list**: `-Computer @()` (from an empty
+  CSV, say) refreshed nothing, printed nothing and exited 0, so a scheduled task looked
+  successful. It now gives what `-Computer ''` and `-Computer $null` give: one `Skipped` row
+  with a blank `Computer`, and exit code 1. It never refreshes the whole OU.
+  `docs/COMPATIBILITY.md` now lists the script's output properties in order and its exit
+  codes in a table, and `Test-InvokeLgpUpdate.ps1` holds a golden list of the parameter
+  sets, parameters, output properties and `Status` values, so a rename fails it (under
+  PowerShell 7 and Windows PowerShell 5.1).
+- **`lgp result --all-users --json` is a usage error (exit 2)**, as documented: the
+  parser waived `--all-users`' need for `--html` because `--html` conflicts with
+  `--json`, so the command printed the computer's JSON and exited 0, leaving out the
+  users it was asked for. `--all-users` has no JSON form; read each user's result with
+  `lgp result --user <USER> --json`.
+- **`lgp result --json | head -1` no longer panics**: when the reader closed the pipe,
+  lgp printed "failed printing to stdout: Broken pipe" and exited 101. `lgp result`,
+  `update`, `admx` and `policies` now stop printing quietly and exit with the command's
+  own code.
 - **An extension's record in `state.json` that does not read is no longer taken for an
   empty one.** lgp read such a record (written by a newer lgp, or damaged) as "nothing to
   undo", so the next refresh or `lgp leave` could forget packages lgp installed, services

@@ -45,7 +45,8 @@
     Only these computers of the OU (their name, DNS host name or
     sAMAccountName, with or without its "$"). A name that finds no Linux
     computer in the OU gets its own row: Skipped, "not found in <OU> or not a
-    Linux computer". So does a blank name (an empty CSV cell): it never
+    Linux computer". So does a blank name (an empty CSV cell), $null or an
+    empty list (an empty CSV): one Skipped row with a blank Computer. It never
     stands for the whole OU.
 
 .PARAMETER Force
@@ -166,6 +167,9 @@ function Get-LgpComputer {
     if ($ByName) {
         # -Computer $null arrives as $null, not as one name: [string] makes it ''.
         $Name = @($Name | ForEach-Object { [string]$_ })
+        # -Computer @() (an empty CSV, say) is no name at all: like '', one
+        # Skipped row, never an empty run that exits 0 (REV-ps-followups-1).
+        if ($Name.Count -eq 0) { $Name = @('') }
         $found = @($found | Where-Object { $names = Get-LgpComputerName $_; @($Name | Where-Object { $names -contains $_ }).Count -gt 0 })
         $missing = @($Name | Where-Object { $n = $_; @($found | Where-Object { (Get-LgpComputerName $_) -contains $n }).Count -eq 0 })
     }

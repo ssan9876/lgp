@@ -9,6 +9,7 @@ mod cse;
 mod daemon;
 mod distro;
 mod engine;
+mod exit;
 mod hosts;
 mod join;
 mod link;
@@ -29,13 +30,22 @@ use clap::{Parser, Subcommand, ValueEnum};
 use config::Config;
 use cse::UserInfo;
 use engine::Engine;
+use exit::Exit;
 use lgp_core::admx;
 use lgp_core::defs::{Definitions, Element};
 use rsop::Rsop;
 use source::Principal;
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use sys::Sys;
+
+/// `println!` to [`exit::Stdout`], so that a reader closing the pipe does not panic.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        writeln!(exit::Stdout, $($arg)*)?
+    };
+}
 
 #[derive(Parser)]
 #[command(name = "lgp", version, about = "Linux Group Policy: join Linux to Active Directory and apply GPOs like Windows does")]
@@ -81,7 +91,10 @@ enum Command {
         #[arg(long, value_name = "FILE", conflicts_with = "json")]
         html: Option<PathBuf>,
         /// With --html: add every user's saved result
-        #[arg(long, requires = "html", conflicts_with = "user")]
+        // conflicts_with json too: clap waives `requires = "html"` when html
+        // conflicts with a flag given, so `--all-users --json` printed the
+        // computer's JSON and exited 0.
+        #[arg(long, requires = "html", conflicts_with_all = ["user", "json"])]
         all_users: bool,
     },
     /// Background refresh loop (run by lgp.service)
@@ -183,11 +196,19 @@ fn user_refresh(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, yield_to:
     }
 }
 
-fn print_rsop(r: &Rsop, verbose: bool) {
-    print!("{}", rsop::render(r, verbose));
+fn print_rsop(r: &Rsop, verbose: bool) -> Result<()> {
+    write!(exit::Stdout, "{}", rsop::render(r, verbose))?;
+    Ok(())
 }
 
-fn run(cli: Cli) -> Result<i32> {
+/// What `lgp result [--user USER] --json` prints: the saved result as
+/// pretty-printed JSON, described by docs/schema/rsop.schema.json.
+fn result_json(sys: &Sys, user: Option<&str>) -> Result<String> {
+    Ok(serde_json::to_string_pretty(&rsop::load_required(sys, user)?)?)
+}
+
+/// Runs the command; an error is [`Exit::Failed`] (`main` prints it).
+fn run(cli: Cli) -> Result<Exit> {
     let dry = matches!(cli.command, Command::Update { dry_run: true, .. });
     let sys = match &cli.root {
         Some(root) => Sys::new(root.clone(), dry, Box::new(sys::RealRunner)),
@@ -211,9 +232,9 @@ fn run(cli: Cli) -> Result<i32> {
                     update_user(&sys, &info, None, 3600)?
                 }
             };
-            print_rsop(&r, cli.verbose > 0);
+            print_rsop(&r, cli.verbose > 0)?;
             let failed = !r.errors.is_empty() || r.extensions.iter().any(|x| x.status == cse::CseStatus::Error);
-            return Ok(if failed { 1 } else { 0 });
+            return Ok(if failed { Exit::RefreshErrors } else { Exit::Success });
         }
         Command::Result { user, html: Some(out), all_users, .. } => {
             let c = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
@@ -221,18 +242,12 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("lgp: warning: left out of the report: {note}");
             }
             let report = rsop_html::render_html(&c.rsops, &c.unreadable, &rsop_html::HostInfo::read(&sys)?);
-            if rsop_html::write_report(out, &report, &mut std::io::stdout())? {
-                println!("Wrote {}", out.display());
+            if rsop_html::write_report(out, &report, &mut exit::Stdout)? {
+                out!("Wrote {}", out.display());
             }
         }
-        Command::Result { user, json, .. } => {
-            let r = rsop::load_required(&sys, user.as_deref())?;
-            if *json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
-            } else {
-                print_rsop(&r, true);
-            }
-        }
+        Command::Result { user, json: true, .. } => out!("{}", result_json(&sys, user.as_deref())?),
+        Command::Result { user, .. } => print_rsop(&rsop::load_required(&sys, user.as_deref())?, true)?,
         Command::Daemon => {
             require_root(&cli)?;
             daemon::run(&sys)?;
@@ -268,9 +283,9 @@ fn run(cli: Cli) -> Result<i32> {
             const REFUSAL: &str = "lgp writes the templates only to new or regular files";
             let (admx_text, adml_text) = (admx::render_admx(d), admx::render_adml(d));
             outfile::write_tree(out, &[(&admx_name, admx_text.as_bytes()), (&adml_name, adml_text.as_bytes())], REFUSAL)?;
-            println!("Wrote {} and {}", out.join(&admx_name).display(), out.join(&adml_name).display());
-            println!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
-            println!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
+            out!("Wrote {} and {}", out.join(&admx_name).display(), out.join(&adml_name).display());
+            out!("Copy them to \\\\<domain>\\SYSVOL\\<domain>\\Policies\\PolicyDefinitions\\ (and its {lang}\\ folder).");
+            out!("The settings then appear in GPMC under Computer Configuration and User Configuration > Policies > Administrative Templates > Linux.");
         }
         Command::Policies => {
             let d = Definitions::builtin();
@@ -279,8 +294,8 @@ fn run(cli: Cli) -> Result<i32> {
                     lgp_core::defs::PolicyClass::User => ("User", "HKCU"),
                     _ => ("Computer", "HKLM"),
                 };
-                println!("{tree} Configuration > {} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
-                println!("    {hive}\\{}  {}", d.policy_key(p), p.id);
+                out!("{tree} Configuration > {} > {}  [{}]", d.category_path(&p.category), p.name, p.id);
+                out!("    {hive}\\{}  {}", d.policy_key(p), p.id);
                 for e in &p.elements {
                     let kind = match e {
                         Element::Boolean { .. } => "checkbox",
@@ -291,12 +306,12 @@ fn run(cli: Cli) -> Result<i32> {
                         Element::List { explicit_value: true, .. } => "name/value list",
                         Element::List { .. } => "list",
                     };
-                    println!("      {} ({kind})", e.label().trim_end_matches(':'));
+                    out!("      {} ({kind})", e.label().trim_end_matches(':'));
                 }
             }
         }
     }
-    Ok(0)
+    Ok(Exit::Success)
 }
 
 /// The PATH lgp should run with, or None if `current` already has every
@@ -320,7 +335,13 @@ fn main() {
     if let Some(path) = system_path(std::env::var_os("PATH").as_deref()) {
         std::env::set_var("PATH", path);
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            Exit::of_parse_error(&e).exit()
+        }
+    };
     let background = matches!(cli.command, Command::Daemon | Command::Pam | Command::Scripts { .. });
     let level = match (cli.verbose, background) {
         (0, false) => "warn",
@@ -329,16 +350,20 @@ fn main() {
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).format_timestamp(None).format_target(false).init();
     match run(cli) {
-        Ok(code) => std::process::exit(code),
+        Ok(exit) => exit.exit(),
         Err(e) => {
             eprintln!("lgp: {e:#}");
-            std::process::exit(1);
+            Exit::Failed.exit()
         }
     }
 }
 
 #[cfg(test)]
+mod cli_contract_tests;
+#[cfg(test)]
 mod compat_doc_tests;
+#[cfg(test)]
+mod json_schema_tests;
 
 #[cfg(test)]
 mod tests {
@@ -374,7 +399,7 @@ mod tests {
         };
 
         let ok = d.path().join("ok");
-        assert_eq!(admx_cmd(&ok).unwrap(), 0);
+        assert_eq!(admx_cmd(&ok).unwrap(), Exit::Success);
         assert!(std::fs::read_to_string(ok.join(&admx_name)).unwrap().contains("<policyDefinitions "));
         assert!(std::fs::read_to_string(ok.join(&adml_name)).unwrap().contains("<policyDefinitionResources "));
 
@@ -465,7 +490,7 @@ mod tests {
         // Each run starts with no report, so every assertion reads that run's file.
         let report = |extra: &[&str]| {
             let _ = std::fs::remove_file(&out);
-            assert_eq!(run(cli(&[&html[..], extra].concat()).unwrap()).unwrap(), 0);
+            assert_eq!(run(cli(&[&html[..], extra].concat()).unwrap()).unwrap(), Exit::Success);
             std::fs::read_to_string(&out).unwrap()
         };
         let jdoe = "<span class=\"scope\">USER</span> jdoe";
@@ -485,6 +510,7 @@ mod tests {
         // --json with --html, and --all-users without --html, are usage errors.
         assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
         assert!(cli(&["--all-users"]).is_err());
+        assert!(cli(&["--all-users", "--json"]).is_err(), "clap waives --html when --json conflicts with it");
     }
 
     #[test]
@@ -495,7 +521,7 @@ mod tests {
         rsop::save(&sys, "user-jdoe", &saved_rsop("jdoe", "user")).unwrap();
         sys.write_file(format!("{}/rsop/user-broken.json", config::STATE_DIR), b"{", 0o644).unwrap();
         let argv = result_argv(dir.path(), &["--html", out.to_str().unwrap(), "--all-users"]);
-        assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), 0);
+        assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), Exit::Success);
         let html = std::fs::read_to_string(&out).unwrap();
         assert!(html.contains("LINUX01$") && html.contains("<span class=\"scope\">USER</span> jdoe"), "{html}");
         assert!(html.contains("<h2>Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
@@ -524,7 +550,7 @@ mod tests {
         // A file, not `-`: the report goes to the real stdout, past the test harness's capture.
         let out = dir.path().join("jdoe.html");
         for form in [&[][..], &["--json"], &["--html", out.to_str().unwrap()]] {
-            assert_eq!(result(&[form, &["--user", "jdoe"]].concat()).unwrap(), 0, "{form:?}");
+            assert_eq!(result(&[form, &["--user", "jdoe"]].concat()).unwrap(), Exit::Success, "{form:?}");
         }
         assert!(std::fs::read_to_string(&out).unwrap().contains(rsop::NOTHING_APPLIED));
 
@@ -533,7 +559,7 @@ mod tests {
             assert_eq!(err(&[form, &["--user", "nosuchuser"]].concat()), missing("nosuchuser"), "{form:?}");
         }
         for form in [&[][..], &["--json"]] {
-            assert_eq!(result(form).unwrap(), 0, "{form:?}");
+            assert_eq!(result(form).unwrap(), Exit::Success, "{form:?}");
         }
     }
 }
