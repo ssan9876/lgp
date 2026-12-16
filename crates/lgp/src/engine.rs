@@ -280,10 +280,11 @@ fn old_lock_holder(file: &std::fs::File) -> OldHolder {
 /// (a set-uid program started by a user has it too), its program is lgp's
 /// (`/usr/sbin/lgp` or this one's), and it is an older build: replaced since
 /// it started (`/proc/<pid>/exe` reads `<path> (deleted)`), or another file
-/// than the current `/usr/sbin/lgp` and this program. A current lgp never
-/// holds the old lock while this one holds [`LOCK`], so a holder that is one
-/// (a dead locker's pid reused, this process itself) is not waited for. lgp
-/// is not set-uid, so a user cannot pass all of these.
+/// than this program's. Only this program's file proves a holder current: run
+/// from a tarball, this lgp may be newer than `/usr/sbin/lgp`. A current lgp
+/// never holds the old lock while this one holds [`LOCK`], so a holder that is
+/// one (a dead locker's pid reused, this process itself) is not waited for.
+/// lgp is not set-uid, so a user cannot pass all of these.
 fn is_root_lgp(pid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     let id = |m: std::fs::Metadata| (m.dev(), m.ino());
@@ -291,20 +292,22 @@ fn is_root_lgp(pid: u32) -> bool {
     // SAFETY: geteuid has no preconditions.
     let mut root = unsafe { libc::geteuid() };
     #[allow(unused_mut)]
-    let mut current = vec![std::path::PathBuf::from(crate::config::INSTALLED_BINARY), "/proc/self/exe".into()];
-    let mut programs: Vec<_> = vec![std::path::PathBuf::from(crate::config::INSTALLED_BINARY)];
-    programs.extend(std::fs::read_link("/proc/self/exe").ok().map(|p| program_of(&p)));
+    let mut current = std::path::PathBuf::from("/proc/self/exe");
+    #[allow(unused_mut)]
+    let mut installed = std::path::PathBuf::from(crate::config::INSTALLED_BINARY);
     #[cfg(test)]
     LOCK_TEST.with(|t| {
         let t = t.borrow();
         root = t.root.unwrap_or(root);
-        if let Some(p) = &t.programs {
-            programs.clone_from(p);
-        }
         if let Some(c) = &t.current {
             current.clone_from(c);
         }
+        if let Some(i) = &t.installed {
+            installed.clone_from(i);
+        }
     });
+    let mut programs = vec![installed];
+    programs.extend(std::fs::read_link("/proc/self/exe").ok().map(|p| program_of(&p)));
     if pid == std::process::id() || euid_of(pid) != Some(root) {
         return false;
     }
@@ -317,7 +320,7 @@ fn is_root_lgp(pid: u32) -> bool {
         return true;
     }
     let Ok(theirs) = std::fs::metadata(&exe).map(id) else { return false };
-    current.into_iter().filter_map(|p| std::fs::metadata(p).ok()).all(|m| id(m) != theirs)
+    std::fs::metadata(&current).map(id).ok() != Some(theirs)
 }
 
 /// A `/proc/<pid>/exe` link's program, without the ` (deleted)` the kernel adds
@@ -334,10 +337,10 @@ fn program_of(exe: &std::path::Path) -> std::path::PathBuf {
 struct LockTest {
     /// The euid a root lgp holder must have (default: the test's own).
     root: Option<u32>,
-    /// The programs that count as lgp (default: `/usr/sbin/lgp` and the test binary).
-    programs: Option<Vec<std::path::PathBuf>>,
-    /// The current lgp's files (default: `/usr/sbin/lgp` and the test binary).
-    current: Option<Vec<std::path::PathBuf>>,
+    /// The installed lgp's program (default: `/usr/sbin/lgp`).
+    installed: Option<std::path::PathBuf>,
+    /// The file of the current lgp (default: the test binary's).
+    current: Option<std::path::PathBuf>,
     /// `/proc/locks` as read (default: the real one).
     proc_locks: Option<String>,
 }
@@ -870,8 +873,16 @@ mod tests {
             (held.ok().map(|h| h._old.is_some()), start.elapsed())
         };
         std::fs::set_permissions(sys.path(OLD_LOCK), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let mut holder =
-            std::process::Command::new("flock").args(["-x", "-o"]).arg(sys.path(OLD_LOCK)).args(["sleep", "30"]).spawn().expect("util-linux flock");
+        let mut holder = std::process::Command::new("flock")
+            .args(["-x", "-o"])
+            .arg(sys.path(OLD_LOCK))
+            .args(["sleep", "30"])
+            // The orphaned sleep must not keep the test's output open.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("util-linux flock");
         let probe = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
         let t0 = std::time::Instant::now();
         while flock(&probe, libc::LOCK_EX | libc::LOCK_NB).unwrap() {
@@ -882,13 +893,16 @@ mod tests {
         let program = program_of(&std::fs::read_link(format!("/proc/{}/exe", holder.id())).unwrap());
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
+        // The holder plays the installed lgp; this test, run from another path,
+        // a newer one (`./lgp update` from a tarball).
         let results = [
-            // An older lgp (its daemon during an upgrade): lgp's program, not the current file. Waited for.
-            outcome(&|t| t.programs = Some(vec![program.clone()])),
+            // An older lgp (its daemon during an upgrade): the installed
+            // program, not this one's file. Waited for, though installed.
+            outcome(&|t| t.installed = Some(program.clone())),
             // A current lgp (a dead locker's pid reused): never holds the old lock while this one holds the new.
-            outcome(&|t| (t.programs, t.current) = (Some(vec![program.clone()]), Some(vec![program.clone()]))),
+            outcome(&|t| (t.installed, t.current) = (Some(program.clone()), Some(program.clone()))),
             // A user's process (opened before the upgrade).
-            outcome(&|t| (t.programs, t.root) = (Some(vec![program.clone()]), Some(me.wrapping_add(1)))),
+            outcome(&|t| (t.installed, t.root) = (Some(program.clone()), Some(me.wrapping_add(1)))),
             // A set-uid program a user started: root's euid, not lgp's program.
             outcome(&|_| {}),
             // Busy but no holder listed (the locker exited and its child kept
@@ -905,7 +919,7 @@ mod tests {
         // also were its file not the current one's.
         assert!(flock(&probe, libc::LOCK_EX | libc::LOCK_NB).unwrap());
         assert_eq!(outcome(&|_| {}).0, Some(false));
-        assert_eq!(outcome(&|t| t.current = Some(Vec::new())).0, Some(false));
+        assert_eq!(outcome(&|t| t.current = Some("/nonexistent".into())).0, Some(false));
         drop(probe);
         assert_eq!(outcome(&|_| {}).0, Some(true));
         assert_eq!(ino(LOCK), first);
