@@ -587,6 +587,7 @@ fn ac7_leave_removes_every_root_and_result_lists_them() {
 
         let shown = rsop::render(
             &Rsop {
+                schema_version: crate::rsop::SchemaVersion,
                 scope: Scope::Machine,
                 principal: "LINUX01$".into(),
                 principal_dn: None,

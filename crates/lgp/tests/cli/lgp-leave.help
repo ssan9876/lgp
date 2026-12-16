@@ -1,0 +1,10 @@
+Leave the domain and undo every setting GPOs applied
+
+Usage: lgp leave [OPTIONS]
+
+Options:
+  -U, --user <USER>     Also delete the computer account, authenticating as this domain account
+  -v, --verbose...      More output (-v info, -vv debug)
+      --password-stdin  Read the password from standard input
+      --keep-policy     Keep the settings GPOs applied instead of reverting them
+  -h, --help            Print help
