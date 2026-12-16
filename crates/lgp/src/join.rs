@@ -1558,22 +1558,30 @@ mod tests {
         assert!(!sys.exists(STATE_DIR));
     }
 
-    /// Issue #43: `owner`'s file `file` is removed by leave's revert, and `failing` (the
-    /// command that makes the service read it again) fails. The service may keep lgp's
-    /// setting, so leave keeps the state and lgp.toml and names it (`named`); a second
-    /// leave runs it again; a leave after it works finishes. `installed`: files the
-    /// service needs to be found.
-    fn leave_retries_a_failed_reload(owner: &str, file: &str, installed: &[&str], failing: &str, named: &str) {
-        let (_d, sys, fake) = testing::sys();
+    const UBUNTU: &str = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n";
+
+    /// A joined computer on `os_release` where CSE `owner` manages `file`, and
+    /// the files in `installed` (a service's binary) exist.
+    fn joined_with_file(os_release: &str, owner: &str, file: &str, installed: &[&str]) -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+        let (d, sys, fake) = testing::sys();
         joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
-        std::fs::create_dir_all(sys.path("/etc")).unwrap();
-        std::fs::write(sys.path("/etc/os-release"), "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n").unwrap();
+        sys.write_file("/etc/os-release", os_release.as_bytes(), 0o644).unwrap();
         for f in installed {
             sys.write_file(f, b"", 0o755).unwrap();
         }
         let mut st = State::load(&sys).unwrap();
         state::sync_files(&sys, &mut st, owner, &[DesiredFile::new(file, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
         st.save(&sys).unwrap();
+        (d, sys, fake)
+    }
+
+    /// Issue #43: `owner`'s file `file` is removed by leave's revert, and `failing` (the
+    /// command that makes the service read it again) fails. The service may keep lgp's
+    /// setting, so leave keeps the state and lgp.toml and names it (`named`); a second
+    /// leave runs it again; a leave after it works finishes. `installed`: files the
+    /// service needs to be found.
+    fn leave_retries_a_failed_reload(owner: &str, file: &str, installed: &[&str], failing: &str, named: &str) {
+        let (_d, sys, fake) = joined_with_file(UBUNTU, owner, file, installed);
         let runs = || fake.commands().iter().filter(|c| c.as_str() == failing).count();
         let kept = |when: &str| {
             assert!(sys.exists(state::STATE_FILE), "{owner}: state.json was deleted on the {when} leave");
@@ -1638,16 +1646,7 @@ mod tests {
                 ("masked", 0, String::new(), "masked"),
                 ("masked, refused", 1, format!("Failed to try-restart {unit}: Unit {unit} is masked."), "masked"),
             ] {
-                let (_d, sys, fake) = testing::sys();
-                joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
-                std::fs::create_dir_all(sys.path("/etc")).unwrap();
-                std::fs::write(sys.path("/etc/os-release"), "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n").unwrap();
-                for f in installed {
-                    sys.write_file(f, b"", 0o755).unwrap();
-                }
-                let mut st = State::load(&sys).unwrap();
-                state::sync_files(&sys, &mut st, owner, &[DesiredFile::new(file, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
-                st.save(&sys).unwrap();
+                let (_d, sys, fake) = joined_with_file(UBUNTU, owner, file, installed);
                 fake.respond(&try_restart, code, &said);
                 fake.respond(&format!("systemctl show -p LoadState --value {unit}"), 0, &format!("{load}\n"));
 
@@ -1665,12 +1664,9 @@ mod tests {
     #[test]
     fn leave_names_a_failed_reload_and_the_other_records() {
         use crate::cse::updates::DNF_TIMER_DROPIN;
-        let (_d, sys, fake) = testing::sys();
-        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
-        std::fs::create_dir_all(sys.path("/etc")).unwrap();
-        std::fs::write(sys.path("/etc/os-release"), "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n").unwrap();
+        let rocky = "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
+        let (_d, sys, fake) = joined_with_file(rocky, "updates", DNF_TIMER_DROPIN, &[]);
         let mut st = State::load(&sys).unwrap();
-        state::sync_files(&sys, &mut st, "updates", &[DesiredFile::new(DNF_TIMER_DROPIN, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
         // lgp disabled the timer the admin had enabled ("Off").
         st.cse_set("updates", &serde_json::json!({"timer_was": "enabled"}));
         st.save(&sys).unwrap();

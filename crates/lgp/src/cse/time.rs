@@ -383,7 +383,8 @@ fn text(bytes: Option<Vec<u8>>) -> String {
 }
 
 /// Makes the time service read the changed files; with `pending` (the last
-/// attempt failed), restarts the time services whatever changed.
+/// attempt failed), restarts the time services whatever changed. A unit that is
+/// not there or masked counts as restarted ([`nothing_to_restart`]).
 fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
     let chrony = chrony_installed(ctx.sys);
     let mut restart = BTreeSet::new();
