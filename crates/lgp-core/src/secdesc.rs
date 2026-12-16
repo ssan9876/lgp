@@ -23,7 +23,8 @@ const SE_DACL_PRESENT: u16 = 0x0004;
 pub struct SdError;
 
 /// Converts `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` to its 16-byte wire form
-/// (first three fields little-endian).
+/// (first three fields little-endian); `None` unless it is 32 hex digits, with
+/// or without braces and dashes.
 pub fn guid_to_bytes(s: &str) -> Option<[u8; 16]> {
     let hex: String = s.trim_matches(|c| c == '{' || c == '}').chars().filter(|c| *c != '-').collect();
     // Hex digits only: a multi-byte character would split the pairs below mid-character, and

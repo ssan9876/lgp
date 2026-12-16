@@ -110,6 +110,7 @@ pub fn evaluate(queries: &[WmiQuery], facts: &BTreeMap<String, String>) -> Resul
 }
 
 /// Evaluates one `SELECT ... FROM LinuxGP_OperatingSystem [WHERE ...]` query.
+/// A WHERE clause nested more than 64 levels deep (`(` and `NOT`) is an error.
 pub fn evaluate_query(query: &str, facts: &BTreeMap<String, String>) -> Result<bool, String> {
     let tokens = tokenize(query)?;
     let mut p = Parser { t: tokens, i: 0, depth: 0, facts };
