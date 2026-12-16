@@ -18,6 +18,24 @@ if [ ! -f /var/lib/samba/private/sam.ldb ]; then
     until samba-tool domain level show "${A[@]}" >/dev/null 2>&1; do echo "waiting for dc01"; sleep 5; done
     if [ -n "$SITE" ]; then
       samba-tool sites list "${A[@]}" | grep -qx "$SITE" || samba-tool sites create "$SITE" "${A[@]}"
+      # A site in no site link gets no replication to or from the other sites (the KCC
+      # builds none), and `sites create` adds it to none: put it in DEFAULTIPSITELINK,
+      # with change notification (options 1) and the shortest interval, 15 minutes.
+      LINK="CN=DEFAULTIPSITELINK,CN=IP,CN=Inter-Site Transports,CN=Sites,CN=Configuration,DC=corp,DC=example,DC=com"
+      if ! ldbsearch "${A[@]}" -b "$LINK" -s base siteList | grep -q "CN=$SITE,"; then
+        ldbmodify "${A[@]}" <<EOF
+dn: $LINK
+changetype: modify
+add: siteList
+siteList: CN=$SITE,CN=Sites,CN=Configuration,DC=corp,DC=example,DC=com
+-
+replace: options
+options: 1
+-
+replace: replInterval
+replInterval: 15
+EOF
+      fi
     fi
     samba-tool domain join corp.example.com DC -U Administrator --password="$ADMIN_PASS" \
       --dns-backend=SAMBA_INTERNAL ${SITE:+--site="$SITE"} "${OPTS[@]}"

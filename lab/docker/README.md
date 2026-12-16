@@ -55,7 +55,11 @@ domain to 2012 and 2012_R2 (`samba-tool domain level raise`); every level above
 
 `docker compose --profile twodc up -d --build` adds `lgplab-dc02`, which joins the
 domain as a DC (`samba-tool domain join ... DC`) in a new site `Branch`, at the same
-`LEVEL`. The clients ask dc01's DNS first and dc02's second. Samba replicates the
+`LEVEL`. The clients ask dc01's DNS first and dc02's second. Before joining, dc02
+adds `Branch` to the site link `DEFAULTIPSITELINK` (with change notification and a
+15-minute interval): `samba-tool sites create` puts a new site in no site link, and
+a DC in such a site loses its replication partners at the first KCC run, so it
+never receives another change. Samba replicates the
 directory between DCs but **not SYSVOL**: as the Samba wiki says ("Rsync based SysVol
 replication workaround"), dc01 serves SYSVOL read-only over rsync and dc02 pulls it
 every minute, ACLs included (`docker exec lgplab-dc02 /sysvol-sync.sh` pulls at

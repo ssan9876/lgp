@@ -39,13 +39,19 @@ check() {
   if out=$(on "$2" "$4" 2>&1); then report "$1" "$2" PASS "$3"
   else report "$1" "$2" FAIL "$3"; printf '%s\n' "$out" | tail -n 8 | sed 's/^/        | /'; fi
 }
-upd() {
-  # With dc02, a client may read from either DC: sync dc02's SYSVOL first rather than wait a minute.
-  if [ "$TWO_DC" = 1 ] && docker exec lgplab-dc02 true 2>/dev/null; then
-    docker exec lgplab-dc02 /sysvol-sync.sh >/dev/null 2>&1; sleep 5
-  fi
-  both 'lgp update >/dev/null 2>&1; true'
+# With dc02, a client may read from either DC, and the rows change the domain on dc01 and
+# check at once: replicate both ways and pull SYSVOL rather than wait for the schedule
+# (T4 checks that replication and the pull happen by themselves).
+sync_dcs() {
+  [ "$TWO_DC" = 1 ] && docker exec lgplab-dc02 true 2>/dev/null && docker exec lgplab-dc01 true 2>/dev/null || return 0
+  local nc
+  for nc in "$B" "CN=Configuration,$B"; do
+    docker exec lgplab-dc02 samba-tool drs replicate dc02 dc01 "$nc" -U Administrator --password="$P" >/dev/null 2>&1
+    docker exec lgplab-dc02 samba-tool drs replicate dc01 dc02 "$nc" -U Administrator --password="$P" >/dev/null 2>&1
+  done
+  docker exec lgplab-dc02 /sysvol-sync.sh >/dev/null 2>&1
 }
+upd() { sync_dcs; both 'lgp update >/dev/null 2>&1; true'; }
 # What lgp result lists as applied, and as not applied.
 APPLIED="lgp result | sed -n '/^Applied Group Policy/,/^\$/p'"
 DENIED="lgp result | sed -n '/^Group Policy Objects that were not applied/,/^\$/p'"
@@ -79,6 +85,7 @@ fi
 on rocky01 'dnf -q -y install epel-release >/dev/null 2>&1'    # htop (row 9) is in EPEL
 both 'if [ -e /etc/motd ]; then cp -a /etc/motd /var/tmp/motd.orig; else rm -f /var/tmp/motd.orig; fi'
 both 'echo "$P" | /opt/lgp/lgp join corp.example.com -U Administrator --password-stdin --ou "OU=Servers,OU=Linux,$B" > /var/tmp/join.log 2>&1; echo $? > /var/tmp/join.rc'
+sync_dcs
 for c in "${CLIENTS[@]}"; do
   C=${c^^}
   check J "$c" "join exits 0" 'exit $(cat /var/tmp/join.rc)'
@@ -214,7 +221,7 @@ if [ "$TWO_DC" = 1 ]; then
   # A GPO linked to the site Branch.
   SITEGPO=$(dc /mkgpo.sh "Branch Site" "CN=Branch,CN=Sites,CN=Configuration,$B" /gpos/pkg.json)
   upd
-  check T3 rocky01 "GPO linked to site Branch applied" "$APPLIED | grep -q 'Branch Site'"
+  check T3 rocky01 "GPO linked to site Branch applied" "$APPLIED | grep -q 'Branch Site' || { lgp result | sed -n '1,12p;/^Errors/,\$p'; false; }"
   check T3 ubu01 "GPO linked to site Branch not applied" "! $APPLIED | grep -q 'Branch Site'"
   # A GPO made on dc01 reaches dc02: the directory by DRS, SYSVOL by the rsync pull.
   dc /gpo.sh dellink "CN=Branch,CN=Sites,CN=Configuration,$B" "$SITEGPO" >/dev/null
@@ -228,7 +235,7 @@ if [ "$TWO_DC" = 1 ]; then
   upd
   for c in "${CLIENTS[@]}"; do
     check T5 "$c" "dc01 stopped: refresh online from dc02, Linux Base 2 applied" \
-      "lgp result | grep -q '(from dc02' && $APPLIED | grep -q 'Linux Base 2'"
+      "lgp result | grep -q '(from dc02' && $APPLIED | grep -q 'Linux Base 2' || { lgp result | sed -n '1,12p;/^Errors/,\$p'; false; }"
   done
   docker start lgplab-dc01 >/dev/null
   wait_for 120 "docker logs --since 2m lgplab-dc01 2>&1 | grep -q 'samba version .* started'"
