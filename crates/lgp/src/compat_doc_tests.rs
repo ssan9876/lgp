@@ -3,6 +3,10 @@
 //! Linux policy, `/var/lib/lgp` path, extension id or Invoke-LgpUpdate.ps1
 //! parameter that the document does not name, so it cannot fall behind
 //! silently. Later interface tasks extend them.
+//!
+//! AC1: the inventory (every subcommand and flag, exit code, `/var/lib/lgp`
+//! file, policy and script parameter). AC2: the semver rules table and what is
+//! not stable. AC3: README links to the document.
 
 use crate::Cli;
 use clap::CommandFactory;
@@ -102,7 +106,8 @@ fn state_paths() -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for file in files {
         let name = file.file_name().unwrap().to_string_lossy();
-        if name.ends_with("tests.rs") || name == "compat_doc.rs" {
+        // Test code, this file included, names paths that need not be in the document.
+        if name.ends_with("tests.rs") {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");

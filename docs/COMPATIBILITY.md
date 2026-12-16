@@ -9,7 +9,7 @@ any release.
 The 0.1.0 alpha releases make no promise: [CHANGELOG.md](../CHANGELOG.md) gives an
 upgrade note for every change an alpha makes to these interfaces.
 
-A test keeps this file current: `crates/lgp/src/compat_doc.rs` fails when a subcommand,
+A test keeps this file current: `crates/lgp/src/compat_doc_tests.rs` fails when a subcommand,
 flag, Linux policy, `/var/lib/lgp` path or `Invoke-LgpUpdate.ps1` parameter in the code is
 missing here. Run it with `cargo test -p lgp compat_doc`.
 
