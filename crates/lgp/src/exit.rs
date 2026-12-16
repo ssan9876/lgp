@@ -1,10 +1,6 @@
-//! lgp's exit codes, defined in this one place (docs/COMPATIBILITY.md, section 3,
-//! "Exit codes"). `main` exits only through [`Exit::exit`]; a test fails on a
-//! `process::exit` or a numeric `exit(` anywhere else.
-//!
-//! Several reasons share a code: the code is the stable interface, and a reason
-//! may be added under an existing code in a minor release. Giving an existing
-//! condition another code is a breaking change.
+//! lgp's exit codes, in one place (docs/COMPATIBILITY.md, "Exit codes"): a test
+//! fails on a `process::exit` anywhere else. Reasons share codes because the
+//! code is the stable interface; moving a condition to another code breaks scripts.
 
 use std::io::Write;
 
@@ -13,23 +9,18 @@ use std::io::Write;
 pub enum Exit {
     /// The command did what it was asked; also `--help` and `--version`.
     Success,
-    /// The command failed and printed `lgp: <message>` on standard error: not
-    /// root, not joined, the domain refused, no result saved (`lgp result`), ...
+    /// The command failed; `main` prints `lgp: <message>` on standard error.
     Failed,
-    /// `lgp update` ran, but its refresh recorded an error (the domain was
-    /// unreachable and cached GPOs applied, or an extension's status is `error`).
+    /// `lgp update` ran, but its refresh recorded an error.
     RefreshErrors,
-    /// The argument parser refused the command line: an unknown subcommand or
-    /// flag, a missing argument, flags that conflict.
+    /// The argument parser refused the command line.
     Usage,
 }
 
 impl Exit {
-    /// Every reason, for the tests that keep the document in step.
     #[cfg(test)]
     pub const ALL: [Exit; 4] = [Exit::Success, Exit::Failed, Exit::RefreshErrors, Exit::Usage];
 
-    /// The process exit code.
     pub const fn code(self) -> i32 {
         match self {
             Exit::Success => 0,
@@ -48,7 +39,7 @@ impl Exit {
         }
     }
 
-    /// Ends the process with this exit's code, after flushing standard output.
+    /// Flushes first: `process::exit` drops what standard output still buffers.
     pub fn exit(self) -> ! {
         let _ = std::io::stdout().flush();
         std::process::exit(self.code())

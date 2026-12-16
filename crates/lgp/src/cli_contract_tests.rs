@@ -7,6 +7,7 @@
 //! deliberate change rewrites the golden files: `LGP_BLESS=1 cargo test -p lgp
 //! cli_contract`, then review the diff.
 
+use crate::compat_doc_tests::rust_files;
 use crate::{Cli, Exit};
 use clap::{CommandFactory, Parser};
 use std::path::{Path, PathBuf};
@@ -146,18 +147,6 @@ fn cli_contract_ac1_scan_finds_bare_exit_codes() {
     }
     for fine in ["Exit::Failed.exit()", "exit.exit(),", "// std::process::exit(1)", "let exit = Exit::Usage;"] {
         assert!(bare_exits(fine).is_empty(), "{fine}");
-    }
-}
-
-/// Every `.rs` file under `dir`.
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let p = entry.unwrap().path();
-        if p.is_dir() {
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|e| e == "rs") {
-            out.push(p);
-        }
     }
 }
 
