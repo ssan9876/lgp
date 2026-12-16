@@ -468,8 +468,9 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
 }
 
 /// What policy is still applied after a full revert, one line each: files lgp
-/// still manages, CSE records, and preference items whose removal is pending,
-/// with the reason (a safety rail's refusal, or an error). Preference items
+/// still manages, CSE records, a service restart that failed, and preference
+/// items whose removal is pending, with the reason (a safety rail's refusal, or
+/// an error). Preference items
 /// applied "once" are memory, not changes, and are not listed.
 fn leftovers(st: &State) -> Vec<String> {
     let mut out: Vec<String> = st.files.keys().map(|f| format!("{f} (still managed by lgp)")).collect();
