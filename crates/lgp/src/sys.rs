@@ -267,21 +267,37 @@ impl Sys {
     }
 }
 
-/// Atomically replaces `path` with `content` and sets its mode.
+/// Atomically replaces `path` with `content` and sets its mode. The temp file
+/// next to it is made new (`O_EXCL|O_NOFOLLOW`) after whatever has its name is
+/// unlinked, so a symlink, fifo or hard link left there is never written
+/// through; a failed write removes it and leaves `path` as it was.
 pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path.parent().context("path has no parent")?;
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let name = path.file_name().context("path has no file name")?.to_string_lossy();
     let tmp = dir.join(format!(".{name}.lgp-tmp"));
-    {
-        let mut f = std::fs::File::create(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("cannot remove {}", tmp.display())),
+        _ => {}
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(content)?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return Err(e).with_context(|| format!("cannot write {}", tmp.display()));
     }
     let replaced = copy_selinux_label(path, &tmp);
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+    }
     if !replaced {
         restore_selinux_label(path);
     }
@@ -321,6 +337,62 @@ fn restore_selinux_label(path: &Path) {
 /// Quotes a string for POSIX sh.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// harden-root-writes AC2: the temp name was opened with `File::create`,
+    /// which follows a symlink there (root then wrote and chmodded its target)
+    /// and blocks on a fifo. Now whatever has the name is unlinked first.
+    #[test]
+    fn write_atomic_never_writes_through_its_temp_name() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let out = d.path().join("dir/sources");
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(&victim, d.path().join("dir/.sources.lgp-tmp")).unwrap();
+        write_atomic(&out, b"server dc1\n", 0o644).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "server dc1\n");
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(entries(&d.path().join("dir")), ["sources"]);
+
+        // A fifo at the temp name: no reader, so an open for writing would block for ever.
+        let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(d.path().join("dir/.sources.lgp-tmp").as_os_str())).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let o = out.clone();
+        std::thread::spawn(move || tx.send(write_atomic(&o, b"server dc2\n", 0o644).is_ok()).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "did not block on the fifo");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "server dc2\n");
+        assert!(!entries(&d.path().join("dir")).iter().any(|n| n.ends_with(".lgp-tmp")));
+        assert!(std::fs::symlink_metadata(&out).unwrap().file_type().is_file() && !std::fs::symlink_metadata(&out).unwrap().file_type().is_fifo());
+    }
+
+    /// A failed rename (a folder at the target) removes the temp file and keeps the target.
+    #[test]
+    fn write_atomic_leaves_no_temp_file_when_it_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("conf");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("keep"), "x").unwrap();
+        assert!(format!("{:#}", write_atomic(&out, b"new", 0o644).unwrap_err()).contains("cannot replace"));
+        assert_eq!(entries(d.path()), ["conf"]);
+        assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 
 > **Alpha.** lgp has been tested against Windows Server 2025 (domain functional level
 > 2025) with Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients, and against Samba 4.19
+> (domain functional levels 2008 R2, 2012, 2012 R2 and 2016, and two DCs in two sites)
 > with Ubuntu 24.04 and Rocky Linux 9 clients. It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
 > not in production.
 
@@ -1052,7 +1053,10 @@ updates gets a warning, lgp leaves automatic updates to the distribution, and
 
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
 Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
-(Ubuntu 24.04 and Rocky Linux 9 clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
+(Ubuntu 24.04 and Rocky Linux 9 clients) at the domain functional levels 2008 R2, 2012,
+2012 R2 and 2016, with one DC and with two in two sites (results in
+[docs/LAB.md, section 7](docs/LAB.md#7-samba-functional-levels-docker-lab)); see
+[docs/LAB.md](docs/LAB.md) to set up a lab of your own.
 Ubuntu 22.04, Debian 12, AlmaLinux 10 and Fedora 45 ran the lab's core rows against
 Windows Server 2025; the per-row results, with the two open issues (an environment
 `PATH` lost over ssh on Ubuntu 22.04, and `dnf remove lgp` taking SSSD with it), are in
@@ -1091,6 +1095,43 @@ OpenLDAP client (`ldapsearch`), Samba client (`smbclient`), cifs-utils (Drive Ma
 tar xf lgp-v0.1.0-alpha.8-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
 sudo ./lgp join corp.example.com -U Administrator
 ```
+
+### Verifying a release
+
+lgp runs as root, so check what you downloaded before installing it. Releases after
+0.1.0-alpha.8 are signed by the release workflow itself, keylessly with
+[Sigstore](https://www.sigstore.dev/): there is no long-lived key to steal, and a
+signature only verifies if it was made by `.github/workflows/release.yml` in this
+repository, running for a release tag on GitHub's runners.
+
+Every file of a release (tarballs, packages, `SHA256SUMS`) has build provenance, which
+the [GitHub CLI](https://cli.github.com/) checks. Use gh 2.102.0 or later: older
+versions matched `--signer-workflow` against only the start of the signer's identity
+([GHSA-wjmr-j3rp-mh2g](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g)),
+and `--source-ref` needs 2.68.0. Name the release's tag in `--source-ref`, so that a
+file built by the workflow for a branch, or for another tag, does not pass:
+
+```bash
+gh attestation verify lgp_0.1.0-alpha.9-1_amd64.deb --repo ssan9876/lgp \
+  --signer-workflow ssan9876/lgp/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0-alpha.9
+```
+
+Without the GitHub CLI, check `SHA256SUMS` with [cosign](https://github.com/sigstore/cosign)
+3 or later and its signature bundle, `SHA256SUMS.sigstore.json` (signature, short-lived
+certificate and transparency log entry), both from the release, then check your files
+against the list:
+
+```bash
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/ssan9876/lgp/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+cosign prints `Verified OK`, and `sha256sum` prints `OK` for each file you have. To
+accept one release only, replace the regexp option with the exact identity, for example
+`--certificate-identity https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v0.1.0-alpha.9`.
 
 ## Building
 

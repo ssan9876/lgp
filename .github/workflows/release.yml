@@ -3,12 +3,30 @@ name: Release
 # Push a tag such as v0.2.0 (or v0.2.0-rc.1 for a prerelease) to build static
 # binaries, .deb and .rpm packages (AC1: x86_64 and aarch64, all listed in
 # SHA256SUMS) and publish them as a GitHub release.
+#
+# Every asset gets Sigstore build provenance, and SHA256SUMS is signed keylessly
+# with cosign (task harden-signing); README "Verifying a release" has the user's
+# commands. No key or secret is involved beyond GITHUB_TOKEN and the job's OIDC
+# token. Only the sign job can mint that token (harden-signing AC3, pinned by
+# crates/lgp/src/release_doc_tests.rs); the publish job, which can write to the
+# repository, cannot. Every action the sign and publish jobs run is pinned by
+# commit; elsewhere, third-party actions are.
+#
+# A signature says which tag the release workflow ran for, not who pushed it:
+# protect v* tags with a repository ruleset (Settings > Rules > Rulesets: target
+# tags matching v*, restrict creation, update and deletion to maintainers) so no
+# one else can start a signed release.
 on:
   push:
     tags: ["v*"]
 
 permissions:
   contents: read
+
+# One release run per tag at a time, never cancelled half-published.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,8 +48,9 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -118,14 +137,18 @@ jobs:
             dist/*.rpm
           if-no-files-found: error
 
-  release:
-    name: publish release
+  sign:
+    name: attest and sign
     needs: [build, packages]
     runs-on: ubuntu-latest
+    # The only job with id-token: write (harden-signing AC3). It has no write
+    # access to the repository, and every action it runs is pinned by commit.
     permissions:
-      contents: write
+      contents: read
+      id-token: write # the OIDC token Sigstore's short-lived certificates are issued for
+      attestations: write # store the provenance with the repository's attestations
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lgp-*
           path: dist
@@ -135,13 +158,77 @@ jobs:
         run: |
           sha256sum -- *.tar.gz *.deb *.rpm > SHA256SUMS
           cat SHA256SUMS
-      - uses: softprops/action-gh-release@v3
+      - name: Build provenance for every asset
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Sign SHA256SUMS (keyless)
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - name: Verify as README "Verifying a release" does
+        # A release whose documented checks fail is not published.
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp "^https://github\.com/$REPO/\.github/workflows/release\.yml@refs/tags/v" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          for f in *.tar.gz *.deb *.rpm SHA256SUMS; do
+            gh attestation verify "$f" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lgp-checksums
+          path: |
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: [build, packages, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lgp-*
+          path: dist
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Check the files against the signed SHA256SUMS
+        # Verifying needs no id-token. The signature must be this workflow's for this
+        # tag, every file is in the list with its hash, and the list names nothing else.
+        working-directory: dist
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$REPO/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          sha256sum --strict -c SHA256SUMS
+          diff <(printf '%s\n' *.tar.gz *.deb *.rpm | sort) <(sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS | sort)
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
             dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true

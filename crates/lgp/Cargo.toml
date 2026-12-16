@@ -28,3 +28,5 @@ rpassword.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Reads .github/workflows in release_doc_tests (already a dependency of lgp-core).
+serde_yaml.workspace = true

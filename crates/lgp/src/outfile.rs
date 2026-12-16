@@ -12,7 +12,8 @@
 //!   name, the temp file, the rename) happens in that open directory, never by
 //!   path again. A user who controls a directory on the path cannot swap it
 //!   between the check and the rename and so steer root's rename onto a device
-//!   elsewhere. The directory itself must not be a symlink (`O_NOFOLLOW`).
+//!   elsewhere. The directory itself must not be a symlink (`O_NOFOLLOW`),
+//!   however it is spelled: a trailing `/` or `/.` is taken off first.
 //! - Several files below one directory ([`write_tree`], `lgp admx --out`):
 //!   each directory from that one down is opened (or made) from the one above
 //!   it, never through a symlink, and every target is checked before anything
@@ -81,10 +82,24 @@ fn plain_names(rel: &Path) -> Result<Vec<&OsStr>> {
 /// Opens `dir` as [`open_dir`] does, first creating it and its missing parents
 /// if nothing is there: a symlink there, dangling or not, is refused, not created through.
 fn open_or_create_dir(dir: &Path) -> Result<OwnedFd> {
-    if matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create the directory {}", dir.display()))?;
+    let named = named_dir(dir);
+    if matches!(std::fs::symlink_metadata(&named), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        std::fs::create_dir_all(&named).with_context(|| format!("cannot create the directory {}", dir.display()))?;
     }
     open_dir(dir)
+}
+
+/// `dir` without a trailing `/` or `/.`, which make the kernel resolve a
+/// symlink at the last name before `O_NOFOLLOW` sees it (issue #46: `--out
+/// link/` wrote through the symlink). A last `..` stays: the names before it
+/// are further up the path, followed as usual.
+fn named_dir(dir: &Path) -> std::path::PathBuf {
+    let named: std::path::PathBuf = dir.components().collect();
+    if named.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        named
+    }
 }
 
 /// Opens `subdirs` one below the other from `root` (shown as `dir`), each
@@ -108,9 +123,10 @@ fn descend(root: &OwnedFd, dir: &Path, subdirs: &[&OsStr], create: bool) -> Resu
     Ok(Some((fd, path)))
 }
 
-/// Opens `dir` once, refusing a symlink as its last component.
+/// Opens `dir` once, refusing a symlink as its last component (with or
+/// without a trailing `/` or `/.`: [`named_dir`]).
 fn open_dir(dir: &Path) -> Result<OwnedFd> {
-    open_dir_in(libc::AT_FDCWD, dir.as_os_str(), dir)
+    open_dir_in(libc::AT_FDCWD, named_dir(dir).as_os_str(), dir)
 }
 
 /// Opens the directory `name` in `at` (shown as `shown`), refusing a symlink.
@@ -455,6 +471,14 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = format!("{:#}", write(&link.join("report.html"), b"x", REFUSAL).unwrap_err());
         assert!(err.contains(&format!("{} is a symlink", link.display())), "{err}");
+        // Issue #46: however the directory is spelled (link/., link//), and for a tree too.
+        for out in [link.join(".").join("report.html"), std::path::PathBuf::from(format!("{}//report.html", link.display()))] {
+            let err = format!("{:#}", write(&out, b"x", REFUSAL).unwrap_err());
+            assert!(err.contains("is a symlink"), "{err}");
+        }
+        for dir in [std::path::PathBuf::from(format!("{}/", link.display())), link.join(".")] {
+            assert!(write_tree(&dir, &[(Path::new("report.html"), b"x")], REFUSAL).is_err(), "{}", dir.display());
+        }
         assert!(entries(&real).is_empty());
 
         // A symlink further up the path is followed as usual: only the directory itself is checked.
