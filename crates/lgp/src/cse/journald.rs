@@ -19,12 +19,7 @@ struct JournaldState {
     /// Why restarting journald failed: tried again at the next refresh and by
     /// `lgp leave` (see [`crate::state::reload_pending`]). Saved as `restart_pending`
     /// (a bool) before issue #43.
-    #[serde(
-        default,
-        alias = "restart_pending",
-        deserialize_with = "crate::state::read_reload_pending",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "restart_pending", deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
     reload_pending: Option<String>,
 }
 
