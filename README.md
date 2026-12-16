@@ -1019,16 +1019,22 @@ line starting `# lgp:`, and `lgp leave` takes out exactly those lines:
   `/etc/pam.d` copy of it with its lines; while joined, the daemon makes the copy again
   when the vendor file changes, and `lgp leave` deletes it (an admin's edits keep it). A service
   installed after join gets the lines at the next start of `lgp.service`. Leave runs
-  `pam-config -d` for what join turned on. Without `/etc/nsswitch.conf` (Tumbleweed,
+  `pam-config -d` for what join turned on; a `pam-config` that fails stops the join, as
+  `authselect` does on RHEL. Without `/etc/nsswitch.conf` (Tumbleweed,
   Leap 16), join writes one from `/usr/etc/nsswitch.conf` with `sss`, and leave deletes it.
 - **Arch**: lgp's two session lines at the end of `/etc/pam.d/system-login` (every logon:
   login, sshd and display managers include it); in `/etc/pam.d/system-auth`, pam_sss first
-  in auth and account (`user_unknown=ignore`, so local users log on with SSSD stopped) and
-  pam_mkhomedir and pam_sss last in session.
+  in auth, account and password, each after a pam_localuser line that skips it for users
+  of `/etc/passwd` (root and local users never ask SSSD, so a stopped, broken or killed
+  SSSD cannot refuse their logon, su or sudo; a domain user's password change goes to
+  SSSD), and pam_mkhomedir and pam_sss last in session.
 
 A stack that already has lgp's lines added by hand, or lgp's lines edited, is left as it
-is with a warning; pam_sss added by hand on Arch, likewise. If lgp's lines go missing, the
-next start of `lgp.service` puts them back and logs a warning.
+is with a warning; pam_sss added by hand on Arch, likewise. That counts in any file of the
+same logons: on Arch, lgp's hook by hand in `/etc/pam.d/sshd` keeps it out of
+`system-login`, so it never runs twice. A service file that is a link is not written
+through: lgp names it in a warning. If lgp's lines go missing, the next start of
+`lgp.service` puts them back and logs a warning.
 
 Automatic updates on an Ubuntu derivative (Linux Mint, Pop!_OS: `ID_LIKE=ubuntu`)
 install from Ubuntu's archive: lgp names Ubuntu's origins literally with the

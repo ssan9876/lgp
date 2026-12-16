@@ -276,7 +276,17 @@ The session hook, in `crates/lgp/src/units.rs`:
 
 Installed by `lgp join`: on the Debian family as the pam-auth-update profile
 `/usr/share/pam-configs/lgp`; on the Red Hat family in the authselect custom profile
-`/etc/authselect/custom/lgp`; elsewhere the admin adds the lines (`pam_setup.rs`). The
+`/etc/authselect/custom/lgp`; on SUSE in each logon service's file in `/etc/pam.d` that
+includes `common-session` (an `/etc/pam.d` copy of a service only in `/usr/lib/pam.d`);
+on Arch in `/etc/pam.d/system-login`, with the SSSD lines (pam_localuser, pam_sss,
+pam_mkhomedir) in `/etc/pam.d/system-auth`; elsewhere the admin adds the lines
+(`pam_setup.rs`, `pam_setup/stack.rs`). On SUSE and Arch each block follows a marker line,
+by which `lgp leave` finds what to take out, also of an earlier release's join:
+
+* `# lgp: user policy, environment, logon and logoff scripts (added by lgp join, removed by lgp leave)`
+* `# lgp: SSSD logons and home directories (added by lgp join, removed by lgp leave)`
+
+The list of files is in `state.json` (join's record). The
 account lockout and password history policies add the pam-auth-update profiles
 `lgp-faillock`, `lgp-faillock-authsucc`, `lgp-faillock-authfail` and `lgp-pwhistory`, or the
 authselect features `with-faillock` and `with-pwhistory`, while they apply.

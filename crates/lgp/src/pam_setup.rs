@@ -8,10 +8,10 @@
 use crate::distro::{Distro, Family};
 use crate::sys::{Cmd, Sys};
 use crate::units;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-mod stack;
+pub(crate) mod stack;
 pub use stack::{Edited, Outcome};
 
 /// nsswitch.conf databases that join or the SSSD packages may add `sss` to.
@@ -401,8 +401,11 @@ pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
         }
         // lgp's session lines: edit_stack, after join has recorded what it edits.
         Family::Suse => {
+            // As authselect's: SSSD logons without SSSD in PAM are a failed join. pam-config
+            // fails when the admin made a common-* file their own (no link to the -pc file).
             if sys.have("pam-config") {
-                let _ = sys.exec(Cmd::new("pam-config").args(["-a", "--sss", "--mkhomedir"]));
+                sys.exec_ok(Cmd::new("pam-config").args(["-a", "--sss", "--mkhomedir"]))
+                    .context("pam-config could not add SSSD to PAM (its own message above says why); fix it and run lgp join again")?;
             }
             Ok("suse".into())
         }
@@ -812,6 +815,9 @@ session  required       pam_selinux.so open
         fake.respond("pam-config", 1, "boom");
         restore(&sys, "suse", Some(&Before::default()), &[], &mut w).unwrap();
         assert!(w[0].contains("pam-config -d --sss --mkhomedir") && w[0].contains("boom"), "{w:?}");
+        // A pam-config that fails at join (a common-* file that is no link) fails the join.
+        let err = format!("{:#}", configure(&sys, &leap).unwrap_err());
+        assert!(err.contains("pam-config could not add SSSD to PAM") && err.contains("pam-config -a --sss --mkhomedir") && err.contains("boom"), "{err}");
     }
 
     /// AC1: Tumbleweed and Leap 16 ship nsswitch.conf in /usr/etc only: join's `sss`
@@ -849,17 +855,20 @@ session  required       pam_selinux.so open
                 let out = edit_stack(&sys, &how, &[], &mut |e| save(e)).unwrap();
                 save(&out.edited).unwrap();
                 println!("how: {how}\nchanges: {:#?}\nwarnings: {:#?}", out.changes, out.warnings);
+                assert!(out.warnings.is_empty() && !out.changes.is_empty(), "join must edit the stock stack without a warning");
             }
             Ok("refresh") => {
                 let (how, before, edited): (String, Before, Vec<Edited>) = serde_json::from_slice(&sys.read_opt(RECORD).unwrap().unwrap()).unwrap();
                 let out = edit_stack(&sys, &how, &edited, &mut |e| sys.write_file(RECORD, &serde_json::to_vec(&(&how, &before, e))?, 0o600)).unwrap();
                 println!("changes: {:#?}\nwarnings: {:#?}", out.changes, out.warnings);
+                assert!(out.warnings.is_empty() && out.changes.is_empty(), "lgp's lines must have stayed");
             }
             Ok("leave") => {
                 let (how, before, edited): (String, Before, Vec<Edited>) = serde_json::from_slice(&sys.read_opt(RECORD).unwrap().unwrap()).unwrap();
                 restore(&sys, &how, Some(&before), &edited, &mut w).unwrap();
                 sys.remove_file(RECORD).unwrap();
                 println!("warnings: {w:#?}");
+                assert!(w.is_empty(), "leave must restore without a warning");
             }
             _ => panic!("set LGP_PAM_STEP to join, refresh or leave"),
         }

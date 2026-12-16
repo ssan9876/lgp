@@ -21,9 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vendor file in `/usr/lib/pam.d`, join writes an `/etc/pam.d` copy, and leave deletes it.
   They do not go in `common-session` because pam-config rewrites `common-session-pc` at
   every run, dropping or merging lines it did not write. On Arch, join adds lgp's
-  session lines to `/etc/pam.d/system-login`, and pam_sss and pam_mkhomedir to
-  `/etc/pam.d/system-auth`. lgp's lines added by hand, or edited, are left alone with a
-  warning and never added twice. The lgp service puts back lines that went missing and adds
+  session lines to `/etc/pam.d/system-login`, and pam_sss (auth, account, password,
+  session, each skipped for local users by pam_localuser, so root and local users log on
+  and use sudo with SSSD stopped or broken) and pam_mkhomedir to
+  `/etc/pam.d/system-auth`. lgp's lines added by hand, or edited, in the file or in
+  another file of the same logons, are left alone with a warning and never added twice;
+  a PAM file that is a link is named in a warning. A `pam-config` that fails stops the
+  join. Join adds lgp's lines after SSSD restarted and `lgp.toml` is written, so a join
+  that fails earlier leaves them out and one that fails while adding them can be left. The lgp service puts back lines that went missing and adds
   them to a logon service installed since join, at each start. Joins made by an earlier
   version keep their manual setup.
 

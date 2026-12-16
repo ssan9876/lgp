@@ -18,7 +18,7 @@ use crate::sys::Sys;
 use crate::units;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 
 const ETC: &str = "/etc/pam.d";
@@ -27,17 +27,25 @@ const ETC: &str = "/etc/pam.d";
 /// in /etc/pam.d is used instead.
 const VENDOR_DIRS: [&str; 2] = ["/usr/lib/pam.d", "/usr/etc/pam.d"];
 
-const HOOK_MARKER: &str = "# lgp: user policy, environment, logon and logoff scripts (added by lgp join, removed by lgp leave)";
-const SSSD_MARKER: &str = "# lgp: SSSD logons and home directories (added by lgp join, removed by lgp leave)";
+pub(crate) const HOOK_MARKER: &str = "# lgp: user policy, environment, logon and logoff scripts (added by lgp join, removed by lgp leave)";
+pub(crate) const SSSD_MARKER: &str = "# lgp: SSSD logons and home directories (added by lgp join, removed by lgp leave)";
 
-/// Arch's SSSD lines, as authselect's sssd profile has them on RHEL. pam_sss comes
-/// first in auth and account, before any line that jumps (`success=1`), so no jump
-/// changes target. pam_sss answers "user unknown" for a local user, also when SSSD
-/// is not running, which `sufficient` and `user_unknown=ignore` pass over; any
-/// other account answer for a domain user (SSSD cannot decide, GPO logon rights
-/// refuse) is a refusal. `-`: a missing pam_sss.so (sssd removed) is skipped.
+/// Arch's SSSD lines. Each pam_sss line follows a pam_localuser line that skips it
+/// for a user of /etc/passwd (root and every local user), as authselect's and
+/// pam-config's sssd setups do: a local logon, su or sudo never asks SSSD, so an
+/// SSSD that is broken, hung or killed (its socket left behind) cannot refuse one.
+/// pam_sss's blocks come first in auth, account and password, before any line that
+/// jumps (`success=1`, `success=2`), so no jump of the distribution's changes target.
+/// For a domain user any account answer but success (SSSD cannot decide, GPO logon
+/// rights refuse) is a refusal; a password change a domain user must make goes to
+/// SSSD (`sufficient`: pam_unix after it does not know the user). `-`: a missing
+/// pam_sss.so (sssd removed) is skipped, and still counts for the jump before it.
+const ARCH_LOCAL_AUTH: &str = "auth       [success=1 default=ignore]  pam_localuser.so";
 const ARCH_SSSD_AUTH: &str = "-auth      sufficient                  pam_sss.so           forward_pass";
+const ARCH_LOCAL_ACCOUNT: &str = "account    [success=1 default=ignore]  pam_localuser.so";
 const ARCH_SSSD_ACCOUNT: &str = "-account   [default=bad success=ok user_unknown=ignore] pam_sss.so";
+const ARCH_LOCAL_PASSWORD: &str = "password   [success=1 default=ignore]  pam_localuser.so";
+const ARCH_SSSD_PASSWORD: &str = "-password  sufficient                  pam_sss.so";
 const ARCH_MKHOMEDIR: &str = "session    optional                    pam_mkhomedir.so     umask=0077";
 const ARCH_SSSD_SESSION: &str = "-session   optional                    pam_sss.so";
 
@@ -77,11 +85,24 @@ impl Kind {
             // XDG_SESSION_ID `lgp pam` records.
             Kind::Hook => vec![Block { lines: &[units::PAM_ENV_LINE, units::PAM_LINE], at: At::AfterLast("session") }],
             Kind::Sssd => vec![
-                Block { lines: &[ARCH_SSSD_AUTH], at: At::BeforeFirst("auth") },
-                Block { lines: &[ARCH_SSSD_ACCOUNT], at: At::BeforeFirst("account") },
+                Block { lines: &[ARCH_LOCAL_AUTH, ARCH_SSSD_AUTH], at: At::BeforeFirst("auth") },
+                Block { lines: &[ARCH_LOCAL_ACCOUNT, ARCH_SSSD_ACCOUNT], at: At::BeforeFirst("account") },
+                Block { lines: &[ARCH_LOCAL_PASSWORD, ARCH_SSSD_PASSWORD], at: At::BeforeFirst("password") },
                 Block { lines: &[ARCH_MKHOMEDIR, ARCH_SSSD_SESSION], at: At::AfterLast("session") },
             ],
         }
+    }
+
+    /// The PAM types lgp's lines of this kind go in.
+    fn types(self) -> Vec<&'static str> {
+        let mut out: Vec<&str> = Vec::new();
+        for b in self.blocks() {
+            let (At::BeforeFirst(t) | At::AfterLast(t)) = b.at;
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
     }
 
     /// Whether an active line does what lgp's lines of this kind do, whoever wrote it.
@@ -245,20 +266,92 @@ fn vendor_file(sys: &Sys, name: &str) -> Result<Option<(String, String)>> {
     Ok(None)
 }
 
-/// The PAM file `name` as PAM reads it: /etc/pam.d's (its link followed), else the vendor's.
-fn read_effective(sys: &Sys, name: &str) -> Result<Option<String>> {
-    match sys.read_string_opt(format!("{ETC}/{name}"))? {
-        Some(t) => Ok(Some(t)),
-        None => Ok(vendor_file(sys, name)?.map(|(_, t)| t)),
+type Files = BTreeMap<String, String>;
+
+/// Every PAM file by name, as PAM reads it: /etc/pam.d's (a link followed), else
+/// the vendor's. A file that cannot be read is no PAM file PAM can use either.
+fn all_files(sys: &Sys) -> Result<Files> {
+    let mut names = BTreeSet::new();
+    for d in std::iter::once(ETC).chain(VENDOR_DIRS) {
+        let Ok(entries) = std::fs::read_dir(sys.path(d)) else { continue };
+        names.extend(entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()));
     }
+    let mut out = Files::new();
+    for name in names {
+        let text = match sys.read_string_opt(format!("{ETC}/{name}")).ok().flatten() {
+            Some(t) => Some(t),
+            None => vendor_file(sys, &name).ok().flatten().map(|(_, t)| t),
+        };
+        if let Some(t) = text {
+            out.insert(name, t);
+        }
+    }
+    Ok(out)
+}
+
+/// The files a PAM file's `ty` lines include or substack.
+fn included<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter(|l| active(l) && pam_type(l) == Some(ty))
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.len() >= 3 && matches!(w[1], "include" | "substack")).then_some(w[2])
+        })
+        .collect()
+}
+
+/// The files whose `ty` lines run in one stack with `name`'s: every file that
+/// includes it, at any depth (the services), and all that they and it include.
+fn same_stack(files: &Files, name: &str, ty: &str) -> BTreeSet<String> {
+    let mut up = BTreeSet::from([name.to_owned()]);
+    loop {
+        let more: Vec<String> =
+            files.iter().filter(|(n, t)| !up.contains(*n) && included(t, ty).iter().any(|i| up.contains(*i))).map(|(n, _)| n.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        up.extend(more);
+    }
+    let mut all = up.clone();
+    let mut todo: Vec<String> = up.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        for i in files.get(&n).map(|t| included(t, ty)).unwrap_or_default() {
+            if all.insert(i.to_owned()) {
+                todo.push(i.to_owned());
+            }
+        }
+    }
+    all
+}
+
+/// A line that does what lgp's lines of `kind` do, not lgp's, in another file of a
+/// stack `name` is part of (lgp's lines there would run twice in a logon): that
+/// file and the line.
+fn elsewhere(files: &Files, name: &str, kind: Kind) -> Option<(String, String)> {
+    for ty in kind.types() {
+        for f in same_stack(files, name, ty).into_iter().filter(|f| f != name) {
+            let Some(text) = files.get(&f) else { continue };
+            let lines: Vec<&str> = text.lines().collect();
+            let s = scan(&lines, kind);
+            let found =
+                lines.iter().zip(&s.mine).find(|(l, m)| !**m && active(l) && pam_type(l) == Some(ty) && kind.does(&l.split_whitespace().collect::<Vec<_>>()));
+            if let Some((l, _)) = found {
+                return Some((format!("{ETC}/{f}"), l.trim().to_owned()));
+            }
+        }
+    }
+    None
 }
 
 /// `name` as a [`Target`]; None when there is no such file, or /etc/pam.d's is a
-/// link (another tool's file: lgp does not write through it).
-fn target(sys: &Sys, name: &str, kind: Kind) -> Result<Option<Target>> {
+/// link (another tool's file: lgp does not write through it), which goes in `links`.
+fn target(sys: &Sys, name: &str, kind: Kind, links: &mut Vec<(String, Kind)>) -> Result<Option<Target>> {
     let path = format!("{ETC}/{name}");
     match std::fs::symlink_metadata(sys.path(&path)) {
-        Ok(m) if m.file_type().is_symlink() => Ok(None),
+        Ok(m) if m.file_type().is_symlink() => {
+            links.push((path, kind));
+            Ok(None)
+        }
         Ok(_) => Ok(sys.read_string_opt(&path)?.map(|text| Target { mode: mode_of(sys, &path), path, kind, text, vendor: None })),
         Err(_) => Ok(vendor_file(sys, name)?.map(|(v, text)| Target { mode: mode_of(sys, &v), path, kind, text, vendor: Some(v) })),
     }
@@ -267,16 +360,8 @@ fn target(sys: &Sys, name: &str, kind: Kind) -> Result<Option<Target>> {
 /// Arch: system-login holds the session stack of every logon (login, sshd and the
 /// display managers include it through system-local-login or system-remote-login);
 /// pam_sss and pam_mkhomedir go in system-auth, which system-login includes.
-fn arch_targets(sys: &Sys) -> Result<Vec<Target>> {
-    Ok([target(sys, "system-login", Kind::Hook)?, target(sys, "system-auth", Kind::Sssd)?].into_iter().flatten().collect())
-}
-
-/// Whether a PAM file's session stack includes (or substacks) common-session.
-fn includes_common_session(text: &str) -> bool {
-    text.lines().filter(|l| active(l)).any(|l| {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        w.len() >= 3 && pam_type(l) == Some("session") && matches!(w[1], "include" | "substack") && w[2] == "common-session"
-    })
+fn arch_targets(sys: &Sys, links: &mut Vec<(String, Kind)>) -> Result<Vec<Target>> {
+    Ok([target(sys, "system-login", Kind::Hook, links)?, target(sys, "system-auth", Kind::Sssd, links)?].into_iter().flatten().collect())
 }
 
 /// Services whose session stack includes common-session on SUSE but which are
@@ -290,12 +375,7 @@ const ACCOUNT_TOOLS: &[&str] =
 /// does nothing for (su, cron, ...); pam-config's common-* and postlogin-* files are
 /// never written (see the module's comment). A service with only a vendor file gets
 /// an /etc/pam.d copy.
-fn suse_targets(sys: &Sys) -> Result<Vec<Target>> {
-    let mut names = BTreeSet::new();
-    for d in std::iter::once(ETC).chain(VENDOR_DIRS) {
-        let Ok(entries) = std::fs::read_dir(sys.path(d)) else { continue };
-        names.extend(entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()));
-    }
+fn suse_targets(sys: &Sys, files: &Files, links: &mut Vec<(String, Kind)>) -> Result<Vec<Target>> {
     let service = |n: &str| {
         !n.contains('.')
             && !n.starts_with("common-")
@@ -305,24 +385,12 @@ fn suse_targets(sys: &Sys) -> Result<Vec<Target>> {
             && !crate::pam::SKIP_SERVICES.contains(&n)
     };
     let mut out = Vec::new();
-    for name in names.iter().filter(|n| service(n)) {
-        if let Some(t) = target(sys, name, Kind::Hook)?.filter(|t| includes_common_session(&t.text)) {
-            out.push(t);
+    for (name, text) in files.iter().filter(|(n, _)| service(n)) {
+        if included(text, "session").contains(&"common-session") {
+            out.extend(target(sys, name, Kind::Hook, links)?);
         }
     }
     Ok(out)
-}
-
-/// The files the service files include: lgp's hook there, added by hand, runs for
-/// every service already, so no service file gets lgp's.
-fn shared_files(family: Family) -> &'static [&'static str] {
-    match family {
-        Family::Suse => {
-            &["common-session", "common-session-pc", "common-session-nonlogin", "common-session-nonlogin-pc", "postlogin-session", "postlogin-session-pc"]
-        }
-        Family::Arch => &["system-auth", "system-local-login", "system-remote-login"],
-        _ => &[],
-    }
 }
 
 /// A PAM file lgp added lines to, as join's record keeps it for leave.
@@ -349,36 +417,32 @@ pub struct Outcome {
 /// daemon's start (`recorded` is join's record), which puts back lines that went
 /// missing, adds them to a service installed since, and brings an /etc/pam.d copy
 /// of a vendor file up to the vendor's new version. A file with lgp's lines changed,
-/// or with lines that do what lgp's do added by hand, is left as it is with a
-/// warning: never a second copy. `record` gets the files before the first write.
+/// or a stack with lines that do what lgp's do added by hand (in the file or in one
+/// it includes or is included by), is left as it is with a warning: never a second
+/// copy. `record` gets the files before the first write, and whenever the list
+/// differs from `recorded` (lgp's lines found again after a record was lost).
 pub fn apply(sys: &Sys, family: Family, recorded: &[Edited], record: &mut dyn FnMut(&[Edited]) -> Result<()>) -> Result<Outcome> {
     let mut out = Outcome { edited: recorded.to_vec(), ..Default::default() };
-    let targets = match family {
-        Family::Suse => suse_targets(sys)?,
-        Family::Arch => arch_targets(sys)?,
-        _ => return Ok(out),
-    };
-    let mut shared_hook = None;
-    for name in shared_files(family) {
-        if let Some(Found::ByHand(l)) = read_effective(sys, name)?.map(|t| find(&t, Kind::Hook)) {
-            shared_hook = Some(format!("{ETC}/{name}"));
-            out.warnings.push(format!("{ETC}/{name} already has `{l}` (not lgp's): lgp adds its session lines to no other file"));
-            break;
-        }
+    if !matches!(family, Family::Suse | Family::Arch) {
+        return Ok(out);
     }
+    let files = all_files(sys)?;
+    let mut links = Vec::new();
+    let targets = if family == Family::Suse { suse_targets(sys, &files, &mut links)? } else { arch_targets(sys, &mut links)? };
     let mut writes = Vec::new();
     for t in targets {
-        if t.kind == Kind::Hook && shared_hook.is_some() {
-            continue;
-        }
+        let name = t.path.trim_start_matches(ETC).trim_start_matches('/').to_owned();
+        let other = elsewhere(&files, &name, t.kind);
         let known = out.edited.iter().position(|e| e.path == t.path);
         match find(&t.text, t.kind) {
             Found::Present => {
+                if let Some((f, l)) = &other {
+                    out.warnings.push(format!("{f} has `{l}` (not lgp's) besides lgp's lines in {}: logons run both; remove one", t.path));
+                }
                 if known.is_none() {
                     // lgp's marked lines from a join whose record was lost: a copy of
                     // the vendor's file is one when only lgp's lines differ.
-                    let name = t.path.trim_start_matches(ETC).trim_start_matches('/');
-                    let vendor = vendor_file(sys, name)?.map(|(_, v)| v);
+                    let vendor = vendor_file(sys, &name)?.map(|(_, v)| v);
                     let copied = vendor.filter(|v| without_lines(&t.text).as_ref() == Some(v));
                     out.edited.push(Edited { path: t.path.clone(), copied });
                 }
@@ -396,6 +460,10 @@ pub fn apply(sys: &Sys, family: Family, recorded: &[Edited], record: &mut dyn Fn
             Found::Changed => out.warnings.push(format!("lgp's lines in {} were changed since lgp join: left as they are", t.path)),
             Found::ByHand(l) => out.warnings.push(format!("{} already has `{l}` (not lgp's): left as it is", t.path)),
             Found::Missing => {
+                if let Some((f, l)) = other {
+                    out.warnings.push(format!("{f} already has `{l}` (not lgp's), which runs in the same logons as {}: left without lgp's lines", t.path));
+                    continue;
+                }
                 let Some(new) = with_lines(&t.text, t.kind) else {
                     out.warnings.push(format!("{} has no lines lgp's can follow: left as it is", t.path));
                     continue;
@@ -419,10 +487,20 @@ pub fn apply(sys: &Sys, family: Family, recorded: &[Edited], record: &mut dyn Fn
             }
         }
     }
-    if !writes.is_empty() {
+    if !writes.is_empty() || out.edited != recorded {
         record(&out.edited)?;
-        for (path, text, mode) in writes {
-            sys.write_file(&path, text.as_bytes(), mode)?;
+    }
+    for (path, text, mode) in writes {
+        sys.write_file(&path, text.as_bytes(), mode)?;
+    }
+    // A link to a file that has lgp's lines now (SUSE's remote to login) is fine.
+    for (path, kind) in links {
+        if sys.read_string_opt(&path).ok().flatten().is_none_or(|t| find(&t, kind) == Found::Missing) {
+            let to = std::fs::read_link(sys.path(&path)).map(|p| p.display().to_string()).unwrap_or_default();
+            out.warnings.push(format!(
+                "{path} is a link to {to}, which lgp does not write through: its logons have no lines of lgp's. Replace the link with a copy of \
+                 the file (lgp adds its lines when lgp.service starts next), or add them yourself"
+            ));
         }
     }
     Ok(out)

@@ -116,16 +116,18 @@ fn arch_stock_stack_gets_lgps_lines_once_and_leave_restores_it() {
 
     // system-login: exactly lgp's two lines, last in the session stack (after pam_systemd).
     assert_eq!(read(&sys, "/etc/pam.d/system-login").unwrap(), format!("{ARCH_SYSTEM_LOGIN}{}", hook_block()));
-    // system-auth: pam_sss before the first auth and account lines (no `success=N`
-    // jump changes target), pam_mkhomedir and pam_sss after the last session line.
+    // system-auth: pam_localuser then pam_sss before the first auth, account and
+    // password lines (no `success=N` jump of Arch's changes target; a local user
+    // skips pam_sss), pam_mkhomedir and pam_sss after the last session line.
     let auth = read(&sys, "/etc/pam.d/system-auth").unwrap();
     let expected = ARCH_SYSTEM_AUTH
         .replacen(
             "auth       required                    pam_faillock.so      preauth\n",
-            &format!("{SSSD_MARKER}\n{ARCH_SSSD_AUTH}\nauth       required                    pam_faillock.so      preauth\n"),
+            &format!("{SSSD_MARKER}\n{ARCH_LOCAL_AUTH}\n{ARCH_SSSD_AUTH}\nauth       required                    pam_faillock.so      preauth\n"),
             1,
         )
-        .replacen("-account   [success=1", &format!("{SSSD_MARKER}\n{ARCH_SSSD_ACCOUNT}\n-account   [success=1"), 1);
+        .replacen("-account   [success=1", &format!("{SSSD_MARKER}\n{ARCH_LOCAL_ACCOUNT}\n{ARCH_SSSD_ACCOUNT}\n-account   [success=1"), 1)
+        .replacen("-password  [success=1", &format!("{SSSD_MARKER}\n{ARCH_LOCAL_PASSWORD}\n{ARCH_SSSD_PASSWORD}\n-password  [success=1"), 1);
     assert_eq!(auth, format!("{expected}{SSSD_MARKER}\n{ARCH_MKHOMEDIR}\n{ARCH_SSSD_SESSION}\n"));
     assert_eq!(find(&auth, Kind::Sssd), Found::Present);
     assert_eq!(find(&read(&sys, "/etc/pam.d/system-login").unwrap(), Kind::Hook), Found::Present);
@@ -264,18 +266,101 @@ fn a_hook_added_by_hand_is_left_alone() {
     assert_eq!(read(&sys, "/etc/pam.d/system-login").unwrap(), by_hand);
     assert!(w[0].contains("which lgp did not add"), "{w:?}");
 
-    // SUSE: the hook by hand in pam-config's common-session-pc reaches every service,
-    // so no service file gets lgp's lines.
+    // SUSE: the hook by hand in pam-config's common-session-pc reaches every service
+    // that includes common-session, so no service file gets lgp's lines.
     let (_d, sys, _fake) = testing::sys();
     tree(&sys, ETC, &LEAP15_FILES);
+    std::os::unix::fs::symlink("common-session-pc", sys.path("/etc/pam.d/common-session")).unwrap();
     let pc = format!("{}session\toptional\tpam_exec.so\tquiet /usr/sbin/lgp pam\n", LEAP15_FILES[5].1);
     put(&sys, "/etc/pam.d/common-session-pc", &pc);
     let stock = snapshot(&sys);
     let (out, saved) = run(&sys, Family::Suse, &[]);
     assert!(out.edited.is_empty() && saved.is_empty(), "{out:?}");
-    assert_eq!(out.warnings.len(), 1);
-    assert!(out.warnings[0].starts_with("/etc/pam.d/common-session-pc already has"), "{:?}", out.warnings);
+    assert_eq!(out.warnings.len(), 3, "{:?}", out.warnings);
+    for (w, service) in out.warnings.iter().zip(["login", "remote", "sshd"]) {
+        assert_eq!(
+            *w,
+            format!(
+                "/etc/pam.d/common-session already has `session\toptional\tpam_exec.so\tquiet /usr/sbin/lgp pam` (not lgp's), which runs in the same \
+                 logons as /etc/pam.d/{service}: left without lgp's lines"
+            )
+        );
+    }
     assert_eq!(snapshot(&sys), stock);
+}
+
+/// AC2 (Arch): lgp's hook by hand in a service that includes system-login (sshd), or
+/// pam_sss by hand in a file of system-auth's stacks (system-login), would run twice
+/// with lgp's lines: the file is left without them, with a warning. On SUSE a hook by
+/// hand in one service (sshd) is that service's: the others still get lgp's lines.
+#[test]
+fn lines_by_hand_elsewhere_in_the_stack_are_left_alone() {
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &ARCH_FILES);
+    let sshd = format!("{}session   optional  pam_exec.so quiet /usr/sbin/lgp pam\n", fixture!("arch/sshd"));
+    put(&sys, "/etc/pam.d/sshd", &sshd);
+    let login = ARCH_SYSTEM_LOGIN.replacen("auth       include    system-auth\n", "auth       sufficient pam_sss.so\nauth       include    system-auth\n", 1);
+    put(&sys, "/etc/pam.d/system-login", &login);
+    let stock = snapshot(&sys);
+    let (out, saved) = run(&sys, Family::Arch, &[]);
+    assert_eq!(
+        out.warnings,
+        [
+            "/etc/pam.d/sshd already has `session   optional  pam_exec.so quiet /usr/sbin/lgp pam` (not lgp's), which runs in the same logons as \
+             /etc/pam.d/system-login: left without lgp's lines",
+            "/etc/pam.d/system-login already has `auth       sufficient pam_sss.so` (not lgp's), which runs in the same logons as \
+             /etc/pam.d/system-auth: left without lgp's lines",
+        ]
+    );
+    assert!(out.edited.is_empty() && saved.is_empty(), "{out:?}");
+    assert_eq!(snapshot(&sys), stock);
+    // A file outside those stacks does not count: su includes system-auth for
+    // passwords only, so pam_sss in su's own auth lines is no second copy.
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &ARCH_FILES);
+    put(&sys, "/etc/pam.d/su", &format!("auth sufficient pam_sss.so\n{}", fixture!("arch/su")));
+    let (out, _) = run(&sys, Family::Arch, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.edited.len(), 2);
+
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &LEAP15_FILES);
+    std::os::unix::fs::symlink("common-session-pc", sys.path("/etc/pam.d/common-session")).unwrap();
+    let sshd = format!("{}session optional pam_exec.so quiet /usr/sbin/lgp pam\n", LEAP15_FILES[2].1);
+    put(&sys, "/etc/pam.d/sshd", &sshd);
+    let (out, _) = run(&sys, Family::Suse, &[]);
+    assert_eq!(out.warnings, ["/etc/pam.d/sshd already has `session optional pam_exec.so quiet /usr/sbin/lgp pam` (not lgp's): left as it is"]);
+    assert_eq!(out.edited.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/pam.d/login", "/etc/pam.d/remote"]);
+}
+
+/// A service file that is a link is not written through: a warning names it, and
+/// the other files still get lgp's lines.
+#[test]
+fn a_linked_pam_file_is_a_warning() {
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &ARCH_FILES);
+    put(&sys, "/etc/admin/system-login", ARCH_SYSTEM_LOGIN);
+    std::fs::remove_file(sys.path("/etc/pam.d/system-login")).unwrap();
+    std::os::unix::fs::symlink("/etc/admin/system-login", sys.path("/etc/pam.d/system-login")).unwrap();
+    let (out, _) = run(&sys, Family::Arch, &[]);
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].starts_with("/etc/pam.d/system-login is a link to /etc/admin/system-login, which lgp does not write through"),
+        "{:?}",
+        out.warnings
+    );
+    assert_eq!(out.edited.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/pam.d/system-auth"]);
+    assert_eq!(read(&sys, "/etc/admin/system-login").unwrap(), ARCH_SYSTEM_LOGIN);
+
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &LEAP15_FILES);
+    std::os::unix::fs::symlink("common-session-pc", sys.path("/etc/pam.d/common-session")).unwrap();
+    std::fs::remove_file(sys.path("/etc/pam.d/remote")).unwrap();
+    std::os::unix::fs::symlink("login", sys.path("/etc/pam.d/remote")).unwrap();
+    let (out, _) = run(&sys, Family::Suse, &[]);
+    // remote links to login, which gets lgp's lines: the link has them, no warning.
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.edited.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/pam.d/login", "/etc/pam.d/sshd"]);
 }
 
 /// AC2: lgp's marked lines the admin reordered, or a second copy, count as changed:
@@ -381,9 +466,11 @@ fn a_service_installed_after_join_gets_the_lines() {
     let (again, _) = run(&sys, Family::Suse, &out.edited);
     assert_eq!(again.changes, ["added lgp's lines to /etc/pam.d/gdm-password"]);
     assert_eq!(again.edited.len(), 4);
+    // Found again without a write, and saved (the daemon's start keeps the record).
     let (lost, saved) = run(&sys, Family::Suse, &[]);
     assert_eq!(lost.edited.len(), 4);
-    assert!(saved.is_empty() && lost.changes.is_empty());
+    assert!(lost.changes.is_empty());
+    assert_eq!(saved, std::slice::from_ref(&lost.edited));
 }
 
 /// AC5: README's Supported distributions table says "automatic" for SUSE and Arch,
