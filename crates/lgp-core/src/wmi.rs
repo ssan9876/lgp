@@ -479,7 +479,7 @@ mod tests {
         }
     }
 
-    /// Found by the wmi fuzz target: a LIKE pattern with a run of `%` took
+    /// harden-fuzz AC3. Found by the wmi fuzz target: a LIKE pattern with a run of `%` took
     /// exponential time (an 87-byte query ran past the fuzzer's 10 s timeout).
     #[test]
     fn fuzz_regression_like_with_many_wildcards_is_fast() {
@@ -492,7 +492,7 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
     }
 
-    /// Found by the wmi fuzz target: deeply nested NOT or parentheses in a
+    /// harden-fuzz AC3. Found by the wmi fuzz target: deeply nested NOT or parentheses in a
     /// WHERE clause overflowed the stack (an abort, not an error).
     #[test]
     fn fuzz_regression_deep_nesting_is_an_error() {

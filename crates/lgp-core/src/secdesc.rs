@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(b, [0x8f, 0xfd, 0xac, 0xed, 0xb3, 0xff, 0xd1, 0x11, 0xb4, 0x1d, 0x00, 0xa0, 0xc9, 0x68, 0xf9, 0x39]);
     }
 
-    /// Found by the secdesc fuzz target: 32 bytes of text with a multi-byte
+    /// harden-fuzz AC3. Found by the secdesc fuzz target: 32 bytes of text with a multi-byte
     /// character panicked on a slice inside it. Text that is not 32 hex digits
     /// is not a GUID.
     #[test]
