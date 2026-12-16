@@ -112,7 +112,7 @@ pub fn evaluate(queries: &[WmiQuery], facts: &BTreeMap<String, String>) -> Resul
 /// Evaluates one `SELECT ... FROM LinuxGP_OperatingSystem [WHERE ...]` query.
 pub fn evaluate_query(query: &str, facts: &BTreeMap<String, String>) -> Result<bool, String> {
     let tokens = tokenize(query)?;
-    let mut p = Parser { t: tokens, i: 0, facts };
+    let mut p = Parser { t: tokens, i: 0, depth: 0, facts };
     p.keyword("SELECT")?;
     // Column list: anything up to FROM.
     while !p.at_keyword("FROM") {
@@ -203,9 +203,15 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+/// Deeper nesting of `(` and `NOT` than this is refused, so a hostile filter
+/// cannot exhaust the stack (real filters nest a few levels).
+const MAX_NESTING: usize = 64;
+
 struct Parser<'a> {
     t: Vec<Tok>,
     i: usize,
+    /// Current nesting of `(` and `NOT`.
+    depth: usize,
     facts: &'a BTreeMap<String, String>,
 }
 
@@ -250,10 +256,21 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
+    /// Runs `f` one nesting level deeper, refusing to go past [`MAX_NESTING`].
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Result<bool, String>) -> Result<bool, String> {
+        if self.depth >= MAX_NESTING {
+            return Err(format!("WHERE clause nested deeper than {MAX_NESTING} levels"));
+        }
+        self.depth += 1;
+        let v = f(self);
+        self.depth -= 1;
+        v
+    }
+
     fn not(&mut self) -> Result<bool, String> {
         if self.at_keyword("NOT") {
             self.i += 1;
-            return Ok(!self.not()?);
+            return self.nested(|p| Ok(!p.not()?));
         }
         self.primary()
     }
@@ -261,7 +278,7 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<bool, String> {
         if self.peek() == Some(&Tok::LParen) {
             self.i += 1;
-            let v = self.or()?;
+            let v = self.nested(Self::or)?;
             if self.next() != Some(Tok::RParen) {
                 return Err("expected )".into());
             }
@@ -318,19 +335,32 @@ fn compare(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// WQL LIKE with `%` and `_`, case-insensitive.
+/// WQL LIKE with `%` and `_`, case-insensitive. Iterative, in time proportional
+/// to value length times pattern length: the pattern comes from AD, so a run of
+/// `%` must not cost exponential time or a deep recursion.
 fn like(value: &str, pattern: &str) -> bool {
-    fn go(v: &[char], p: &[char]) -> bool {
-        match p.first() {
-            None => v.is_empty(),
-            Some('%') => (0..=v.len()).any(|i| go(&v[i..], &p[1..])),
-            Some('_') => !v.is_empty() && go(&v[1..], &p[1..]),
-            Some(c) => v.first().is_some_and(|x| x == c) && go(&v[1..], &p[1..]),
-        }
-    }
     let v: Vec<char> = value.to_lowercase().chars().collect();
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    go(&v, &p)
+    let (mut i, mut j) = (0, 0);
+    // After the last `%` seen: the pattern position following it, and the value
+    // position it has matched up to. On a mismatch the `%` takes one more character.
+    let mut star: Option<(usize, usize)> = None;
+    while i < v.len() {
+        if j < p.len() && p[j] == '%' {
+            star = Some((j + 1, i));
+            j += 1;
+        } else if j < p.len() && (p[j] == '_' || p[j] == v[i]) {
+            i += 1;
+            j += 1;
+        } else if let Some((after, upto)) = star {
+            star = Some((after, upto + 1));
+            i = upto + 1;
+            j = after;
+        } else {
+            return false;
+        }
+    }
+    p[j..].iter().all(|&c| c == '%')
 }
 
 #[cfg(test)]
@@ -422,6 +452,59 @@ mod tests {
         assert!(t("Nope = 1").is_err());
         assert_eq!(evaluate_query("SELECT * FROM LinuxGP_OperatingSystem", &f), Ok(true));
         assert!(evaluate_query("SELECT * FROM Win32_OperatingSystem", &f).is_err());
+    }
+
+    #[test]
+    fn like_patterns() {
+        for (value, pattern, want) in [
+            ("ubuntu", "ubuntu", true),
+            ("Ubuntu", "uBUNTU", true),
+            ("ubuntu", "ub%", true),
+            ("ubuntu", "%tu", true),
+            ("ubuntu", "%bun%", true),
+            ("ubuntu", "u_unt_", true),
+            ("ubuntu", "u_unt", false),
+            ("ubuntu", "%%", true),
+            ("", "%", true),
+            ("", "_", false),
+            ("", "", true),
+            ("x", "", false),
+            ("abcbc", "a%bc", true),
+            ("abcbd", "a%bc", false),
+            ("aXbXc", "a%b%c", true),
+            ("ab", "a%_", true),
+            ("a", "a%_", false),
+        ] {
+            assert_eq!(like(value, pattern), want, "{value:?} LIKE {pattern:?}");
+        }
+    }
+
+    /// Found by the wmi fuzz target: a LIKE pattern with a run of `%` took
+    /// exponential time (an 87-byte query ran past the fuzzer's 10 s timeout).
+    #[test]
+    fn fuzz_regression_like_with_many_wildcards_is_fast() {
+        let f: BTreeMap<String, String> = [("PrettyName".to_string(), "Ubuntu 24.04.1 LTS (Noble Numbat) on a long host name".to_string())].into();
+        let q = |w: &str| evaluate_query(&format!("SELECT * FROM LinuxGP_OperatingSystem WHERE {w}"), &f);
+        let start = std::time::Instant::now();
+        assert_eq!(q(&format!("PrettyName LIKE '{}x'", "%".repeat(24))), Ok(false));
+        assert_eq!(q(&format!("PrettyName LIKE '{}e'", "%".repeat(100_000))), Ok(true));
+        assert_eq!(q(&format!("PrettyName LIKE '{}'", "%_".repeat(60))), Ok(false));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    }
+
+    /// Found by the wmi fuzz target: deeply nested NOT or parentheses in a
+    /// WHERE clause overflowed the stack (an abort, not an error).
+    #[test]
+    fn fuzz_regression_deep_nesting_is_an_error() {
+        let f = facts();
+        let q = |w: String| evaluate_query(&format!("SELECT * FROM LinuxGP_OperatingSystem WHERE {w}"), &f);
+        let deep = 200_000;
+        assert!(q(format!("{}ID = 'ubuntu'", "NOT ".repeat(deep))).unwrap_err().contains("nested"));
+        assert!(q(format!("{}ID = 'ubuntu'{}", "(".repeat(deep), ")".repeat(deep))).unwrap_err().contains("nested"));
+        // Up to the limit, nesting still evaluates.
+        assert_eq!(q(format!("{}ID = 'ubuntu'", "NOT ".repeat(MAX_NESTING))), Ok(true));
+        assert_eq!(q(format!("{}ID = 'ubuntu'{}", "(".repeat(MAX_NESTING), ")".repeat(MAX_NESTING))), Ok(true));
+        assert_eq!(q(format!("NOT ({}ID = 'ubuntu'{})", "(".repeat(MAX_NESTING - 2), ")".repeat(MAX_NESTING - 2))), Ok(false));
     }
 
     #[test]
