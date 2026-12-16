@@ -93,7 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaced, so every lgp locks the same file. The old `/run/lgp.lock` is still taken
   after it, so an older lgp's daemon running during the upgrade and the new lgp never
   refresh at once (the wait is logged with the older lgp's pid); a lock on it is ignored
-  unless `/proc/locks` lists an lgp process running as root as its holder (a user who
+  unless `/proc/locks` lists an older lgp running as root as its holder (a user who
   opened it before the upgrade, also one who then started a set-uid program, or a holder
   the kernel does not list on two checks in a row), and it is made 0600. Not yet checked
   in the lab: that the logon hook may take the new lock on Rocky with SELinux enforcing.

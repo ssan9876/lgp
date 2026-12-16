@@ -120,9 +120,10 @@ pub const OLD_LOCK: &str = "/run/lgp.lock";
 /// Serializes refreshes (daemon, `lgp update`, PAM) with an exclusive flock.
 #[derive(Debug)]
 pub struct RefreshLock {
-    _file: std::fs::File,
-    /// [`OLD_LOCK`], when this lgp holds it too.
+    /// [`OLD_LOCK`], when this lgp holds it too. Released first (fields drop
+    /// in order), so no lgp of this version holds it without [`LOCK`].
     _old: Option<std::fs::File>,
+    _file: std::fs::File,
 }
 
 pub fn lock(sys: &Sys) -> Result<RefreshLock> {
@@ -166,7 +167,7 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
                     logged = true;
                 }
             }
-            OldHolder::Other => break "a process that is not a root lgp",
+            OldHolder::Other => break "a process that is not an older lgp running as root",
             // Released between the try and the read, or held by a process the
             // kernel does not list (it exited, its child kept the descriptor;
             // or another pid namespace). An older lgp is always listed.
@@ -251,10 +252,10 @@ fn open_old_lock(p: &std::path::Path) -> Result<Option<std::fs::File>> {
 /// Who holds the flock on [`OLD_LOCK`], as `/proc/locks` lists it.
 #[derive(Debug, PartialEq)]
 enum OldHolder {
-    /// An lgp process running as root: an older lgp, waited for.
+    /// An older lgp running as root ([`is_root_lgp`]), waited for.
     Lgp(u32),
     /// Only other processes: a user's (or a set-uid program a user started
-    /// while holding it), ignored.
+    /// while holding it), a current lgp's, this one's; ignored.
     Other,
     /// No holder listed.
     Unlisted,
@@ -275,27 +276,48 @@ fn old_lock_holder(file: &std::fs::File) -> OldHolder {
     holders.into_iter().find(|pid| is_root_lgp(*pid)).map_or(OldHolder::Other, OldHolder::Lgp)
 }
 
-/// Whether process `pid` runs lgp as root: its euid is root's (a set-uid
-/// program started by a user has it too) and its program is lgp's,
-/// `/usr/sbin/lgp` or this one's, also after an upgrade replaced it
-/// (`/proc/<pid>/exe` then reads `<path> (deleted)`). lgp is not set-uid, so a
-/// user cannot have both.
+/// Whether process `pid` is an older lgp running as root. Its euid is root's
+/// (a set-uid program started by a user has it too), its program is lgp's
+/// (`/usr/sbin/lgp` or this one's), and it is an older build: replaced since
+/// it started (`/proc/<pid>/exe` reads `<path> (deleted)`), or another file
+/// than the current `/usr/sbin/lgp` and this program. A current lgp never
+/// holds the old lock while this one holds [`LOCK`], so a holder that is one
+/// (a dead locker's pid reused, this process itself) is not waited for. lgp
+/// is not set-uid, so a user cannot pass all of these.
 fn is_root_lgp(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
     #[allow(unused_mut)]
     // SAFETY: geteuid has no preconditions.
     let mut root = unsafe { libc::geteuid() };
     #[allow(unused_mut)]
-    let mut programs = vec![std::path::PathBuf::from(crate::config::INSTALLED_BINARY)];
+    let mut current = vec![std::path::PathBuf::from(crate::config::INSTALLED_BINARY), "/proc/self/exe".into()];
+    let mut programs: Vec<_> = vec![std::path::PathBuf::from(crate::config::INSTALLED_BINARY)];
     programs.extend(std::fs::read_link("/proc/self/exe").ok().map(|p| program_of(&p)));
     #[cfg(test)]
     LOCK_TEST.with(|t| {
         let t = t.borrow();
         root = t.root.unwrap_or(root);
         if let Some(p) = &t.programs {
-            programs = p.clone();
+            programs.clone_from(p);
+        }
+        if let Some(c) = &t.current {
+            current.clone_from(c);
         }
     });
-    euid_of(pid) == Some(root) && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| programs.contains(&program_of(&exe)))
+    if pid == std::process::id() || euid_of(pid) != Some(root) {
+        return false;
+    }
+    let exe = format!("/proc/{pid}/exe");
+    let Ok(link) = std::fs::read_link(&exe) else { return false };
+    if !programs.contains(&program_of(&link)) {
+        return false;
+    }
+    if link.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
+        return true;
+    }
+    let Ok(theirs) = std::fs::metadata(&exe).map(id) else { return false };
+    current.into_iter().filter_map(|p| std::fs::metadata(p).ok()).all(|m| id(m) != theirs)
 }
 
 /// A `/proc/<pid>/exe` link's program, without the ` (deleted)` the kernel adds
@@ -314,6 +336,8 @@ struct LockTest {
     root: Option<u32>,
     /// The programs that count as lgp (default: `/usr/sbin/lgp` and the test binary).
     programs: Option<Vec<std::path::PathBuf>>,
+    /// The current lgp's files (default: `/usr/sbin/lgp` and the test binary).
+    current: Option<Vec<std::path::PathBuf>>,
     /// `/proc/locks` as read (default: the real one).
     proc_locks: Option<String>,
 }
@@ -834,40 +858,57 @@ mod tests {
         drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
         assert_eq!(ino(LOCK), first);
 
-        // An older lgp holds the old lock (its daemon during an upgrade): a refresh waits for it.
-        let older = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
-        assert!(flock(&older, libc::LOCK_EX | libc::LOCK_NB).unwrap());
-        assert!(lock_within(&sys, Some(std::time::Duration::from_millis(500))).unwrap_err().to_string().contains("still running"));
-        drop(older);
-        drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
-
-        // A user holds the old 0644 lock (opened before the upgrade): ignored,
-        // and its read bits are taken away. Played by this process, made not to
-        // count as a root lgp: by its uid, then by its program (a set-uid
-        // program a user started has root's euid but is not lgp).
-        std::fs::set_permissions(sys.path(OLD_LOCK), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let theirs = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
-        assert!(flock(&theirs, libc::LOCK_EX | libc::LOCK_NB).unwrap());
-        let ignored = |set: &dyn Fn(&mut LockTest)| {
+        // Holders of the old lock are played by util-linux's flock (another
+        // process; this one is never waited for). `outcome` is what a refresh
+        // does with `set` applied: `Some(held old lock)` or `None` if it waited
+        // until its timeout.
+        let outcome = |set: &dyn Fn(&mut LockTest)| {
             LOCK_TEST.with(|t| set(&mut t.borrow_mut()));
             let start = std::time::Instant::now();
-            let held = lock_within(&sys, Some(std::time::Duration::from_secs(5)));
+            let held = lock_within(&sys, Some(std::time::Duration::from_millis(1500)));
             LOCK_TEST.with(|t| *t.borrow_mut() = LockTest::default());
-            let held = held.unwrap();
-            assert!(held._old.is_none());
-            start.elapsed()
+            (held.ok().map(|h| h._old.is_some()), start.elapsed())
         };
+        std::fs::set_permissions(sys.path(OLD_LOCK), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut holder =
+            std::process::Command::new("flock").args(["-x", "-o"]).arg(sys.path(OLD_LOCK)).args(["sleep", "30"]).spawn().expect("util-linux flock");
+        let probe = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
+        let t0 = std::time::Instant::now();
+        while flock(&probe, libc::LOCK_EX | libc::LOCK_NB).unwrap() {
+            flock(&probe, libc::LOCK_UN).unwrap();
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "flock never took the lock");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let program = program_of(&std::fs::read_link(format!("/proc/{}/exe", holder.id())).unwrap());
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
-        ignored(&|t| t.root = Some(me.wrapping_add(1)));
-        assert_eq!(mode(OLD_LOCK), 0o600);
-        ignored(&|t| t.programs = Some(vec!["/usr/bin/passwd".into()]));
-        // Busy but no holder listed (the locker exited and its child kept the
-        // descriptor, or another pid namespace): ignored after two checks.
-        let waited = ignored(&|t| t.proc_locks = Some(String::new()));
-        assert!(waited >= std::time::Duration::from_millis(200), "{waited:?}");
+        let results = [
+            // An older lgp (its daemon during an upgrade): lgp's program, not the current file. Waited for.
+            outcome(&|t| t.programs = Some(vec![program.clone()])),
+            // A current lgp (a dead locker's pid reused): never holds the old lock while this one holds the new.
+            outcome(&|t| (t.programs, t.current) = (Some(vec![program.clone()]), Some(vec![program.clone()]))),
+            // A user's process (opened before the upgrade).
+            outcome(&|t| (t.programs, t.root) = (Some(vec![program.clone()]), Some(me.wrapping_add(1)))),
+            // A set-uid program a user started: root's euid, not lgp's program.
+            outcome(&|_| {}),
+            // Busy but no holder listed (the locker exited and its child kept
+            // the descriptor, or another pid namespace): after two checks.
+            outcome(&|t| t.proc_locks = Some(String::new())),
+        ];
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), [None, Some(false), Some(false), Some(false), Some(false)]);
+        assert!(results[4].1 >= std::time::Duration::from_millis(200), "{results:?}");
+        assert_eq!(mode(OLD_LOCK), 0o600, "the read bits an older lgp gave it are taken away");
+
+        // Nor this process itself, though it runs lgp's program (a reused pid),
+        // also were its file not the current one's.
+        assert!(flock(&probe, libc::LOCK_EX | libc::LOCK_NB).unwrap());
+        assert_eq!(outcome(&|_| {}).0, Some(false));
+        assert_eq!(outcome(&|t| t.current = Some(Vec::new())).0, Some(false));
+        drop(probe);
+        assert_eq!(outcome(&|_| {}).0, Some(true));
         assert_eq!(ino(LOCK), first);
-        drop(theirs);
     }
 
     /// `/proc/locks` lines: holders of a flock on the inode, not its waiters nor
