@@ -25,7 +25,7 @@ Then, for each image (`opensuse/leap:15.6`, `opensuse/leap:16.0`, `opensuse/tumb
 `archlinux:latest`):
 
 ```bash
-docker run -d --name pamcheck --cap-add AUDIT_CONTROL -v "$PWD/lab/pam/bin:/opt/lgp:ro" \
+docker run -d --init --name pamcheck --cap-add AUDIT_CONTROL -v "$PWD/lab/pam/bin:/opt/lgp:ro" \
     -v "$PWD/lab/pam/check.sh:/check.sh:ro" opensuse/tumbleweed sleep infinity
 # SUSE:
 docker exec pamcheck zypper -n in -y pam-config gcc pam-devel shadow diffutils sssd sssd-ldap openssh-server sudo

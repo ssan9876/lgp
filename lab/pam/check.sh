@@ -32,6 +32,14 @@ mkdir -p /etc/lgp
 mkdir -p /etc/sssd
 printf '[sssd]\nservices = nss, pam\ndomains = lab.test\n\n[domain/lab.test]\nid_provider = ldap\nldap_uri = ldap://127.0.0.1\nldap_search_base = dc=lab,dc=test\n' > /etc/sssd/sssd.conf
 chmod 600 /etc/sssd/sssd.conf
+# As root (Arch); SUSE's SSSD 2.10 refuses that (its databases are the sssd user's),
+# so then as the sssd user.
+sssd_start() {
+    /usr/sbin/sssd -D 2>/dev/null && return
+    chown root:sssd /etc/sssd/sssd.conf
+    chmod 640 /etc/sssd/sssd.conf
+    runuser -u sssd -- /usr/sbin/sssd -D
+}
 
 rm -rf /root/pam.d.before
 cp -a /etc/pam.d /root/pam.d.before
@@ -74,9 +82,12 @@ logons() {
         "lgp hook: open_session service=login user=root" "lgp hook: close_session service=login user=root"
 }
 
+# Running SSSD processes (a killed one stays a zombie: the container's init, sleep, does not reap it).
 sssd_pids() {
     for p in /proc/[0-9]*; do
-        case "$(cat "$p/comm" 2>/dev/null)" in sssd*) echo "${p#/proc/}" ;; esac
+        case "$(cat "$p/comm" 2>/dev/null)" in
+            sssd*) grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null || echo "${p#/proc/}" ;;
+        esac
     done
 }
 
@@ -89,9 +100,9 @@ echo "== logons (sssd installed, not running)"
 logons
 
 echo "== logons (sssd running, its domain offline)"
-/usr/sbin/sssd -D
+sssd_start
 sleep 3
-[ -S /var/lib/sss/pipes/pam ] || fail "sssd did not start"
+[ -S /var/lib/sss/pipes/pam ] && [ -n "$(sssd_pids)" ] || fail "sssd did not start"
 echo "sssd processes: $(sssd_pids | wc -l)"
 logons
 
