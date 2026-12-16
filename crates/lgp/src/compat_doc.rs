@@ -1,0 +1,243 @@
+//! docs/COMPATIBILITY.md names every interface lgp 1.0 freezes (task
+//! iface-compat-doc). These tests fail when the code has a subcommand, flag,
+//! Linux policy, `/var/lib/lgp` path, extension id or Invoke-LgpUpdate.ps1
+//! parameter that the document does not name, so it cannot fall behind
+//! silently. Later interface tasks extend them.
+
+use crate::Cli;
+use clap::CommandFactory;
+use lgp_core::defs::{Definitions, Element};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const DOC: &str = include_str!("../../../docs/COMPATIBILITY.md");
+const README: &str = include_str!("../../../README.md");
+const PS_SCRIPT: &str = include_str!("../../../tools/windows/Invoke-LgpUpdate.ps1");
+
+/// The table row whose first cell is `` `first` ``.
+fn row(first: &str) -> &'static str {
+    let start = format!("| `{first}`");
+    DOC.lines()
+        .find(|l| l.starts_with(&start) && l[start.len()..].starts_with([' ', '|']))
+        .unwrap_or_else(|| panic!("docs/COMPATIBILITY.md has no table row for `{first}`"))
+}
+
+/// The text of the section that starts with the heading `heading`, up to the next `## `.
+fn section(heading: &str) -> &'static str {
+    let at = DOC.find(&format!("\n{heading}\n")).unwrap_or_else(|| panic!("docs/COMPATIBILITY.md has no heading {heading:?}"));
+    let body = &DOC[at + heading.len() + 2..];
+    &body[..body.find("\n## ").unwrap_or(body.len())]
+}
+
+/// What a row must name for one argument: `--long`, `-s`, `<POSITIONAL>` and a
+/// positional's possible values.
+fn arg_names(a: &clap::Arg) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(l) = a.get_long() {
+        names.push(format!("`--{l}"));
+    }
+    if let Some(s) = a.get_short() {
+        names.push(format!("`-{s}`"));
+    }
+    if a.is_positional() {
+        names.push(format!("`<{}>`", a.get_id().as_str().to_uppercase()));
+        names.extend(a.get_possible_values().iter().map(|v| format!("`{}`", v.get_name())));
+    }
+    names
+}
+
+#[test]
+fn compat_doc_ac1_names_every_subcommand_and_flag() {
+    let cli = Cli::command();
+    let mut missing = Vec::new();
+    let mut check = |first: String, cmd: &clap::Command| {
+        let r = row(&first);
+        for a in cmd.get_arguments() {
+            missing.extend(arg_names(a).into_iter().filter(|n| !r.contains(n.as_str())).map(|n| format!("{first}: {n}")));
+        }
+    };
+    check("lgp".into(), &cli);
+    let subcommands: Vec<&str> = cli.get_subcommands().map(|s| s.get_name()).collect();
+    // Hidden ones too: lgp.service, lgp-scripts.service and the PAM line call them.
+    for name in ["join", "leave", "update", "result", "admx", "policies", "daemon", "scripts", "pam"] {
+        assert!(subcommands.contains(&name), "the parser lost `lgp {name}`: {subcommands:?}");
+    }
+    for sub in cli.get_subcommands() {
+        check(format!("lgp {}", sub.get_name()), sub);
+    }
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 3 does not name: {missing:#?}");
+}
+
+#[test]
+fn compat_doc_ac1_names_every_exit_code() {
+    let codes = section("### Exit codes");
+    for code in ["| 0 |", "| 1 |", "| 2 |"] {
+        assert!(codes.contains(code), "no row {code}");
+    }
+}
+
+/// Every `.rs` file under `dir`.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            rust_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// A plain file name such as `machine.ccache`.
+fn is_file_name(v: &str) -> bool {
+    v.contains('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Every path under `/var/lib/lgp` that non-test code names: `"/var/lib/lgp/..."`
+/// literals, `{STATE_DIR}/...` in format strings (up to the first placeholder),
+/// and the file-name constants of a module that joins names to `STATE_DIR`.
+fn state_paths() -> BTreeSet<String> {
+    let mut files = Vec::new();
+    rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    let mut found = BTreeSet::new();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy();
+        if name.ends_with("tests.rs") || name == "compat_doc.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+        let code = text.find("#[cfg(test)]\nmod ").map_or(text.as_str(), |i| &text[..i]);
+        for marker in ["\"/var/lib/lgp/", "{STATE_DIR}/"] {
+            for (i, _) in code.match_indices(marker) {
+                let rest = &code[i + marker.len()..];
+                let tail = rest[..rest.find(['"', '{']).unwrap_or(rest.len())].trim_end_matches('/');
+                if !tail.is_empty() {
+                    found.insert(format!("/var/lib/lgp/{tail}"));
+                }
+            }
+        }
+        if code.contains("STATE_DIR") {
+            for line in code.lines() {
+                let l = line.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+                let value = l.strip_prefix("const ").and_then(|r| r.split_once(": &str = \"")).map(|(_, v)| v.trim_end_matches("\";"));
+                if let Some(v) = value.filter(|v| is_file_name(v)) {
+                    found.insert(format!("/var/lib/lgp/{v}"));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether the document names `path` as a code span: `` `path` `` or `` `path/... ``.
+fn names_path(path: &str) -> bool {
+    let needle = format!("`{path}");
+    DOC.match_indices(&needle).any(|(i, _)| matches!(DOC[i + needle.len()..].chars().next(), Some('`' | '/')))
+}
+
+#[test]
+fn compat_doc_ac1_names_every_var_lib_lgp_path() {
+    let found = state_paths();
+    // The scan itself must keep finding these, or it would pass on nothing.
+    for known in ["state.json", "backup", "backup/gpp", "join-before.json", "rsop", "scripts/machine", "machine.ccache", "watch.ccache"] {
+        assert!(found.contains(&format!("/var/lib/lgp/{known}")), "the scan no longer finds /var/lib/lgp/{known}: {found:#?}");
+    }
+    let missing: Vec<&String> = found.iter().filter(|p| !names_path(p)).collect();
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 5 does not name: {missing:#?}");
+}
+
+#[test]
+fn compat_doc_ac1_names_paths_units_and_pam_lines() {
+    use crate::{config, cse, state, units};
+    for p in [
+        config::CONFIG_PATH,
+        config::STATE_DIR,
+        config::CACHE_DIR,
+        config::LOCAL_POLICY_DIR,
+        config::INSTALLED_BINARY,
+        state::STATE_FILE,
+        cse::environment::PAM_ENV_FILE,
+        units::DEBIAN_PAM_PROFILE_PATH,
+        units::PAM_LINE,
+        units::PAM_ENV_LINE,
+    ] {
+        assert!(DOC.contains(p), "docs/COMPATIBILITY.md does not name {p}");
+    }
+    for (unit, _) in units::UNITS {
+        assert!(DOC.contains(&format!("| `{unit}` |")), "no row for {unit}");
+    }
+}
+
+#[test]
+fn compat_doc_ac1_names_every_policy_element_and_enum_value() {
+    let mut missing = Vec::new();
+    for p in &Definitions::builtin().policies {
+        let r = row(&p.id);
+        for e in &p.elements {
+            let value_name = format!("`{}`", Definitions::element_value_name(p, e));
+            if !r.contains(&value_name) {
+                missing.push(value_name);
+            }
+            if let Element::Enum { items, .. } = e {
+                missing.extend(items.iter().map(|i| format!("`{}`", i.value)).filter(|v| !r.contains(v.as_str())).map(|v| format!("{}: {v}", p.id)));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 1 does not name: {missing:#?}");
+}
+
+#[test]
+fn compat_doc_ac1_names_every_extension_id() {
+    let start = DOC.find("Extension ids (`extensions[].id`)").expect("the extension id list");
+    let list = &DOC[start..start + DOC[start..].find("The order is not").expect("end of the extension id list")];
+    let missing: Vec<String> = crate::cse::all().iter().map(|c| format!("`{}`", c.id())).filter(|id| !list.contains(id.as_str())).collect();
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 4 does not list: {missing:?}");
+}
+
+/// The parameter names of the script's `param(...)` block.
+fn ps_parameters() -> Vec<String> {
+    let text = PS_SCRIPT.replace("\r\n", "\n");
+    let start = text.find("\nparam(\n").expect("the script's param block") + "\nparam(\n".len();
+    let block = &text[start..start + text[start..].find("\n)").expect("end of the param block")];
+    block.match_indices("]$").map(|(i, _)| block[i + 2..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect()).collect()
+}
+
+#[test]
+fn compat_doc_ac1_names_every_invoke_lgpupdate_parameter() {
+    let params = ps_parameters();
+    for known in ["Gpo", "OU", "Computer", "Force", "User", "AcceptNewHostKey", "ThrottleLimit", "TimeoutSeconds"] {
+        assert!(params.iter().any(|p| p == known), "the scan no longer finds -{known}: {params:?}");
+    }
+    let missing: Vec<&String> = params.iter().filter(|p| !DOC.contains(&format!("| `-{p}` |"))).collect();
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 6 does not name: {missing:?}");
+}
+
+#[test]
+fn compat_doc_ac2_semver_table_covers_every_surface_and_names_what_is_not_stable() {
+    let rules = section("## Semver rules");
+    for surface in [
+        "Linux policies (ADMX)",
+        "Windows settings lgp reads",
+        "Command line",
+        "`--json` output",
+        "State files (`/var/lib/lgp`)",
+        "Configuration (`/etc/lgp`)",
+        "Units, PAM lines, binary path",
+        "Files lgp writes",
+        "`Invoke-LgpUpdate.ps1`",
+        "WMI `root\\LinuxGP`",
+        "Packages",
+    ] {
+        assert!(rules.contains(&format!("\n| {surface} |")), "the semver table has no row for {surface}");
+    }
+    assert!(rules.contains("| Surface | Patch (1.0.x) | Minor (1.x.0) | Major |"));
+    let not_stable = section("## Not stable");
+    for item in ["human-readable output", "HTML report", "Log and journal lines", "Error messages"] {
+        assert!(not_stable.contains(item), "Not stable does not name {item}");
+    }
+}
+
+#[test]
+fn compat_doc_ac3_readme_links_to_it() {
+    assert!(README.contains("](docs/COMPATIBILITY.md)"), "README.md does not link to docs/COMPATIBILITY.md");
+}
