@@ -1003,7 +1003,9 @@ mod tests {
     /// The site HQ, the domain, OU=Corp (Block Inheritance) with OU=Linux
     /// (prod) and the computer in it, OU=Staff,OU=People with jdoe. Links name
     /// GPOs in lower case or as Active Directory has them, one a deleted GPO,
-    /// and with `other_domain` one a GPO of another domain.
+    /// and with `other_domain` one a GPO of another domain. The forest's
+    /// domains (Partitions) are this one, its parent and other.example.com,
+    /// whose domain controller dc7 answers for that GPO.
     fn directory(fake: &crate::sys::testing::FakeRunner, entries: &Entries, other_domain: bool) {
         use base64::Engine;
         let sid = |rid: &str| base64::engine::general_purpose::STANDARD.encode(Sid::well_known(&format!("S-1-5-21-1-2-3-{rid}")).to_bytes());
