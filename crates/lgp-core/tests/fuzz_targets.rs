@@ -61,6 +61,21 @@ fn ac2_run_script_seeds_and_times_every_target() {
     }
 }
 
+/// AC3: every crash the fuzz targets found keeps a `fuzz_regression_*` test in
+/// the parser's own test module (they run in `cargo test`, no fuzz dependency).
+#[test]
+fn ac3_found_crashes_keep_their_regression_tests() {
+    for (file, test) in [
+        ("secdesc.rs", "fn fuzz_regression_guid_with_non_ascii_text()"),
+        ("wmi.rs", "fn fuzz_regression_like_with_many_wildcards_is_fast()"),
+        ("wmi.rs", "fn fuzz_regression_deep_nesting_is_an_error()"),
+    ] {
+        let src = repo(&format!("crates/lgp-core/src/{file}"));
+        let tests = src.split_once("#[cfg(test)]").map_or("", |(_, t)| t);
+        assert!(tests.contains(test), "{file} lost {test}");
+    }
+}
+
 /// AC4: a CI job runs every target for 60 s weekly and on pull requests that
 /// touch crates/lgp-core, in a workflow of its own (not one of CI's required checks).
 #[test]
