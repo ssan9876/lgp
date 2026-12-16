@@ -86,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unseen until the next regular refresh (up to two hours). It now reads from the domain
   controller a new discovery finds, with the refresh's site, until the next computer
   refresh, and says so once in the journal.
+- **A domain controller that answers nothing no longer stops lgp from finding another**
+  (several domain controllers): `adcli info` waited about two minutes for a TCP
+  connection to the site's domain controller when it was stopped behind a router or a
+  firewall dropped its packets, and lgp gave up after 30 seconds, so the refresh went
+  offline although another domain controller was up. lgp now gives `adcli` a 5-second
+  connect timeout (libldap's `LDAPNETWORK_TIMEOUT`); the lab found the other domain
+  controller in about 10 seconds.
 - **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
   --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
 - **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship

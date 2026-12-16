@@ -16,8 +16,16 @@ pub struct DomainInfo {
     pub computer_site: Option<String>,
 }
 
+/// How long `adcli` waits for a TCP connection to one domain controller
+/// (libldap's `NETWORK_TIMEOUT`, which `adcli` has no option for). Without it a
+/// domain controller that answers nothing (stopped behind a router, a firewall
+/// that drops) holds `adcli info` for the kernel's SYN retries, about two
+/// minutes, before it tries the next one; with it, the next is found within
+/// seconds (docs/LAB.md "Several domain controllers", row 3).
+const CONNECT_TIMEOUT_SECS: &str = "5";
+
 pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>) -> Result<DomainInfo> {
-    let mut cmd = Cmd::new("adcli").arg("info").timeout_secs(30);
+    let mut cmd = Cmd::new("adcli").arg("info").env("LDAPNETWORK_TIMEOUT", CONNECT_TIMEOUT_SECS).timeout_secs(30);
     if let Some(dc) = dc {
         cmd = cmd.arg(format!("--domain-controller={dc}"));
     }
@@ -74,5 +82,21 @@ mod tests {
         assert_eq!(i.domain_short, "CORP");
         assert_eq!(i.computer_site.as_deref(), Some("Branch"));
         assert_eq!(parse_info("domain-controller = dc\ndomain-controller-site = HQ").computer_site.as_deref(), Some("HQ"));
+    }
+
+    /// Row 3 of the multi-DC lab: `adcli info` gets a short connect timeout,
+    /// so a site's domain controller that answers nothing does not hold the
+    /// discovery past its own 30 seconds; also with a domain controller named.
+    #[test]
+    fn discovery_bounds_each_connection() {
+        for dc in [None, Some("dc2.corp.example.com")] {
+            let (_d, sys, fake) = crate::sys::testing::sys();
+            fake.respond("adcli info", 0, "domain-controller = dc1.corp.example.com\n");
+            assert_eq!(adcli_info(&sys, "corp.example.com", dc).unwrap().domain_controller, "dc1.corp.example.com");
+            let ran = fake.cmds_of("adcli info");
+            assert_eq!(ran.len(), 1);
+            assert!(ran[0].env.iter().any(|(k, v)| k == "LDAPNETWORK_TIMEOUT" && v == "5"), "{:?}", ran[0].env);
+            assert!(ran[0].timeout.is_some_and(|t| t > std::time::Duration::from_secs(10)), "time for two domain controllers");
+        }
     }
 }
