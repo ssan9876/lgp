@@ -77,6 +77,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and removing the policy never put the timer back as it was. The timer is now enabled or
   disabled whatever the reload did, the failure is still retried and reported Error until
   it succeeds, and a timer being disabled is no longer restarted first.
+- **`lgp leave` forgot a timer or service that did not restart**: when leave's revert
+  removed lgp's update timer drop-in, time server file or journald drop-in and the
+  restart that makes systemd or the service read it again failed (`systemctl try-restart
+  apt-daily-upgrade.timer`, `dnf-automatic.timer` or the time service, `systemctl
+  restart systemd-journald`), leave still deleted `/var/lib/lgp/state.json` and
+  `/etc/lgp/lgp.toml`, so the timer kept lgp's run time (the time service lgp's servers,
+  journald lgp's limits) until a reboot and a second `lgp leave` could not retry it.
+  Leave now keeps both, names the failed restart in its "policy was not fully reverted"
+  list with what else that extension still holds, and the next `lgp leave` tries it
+  again. A unit that is not there or masked has nothing to restart, so its failed
+  restart no longer counts, at leave or at a refresh. State saved by earlier versions is
+  still read.
 - **Invoke-LgpUpdate.ps1 -Computer with an empty list**: `-Computer @()` (from an empty
   CSV, say) refreshed nothing, printed nothing and exited 0, so a scheduled task looked
   successful. It now gives what `-Computer ''` and `-Computer $null` give: one `Skipped` row

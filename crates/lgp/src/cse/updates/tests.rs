@@ -252,12 +252,18 @@ fn a_failed_restart_is_retried(mut h: Harness, restart: &str, retried: &[&str]) 
     h.clear();
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "{restart}");
     assert!(h.state.files.is_empty(), "the drop-in is gone");
+    // A failed try-restart asks whether the unit is there (issue #43): it is.
+    let load_state = restart.replace("try-restart", "show -p LoadState --value");
     for (code, status) in [(1, CseStatus::Error), (0, CseStatus::Ok)] {
         h.fake.respond(restart, code, "");
         let n = h.fake.commands().len();
         let r = h.run(&AutomaticUpdates);
         assert_eq!(r.status, status, "{restart}: {:?}", r.detail);
-        assert_eq!(systemctl_since(&h, n), retried, "{restart}");
+        let mut expected = retried.to_vec();
+        if code != 0 {
+            expected.push(&load_state);
+        }
+        assert_eq!(systemctl_since(&h, n), expected, "{restart}");
     }
     let n = h.fake.commands().len();
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);
@@ -299,7 +305,7 @@ fn a_failed_daemon_reload_is_retried() {
 }
 
 fn pending(h: &Harness) -> bool {
-    h.state.cse_get::<UpdatesState>(ID).reload_pending
+    h.state.cse_get::<UpdatesState>(ID).reload_pending.is_some()
 }
 
 /// Issue #42: a failing re-arm never blocks "Off": `disable --now` runs on the
@@ -352,7 +358,7 @@ fn dnf_first_apply_enables_the_timer_though_daemon_reload_fails() {
     assert!(h.fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", h.fake.commands());
     assert!(r.changes.iter().any(|c| c == "enabled dnf-automatic.timer"), "{:?}", r.changes);
     let st: UpdatesState = h.state.cse_get(ID);
-    assert_eq!((st.timer_was.as_str(), st.reload_pending), ("disabled", true));
+    assert_eq!((st.timer_was.as_str(), st.reload_pending.is_some()), ("disabled", true));
 
     h.fake.respond(IS_ENABLED, 0, "enabled\n");
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "still failing");
@@ -392,7 +398,9 @@ fn dnf_revert_disables_the_timer_though_daemon_reload_fails() {
     assert!(!ran.iter().any(|c| c.starts_with("systemctl try-restart")), "{ran:?}");
     assert!(h.state.files.is_empty());
     let st: UpdatesState = h.state.cse_get(ID);
-    assert_eq!((st.timer_was.as_str(), st.reload_pending), ("", true), "put back; the reload still owed");
+    assert_eq!((st.timer_was.as_str(), st.reload_pending.is_some()), ("", true), "put back; the reload still owed");
+    // Issue #43: a record, so that `lgp leave` keeps the state and retries it.
+    assert!(crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
 
     h.fake.respond(IS_ENABLED, 1, "disabled\n");
     h.fake.respond("systemctl daemon-reload", 0, "");
