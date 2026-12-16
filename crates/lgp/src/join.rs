@@ -1332,6 +1332,61 @@ mod tests {
         assert!(!sys.exists(STATE_DIR));
     }
 
+    /// Issue #43: `owner`'s file `file` is removed by leave's revert, and `failing` (the
+    /// command that makes the service read it again) fails. The service may keep lgp's
+    /// setting, so leave keeps the state and lgp.toml and names it (`named`); a second
+    /// leave runs it again; a leave after it works finishes. `installed`: files the
+    /// service needs to be found.
+    fn leave_retries_a_failed_reload(owner: &str, file: &str, installed: &[&str], failing: &str, named: &str) {
+        let (_d, sys, fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/os-release"), "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n").unwrap();
+        for f in installed {
+            sys.write_file(f, b"", 0o755).unwrap();
+        }
+        let mut st = State::load(&sys).unwrap();
+        state::sync_files(&sys, &mut st, owner, &[DesiredFile::new(file, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
+        st.save(&sys).unwrap();
+        let runs = || fake.commands().iter().filter(|c| c.as_str() == failing).count();
+        let kept = |when: &str| {
+            assert!(sys.exists(state::STATE_FILE), "{owner}: state.json was deleted on the {when} leave");
+            assert!(Config::load(&sys).unwrap().is_some(), "{owner}: lgp.toml was deleted on the {when} leave, so leave cannot run again");
+            let left = leftovers(&State::load(&sys).unwrap());
+            assert!(left.iter().any(|l| l.starts_with(&format!("{owner}: ")) && l.contains(named)), "{owner}: {left:?}");
+        };
+
+        fake.respond(failing, 1, "Failed to restart");
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists(file));
+        assert_eq!(runs(), 1, "{owner}: {:?}", fake.commands());
+        kept("first");
+
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(runs(), 2, "{owner}: the second leave did not retry `{failing}`");
+        kept("second");
+
+        fake.respond(failing, 0, "");
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(runs(), 3, "{owner}: the last leave did not retry `{failing}`");
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(!sys.exists(STATE_DIR), "{owner}: {STATE_DIR} survived the leave that finished");
+    }
+
+    #[test]
+    fn leave_retries_a_failed_timer_rearm() {
+        use crate::cse::updates::APT_UPGRADE_TIMER_DROPIN;
+        let failing = "systemctl try-restart apt-daily-upgrade.timer";
+        leave_retries_a_failed_reload("updates", APT_UPGRADE_TIMER_DROPIN, &[], failing, "apt-daily-upgrade.timer");
+    }
+
+    #[test]
+    fn leave_retries_a_failed_time_service_restart() {
+        use crate::cse::time::TIMESYNCD_DROPIN;
+        let timesyncd = ["/usr/lib/systemd/systemd-timesyncd"];
+        leave_retries_a_failed_reload("time", TIMESYNCD_DROPIN, &timesyncd, "systemctl try-restart systemd-timesyncd", "systemd-timesyncd");
+    }
+
     #[test]
     fn leave_keep_policy_keeps_the_state() {
         let (_d, sys, _fake) = testing::sys();
