@@ -1,0 +1,411 @@
+# Compatibility: what lgp 1.0 keeps stable
+
+From 1.0.0, lgp follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This
+file lists every interface that promise covers, where each one is defined in the code,
+and what a patch, minor or major release may change in it ([Semver rules](#semver-rules)).
+Anything not listed here, and everything under [Not stable](#not-stable), may change in
+any release.
+
+The 0.1.0 alpha releases make no promise: [CHANGELOG.md](../CHANGELOG.md) gives an
+upgrade note for every change an alpha makes to these interfaces.
+
+A test keeps this file current: `crates/lgp/src/compat_doc_tests.rs` fails when a subcommand,
+flag, Linux policy, `/var/lib/lgp` path or `Invoke-LgpUpdate.ps1` parameter in the code is
+missing here. Run it with `cargo test -p lgp compat_doc`.
+
+Contents:
+
+1. [Linux policies (ADMX/ADML)](#1-linux-policies-admxadml)
+2. [Windows settings lgp reads](#2-windows-settings-lgp-reads)
+3. [Command line](#3-command-line)
+4. [Machine-readable output](#4-machine-readable-output)
+5. [Files and paths](#5-files-and-paths)
+6. [Invoke-LgpUpdate.ps1](#6-invoke-lgpupdateps1)
+7. [WMI namespace root\LinuxGP](#7-wmi-namespace-rootlinuxgp)
+8. [Packages and building](#8-packages-and-building)
+9. [Semver rules](#semver-rules)
+10. [Not stable](#not-stable)
+
+## 1. Linux policies (ADMX/ADML)
+
+Defined in `policies/linux.yaml`, compiled into the binary (`lgp_core::defs`), rendered by
+`lgp admx` (`crates/lgp-core/src/admx.rs`). The pre-generated `admx/` folder and
+`/usr/share/lgp/admx` hold the same output.
+
+GPOs store these settings in their `Registry.pol` under the names below. A GPO edited
+with one release must mean the same with every later 1.x release, so the names are
+frozen:
+
+* ADMX namespace `LinuxGP.Policies`, prefix `linuxgp`, file names `LinuxGP.admx` and
+  `<lang>/LinuxGP.adml`.
+* Registry root `Software\Policies\LinuxGP`, under `HKLM` (Computer Configuration) or
+  `HKCU` (User Configuration).
+* The category tree: `Linux` and its children SSH Server, Privileges (sudo), Logon,
+  Messages and Banners, Kernel and Devices, Software, Services, Firewall, Environment,
+  Local Account Security, Desktop (GNOME), Group Policy, System (category ids
+  `Linux_<Area>` in `linux.yaml`).
+* Under `<root>\<key>`: the value `<PolicyId>` is DWORD 1 (Enabled) or 0 (Disabled); absent
+  means Not Configured. Each element is the value `<PolicyId>_<ElementId>`; a list element
+  is the subkey `<PolicyId>_<ElementId>` with one value per item (`Item1`, `Item2`, ... for
+  a plain list; the item's own name for a name/value list).
+* Value types: boolean is DWORD 1 or 0; decimal is DWORD; text is REG_SZ; multitext is
+  REG_MULTI_SZ; enum is REG_SZ holding the item's value (the strings listed below, not
+  its position).
+
+The 46 policies as of 0.1.0-alpha.8:
+
+| Policy id | Hive | Category | Key under `Software\Policies\LinuxGP` | Element value names (type) |
+|---|---|---|---|---|
+| `SshPermitRootLogin` | HKLM | Linux > SSH Server | `SSH` | `SshPermitRootLogin_Mode` (enum: `no`, `prohibit-password`, `yes`) |
+| `SshPasswordAuthentication` | HKLM | Linux > SSH Server | `SSH` | none |
+| `SshAllowGroups` | HKLM | Linux > SSH Server | `SSH` | `SshAllowGroups_Groups` (list) |
+| `SshMaxAuthTries` | HKLM | Linux > SSH Server | `SSH` | `SshMaxAuthTries_Tries` (decimal) |
+| `SshX11Forwarding` | HKLM | Linux > SSH Server | `SSH` | none |
+| `SshIdleTimeout` | HKLM | Linux > SSH Server | `SSH` | `SshIdleTimeout_IntervalSeconds` (decimal)<br>`SshIdleTimeout_CountMax` (decimal) |
+| `SshBanner` | HKLM | Linux > SSH Server | `SSH` | `SshBanner_Text` (multitext) |
+| `SshCustomDirectives` | HKLM | Linux > SSH Server | `SSH` | `SshCustomDirectives_Lines` (list) |
+| `SudoAdmins` | HKLM | Linux > Privileges (sudo) | `Sudo` | `SudoAdmins_Groups` (list)<br>`SudoAdmins_Users` (list)<br>`SudoAdmins_NoPassword` (boolean) |
+| `SudoRules` | HKLM | Linux > Privileges (sudo) | `Sudo` | `SudoRules_Rules` (list) |
+| `LogonRestrict` | HKLM | Linux > Logon | `Logon` | `LogonRestrict_AllowGroups` (list)<br>`LogonRestrict_AllowUsers` (list)<br>`LogonRestrict_DenyGroups` (list) |
+| `LogonBanner` | HKLM | Linux > Messages and Banners | `Messages` | `LogonBanner_Text` (multitext) |
+| `Motd` | HKLM | Linux > Messages and Banners | `Messages` | `Motd_Text` (multitext) |
+| `SysctlSettings` | HKLM | Linux > Kernel and Devices | `Kernel` | `SysctlSettings_Parameters` (list, name/value) |
+| `BlockedKernelModules` | HKLM | Linux > Kernel and Devices | `Kernel` | `BlockedKernelModules_Modules` (list) |
+| `BlockUsbStorage` | HKLM | Linux > Kernel and Devices | `Kernel` | none |
+| `SoftwareInstall` | HKLM | Linux > Software | `Software` | `SoftwareInstall_Packages` (list)<br>`SoftwareInstall_UninstallWhenRemoved` (boolean) |
+| `SoftwareRemove` | HKLM | Linux > Software | `Software` | `SoftwareRemove_Packages` (list) |
+| `ServicesEnable` | HKLM | Linux > Services | `Services` | `ServicesEnable_Units` (list) |
+| `ServicesDisable` | HKLM | Linux > Services | `Services` | `ServicesDisable_Units` (list) |
+| `ServicesMask` | HKLM | Linux > Services | `Services` | `ServicesMask_Units` (list) |
+| `FirewallEnable` | HKLM | Linux > Firewall | `Firewall` | `FirewallEnable_DefaultInbound` (enum: `drop`, `accept`)<br>`FirewallEnable_AllowPing` (boolean)<br>`FirewallEnable_AlwaysAllowSsh` (boolean) |
+| `FirewallAllowTcp` | HKLM | Linux > Firewall | `Firewall` | `FirewallAllowTcp_Rules` (list) |
+| `FirewallAllowUdp` | HKLM | Linux > Firewall | `Firewall` | `FirewallAllowUdp_Rules` (list) |
+| `EnvironmentVariables` | HKLM | Linux > Environment | `Environment` | `EnvironmentVariables_Variables` (list, name/value) |
+| `Proxy` | HKLM | Linux > Environment | `Environment` | `Proxy_HttpProxy` (text)<br>`Proxy_HttpsProxy` (text)<br>`Proxy_NoProxy` (text) |
+| `UserEnvironmentVariables` | HKCU | Linux > Environment | `Environment` | `UserEnvironmentVariables_Variables` (list, name/value) |
+| `PasswordQuality` | HKLM | Linux > Local Account Security | `Security` | `PasswordQuality_MinLength` (decimal)<br>`PasswordQuality_MinClasses` (decimal)<br>`PasswordQuality_MaxRepeat` (decimal)<br>`PasswordQuality_DictionaryCheck` (boolean)<br>`PasswordQuality_EnforceForRoot` (boolean) |
+| `PasswordAgeExistingAccounts` | HKLM | Linux > Local Account Security | `Security` | none |
+| `SelinuxMode` | HKLM | Linux > Local Account Security | `Security` | `SelinuxMode_Mode` (enum: `enforcing`, `permissive`) |
+| `AppArmorComplainProfiles` | HKLM | Linux > Local Account Security | `Security` | `AppArmorComplainProfiles_Profiles` (list) |
+| `EnterpriseRoots` | HKLM | Linux > Local Account Security | `Certificates` | none |
+| `SmartcardNtAuth` | HKLM | Linux > Local Account Security | `Certificates` | none |
+| `GnomeScreenLock` | HKLM | Linux > Desktop (GNOME) | `Desktop\GNOME` | `GnomeScreenLock_IdleDelaySeconds` (decimal)<br>`GnomeScreenLock_LockDelaySeconds` (decimal) |
+| `GnomeSettings` | HKLM | Linux > Desktop (GNOME) | `Desktop\GNOME` | `GnomeSettings_Settings` (list, name/value)<br>`GnomeSettings_Lock` (boolean) |
+| `UserGnomeWallpaper` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeWallpaper_Picture` (text)<br>`UserGnomeWallpaper_Style` (enum: `zoom`, `scaled`, `stretched`, `centered`, `wallpaper`, `spanned`)<br>`UserGnomeWallpaper_Lock` (boolean) |
+| `UserGnomeScreenSaver` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeScreenSaver_IdleDelaySeconds` (decimal)<br>`UserGnomeScreenSaver_Lock` (boolean) |
+| `UserGnomeScreenLock` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeScreenLock_LockDelaySeconds` (decimal)<br>`UserGnomeScreenLock_Lock` (boolean) |
+| `UserGnomeFavoriteApps` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeFavoriteApps_Apps` (list)<br>`UserGnomeFavoriteApps_Lock` (boolean) |
+| `UserGnomeProxy` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeProxy_Mode` (enum: `manual`, `auto`, `none`)<br>`UserGnomeProxy_HttpProxy` (text)<br>`UserGnomeProxy_HttpsProxy` (text)<br>`UserGnomeProxy_AutoConfigUrl` (text)<br>`UserGnomeProxy_IgnoreHosts` (text)<br>`UserGnomeProxy_Lock` (boolean) |
+| `UserGnomeSettings` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | `UserGnomeSettings_Settings` (list, name/value)<br>`UserGnomeSettings_Lock` (boolean) |
+| `TimeServers` | HKLM | Linux > System | `System` | `TimeServers_Source` (enum: `dcs`, `list`)<br>`TimeServers_Servers` (list)<br>`TimeServers_KeepDistributionServers` (boolean) |
+| `AutomaticUpdates` | HKLM | Linux > System | `System` | `AutomaticUpdates_Mode` (enum: `off`, `download`, `security`, `all`)<br>`AutomaticUpdates_Time` (text)<br>`AutomaticUpdates_Reboot` (enum: `never`, `when-needed`)<br>`AutomaticUpdates_RebootTime` (text) |
+| `JournaldLimits` | HKLM | Linux > System | `System` | `JournaldLimits_Storage` (enum: `default`, `auto`, `persistent`, `volatile`)<br>`JournaldLimits_MaxUseMB` (decimal)<br>`JournaldLimits_KeepFreeMB` (decimal)<br>`JournaldLimits_MaxRetentionDays` (decimal)<br>`JournaldLimits_ForwardToSyslog` (enum: `default`, `yes`, `no`)<br>`JournaldLimits_Compress` (enum: `default`, `yes`, `no`) |
+| `UserPolicyRefresh` | HKLM | Linux > Group Policy | `GroupPolicy` | `UserPolicyRefresh_IntervalMinutes` (decimal)<br>`UserPolicyRefresh_OffsetMinutes` (decimal) |
+| `ChangeWatch` | HKLM | Linux > Group Policy | `GroupPolicy` | `ChangeWatch_IntervalMinutes` (decimal) |
+
+`HKLM\Software\Policies\LinuxGP\GroupPolicy` `RefreshRequest` is written by
+`Invoke-LgpUpdate.ps1 -Gpo` ([section 6](#6-invoke-lgpupdateps1)); no lgp setting reads it,
+and no policy may take that name.
+
+The display names, explain texts, labels, element ranges and defaults are text, not
+storage: a minor release may reword them ([Not stable](#not-stable)).
+
+## 2. Windows settings lgp reads
+
+These formats and names are Microsoft's; lgp does not define them. They are listed so
+that an admin knows which settings lgp honors. A minor release may add support for more;
+dropping support for one is a breaking change. Parsers are in `crates/lgp-core/src`
+(`regpol.rs`, `inf.rs`, `gpp/`, `inifile.rs`, `certblob.rs`, `secdesc.rs`, `wmi.rs`).
+
+| Source in the GPO | What lgp reads | Code |
+|---|---|---|
+| `Machine/Registry.pol`, `User/Registry.pol` | The Linux policies above; `Software\Policies\Microsoft\Windows\System` `GroupPolicyRefreshTime`, `GroupPolicyRefreshTimeOffset`, `UserPolicyMode`, `GroupPolicyMinTransferRate`, `SlowLinkDefaultFor3G`; `Software\Microsoft\Windows\CurrentVersion\Policies\System` `DisableBkGndGroupPolicy`; `Software\Policies\Microsoft\Windows\Group Policy\{CSE GUID}` `NoSlowLink`; `Software\Policies\Microsoft\W32time\Parameters` `Type`, `NtpServer`; `Software\Policies\Microsoft\SystemCertificates\Root\Certificates\<SHA-1>` `Blob` | `engine.rs`, `cse/time.rs`, `cse/certs.rs` |
+| `Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf` | `[System Access]` (password and lockout policy: `MinimumPasswordLength`, `PasswordComplexity`, `MaximumPasswordAge`, `MinimumPasswordAge`, `PasswordHistorySize`, `LockoutBadCount`, `ResetLockoutCount`, `LockoutDuration`, `AllowAdministratorLockout`), `[Group Membership]` (Restricted Groups) | `cse/security/` |
+| `{Machine,User}/Scripts/scripts.ini` | `[Startup]`, `[Shutdown]`, `[Logon]`, `[Logoff]`: `<n>CmdLine`, `<n>Parameters` | `cse/scripts.rs` |
+| `{Machine,User}/Preferences/...` (GPP XML) | `Groups/Groups.xml`, `Drives/Drives.xml`, `EnvironmentVariables/EnvironmentVariables.xml`, `Files/Files.xml`, `Folders/Folders.xml`, `Shortcuts/Shortcuts.xml`, `ScheduledTasks/ScheduledTasks.xml`, with item-level targeting | `cse/gpp/` |
+| The GPO's `nTSecurityDescriptor`, `gPCWQLFilter`, the site's, domain's and OUs' `gPLink` and `gPOptions` (LDAP) | Security filtering (*Apply Group Policy*), WMI filters, link order, Enforced, Block Inheritance | `lgp-core/src/resolve.rs`, `crates/lgp/src/ad/` |
+| Public Key Services in the configuration partition (LDAP) | Enterprise root CAs and the NTAuth store | `cse/certs.rs` |
+
+Logon rights (*Allow/Deny log on locally*, *... through Remote Desktop Services*) are
+enforced by SSSD (`ad_gpo_access_control = enforcing`), not by lgp.
+
+## 3. Command line
+
+Defined with clap in `crates/lgp/src/main.rs` (`Cli`, `Command`) and
+`crates/lgp/src/join.rs` (`JoinArgs`, `LeaveArgs`).
+
+| Command | Arguments and flags |
+|---|---|
+| `lgp` (global, before or after the subcommand) | `-v`/`--verbose` (repeatable: `-v` info, `-vv` debug), `--root <DIR>` (hidden, for tests; not stable), `-h`/`--help`, `-V`/`--version` |
+| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <DN>`, `--computer-name <NAME>`, `--dc <HOST>`, `--password-stdin`, `--no-install`, `--fully-qualified-names` |
+| `lgp leave` | `-U`/`--user <USER>`, `--password-stdin`, `--keep-policy` |
+| `lgp update` | `--force`, `--user <USER>`, `--dry-run` |
+| `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user`) |
+| `lgp admx` | `--out <DIR>` (default `admx`), `--lang <LANG>` (default `en-US`) |
+| `lgp policies` | none |
+| `lgp daemon` (hidden) | none. Run by `lgp.service`. |
+| `lgp scripts` (hidden) | `<PHASE>`: `startup`, `shutdown`, `logon`, `logoff`; `--user <USER>` (needed for `logon` and `logoff`). Run by `lgp-scripts.service` and by `lgp pam`. |
+| `lgp pam` (hidden) | none. Run by `pam_exec` from the PAM line ([section 5](#5-files-and-paths)); reads `PAM_USER`, `PAM_TYPE`, `PAM_SERVICE` and `KRB5CCNAME`. |
+
+The hidden subcommands are not for admins to run, but the units and PAM lines that call
+them are written to disk by `lgp join` and by the packages, so their names and arguments
+are as stable as the visible ones: a 1.x binary must accept what an earlier 1.x join
+wrote.
+
+Root: `join`, `leave`, `update`, `daemon` and `scripts` refuse to run unless the
+effective user is root. `result`, `admx` and `policies` run as any user.
+
+### Exit codes
+
+Set in `main()` and `run()` in `crates/lgp/src/main.rs`.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
+| 1 | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
+| 2 | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`). |
+
+`lgp pam` always exits 0, so that it never fails a session; its errors go to the
+journal. `lgp scripts` exits 0 when a script fails (each failure is logged, and later
+scripts still run, as on Windows); it exits 1 only when it cannot run the phase.
+
+## 4. Machine-readable output
+
+`lgp result --json` (and `--user <USER> --json`) prints the saved Resultant Set of Policy,
+the struct `Rsop` in `crates/lgp/src/rsop.rs`, as pretty-printed JSON. It is the same JSON
+that `/var/lib/lgp/rsop/<key>.json` holds ([section 5](#5-files-and-paths)). No other
+command has a machine-readable output; the text of `lgp update`, `lgp result` and
+`lgp policies` is for people ([Not stable](#not-stable)).
+
+Fields of the top-level object (a field marked *omitted* is left out when empty, false
+or null):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `scope` | `"machine"` or `"user"` | |
+| `principal` | string | `LINUX01$`, or the user name |
+| `principal_dn` | string or null | Distinguished name |
+| `principal_sid` | string, omitted | |
+| `sids` | array of strings, omitted | The token's SIDs |
+| `time` | string | When the refresh ran, local time with offset |
+| `online` | bool | false: the domain was unreachable and cached GPOs applied |
+| `dc` | string or null | Domain controller |
+| `site` | string or null | AD site |
+| `link` | object or null | `kbps` (number or null), `slow` (bool), `threshold_kbps` (number), `device` (string or null) |
+| `applied` | array | In order of application: `guid`, `name`, `som` (DN of the linked container), `enforced` (bool), `version` (number) |
+| `denied` | array | `guid`, `name`, `som`, `reason`: `{"reason": "<kind>"}` or, for `wmi_filter`, `{"reason": "wmi_filter", "detail": "<why>"}`; kinds `link_disabled`, `inheritance_blocked`, `inaccessible`, `scope_disabled`, `empty`, `security_filtering`, `wmi_filter` |
+| `extensions` | array | Per client-side extension: `id`, `name`, `status` (`ok`, `not_applicable`, `error`), `changes` (strings), `warnings` (strings), `detail` (string or null), `items` (omitted; preference items: `gpo`, `kind`, `name`, `outcome` (`applied`, `skipped`, `failed`, `removed`), `detail` (omitted)) |
+| `settings` | array | Linux policies in effect: `id`, `category`, `name`, `state` (`NotConfigured`, `Enabled`, `Disabled`), `values` (array of `[label, value]` pairs), `winning_gpo` |
+| `native` | object | Windows settings lgp honors: `refresh_minutes`, `refresh_offset_minutes`, `loopback_mode` (1 Merge, 2 Replace) (number or null each), `background_refresh_disabled` (bool); omitted when empty: `user_refresh_minutes`, `user_refresh_offset_minutes`, `user_refresh_disabled`, `slow_link_wwan`, `slow_link_allowed`, `change_watch_minutes`, `change_watch_disabled` |
+| `errors` | array of strings | Errors of the refresh |
+| `dry_run` | bool | Always false in a saved result: `lgp update --dry-run` saves nothing |
+| `watch_fingerprint`, `watch_user_ticket`, `watch_read_at` | omitted | The change watch's own bookkeeping: not stable |
+
+Extension ids (`extensions[].id`) as of 0.1.0-alpha.8, in processing order:
+`trusted-roots`, `packages`, `gpp-groups`, `gpp-groups-user`, `gpp-drives`, `services`,
+`ssh`, `sudo`, `logon`, `messages`, `sysctl`, `kmod`, `gpp-environment`,
+`environment`, `gpp-environment-user`, `environment-user`, `gpp-folders`,
+`gpp-folders-user`, `gpp-files`, `gpp-files-user`, `gpp-shortcuts`, `gpp-shortcuts-user`,
+`pwquality`, `security`, `mac-mode`, `gnome`, `gnome-user`, `time`, `updates`,
+`journald`, `firewall`, `gpp-tasks`, `gpp-tasks-user`, `scripts`, `user-scripts`
+(`crates/lgp/src/cse/mod.rs`, `all()`; the test checks this list). The order is not
+stable; the ids are, as `state.json` records each extension's state under its id.
+
+The strings inside `changes`, `warnings`, `detail`, `errors` and `denied[].reason.detail`
+are messages for people: their wording is not stable.
+
+## 5. Files and paths
+
+### Configuration: /etc/lgp
+
+| Path | What | Code |
+|---|---|---|
+| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. | `config.rs` |
+| `/etc/lgp/local/Machine/Registry.pol`, `/etc/lgp/local/User/Registry.pol` | Local Group Policy: applied before every GPO, and alone when the computer is not joined. Kept by `lgp leave`. | `config.rs` (`LOCAL_POLICY_DIR`), `engine.rs` |
+| `/etc/lgp/environment` | The Environment policy's variables, read by `pam_env` | `cse/environment.rs` |
+| `/etc/lgp/user-environment/<uid>.sh` | A user's variables (Environment preferences) | `cse/gpp/environment.rs` |
+| `/etc/lgp/dconf/lgp-user-<uid>.d/` | A user's GNOME settings, compiled to `/etc/dconf/db/lgp-user-<uid>` | `cse/gnome.rs` |
+
+### State: /var/lib/lgp
+
+lgp's own records, read again by later releases. Mode 0600 for `state.json` and the
+credential caches.
+
+| Path | What | Code |
+|---|---|---|
+| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original), each extension's records of what to undo, the directories lgp made | `state.rs` (`STATE_FILE`) |
+| `/var/lib/lgp/backup/` | Originals of the files lgp replaced, restored when the policy stops applying | `state.rs` |
+| `/var/lib/lgp/backup/gpp` | Originals that Files preferences replaced | `cse/gpp/files.rs` |
+| `/var/lib/lgp/join-before.json` | PAM and NSS as they were before the first `lgp join` attempt, kept until a join succeeds | `join.rs` |
+| `/var/lib/lgp/rsop/<key>.json` | The last result of each principal, for `lgp result` ([section 4](#4-machine-readable-output)). `<key>` is `machine` or `user-<name>` (lower case; characters other than letters, digits, `.`, `_` and `-` become `_`). | `rsop.rs` |
+| `/var/lib/lgp/scripts/machine/`, `/var/lib/lgp/scripts/user/<user>/` | The GPO scripts of each phase (`<Phase>/NNN-<name>`) and their `manifest.json` | `cse/scripts.rs` |
+| `/var/lib/lgp/machine.ccache` | The computer's Kerberos ticket for refreshes | `ad/mod.rs` |
+| `/var/lib/lgp/watch.ccache` | The change watch's own ticket | `ad/mod.rs` |
+
+None of these files carries a format version yet; iface-state-version adds one before 1.0.
+The JSON inside them other than `rsop/*.json` is internal: only lgp reads it.
+
+### Cache and runtime
+
+| Path | What |
+|---|---|
+| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version) |
+| `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
+| `/run/lgp.lock` | The refresh lock (`flock`) |
+| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |
+
+The cache may be deleted at any time: the next refresh downloads again. The layout of
+`/var/cache/lgp` and `/run/lgp` is not stable.
+
+### systemd units
+
+| Unit | Runs | Installed |
+|---|---|---|
+| `lgp.service` | `ExecStartPre=-/usr/sbin/lgp update`, `ExecStart=/usr/sbin/lgp daemon` | `/usr/lib/systemd/system` by the packages, `/etc/systemd/system` by `lgp join` from the tarball; enabled by `lgp join`, disabled by `lgp leave` |
+| `lgp-scripts.service` | `ExecStart=/usr/sbin/lgp scripts startup`, `ExecStop=/usr/sbin/lgp scripts shutdown` | as above |
+
+Text in `packaging/systemd/`, compiled in as `units::UNITS` (`crates/lgp/src/units.rs`).
+The binary is `/usr/sbin/lgp` (`config::INSTALLED_BINARY`).
+
+### PAM
+
+The session hook, in `crates/lgp/src/units.rs`:
+
+* `PAM_LINE`: `session     optional      pam_exec.so quiet /usr/sbin/lgp pam`
+* `PAM_ENV_LINE`: `session     optional      pam_env.so readenv=1 envfile=/etc/lgp/environment`
+
+Installed by `lgp join`: on the Debian family as the pam-auth-update profile
+`/usr/share/pam-configs/lgp`; on the Red Hat family in the authselect custom profile
+`/etc/authselect/custom/lgp`; elsewhere the admin adds the lines (`pam_setup.rs`). The
+account lockout and password history policies add the pam-auth-update profiles
+`lgp-faillock`, `lgp-faillock-authsucc`, `lgp-faillock-authfail` and `lgp-pwhistory`, or the
+authselect features `with-faillock` and `with-pwhistory`, while they apply.
+
+### Files lgp writes on the system
+
+Each is recorded in `state.json` and removed, or the original restored, when its policy
+stops applying or at `lgp leave`. lgp's own files carry `lgp` in their name, so an admin
+can tell them apart; that naming is stable, the paths below may grow:
+
+| Path | Policy | Code |
+|---|---|---|
+| `/etc/ssh/sshd_config.d/00-lgp.conf`, `/etc/ssh/lgp-banner` | SSH Server | `cse/ssh.rs` |
+| `/etc/sudoers.d/lgp`, `/etc/sudoers.d/lgp-admins` | Privileges, Local Users and Groups, Restricted Groups | `cse/sudo.rs`, `cse/gpp/local_users_groups.rs` |
+| `/etc/sssd/conf.d/90-lgp-logon.conf` | Logon | `cse/logon.rs` |
+| `/etc/sssd/conf.d/90-lgp-ntauth.conf`, `/etc/sssd/pki/lgp-ntauth.pem` | Smart card NTAuth | `cse/certs.rs` |
+| `/usr/local/share/ca-certificates/lgp/`, `/etc/pki/ca-trust/source/anchors/` | Trusted root certificates | `cse/certs.rs` |
+| `/etc/sysctl.d/90-lgp.conf`, `/etc/modprobe.d/lgp.conf` | Kernel and Devices | `cse/kernel.rs` |
+| `/etc/profile.d/lgp-environment.sh`, `/etc/environment.d/99-lgp.conf`, `/etc/systemd/system.conf.d/90-lgp.conf` | Environment | `cse/environment.rs` |
+| `/etc/profile.d/lgp-user-environment.sh`, `/etc/systemd/user-environment-generators/90-lgp-user-environment` | Environment preferences | `cse/gpp/environment.rs` |
+| `/etc/security/pwquality.conf.d/90-lgp.conf` | Password quality | `cse/pwquality.rs` |
+| `/etc/dconf/db/local.d/90-lgp`, `/etc/dconf/db/local.d/locks/90-lgp` | Desktop (GNOME) | `cse/gnome.rs` |
+| `/etc/systemd/timesyncd.conf.d/60-lgp.conf`, chrony `lgp.sources` / `lgp.conf` | Time servers | `cse/time.rs` |
+| `/etc/apt/apt.conf.d/52lgp-unattended-upgrades`, `/etc/systemd/system/{apt-daily,apt-daily-upgrade,dnf-automatic}.timer.d/60-lgp.conf` | Automatic updates | `cse/updates.rs` |
+| `/etc/systemd/journald.conf.d/60-lgp.conf` | System journal | `cse/journald.rs` |
+| nftables table `inet lgp` | Firewall | `cse/firewall.rs` |
+| `/etc/systemd/system/lgp-task-<name>-<hash>.{service,timer}` | Scheduled Tasks preferences | `cse/gpp/scheduled_tasks.rs` |
+
+lgp also edits files it does not own (`/etc/hosts`, `/etc/krb5.conf`,
+`/etc/sssd/sssd.conf`, `/etc/nsswitch.conf`, `/etc/login.defs`, `/etc/selinux/config`,
+`/etc/dnf/automatic.conf`, ...), each with a backup in `/var/lib/lgp/backup/`.
+
+## 6. Invoke-LgpUpdate.ps1
+
+`tools/windows/Invoke-LgpUpdate.ps1`, shipped in the repository and the release tarball;
+tested by `tools/windows/Test-InvokeLgpUpdate.ps1`.
+
+Parameters (two parameter sets, `Gpo` the default):
+
+| Parameter | Set | Type | Meaning |
+|---|---|---|---|
+| `-Gpo` | Gpo (mandatory) | string | Display name of the GPO to touch |
+| `-OU` | OU (mandatory) | string | DN of the OU whose Linux computers refresh, with its child OUs |
+| `-Computer` | OU | string[] | Only these computers of the OU (name, DNS host name or sAMAccountName) |
+| `-Force` | OU | switch | Runs `lgp update --force` |
+| `-User` | OU | string | Account to sign in with over SSH |
+| `-AcceptNewHostKey` | OU | switch | `StrictHostKeyChecking=accept-new` |
+| `-ThrottleLimit` | OU | int, 1 to 100, default 10 | Computers at a time |
+| `-TimeoutSeconds` | OU | int, 10 to 3600, default 300 | Wait for one computer |
+| `-SshPath` | OU (hidden) | string | Path of `ssh.exe`, for the tests; not stable |
+| `-WhatIf`, `-Confirm` | both | | `SupportsShouldProcess` |
+
+Output: with `-Gpo`, one object with `Gpo`, `ComputerVersion`, `RefreshRequest`, `Note`;
+with `-OU`, one object per computer with `Computer`, `Status`, `ExitCode`, `Detail`.
+`Status` is `Succeeded`, `Failed`, `Failed (ssh)`, `Failed (timeout; ssh stopped)`,
+`Skipped (invalid host name)` or `Skipped`. The `Detail` text is not stable.
+
+Exit code with `-OU`: 0 when every computer succeeded, 1 when one was skipped or failed
+(also under `powershell -File`). With `-Gpo`: 0, or a terminating error.
+
+## 7. WMI namespace root\LinuxGP
+
+`crates/lgp-core/src/wmi.rs` (`LINUX_NAMESPACE`, `LINUX_CLASS`); the property values come
+from `Distro::wmi_facts` in `crates/lgp/src/distro.rs`. WMI filters stored in AD use
+these names, so they are frozen:
+
+* Namespace `root\LinuxGP` (case-insensitive), query language WQL.
+* Class `LinuxGP_OperatingSystem`, properties (strings): `ID`, `IDLike`, `VersionID`,
+  `VersionCodename`, `Name`, `PrettyName` (from `/etc/os-release`), `Family` (`debian`,
+  `redhat`, `suse`, `arch`, `unknown`), `Hostname`, `KernelRelease`, `Architecture` (Rust's
+  `std::env::consts::ARCH`: `x86_64`, `aarch64`, ...).
+* A filter with a query in any other namespace does not match a Linux computer: the GPO
+  is denied, as one whose filter does not parse.
+
+A minor release may add properties, classes and WQL operators.
+
+## 8. Packages and building
+
+| Item | Value | Defined in |
+|---|---|---|
+| Package name | `lgp` (`.deb`, `.rpm`) | `packaging/nfpm.yaml` |
+| Package version | the Cargo version; a prerelease `0.1.0-alpha.8` is `0.1.0~alpha.8-1` | `packaging/nfpm.yaml` |
+| Installed files | `/usr/sbin/lgp`, `/usr/lib/systemd/system/lgp.service`, `/usr/lib/systemd/system/lgp-scripts.service`, `/usr/share/lgp/admx/LinuxGP.admx`, `/usr/share/lgp/admx/en-US/LinuxGP.adml`, `/usr/share/doc/lgp/` | `packaging/nfpm.yaml` |
+| Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS` | `.github/workflows/release.yml`, `packaging/build.sh` |
+| Package dependencies | what `lgp join` installs (`join::required_packages`), minus `krb5-user` on Debian | `packaging/nfpm.yaml`, checked by a test in `units.rs` |
+| Minimum Rust version | 1.85 (`rust-version`) | `Cargo.toml` |
+| Crates | `lgp` (the binary) and `lgp-core` (the parsers): not published; `lgp-core`'s Rust API is not stable | `Cargo.toml` |
+
+Installing a package starts nothing; `lgp join` does. Removing it stops and disables the
+units; `lgp leave` before removal reverts the policy.
+
+## Semver rules
+
+From 1.0.0. *Breaking* means a major release; anything not listed for a surface is a
+patch-level change only if it fixes a bug against this document.
+
+| Surface | Patch (1.0.x) | Minor (1.x.0) | Major |
+|---|---|---|---|
+| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range |
+| Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
+| Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
+| `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value |
+| State files (`/var/lib/lgp`) | | Add a file, or a field lgp ignores when absent | Drop the reading of an older format. Every 1.x release reads the state of every earlier 1.x (and of the last alpha, migrated on first run) and refuses a state written by a newer format rather than misread it. |
+| Configuration (`/etc/lgp`) | | Add an optional key | Rename or remove a key; change a default's meaning |
+| Units, PAM lines, binary path | Change a unit's ordering or timeouts | Add a unit or a PAM line | Rename a unit or move `/usr/sbin/lgp`; change a PAM line so that an earlier join's line stops working |
+| Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |
+| `Invoke-LgpUpdate.ps1` | Fix a status or detail | Add a parameter or an output property | Rename or remove a parameter or output property; change an exit code |
+| WMI `root\LinuxGP` | | Add a property or class | Rename or remove a namespace, class or property; change a property's values (`Family`) |
+| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
+
+Every change to a stable surface gets a CHANGELOG entry; a breaking one gets an upgrade
+note.
+
+## Not stable
+
+These may change in any release, without a major version:
+
+* The human-readable output of every command: `lgp update`, `lgp result` (text),
+  `lgp policies`, `lgp join`, `lgp leave`, `lgp admx`, their wording, layout and order.
+  Scripts should read `lgp result --json` and the exit code instead.
+* The HTML report of `lgp result --html`: its layout, sections, CSS and wording.
+* Log and journal lines (`journalctl -u lgp`), their wording and levels.
+* Error messages, including the `lgp: ` messages on standard error and the strings in
+  the JSON's `changes`, `warnings`, `detail` and `errors`.
+* The order of extensions and of their changes.
+* The hidden `--root` flag and `Invoke-LgpUpdate.ps1 -SshPath`, which exist for tests.
+* The internal JSON of `state.json`, `join-before.json` and `scripts/*/manifest.json`, the
+  layout of `/var/cache/lgp` and `/run/lgp`, and the change watch's fields
+  (`watch_fingerprint`, `watch_user_ticket`, `watch_read_at`).
+* The Rust API of the `lgp-core` and `lgp` crates.
+* Timing: the refresh interval's defaults are Windows', but how lgp schedules a refresh
+  within them, how long it waits for a lock, and how many LDAP searches it makes.
