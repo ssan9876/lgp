@@ -570,7 +570,7 @@ row 4 (fixes in CHANGELOG.md).
    now reads such a GPO, and downloads it, from a DC of the GPO's domain, as Windows
    does, when that domain is one of the forest's (its crossRef in
    `CN=Partitions,CN=Configuration,...`; a link naming any other domain is ignored with
-   a warning). Such a GPO is cached as `{GUID}@DOMAIN`, apart from the own domain's
+   a warning, once for each connection). Such a GPO is cached as `{GUID}@DOMAIN`, apart from the own domain's
    GPO of the same GUID. When the child's DC is new, DCA may answer NXDOMAIN for
    `_ldap._tcp.child.lgpmulti.test` for up to 15 minutes (it cached the answer from
    before DCC registered): `Clear-DnsServerCache` on DCA, or wait.

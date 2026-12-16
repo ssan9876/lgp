@@ -213,6 +213,8 @@ struct ForestDomains {
     domains: Option<std::collections::BTreeMap<String, String>>,
     /// A domain controller of each other domain asked, by DNS name.
     dcs: std::collections::BTreeMap<String, String>,
+    /// The refused links already warned of (SOM and GPO DN).
+    warned: std::collections::BTreeSet<String>,
 }
 
 impl DomainDcs {
@@ -246,23 +248,21 @@ fn ldh_label(label: &str) -> bool {
 }
 
 /// The domain part of `dn` (its trailing `DC=` RDNs, escapes kept): its naming
-/// context ([`dn_key`]) and its DNS name in lower case, or why it is none.
-fn domain_part(dn: &str) -> Option<std::result::Result<(String, String), String>> {
+/// context ([`dn_key`]) and its labels, unchecked (the own domain may have a
+/// legacy name, `corp_x`; another domain's labels are checked in `locate`).
+fn domain_part(dn: &str) -> Option<(String, Vec<String>)> {
     let rdns = split_dn(dn);
-    let mut labels: Vec<&str> = rdns
+    let mut labels: Vec<String> = rdns
         .iter()
         .rev()
-        .map_while(|r| r.split_once('=').filter(|(t, _)| t.trim().eq_ignore_ascii_case("DC")).map(|(_, v)| v.trim_start_matches(' ')))
+        .map_while(|r| r.split_once('=').filter(|(t, _)| t.trim().eq_ignore_ascii_case("DC")).map(|(_, v)| v.trim_start_matches(' ').to_owned()))
         .collect();
     if labels.is_empty() {
         return None;
     }
     labels.reverse();
-    if let Some(bad) = labels.iter().find(|l| !ldh_label(l)) {
-        return Some(Err(format!("its domain part {bad:?} is not a DNS name")));
-    }
     let nc = labels.iter().map(|l| format!("DC={l}")).collect::<Vec<_>>().join(",");
-    Some(Ok((dn_key(&nc), labels.join(".").to_ascii_lowercase())))
+    Some((dn_key(&nc), labels))
 }
 
 /// The key of a GPO in a snapshot, its resolution and the GPO cache: its
@@ -289,6 +289,8 @@ pub struct AdSource<'a> {
     /// (loopback, or the change watch's users) share SOMs and GPOs.
     soms: RefCell<HashMap<(String, String), Option<Som>>>,
     gpos: RefCell<HashMap<(String, String, bool), Option<Gpo>>>,
+    /// See [`PolicySource::take_warnings`].
+    warnings: RefCell<Vec<String>>,
 }
 
 impl<'a> AdSource<'a> {
@@ -328,6 +330,7 @@ impl<'a> AdSource<'a> {
             force_download,
             soms: RefCell::default(),
             gpos: RefCell::default(),
+            warnings: RefCell::default(),
         }
     }
 
@@ -342,14 +345,14 @@ impl<'a> AdSource<'a> {
     /// `gPLink`, which whoever may link GPOs to an OU writes, and would
     /// otherwise choose the host lgp reads policy and scripts from.
     fn locate(&self, dn: &str) -> Result<Place> {
-        let (nc, domain) = match domain_part(dn) {
-            None => return Ok(Place::Own),
-            Some(Err(why)) => return Ok(Place::Refused(why)),
-            Some(Ok(part)) => part,
-        };
+        let Some((nc, labels)) = domain_part(dn) else { return Ok(Place::Own) };
         if nc == dn_key(&self.default_nc) {
             return Ok(Place::Own);
         }
+        if let Some(bad) = labels.iter().find(|l| !ldh_label(l)) {
+            return Ok(Place::Refused(format!("its domain part {bad:?} is not a DNS name")));
+        }
+        let domain = labels.join(".").to_ascii_lowercase();
         let known = self.other_domains.lock().domains.as_ref().map(|d| d.get(&nc).cloned());
         let root = match known {
             Some(root) => root,
@@ -399,7 +402,12 @@ impl<'a> AdSource<'a> {
             let mut kept = Vec::with_capacity(som.links.len());
             for mut link in std::mem::take(&mut som.links) {
                 match self.locate(&link.gpo_dn)? {
-                    Place::Refused(why) => log::warn!("ignoring the link on {} to {}: {why}", som.dn, link.gpo_dn),
+                    // Once for the connection, not at each refresh and watch poll.
+                    Place::Refused(why) => {
+                        if self.other_domains.lock().warned.insert(format!("{}\n{}", som.dn, link.gpo_dn).to_ascii_lowercase()) {
+                            log::warn!("ignoring the link on {} to {}: {why}", som.dn, link.gpo_dn);
+                        }
+                    }
                     place => {
                         link.guid = gpo_key(&link.guid, &place);
                         kept.push(link);
@@ -654,7 +662,11 @@ impl<'a> PolicySource for AdSource<'a> {
             timeout_secs: self.cfg.network_timeout_secs,
             force: self.force_download,
         }
-        .sync(gpo)
+        .sync(gpo, &mut self.warnings.borrow_mut())
+    }
+
+    fn take_warnings(&self) -> Vec<String> {
+        self.warnings.take()
     }
 
     fn directory(&self) -> Option<&dyn Directory> {
@@ -1047,13 +1059,15 @@ mod tests {
             entries.push(entry);
         }
         fake.respond(&format!("{LDAP_SEARCH}cn={{{DELETED}}},cn=policies,cn=system,{DOMAIN} -s base"), 32, "");
-        // The forest: this domain, its parent and other.example.com.
+        // The forest: this domain, its parent and other.example.com; and a
+        // domain whose DNS name is not its naming context's.
         fake.respond(
             &format!("{LDAP_SEARCH}{PARTITIONS} -s one"),
             0,
-            &[DOMAIN, "DC=example,DC=com", "DC=other,DC=example,DC=com"]
+            &([DOMAIN, "DC=example,DC=com", "DC=other,DC=example,DC=com"]
                 .map(|nc| format!("dn: CN={0},{PARTITIONS}\nnCName: {nc}\ndnsRoot: {0}\n\n", nc.replace("DC=", "").replace(',', ".")))
-                .concat(),
+                .concat()
+                + &format!("dn: CN=renamed,{PARTITIONS}\nnCName: DC=renamed,DC=example,DC=com\ndnsRoot: new-name.example.com\n\n")),
         );
         // Its own domain's controller refers elsewhere; a controller of that domain answers.
         fake.respond(&format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base"), 10, "");
@@ -1137,6 +1151,10 @@ mod tests {
         assert_eq!(place("CN=x"), Place::Own, "no domain part: the own domain controller, as before");
         let partitions = || fake.commands().iter().filter(|c| c.starts_with(&format!("{LDAP_SEARCH}{PARTITIONS}"))).count();
         assert_eq!(partitions(), 1, "the forest's domains read once");
+        // Domains only (systemFlags bit 2, FLAG_CR_NTDS_DOMAIN): not the
+        // configuration, schema or application partitions.
+        let search = fake.commands().into_iter().find(|c| c.starts_with(&format!("{LDAP_SEARCH}{PARTITIONS}"))).unwrap();
+        assert!(search.ends_with(" -s one (&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=2)) nCName dnsRoot"), "{search}");
         fake.log.lock().unwrap().clear();
         let machine = refresh.snapshot(&Principal::Machine).unwrap();
         refresh.snapshot(&jdoe()).unwrap();
@@ -1152,6 +1170,17 @@ mod tests {
             refresh.fetch_gpo(&gpo).unwrap();
             assert!(fake.ran(&format!("smbclient //{server}/SysVol")), "{} from {server}: {:?}", gpo.dn, fake.commands());
         }
+        // That copy was taken while SYSVOL there was behind, and SYSVOL does
+        // not answer now: it is applied, and the refresh is told why.
+        let gpo = Gpo { file_sys_path: format!(r"\\x\SysVol\x\Policies\{}", other.guid), ..other.clone() };
+        let dir = refresh.fetch_gpo(&gpo).unwrap();
+        std::fs::write(dir.join("GPT.INI"), "[General]\r\nVersion=4\r\n").unwrap();
+        fake.respond(&format!("smbclient //{OTHER_DC}/"), 1, "");
+        assert_eq!(refresh.fetch_gpo(&gpo).unwrap(), dir);
+        let warnings = refresh.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(OTHER_DC) && warnings[0].contains("applying the cached copy"), "{warnings:?}");
+        assert!(refresh.take_warnings().is_empty(), "once");
 
         // The change watch: polls with the same connection read there without finding it again.
         for _ in 0..2 {
@@ -1214,30 +1243,85 @@ mod tests {
 
     /// A gPLink is written by whoever may link GPOs to an OU: a DN whose
     /// domain part is no domain of this forest, or no DNS name (an option for
-    /// adcli, an escaped comma), is ignored with a warning, never asked of
-    /// adcli, LDAP or SYSVOL; the rest of the refresh goes on.
+    /// adcli, an escaped comma), or whose name is not the one the forest gives
+    /// that naming context, is ignored, never asked of adcli, LDAP or SYSVOL;
+    /// the rest of the refresh goes on. It is warned of once for a connection,
+    /// not at each refresh and each poll of the change watch.
     #[test]
     fn a_link_outside_the_forests_domains_is_refused() {
-        for evil in [
-            "CN={E1000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=--domain-controller=evil.example.net",
-            "CN={E2000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=evil,DC=example,DC=net",
-            "CN={E3000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=other\\,DC=evil,DC=example,DC=com",
-            "CN={E4000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=-x,DC=example,DC=com",
+        for (evil, why) in [
+            ("CN={E1000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=--domain-controller=evil.example.net", "is not a DNS name"),
+            ("CN={E2000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=evil,DC=example,DC=net", "evil.example.net is not a domain of this forest"),
+            ("CN={E3000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=other\\,DC=evil,DC=example,DC=com", "is not a DNS name"),
+            ("CN={E4000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=-x,DC=example,DC=com", "is not a DNS name"),
+            (
+                "CN={E5000000-0000-4000-8000-000000000000},CN=Policies,CN=System,DC=renamed,DC=example,DC=com",
+                "the forest names that domain new-name.example.com, not renamed.example.com",
+            ),
         ] {
             let (_d, sys, fake, entries) = by_dn();
             let cfg = config();
             directory(&fake, &entries, false);
             let ou = format!("OU=Linux (prod),OU=Corp,{DOMAIN}");
             let links = format!("[LDAP://cn={{{LINUX}}},cn=policies,cn=system,{DOMAIN};0][LDAP://{evil};0]");
-            fake.respond(&format!("{LDAP_SEARCH}{ou} -s base"), 0, &format!("dn: {ou}\ngPLink: {links}\ngPOptions: 0\n"));
-            let src = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
-            assert!(matches!(src.locate(evil).unwrap(), Place::Refused(_)), "{evil}");
-            let snap = src.snapshot(&Principal::Machine).unwrap();
-            assert!(snap.gpos.contains_key(&format!("{{{LINUX}}}")), "the rest applies");
-            assert!(snap.soms.iter().all(|s| s.links.iter().all(|l| l.gpo_dn != evil)), "{evil}");
+            let entry = format!("dn: {ou}\ngPLink: {links}\ngPOptions: 0\n\n");
+            fake.respond(&format!("{LDAP_SEARCH}{ou} -s base"), 0, &entry);
+            // The change watch's searches of several objects, too.
+            for e in entries.lock().unwrap().iter_mut().filter(|e| e.starts_with(&format!("dn: {ou}\n"))) {
+                e.clone_from(&entry);
+            }
+            let conn = with_site();
+            let src = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
+            match src.locate(evil).unwrap() {
+                Place::Refused(said) => assert!(said.contains(why), "{evil}: {said}"),
+                place => panic!("{evil}: {place:?}"),
+            }
+            let lines = crate::daemon::tests::logged(|| {
+                let snap = src.snapshot(&Principal::Machine).unwrap();
+                assert!(snap.gpos.contains_key(&format!("{{{LINUX}}}")), "the rest applies");
+                assert!(snap.soms.iter().all(|s| s.links.iter().all(|l| l.gpo_dn != evil)), "{evil}");
+                src.snapshot(&Principal::Machine).unwrap();
+                for _ in 0..2 {
+                    let poll = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
+                    poll.fingerprint(&Principal::Machine).unwrap();
+                }
+            });
+            let warned: Vec<&String> = lines.iter().filter(|(l, m)| *l == log::Level::Warn && m.contains("ignoring the link")).map(|(_, m)| m).collect();
+            assert_eq!(warned.len(), 1, "once for the connection: {lines:?}");
+            assert!(warned[0].contains(evil) && warned[0].contains(why), "{warned:?}");
             assert!(!fake.ran("adcli"), "{evil}: {:?}", fake.commands());
-            assert!(fake.commands().iter().all(|c| !c.contains("evil") && !c.contains("E1000000") && !c.contains("E3000000")), "{:?}", fake.commands());
+            assert!(
+                fake.commands().iter().all(|c| !["evil", "E1000000", "E3000000", "E5000000", "renamed"].iter().any(|x| c.contains(x))),
+                "{:?}",
+                fake.commands()
+            );
         }
+    }
+
+    /// A legacy domain's own name need not be a DNS name (`DC=corp_x`): links
+    /// to its own GPOs are kept, not refused as another domain's would be.
+    #[test]
+    fn an_own_domain_whose_name_is_no_dns_name_keeps_its_links() {
+        let (_d, sys, _fake) = crate::sys::testing::sys();
+        let cfg = config();
+        let own = "DC=corp_x,DC=example,DC=com";
+        let conn = Connection { default_nc: own.into(), config_nc: format!("CN=Configuration,{own}"), ..connection() };
+        let src = AdSource::with_connection(&sys, &cfg, conn, MACHINE_CCACHE_FILE.into(), false);
+        let gpo = format!("CN={{{LINUX}}},CN=Policies,CN=System,{own}");
+        assert_eq!(src.locate(&gpo).unwrap(), Place::Own);
+        assert_eq!(src.locate(&gpo.to_ascii_lowercase()).unwrap(), Place::Own, "in another case");
+        let soms = vec![Som {
+            dn: format!("OU=Linux,{own}"),
+            kind: SomKind::Ou,
+            links: vec![lgp_core::gplink::GpLink { gpo_dn: gpo.clone(), guid: format!("{{{LINUX}}}"), options: 0 }],
+            block_inheritance: false,
+        }];
+        let placed = src.place_links(soms).unwrap();
+        assert_eq!(placed[0].links.len(), 1, "{placed:?}");
+        assert_eq!(placed[0].links[0].guid, format!("{{{LINUX}}}"));
+        // Another domain of that name is refused, without asking the forest.
+        let theirs = format!("CN={{{LINUX}}},CN=Policies,CN=System,DC=sub_x,{own}");
+        assert!(matches!(src.locate(&theirs).unwrap(), Place::Refused(why) if why.contains("is not a DNS name")));
     }
 
     /// One poll of the change watch makes at most four searches (each an

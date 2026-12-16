@@ -90,9 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but
   cached it under the AD version, so later refreshes kept applying the old settings
   until the GPO was edited again or `lgp update --force` ran. The copy is now downloaded
-  again at each refresh until both versions agree; the warning says so. When that
-  download fails, the cached copy is applied with a warning, so the refresh stays online
-  as it did before.
+  again at each refresh until both versions agree; the warning says so. When SYSVOL does
+  not answer that download, the cached copy is applied, so the refresh stays online as
+  it did before, and the refresh's errors (`lgp result`) say why; any other failure
+  stands, and the cached copy stays in place until the new one replaces it.
 - **The change watch reads from another domain controller when the last refresh's is
   away** (several domain controllers): it read only from the domain controller of the
   last computer refresh, so after that one stopped every check failed, and changes went
@@ -107,7 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once for each connection (the change watch's polls keep it). That domain must be one
   of the forest's, as its crossRef in the configuration's Partitions container names it
   (read once for each connection); a link to a GPO in any other DN is ignored with a
-  warning, since whoever may link GPOs to an OU writes it. Such a GPO is keyed by its
+  warning (once for each connection), since whoever may link GPOs to an OU writes it.
+  The own domain's name need not be a DNS name (a legacy `DC=corp_x`). Such a GPO is keyed by its
   domain and GUID (cached in `/var/cache/lgp/gpo/{GUID}@DOMAIN`), so the forest root's
   Default Domain Policy linked to a site no longer hides the child domain's own (every
   domain has one of the same GUID); the own domain's GPOs keep their folders. When no

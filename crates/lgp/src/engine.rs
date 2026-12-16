@@ -512,6 +512,9 @@ impl<'a> Engine<'a> {
             },
             None => self.gather_cached(previous.as_ref(), &mut errors),
         };
+        if let Some(src) = source {
+            errors.extend(src.take_warnings());
+        }
 
         let (reg, has_local) = self.merge(scope, &gathered.dirs, &mut errors);
         let directory = if gathered.online { source.and_then(|s| s.directory()) } else { None };
@@ -1058,6 +1061,26 @@ mod tests {
         assert!(r.settings.is_empty(), "{:?}", r.settings);
         assert!(r.extensions.iter().all(|x| x.status != crate::cse::CseStatus::Error && x.warnings.is_empty()), "{:?}", r.extensions);
         assert_eq!(r.native, NativeSettings::default());
+    }
+
+    /// A GPO's cached copy applied because SYSVOL did not answer is no clean
+    /// refresh: why is in the RSOP's errors, which `lgp result` shows.
+    #[test]
+    fn a_cached_copy_applied_for_sysvol_is_in_the_refreshs_errors() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, &motd("hello"));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+        let src = fixture(&sys, snap, HashMap::new(), false);
+        let why = "cannot download GPO Linux Baseline from SYSVOL on dc1.corp.example.com: timed out; applying the cached copy";
+        src.warnings.borrow_mut().push(why.into());
+        let r = Engine::new(&sys, None).refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.online);
+        assert_eq!(r.applied.len(), 1, "{:?}", r.applied);
+        assert_eq!(r.errors, [why]);
+        assert!(rsop::render(&r, false).contains(why), "{}", rsop::render(&r, false));
+        let again = Engine::new(&sys, None).refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(again.errors.is_empty(), "taken once: {:?}", again.errors);
     }
 
     /// The fingerprint a refresh saves is the one of what it read online; an

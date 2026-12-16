@@ -57,6 +57,11 @@ pub trait PolicySource {
     fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>>;
     /// Makes the GPO's SYSVOL folder available locally and returns its path.
     fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf>;
+    /// What went wrong without failing since last asked (a cached GPO copy
+    /// applied because SYSVOL did not answer): the refresh lists it in its errors.
+    fn take_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Name lookups for CSEs that need them (e.g. group name -> DN).
     fn directory(&self) -> Option<&dyn Directory>;
 }
@@ -131,11 +136,13 @@ pub mod testing {
         pub fail: bool,
         /// Users' snapshots by sAMAccountName (`snap` for the others and the computer).
         pub users: HashMap<String, Snapshot>,
+        /// What [`PolicySource::take_warnings`] answers, once.
+        pub warnings: std::cell::RefCell<Vec<String>>,
     }
 
     impl<'a> Fixture<'a> {
         pub fn new(sys: &'a Sys, snap: Snapshot) -> Self {
-            Fixture { sys, snap, wmi: HashMap::new(), fail: false, users: HashMap::new() }
+            Fixture { sys, snap, wmi: HashMap::new(), fail: false, users: HashMap::new(), warnings: Default::default() }
         }
     }
 
@@ -155,6 +162,9 @@ pub mod testing {
         }
         fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {
             Ok(self.sys.path(gpo_cache_dir(&gpo.guid)))
+        }
+        fn take_warnings(&self) -> Vec<String> {
+            self.warnings.take()
         }
         fn directory(&self) -> Option<&dyn Directory> {
             None

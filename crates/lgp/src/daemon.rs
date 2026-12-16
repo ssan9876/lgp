@@ -730,7 +730,7 @@ pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u3
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sys::testing;
 
@@ -1587,8 +1587,9 @@ mod tests {
         assert!(waited_then_refreshed(&tick(&sys, &shared, &src)));
     }
 
-    /// What the log said on this thread while `f` ran: (level, message).
-    fn logged(f: impl FnOnce()) -> Vec<(log::Level, String)> {
+    /// What the log said on this thread while `f` ran: (level, message); the
+    /// tests of other modules use it too (one logger for all the tests).
+    pub(crate) fn logged(f: impl FnOnce()) -> Vec<(log::Level, String)> {
         thread_local! {
             static LINES: std::cell::RefCell<Option<Vec<(log::Level, String)>>> = const { std::cell::RefCell::new(None) };
         }
