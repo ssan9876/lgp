@@ -89,6 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A unit that is not there or masked has nothing to restart, so its failed
   restart no longer counts, at leave or at a refresh. State saved by earlier versions is
   still read.
+- **Invoke-LgpUpdate.ps1 -Computer with an empty list**: `-Computer @()` (from an empty
+  CSV, say) refreshed nothing, printed nothing and exited 0, so a scheduled task looked
+  successful. It now gives what `-Computer ''` and `-Computer $null` give: one `Skipped` row
+  with a blank `Computer`, and exit code 1. It never refreshes the whole OU.
+  `docs/COMPATIBILITY.md` now lists the script's output properties in order and its exit
+  codes in a table, and `Test-InvokeLgpUpdate.ps1` holds a golden list of the parameter
+  sets, parameters, output properties and `Status` values, so a rename fails it (under
+  PowerShell 7 and Windows PowerShell 5.1).
 - **`lgp result --all-users --json` is a usage error (exit 2)**, as documented: the
   parser waived `--all-users`' need for `--html` because `--html` conflicts with
   `--json`, so the command printed the computer's JSON and exited 0, leaving out the

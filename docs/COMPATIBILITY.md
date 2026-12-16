@@ -364,9 +364,12 @@ lgp also edits files it does not own (`/etc/hosts`, `/etc/krb5.conf`,
 ## 6. Invoke-LgpUpdate.ps1
 
 `tools/windows/Invoke-LgpUpdate.ps1`, shipped in the repository and the release tarball;
-tested by `tools/windows/Test-InvokeLgpUpdate.ps1`.
+tested by `tools/windows/Test-InvokeLgpUpdate.ps1` under PowerShell 7 and Windows
+PowerShell 5.1. That script holds the golden list of the parameter sets, parameters, output
+properties and `Status` values below, and fails when the script or this section differs.
 
-Parameters (two parameter sets, `Gpo` the default):
+Parameters (two parameter sets, `Gpo` the default; a parameter from the other set, or a
+value out of range, is a parameter error):
 
 | Parameter | Set | Type | Meaning |
 |---|---|---|---|
@@ -381,13 +384,29 @@ Parameters (two parameter sets, `Gpo` the default):
 | `-SshPath` | OU (hidden) | string | Path of `ssh.exe`, for the tests; not stable |
 | `-WhatIf`, `-Confirm` | both | | `SupportsShouldProcess` |
 
-Output: with `-Gpo`, one object with `Gpo`, `ComputerVersion`, `RefreshRequest`, `Note`;
-with `-OU`, one object per computer with `Computer`, `Status`, `ExitCode`, `Detail`.
-`Status` is `Succeeded`, `Failed`, `Failed (ssh)`, `Failed (timeout; ssh stopped)`,
-`Skipped (invalid host name)` or `Skipped`. The `Detail` text is not stable.
+Output, properties in this order:
 
-Exit code with `-OU`: 0 when every computer succeeded, 1 when one was skipped or failed
-(also under `powershell -File`). With `-Gpo`: 0, or a terminating error.
+* `-Gpo`: one object with `Gpo`, `ComputerVersion`, `RefreshRequest`, `Note`.
+  `RefreshRequest` is the time written, UTC, `yyyy-MM-ddTHH:mm:ssZ`.
+* `-OU`: one object per computer with `Computer`, `Status`, `ExitCode`, `Detail`.
+  `ExitCode` is the ssh exit code (`lgp update`'s, or 255 from ssh), or empty when ssh did
+  not run or was stopped.
+  `Status` is `Succeeded`, `Failed`, `Failed (ssh)`, `Failed (timeout; ssh stopped)`,
+  `Skipped (invalid host name)` or `Skipped`. A `-Computer` name that finds no Linux
+  computer in the OU gets a `Skipped` row; so do a blank name, `$null` and an empty list
+  (`-Computer @()`): one `Skipped` row with a blank `Computer`, never the whole OU.
+  With `-WhatIf`, only the rows of skipped computers are output.
+
+The `Detail` and `Note` texts are not stable.
+
+| Exit code | When |
+|---|---|
+| 0 | `-OU`: every computer succeeded (with `-WhatIf`: none was skipped). `-Gpo`: the GPO was touched |
+| 1 | `-OU`: a computer was skipped or failed. `-Gpo`: a terminating error (the GPO not found, no right to edit it, no GroupPolicy module). Either: a parameter error |
+
+This is the process's exit code under `powershell -File` (a scheduled task, say). At a
+prompt or in another script, `-OU` sets `$LASTEXITCODE` to 1 when a computer was skipped
+or failed.
 
 ## 7. WMI namespace root\LinuxGP
 
