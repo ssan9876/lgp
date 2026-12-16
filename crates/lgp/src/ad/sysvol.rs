@@ -37,8 +37,17 @@ pub fn gpo_cache_dir(guid: &str) -> String {
     format!("{CACHE_DIR}/gpo/{guid}")
 }
 
+/// Whether `guid` is `{...}` of letters, digits and dashes: a GPO's cn comes
+/// from AD, and as a folder name a `/` or `..` in it would lead out of the cache.
+fn plain_guid(guid: &str) -> bool {
+    guid.strip_prefix('{').and_then(|g| g.strip_suffix('}')).is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
 impl<'a> Sysvol<'a> {
     pub fn sync(&self, gpo: &Gpo) -> Result<PathBuf> {
+        if !plain_guid(&gpo.guid) {
+            bail!("refusing GPO {:?} ({}): its name is not a GUID, so it cannot name a folder in the GPO cache", gpo.guid, gpo.name());
+        }
         let logical = gpo_cache_dir(&gpo.guid);
         let dir = self.sys.path(&logical);
         let marker = dir.join(VERSION_MARKER);
@@ -124,6 +133,33 @@ mod tests {
         let cmds = fake.commands();
         assert_eq!(cmds.len(), 1, "{cmds:?}");
         assert!(cmds[0].starts_with("smbclient //dc01.corp.example.com/SysVol --use-kerberos=required --option=client signing=required -t 5 "), "{}", cmds[0]);
+    }
+
+    /// harden-root-writes AC2: the GPO's cn (from AD) named the cache folder as
+    /// it was: `{X}/../../../../escape/{Y}` made, filled and renamed folders
+    /// outside /var/cache/lgp/gpo as root.
+    #[test]
+    fn a_gpo_whose_cn_is_not_a_guid_writes_nothing() {
+        let (d, sys, fake) = crate::sys::testing::sys();
+        std::fs::create_dir_all(sys.path(format!("{CACHE_DIR}/gpo/{{X}}"))).unwrap();
+        std::fs::create_dir_all(sys.path(format!("{CACHE_DIR}/gpo/.{{X}}"))).unwrap();
+        fake.respond("smbclient", 0, "");
+        let sv = Sysvol { sys: &sys, server: "dc01.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
+        for guid in ["{X}/../../../../escape/{Y}", "{X}/../{Y}", "{..}", "{}", "X", "{A B}"] {
+            let gpo =
+                Gpo { guid: guid.into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{X}".into(), version: 3, ..Default::default() };
+            let err = format!("{:#}", sv.sync(&gpo).unwrap_err());
+            assert!(err.contains("its name is not a GUID"), "{guid}: {err}");
+        }
+        assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+        assert!(!sys.path("/var/escape").exists() && !d.path().join("escape").exists());
+        let mut cache: Vec<String> =
+            std::fs::read_dir(sys.path(format!("{CACHE_DIR}/gpo"))).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        cache.sort();
+        assert_eq!(cache, [".{X}", "{X}"]);
+        for guid in ["{31B2F340-016D-11D2-945F-00C04FB984F9}", "{G}"] {
+            assert!(plain_guid(guid), "{guid}");
+        }
     }
 
     #[test]

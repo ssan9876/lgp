@@ -468,7 +468,10 @@ fn install_binary(sys: &Sys, exe: &std::path::Path) -> Result<()> {
     if packaged(sys) {
         println!("    the service runs {INSTALLED_BINARY} from the lgp package, not {}", exe.display());
     } else if !sys.dry_run {
-        std::fs::copy(exe, &target).with_context(|| format!("cannot install {INSTALLED_BINARY}"))?;
+        // A new file renamed into place: a copy over the binary a running daemon
+        // executes fails (ETXTBSY), and one cut short leaves a broken binary.
+        let binary = std::fs::read(exe).with_context(|| format!("cannot read {}", exe.display()))?;
+        crate::sys::write_atomic(&target, &binary, 0o755).with_context(|| format!("cannot install {INSTALLED_BINARY}"))?;
     }
     Ok(())
 }
@@ -1905,6 +1908,20 @@ mod tests {
         std::os::unix::fs::symlink(sys.path("/usr/sbin"), sys.path("/sbin")).unwrap();
         install_binary(&sys, &sys.path("/sbin/lgp")).unwrap();
         assert_eq!(installed(), "tarball lgp");
+        // harden-root-writes AC3: the binary the daemon runs is replaced, not
+        // truncated in place (which fails with ETXTBSY while it runs).
+        use std::os::unix::fs::PermissionsExt;
+        // bash, a program of its own (sleep may be a multi-call coreutils that goes by its name).
+        std::fs::copy("/bin/bash", sys.path(INSTALLED_BINARY)).unwrap();
+        // Another test's fork may briefly hold the copy's write descriptor: exec then fails with ETXTBSY.
+        let spawn = || std::process::Command::new(sys.path(INSTALLED_BINARY)).args(["-c", "sleep 30; true"]).spawn();
+        let mut running = (0..50).find_map(|_| spawn().map_err(|_| std::thread::sleep(std::time::Duration::from_millis(20))).ok()).expect("sleep runs");
+        let replaced = install_binary(&sys, &download);
+        let _ = running.kill();
+        let _ = running.wait();
+        replaced.unwrap();
+        assert_eq!(installed(), "tarball lgp");
+        assert_eq!(std::fs::metadata(sys.path(INSTALLED_BINARY)).unwrap().permissions().mode() & 0o777, 0o755);
         // A package install keeps the package's binary, whichever lgp runs join.
         install_package(&sys);
         install_binary(&sys, &download).unwrap();

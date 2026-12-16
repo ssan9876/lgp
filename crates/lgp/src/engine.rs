@@ -121,7 +121,7 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("cannot open {}", p.display()))?;
+    let file = open_lock(&p)?;
     let start = std::time::Instant::now();
     loop {
         let flags = if timeout.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
@@ -136,6 +136,19 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
             _ => anyhow::bail!("cannot lock {}: {err}", p.display()),
         }
     }
+}
+
+/// Opens the lock file, root's alone (0600): `flock` needs only an open file,
+/// so with the umask's 0644 any user could open it read-only, hold the lock,
+/// and stop every refresh. A file an older lgp made 0644 is made 0600 here.
+fn open_lock(p: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file =
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(p).with_context(|| format!("cannot open {}", p.display()))?;
+    if file.metadata().with_context(|| format!("cannot read {}", p.display()))?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot set the mode of {}", p.display()))?;
+    }
+    Ok(file)
 }
 
 /// Deletes the cached GPOs (`/var/cache/lgp/gpo/<GUID>`) that no stored RSOP refers
@@ -597,6 +610,22 @@ mod tests {
     use lgp_core::regpol::{PolEntry, RegValue};
     use lgp_core::resolve::{DenyReason, Som, SomKind};
     use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
+
+    /// harden-root-writes AC2: the refresh lock was made 0644 (the umask's), so
+    /// any user could open it read-only, flock it, and hold every refresh off
+    /// (run in WSL: `nobody` held it, root's `lgp update` waited past its timeout).
+    #[test]
+    fn the_refresh_lock_is_root_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, sys, _) = testing::sys();
+        let mode = || std::fs::metadata(sys.path("/run/lgp.lock")).unwrap().permissions().mode() & 0o777;
+        drop(lock(&sys).unwrap());
+        assert_eq!(mode(), 0o600);
+        // A lock file an older lgp left readable is made private when next taken.
+        std::fs::set_permissions(sys.path("/run/lgp.lock"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
+        assert_eq!(mode(), 0o600);
+    }
 
     fn fixture<'a>(sys: &'a Sys, snap: Snapshot, wmi: HashMap<String, (String, String)>, fail: bool) -> Fixture<'a> {
         Fixture { wmi, fail, ..Fixture::new(sys, snap) }

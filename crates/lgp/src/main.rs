@@ -444,10 +444,18 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = admx_cmd(&link, "en-US");
         assert!(err.contains(&format!("{} is a symlink", link.display())), "{err}");
+        // Issue #46 (REV-html-followups-1): a trailing / or /. made the kernel
+        // resolve the symlink before O_NOFOLLOW saw it.
+        for spelled in [PathBuf::from(format!("{}/", link.display())), link.join("."), PathBuf::from(format!("{}//./", link.display()))] {
+            let err = admx_cmd(&spelled, "en-US");
+            assert!(err.contains(&format!("{} is a symlink", spelled.display())), "{err}");
+        }
         let dangling = d.path().join("dangling");
         std::os::unix::fs::symlink(d.path().join("gone"), &dangling).unwrap();
         let err = admx_cmd(&dangling, "en-US");
         assert!(err.contains(&format!("{} is a symlink", dangling.display())), "{err}");
+        let err = admx_cmd(&PathBuf::from(format!("{}/", dangling.display())), "en-US");
+        assert!(err.contains("is a symlink"), "{err}");
         assert!(!d.path().join("gone").exists());
 
         let out = d.path().join("out");
