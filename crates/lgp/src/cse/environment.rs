@@ -129,7 +129,7 @@ impl Cse for Environment {
         }
         // Preferences first; the policy wins for a variable both set.
         let mut prefs = Vec::new();
-        for (k, v) in super::gpp::environment::system_variables(ctx.sys, ctx.state) {
+        for (k, v) in super::gpp::environment::system_variables(ctx.sys, ctx.state)? {
             if vars.iter().any(|(p, _)| *p == k) {
                 ctx.warnings.push(format!("{k} is set by an Environment preference item and by policy: the policy's value is used"));
             } else if !valid_var(&k) || !printable(&v) {

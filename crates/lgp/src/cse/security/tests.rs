@@ -213,7 +213,7 @@ fn no_minimum_password_age_where_chage_has_no_m() {
     assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied);
     let defs = h.file(LOGIN_DEFS).unwrap();
     assert!(defs.contains("PASS_MAX_DAYS\t60\n") && defs.contains("PASS_MIN_DAYS\t0\n"), "PASS_MIN_DAYS put back: {defs}");
-    assert_eq!(h.state.cse_get::<SecState>(ID).aging["alice"], account::Aging { min: None, max: Some("90".into()) });
+    assert_eq!(h.state.cse_get::<SecState>(ID).unwrap().aging["alice"], account::Aging { min: None, max: Some("90".into()) });
 
     // Unlinked: the maximum goes back, with no chage -m.
     h.gpo_dirs.clear();
@@ -279,7 +279,7 @@ fn password_ages_reach_existing_accounts_only_on_request_and_never_expire_one() 
     gpo(&mut h, "Default Domain Policy", &template("MaximumPasswordAge = 365\nMinimumPasswordAge = 1\n"));
     h.run(&SecuritySettings);
     assert_eq!(chage_runs(&h)[4..], ["chage -M 365 -- alice", "chage -M 365 -- dave", "chage -M 365 -- erin"]);
-    let st: SecState = h.state.cse_get(ID);
+    let st: SecState = h.state.cse_get(ID).unwrap();
     assert_eq!(st.aging["alice"], account::Aging { min: Some("0".into()), max: Some("90".into()) }, "the first values are kept");
     assert_eq!(st.aging["carol"], account::Aging { min: Some(String::new()), max: None });
     assert_eq!(st.aging.len(), 4, "{:?}", st.aging);
@@ -291,7 +291,7 @@ fn password_ages_reach_existing_accounts_only_on_request_and_never_expire_one() 
     let r = h.run(&SecuritySettings);
     assert_eq!(chage_runs(&h)[7..], ["chage -m 0 -M 90 -- alice", "chage -m -1 -- carol", "chage -m 0 -- dave", "chage -m 0 -M 90 -- erin"]);
     assert!(r.warnings.iter().any(|w| w.contains("dave (maximum 90 days)")), "{:?}", r.warnings);
-    assert!(h.state.cse_get::<SecState>(ID).aging.is_empty());
+    assert!(h.state.cse_get::<SecState>(ID).unwrap().aging.is_empty());
     assert!(h.file(LOGIN_DEFS).unwrap().contains("PASS_MAX_DAYS\t365\n"));
 
     // Unlinked: login.defs as it was.
@@ -316,7 +316,7 @@ fn a_failed_chage_keeps_the_record_and_a_deleted_account_drops_it() {
     h.fake.respond("chage", 1, "chage: cannot lock /etc/shadow");
     let r = h.run(&SecuritySettings);
     assert_eq!(r.status, CseStatus::Error);
-    let st: SecState = h.state.cse_get(ID);
+    let st: SecState = h.state.cse_get(ID).unwrap();
     assert_eq!(st.aging["alice"].max.as_deref(), Some("180"));
     // alice is deleted meanwhile: nothing left to put back.
     h.put("/etc/passwd", "");
@@ -583,7 +583,7 @@ fn authselect_features_on_lgps_profile_with_guarded_lines_and_the_previous_set_r
         assert!(text.lines().filter(|l| l.contains("pam_faillock.so")).all(|l| l.ends_with("{include if \"with-faillock\"}")));
         assert!(text.contains("password    requisite                                    pam_pwhistory.so use_authtok"), "other lines are left alone");
     }
-    let st: SecState = h.state.cse_get(ID);
+    let st: SecState = h.state.cse_get(ID).unwrap();
     assert_eq!(st.authselect_features, ["with-faillock", "with-pwhistory"]);
 
     // Enabled: nothing runs again.
@@ -621,7 +621,7 @@ fn authselect_features_the_admin_enabled_stay_and_other_profiles_are_left_alone(
     let hist = item(&r, "Enforce password history");
     assert_eq!(hist.outcome, ItemOutcome::Skipped);
     assert!(hist.detail.as_deref().unwrap().contains("no with-pwhistory feature"));
-    assert!(h.state.cse_get::<SecState>(ID).authselect_features.is_empty());
+    assert!(h.state.cse_get::<SecState>(ID).unwrap().authselect_features.is_empty());
     h.gpo_dirs.clear();
     h.run(&SecuritySettings);
     assert!(!h.fake.ran("authselect disable-feature"), "with-faillock was the admin's");

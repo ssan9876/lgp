@@ -50,7 +50,7 @@ impl Cse for Packages {
         let wanted = if inst.enabled() { valid(inst.list("Packages"), &mut ctx.warnings) } else { Vec::new() };
         let rem = s.policy("SoftwareRemove");
         let unwanted = if rem.enabled() { valid(rem.list("Packages"), &mut ctx.warnings) } else { Vec::new() };
-        let mut st: PkgState = ctx.state.cse_get(self.id());
+        let mut st: PkgState = ctx.state.cse_get(self.id())?;
         let uninstall_stale = if inst.enabled() { inst.bool("UninstallWhenRemoved") } else { st.uninstall_when_removed };
 
         if wanted.is_empty() && unwanted.is_empty() && st.installed_by_lgp.is_empty() {

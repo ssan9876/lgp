@@ -5,17 +5,96 @@
 //! CSE simply stops listing the file, and [`sync_files`] deletes it or restores
 //! the original. This is how lgp avoids the "tattooing" problem: removing a
 //! GPO really undoes it.
+//!
+//! `state.json` carries a format number ([`STATE_FORMAT`]): an older format is
+//! migrated when it is read ([`migrate_state`]), a newer one is refused, and a
+//! CSE record that does not read is an error, never a default ([`State::cse_get`]).
 
 use crate::config::STATE_DIR;
 use crate::sys::{write_atomic, Sys};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 
 pub const STATE_FILE: &str = "/var/lib/lgp/state.json";
 const BACKUP_DIR: &str = "/var/lib/lgp/backup";
+
+/// The format of `state.json` this lgp writes. A file without a format is 0 (every
+/// 0.1.0 alpha). Changing what the file holds in a way an older lgp would misread
+/// means a new format: bump this, add the step to [`migrate_state`], and add a
+/// fixture of the old format under `crates/lgp/tests/fixtures/state/`. A CSE record
+/// field changing type (a bool becoming a string, say) is such a change once a
+/// release has written the current format; before that release it is still format 1.
+pub const STATE_FORMAT: u32 = 1;
+
+/// Brings a `state.json` value of format `from` to format `from + 1` (without its
+/// `format` field, which [`read_versioned`] takes off and [`versioned_json`] writes).
+fn migrate_state(from: u32, value: Value) -> Result<Value> {
+    match from {
+        // The alphas' file: format 1 holds the same fields.
+        0 => Ok(value),
+        _ => bail!("no migration from state format {from}"),
+    }
+}
+
+/// The field that holds a record's format.
+const FORMAT_FIELD: &str = "format";
+
+/// A versioned record of a format newer than this lgp reads (a downgrade): typed,
+/// so that a caller can tell it from a damaged file and say what to install.
+#[derive(Debug)]
+pub struct NewerFormat {
+    pub path: String,
+    pub found: u32,
+    pub known: u32,
+}
+
+impl std::fmt::Display for NewerFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is in format {}, written by a newer lgp; this lgp reads formats up to {}. It was left unchanged: install the newer lgp again",
+            self.path, self.found, self.known
+        )
+    }
+}
+
+impl std::error::Error for NewerFormat {}
+
+/// Reads a versioned JSON record under `/var/lib/lgp` (`path` names it in errors):
+/// a record without a `format` field is format 0; one newer than `current` is
+/// refused, so that an older lgp never rewrites what it cannot read (a downgrade
+/// stops; installing the newer lgp again continues); an older one goes through
+/// `migrate` one format at a time. Returns the record at `current`, without its
+/// `format` field.
+pub(crate) fn read_versioned(path: &str, bytes: &[u8], current: u32, migrate: fn(u32, Value) -> Result<Value>) -> Result<Value> {
+    let mut value: Value = serde_json::from_slice(bytes).with_context(|| format!("corrupt {path}"))?;
+    let format = match value.as_object_mut().and_then(|o| o.remove(FORMAT_FIELD)) {
+        None => 0,
+        Some(f) => f.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| anyhow!("corrupt {path}: its format is {f}, not a number"))?,
+    };
+    if format > current {
+        return Err(NewerFormat { path: path.to_owned(), found: format, known: current }.into());
+    }
+    for from in format..current {
+        value = migrate(from, value).with_context(|| format!("cannot bring {path} from format {from} to {}", from + 1))?;
+    }
+    Ok(value)
+}
+
+/// `value` as pretty JSON with `"format": format` first: what [`read_versioned`] reads.
+pub(crate) fn versioned_json<T: Serialize>(format: u32, value: &T) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Versioned<'a, T> {
+        format: u32,
+        #[serde(flatten)]
+        value: &'a T,
+    }
+    Ok(serde_json::to_vec_pretty(&Versioned { format, value })?)
+}
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -29,7 +108,32 @@ pub struct State {
     /// first: removed with it when they are empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub made_dirs: BTreeMap<String, Vec<String>>,
+    /// The records an extension failed on because they did not read (filled by
+    /// [`crate::cse::run`] from [`UnreadableRecord`]; not saved): `lgp leave` counts
+    /// them as not reverted, whatever they hold.
+    #[serde(skip)]
+    pub unreadable: BTreeSet<String>,
 }
+
+/// A record in `state.json` that does not read as its owner's type ([`State::cse_get`]):
+/// typed, so that the engine and `lgp leave` know which record it is.
+#[derive(Debug)]
+pub struct UnreadableRecord {
+    pub id: String,
+    pub why: String,
+}
+
+impl std::fmt::Display for UnreadableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot read the record \"{}\" in {STATE_FILE} ({}): it was kept unchanged, and what needs it was not done (was it written by a newer lgp?)",
+            self.id, self.why
+        )
+    }
+}
+
+impl std::error::Error for UnreadableRecord {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedFile {
@@ -39,23 +143,42 @@ pub struct ManagedFile {
 }
 
 impl State {
+    /// Reads `state.json` (empty when there is none), migrated to [`STATE_FORMAT`].
+    /// Fails on a file of a newer format, before anything is changed: every
+    /// command that would change the system or rewrite the file loads it first.
     pub fn load(sys: &Sys) -> Result<State> {
         match sys.read_opt(STATE_FILE)? {
             None => Ok(State::default()),
-            Some(b) => serde_json::from_slice(&b).with_context(|| format!("corrupt {STATE_FILE}")),
+            Some(b) => State::parse(&b),
         }
     }
 
+    fn parse(bytes: &[u8]) -> Result<State> {
+        let value = read_versioned(STATE_FILE, bytes, STATE_FORMAT, migrate_state)?;
+        serde_json::from_value(value).with_context(|| format!("corrupt {STATE_FILE}"))
+    }
+
+    /// Writes `state.json` in [`STATE_FORMAT`] (an older file read by [`State::load`]
+    /// is written in the current format from then on).
     pub fn save(&self, sys: &Sys) -> Result<()> {
         if sys.dry_run {
             return Ok(());
         }
         sys.create_dir_all(STATE_DIR)?;
-        write_atomic(&sys.path(STATE_FILE), &serde_json::to_vec_pretty(self)?, 0o600)
+        write_atomic(&sys.path(STATE_FILE), &versioned_json(STATE_FORMAT, self)?, 0o600)
     }
 
-    pub fn cse_get<T: DeserializeOwned + Default>(&self, id: &str) -> T {
-        self.cse.get(id).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    /// The record `id` (a CSE id or another owner's key), or `T::default()` when
+    /// there is none. A record that does not read as `T` is an error, never a
+    /// default, which would forget what the record says to undo. The caller
+    /// fails before it sets the record, so the record stays as it is in the file
+    /// and an lgp that can read it (the newer one that wrote it) still has it.
+    pub fn cse_get<T: DeserializeOwned + Default>(&self, id: &str) -> Result<T> {
+        match self.cse.get(id) {
+            // cse_set removes a record that serializes to null: null is no record.
+            None | Some(Value::Null) => Ok(T::default()),
+            Some(v) => T::deserialize(v).map_err(|e| UnreadableRecord { id: id.to_owned(), why: e.to_string() }.into()),
+        }
     }
 
     pub fn cse_set<T: Serialize>(&mut self, id: &str, value: &T) {
@@ -357,6 +480,99 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::sys::testing;
+    use serde_json::json;
+
+    /// A state.json as 0.1.0-alpha.8 wrote it: files, several CSEs' records, made_dirs.
+    /// Its `reload_pending` and `restart_pending` are the alphas' bools: a later
+    /// change of those fields must still read them (the engine's AC1 test checks).
+    const ALPHA8: &str = include_str!("../tests/fixtures/state/alpha8-state.json");
+
+    /// iface-state-version AC1: the alpha's file (format 0) loads, and saving it
+    /// writes the same content with `"format": 1` first.
+    #[test]
+    fn state_version_ac1_an_alpha8_state_loads_and_saves_as_format_1() {
+        let (_d, sys, _) = testing::sys();
+        sys.write_file(STATE_FILE, ALPHA8.as_bytes(), 0o600).unwrap();
+        let st = State::load(&sys).unwrap();
+        // The fixture is what the alpha's serializer wrote: no format field, this layout.
+        assert_eq!(serde_json::to_string_pretty(&st).unwrap(), ALPHA8.trim_end(), "the fixture is not as an alpha wrote it");
+        assert_eq!(st.files.len(), 9);
+        assert_eq!(st.cse.len(), 10);
+        assert_eq!(st.made_dirs.len(), 1);
+
+        st.save(&sys).unwrap();
+        let saved = std::fs::read_to_string(sys.path(STATE_FILE)).unwrap();
+        assert_eq!(saved, ALPHA8.trim_end().replacen("{\n", "{\n  \"format\": 1,\n", 1));
+        // And it reads back the same.
+        let again = State::load(&sys).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&st).unwrap());
+    }
+
+    /// iface-state-version AC2: a format newer than this lgp's is refused with
+    /// both numbers named; nothing is migrated or defaulted.
+    #[test]
+    fn state_version_ac2_a_newer_format_is_refused_naming_both_formats() {
+        let (_d, sys, _) = testing::sys();
+        let newer = ALPHA8.replacen("{\n", "{\n  \"format\": 2,\n", 1);
+        sys.write_file(STATE_FILE, newer.as_bytes(), 0o600).unwrap();
+        let e = format!("{:#}", State::load(&sys).unwrap_err());
+        assert!(e.contains("format 2") && e.contains("up to 1") && e.contains(STATE_FILE), "{e}");
+        assert_eq!(std::fs::read_to_string(sys.path(STATE_FILE)).unwrap(), newer);
+
+        for bad in [r#"{"format": "1"}"#, r#"{"format": -1}"#, r#"{"format": 4294967296}"#] {
+            let e = format!("{:#}", State::parse(bad.as_bytes()).unwrap_err());
+            assert!(e.contains("corrupt") && e.contains("not a number"), "{bad}: {e}");
+        }
+        assert!(State::parse(br#"{"format": 1}"#).unwrap().cse.is_empty());
+    }
+
+    /// iface-state-version scope 4: each step runs once, oldest first, and an
+    /// unknown step fails. The pattern for the next format bump.
+    #[test]
+    fn state_version_migrations_run_one_format_at_a_time() {
+        fn step(from: u32, mut v: Value) -> Result<Value> {
+            v.as_object_mut().unwrap().entry("steps").or_insert(json!([])).as_array_mut().unwrap().push(json!(from));
+            if from == 2 {
+                bail!("no step from 2");
+            }
+            Ok(v)
+        }
+        let read = |text: &str, current| read_versioned("test.json", text.as_bytes(), current, step);
+        assert_eq!(read("{}", 2).unwrap(), json!({"steps": [0, 1]}));
+        assert_eq!(read(r#"{"format": 1, "a": 1}"#, 2).unwrap(), json!({"a": 1, "steps": [1]}));
+        assert_eq!(read(r#"{"format": 2, "a": 1}"#, 2).unwrap(), json!({"a": 1}), "current: no step, format field taken off");
+        let e = format!("{:#}", read("{}", 3).unwrap_err());
+        assert!(e.contains("cannot bring test.json from format 2 to 3"), "{e}");
+        // The state's own step 0 -> 1 changes nothing.
+        let alpha: Value = serde_json::from_str(ALPHA8).unwrap();
+        assert_eq!(migrate_state(0, alpha.clone()).unwrap(), alpha);
+        assert!(migrate_state(STATE_FORMAT, alpha).is_err());
+    }
+
+    /// iface-state-version AC3: a record that does not read as the CSE's type is
+    /// an error naming it, never a default, and a save keeps it as it was.
+    #[test]
+    fn state_version_ac3_an_unreadable_record_is_an_error_and_is_kept() {
+        #[derive(Debug, Default, PartialEq, Deserialize)]
+        struct Pkg {
+            #[serde(default)]
+            installed_by_lgp: Vec<String>,
+        }
+        let (_d, sys, _) = testing::sys();
+        let mut st = State::default();
+        let newer = json!({"installed_by_lgp": {"htop": {"version": "3"}}, "kept": [1, 2.5, null]});
+        st.cse.insert("packages".into(), newer.clone());
+        st.cse.insert("other".into(), json!({"installed_by_lgp": ["htop"]}));
+        let e = format!("{:#}", st.cse_get::<Pkg>("packages").unwrap_err());
+        assert!(e.contains("\"packages\"") && e.contains(STATE_FILE) && e.contains("kept unchanged"), "{e}");
+        assert_eq!(st.cse_get::<Pkg>("other").unwrap().installed_by_lgp, ["htop"]);
+        assert_eq!(st.cse_get::<Pkg>("none").unwrap(), Pkg::default());
+        st.cse.insert("null".into(), Value::Null);
+        assert_eq!(st.cse_get::<Pkg>("null").unwrap(), Pkg::default());
+
+        st.save(&sys).unwrap();
+        assert_eq!(State::load(&sys).unwrap().cse["packages"], newer);
+    }
 
     #[test]
     fn a_directory_made_for_a_file_goes_with_it_when_empty() {

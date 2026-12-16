@@ -341,7 +341,7 @@ fn a_failed_daemon_reload_is_retried() {
 }
 
 fn pending(h: &Harness) -> bool {
-    h.state.cse_get::<UpdatesState>(ID).reload_pending.is_some()
+    h.state.cse_get::<UpdatesState>(ID).unwrap().reload_pending.is_some()
 }
 
 /// Issue #42: a failing re-arm never blocks "Off": `disable --now` runs on the
@@ -361,7 +361,7 @@ fn dnf_off_disables_the_timer_though_the_reload_fails() {
         let ran = systemctl_since(&h, n);
         assert!(ran.iter().any(|c| c == "systemctl disable --now dnf-automatic.timer"), "{failing}: {ran:?}");
         assert!(!ran.iter().any(|c| c.starts_with("systemctl try-restart")), "{failing}: nothing to re-arm: {ran:?}");
-        assert_eq!(h.state.cse_get::<UpdatesState>(ID).timer_was, "enabled", "{failing}");
+        assert_eq!(h.state.cse_get::<UpdatesState>(ID).unwrap().timer_was, "enabled", "{failing}");
         h.fake.respond(IS_ENABLED, 1, "disabled\n");
         if failing.ends_with("try-restart dnf-automatic.timer") {
             assert_eq!(r.status, CseStatus::Ok, "{failing}: {:?}", r.detail);
@@ -393,7 +393,7 @@ fn dnf_first_apply_enables_the_timer_though_daemon_reload_fails() {
     assert_eq!(r.status, CseStatus::Error);
     assert!(h.fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", h.fake.commands());
     assert!(r.changes.iter().any(|c| c == "enabled dnf-automatic.timer"), "{:?}", r.changes);
-    let st: UpdatesState = h.state.cse_get(ID);
+    let st: UpdatesState = h.state.cse_get(ID).unwrap();
     assert_eq!((st.timer_was.as_str(), st.reload_pending.is_some()), ("disabled", true));
 
     h.fake.respond(IS_ENABLED, 0, "enabled\n");
@@ -433,7 +433,7 @@ fn dnf_revert_disables_the_timer_though_daemon_reload_fails() {
     assert!(ran.iter().any(|c| c == "systemctl disable --now dnf-automatic.timer"), "{ran:?}");
     assert!(!ran.iter().any(|c| c.starts_with("systemctl try-restart")), "{ran:?}");
     assert!(h.state.files.is_empty());
-    let st: UpdatesState = h.state.cse_get(ID);
+    let st: UpdatesState = h.state.cse_get(ID).unwrap();
     assert_eq!((st.timer_was.as_str(), st.reload_pending.is_some()), ("", true), "put back; the reload still owed");
     // Issue #43: a record, so that `lgp leave` keeps the state and retries it.
     assert!(crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
@@ -470,7 +470,7 @@ fn dnf5_timer_follows_the_reload_failure_rules() {
     let r = h.run(&AutomaticUpdates);
     assert_eq!(r.status, CseStatus::Error);
     assert!(h.fake.ran("systemctl enable --now dnf5-automatic.timer"), "{:?}", h.fake.commands());
-    let st: UpdatesState = h.state.cse_get(ID);
+    let st: UpdatesState = h.state.cse_get(ID).unwrap();
     assert_eq!((st.timer_was.as_str(), st.reload_pending.is_some(), st.dnf5), ("disabled", true, true));
     h.fake.respond(IS_ENABLED5, 0, "enabled\n");
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "still failing");
@@ -554,7 +554,7 @@ fn a_failed_timer_revert_is_tried_again() {
     h.fake.respond("systemctl enable --now dnf-automatic.timer", 1, "");
     h.clear();
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
-    let st: UpdatesState = h.state.cse_get(ID);
+    let st: UpdatesState = h.state.cse_get(ID).unwrap();
     assert_eq!(st.timer_was, "enabled", "kept until put back");
     h.fake.respond("systemctl enable --now dnf-automatic.timer", 0, "");
     let r = h.run(&AutomaticUpdates);
@@ -761,4 +761,28 @@ fn ini_keys_and_times() {
     for bad in ["24:00", "12:60", "12:5", "+1:00", "noon", "12", ""] {
         assert_eq!(hhmm(bad), None, "{bad}");
     }
+}
+
+/// iface-state-version: a record that does not read stops the extension before
+/// any change, on the apt and the dnf path: no file written, the record kept.
+#[test]
+fn state_version_an_unreadable_record_changes_nothing() {
+    let newer = serde_json::json!({"timer_was": ["a", "newer", "shape"]});
+    let mut h = ubuntu();
+    enable(&mut h, "all");
+    h.state.cse.insert(ID.into(), newer.clone());
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error, "{r:?}");
+    assert!(h.file(APT_CONF).is_none());
+    assert_eq!(h.state.cse[ID], newer);
+
+    let mut h = rocky("disabled");
+    enable(&mut h, "all");
+    h.state.cse.insert(ID.into(), newer.clone());
+    let r = h.run(&AutomaticUpdates);
+    assert_eq!(r.status, CseStatus::Error, "{r:?}");
+    assert_eq!(h.file(DNF_AUTOMATIC_CONF).as_deref(), Some(ROCKY_AUTOMATIC));
+    assert!(h.file(DNF_TIMER_DROPIN).is_none());
+    assert!(!h.fake.commands().iter().any(|c| c.starts_with("systemctl enable") || c.starts_with("systemctl daemon-reload")), "{:?}", h.fake.commands());
+    assert_eq!(h.state.cse[ID], newer);
 }

@@ -263,6 +263,22 @@ mod tests {
         assert!(!h.sys.exists(machine_dir()), "empty script folders are removed");
     }
 
+    /// iface-state-version AC4: the manifest is a cache of the GPOs' scripts: a
+    /// damaged one stops only `lgp scripts`, and the next refresh writes it again.
+    #[test]
+    fn state_version_ac4_a_damaged_manifest_is_rebuilt() {
+        let mut h = Harness::new();
+        gpo_with_scripts(&mut h, "Machine", "[Startup]\r\n0CmdLine=setup.sh\r\n0Parameters=\r\n", &[("Startup/setup.sh", "#!/bin/sh\ntrue\n")]);
+        h.run(&MachineScripts);
+        let manifest = format!("{}/manifest.json", machine_dir());
+        std::fs::write(h.sys.path(&manifest), b"{\"phases\": ").unwrap();
+        assert!(run_phase(&h.sys, &machine_dir(), "Startup", None, 60).is_err());
+        let r = h.run(&MachineScripts);
+        assert_eq!(r.status, crate::cse::CseStatus::Ok, "{r:?}");
+        assert_eq!(load_manifest(&h.sys, &machine_dir()).unwrap().phases["Startup"].len(), 1);
+        assert_eq!(run_phase(&h.sys, &machine_dir(), "Startup", None, 60).unwrap(), 1);
+    }
+
     #[test]
     fn user_scripts_run_as_the_user() {
         let mut h = Harness::new();

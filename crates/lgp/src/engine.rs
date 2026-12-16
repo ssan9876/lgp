@@ -19,7 +19,7 @@ use lgp_core::resolve::{resolve, AppliedGpo, Resolution};
 use lgp_core::sid::Sid;
 use lgp_core::wmi;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::fd::AsRawFd;
 
 /// `Computer Configuration\Administrative Templates\System\Group Policy` values.
@@ -339,14 +339,21 @@ impl<'a> Engine<'a> {
     }
 
     /// Runs every CSE of `scope` with no settings, undoing everything lgp did
-    /// (used by `lgp leave`).
+    /// (what `lgp leave` runs, through [`Engine::revert`]).
+    #[cfg(test)]
     pub fn revert_all(&self, scope: Scope, user: Option<&UserInfo>) -> Result<Vec<CseResult>> {
+        Ok(self.revert(scope, user)?.0)
+    }
+
+    /// [`Engine::revert_all`], with the records an extension could not read (`lgp
+    /// leave` keeps the state for them, whatever they hold).
+    pub fn revert(&self, scope: Scope, user: Option<&UserInfo>) -> Result<(Vec<CseResult>, BTreeSet<String>)> {
         let reg = PolicyRegistry::new();
         let mut state = State::load(self.sys)?;
         // No link: leaving reverts everything, whatever the link.
         let (results, _) = self.run_cses(scope, &reg, &mut state, None, &[], (user, &Target { leaving: true, ..Default::default() }, None));
         state.save(self.sys)?;
-        Ok(results)
+        Ok((results, std::mem::take(&mut state.unreadable)))
     }
 
     /// The link to the DC, once per online refresh, judged by this refresh's
@@ -576,6 +583,9 @@ impl<'a> Engine<'a> {
 
 #[cfg(test)]
 mod slow_link_tests;
+
+#[cfg(test)]
+mod state_version_tests;
 
 #[cfg(test)]
 mod tests {

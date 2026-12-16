@@ -93,7 +93,7 @@ impl Cse for Firewall {
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
         let s = ctx.settings;
-        let mut st: FwState = ctx.state.cse_get(self.id());
+        let mut st: FwState = ctx.state.cse_get(self.id())?;
         let p = s.policy("FirewallEnable");
         let sys = ctx.sys;
         let table_exists =

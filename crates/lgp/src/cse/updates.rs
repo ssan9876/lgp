@@ -218,10 +218,11 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
             ctx.warnings.push(missing("unattended-upgrades"));
         }
     }
+    // Before the files change: a record that does not read stops the extension here.
+    let mut st: UpdatesState = ctx.state.cse_get(ID)?;
     let changed = ctx.sync_files_changed(&desired)?;
     let all = [(APT_DOWNLOAD_TIMER_DROPIN, "apt-daily.timer"), (APT_UPGRADE_TIMER_DROPIN, "apt-daily-upgrade.timer")];
     let timers: Vec<&str> = all.iter().filter(|(p, _)| changed.iter().any(|c| c == p)).map(|(_, t)| *t).collect();
-    let mut st: UpdatesState = ctx.state.cse_get(ID);
     reload_timers(ctx, &mut st, !timers.is_empty(), &timers, &all.map(|(_, t)| t))?;
     Ok(unset.map_or(Outcome::Applied, Outcome::NotApplicable))
 }
@@ -307,7 +308,8 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     let mut desired = Vec::new();
     // Whether the timer must be enabled; `None`: as it was before lgp.
     let mut timer = None;
-    let mut st: UpdatesState = ctx.state.cse_get(ID);
+    // Before the files change: a record that does not read stops the extension here.
+    let mut st: UpdatesState = ctx.state.cse_get(ID)?;
     if let Some(w) = w {
         let dnf4 = ctx.distro.package_installed(ctx.sys, "dnf-automatic")?;
         if !dnf4 && ctx.distro.package_installed(ctx.sys, DNF5_PKG)? {

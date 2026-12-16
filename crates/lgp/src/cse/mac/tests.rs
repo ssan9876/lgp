@@ -59,7 +59,7 @@ fn link(h: &Harness, name: &str) -> Option<std::path::PathBuf> {
 }
 
 fn state(h: &Harness) -> MacState {
-    h.state.cse_get(ID)
+    h.state.cse_get(ID).unwrap()
 }
 
 /// The profiles lgp records as put in complain mode.

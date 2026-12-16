@@ -247,9 +247,9 @@ enum Decision {
 /// Runs one preference type: decide, revert what stopped applying, apply, finish.
 pub fn process<H: Handler>(ctx: &mut CseCtx, scope: Scope, rel: &str, handler: &mut H) -> Result<Outcome> {
     let owner = ctx.owner.clone();
-    let mut records: Records<H::Record> = ctx.state.cse_get(&owner);
+    let mut records: Records<H::Record> = ctx.state.cse_get(&owner)?;
     let once_key = runonce_key(ctx.user.map(|u| u.name.as_str()));
-    let mut ran_once: BTreeSet<String> = ctx.state.cse_get(&once_key);
+    let mut ran_once: BTreeSet<String> = ctx.state.cse_get(&once_key)?;
     let (items, mut unreadable) = load(ctx, scope, rel);
     if ctx.target.offline {
         // The GPO list comes from the cache: a GPO that was not read (not cached, or
@@ -732,7 +732,7 @@ mod tests {
         gpo(&mut h, "G", &things(&[thing("kept", "1", "x", "", ""), thing("removed", "2", "y", r#"removePolicy="1""#, "")]));
         h.run(&ThingsCse);
         assert!(h.file("/etc/things/kept").is_some() && h.file("/etc/things/removed").is_some());
-        let st: Records<ThingRecord> = h.state.cse_get("gpp-things");
+        let st: Records<ThingRecord> = h.state.cse_get("gpp-things").unwrap();
         let tattoo: Vec<_> = st.items.values().map(|r| (r.name.as_str(), r.tattoo)).collect();
         assert_eq!(tattoo, vec![("kept", true), ("removed", false)]);
         assert!(crate::state::holds_records(&h.state.cse["gpp-things"]));
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(h.file("/etc/things/in-y").as_deref(), Some("changed locally"), "not applied");
         assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Skipped && i.detail.as_deref().unwrap().starts_with("targeting not known")), "{:?}", r.items);
         assert_eq!(r.warnings.iter().filter(|w| w.contains("neither applied nor removed")).count(), 2, "{:?}", r.warnings);
-        let st: Records<ThingRecord> = h.state.cse_get("gpp-things");
+        let st: Records<ThingRecord> = h.state.cse_get("gpp-things").unwrap();
         assert_eq!(st.items.len(), 2, "records kept");
 
         // A group filter without a SID is not known either, negated or not.
@@ -857,7 +857,7 @@ mod tests {
         let r = h.run(&ThingsCse);
         assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
         assert!(h.file("/etc/things/b").is_some(), "{:?}", r.items);
-        let st: Records<ThingRecord> = h.state.cse_get("gpp-things");
+        let st: Records<ThingRecord> = h.state.cse_get("gpp-things").unwrap();
         assert_eq!(st.items.len(), 2);
         // Online again, B really is gone: now it is removed.
         h.target.offline = false;
@@ -872,7 +872,7 @@ mod tests {
         gpo(&mut h, "G", &things(&[thing("once", "1", "v", r#"removePolicy="1""#, once)]));
         let r = h.run(&ThingsCse);
         assert_eq!(r.items[0].outcome, ItemOutcome::Applied);
-        let ids: BTreeSet<String> = h.state.cse_get(RUNONCE_KEY);
+        let ids: BTreeSet<String> = h.state.cse_get(RUNONCE_KEY).unwrap();
         assert_eq!(ids, BTreeSet::from(["{6B1C0E4F-0A2D-4C5E-9F7A-1B2C3D4E5F60}".to_string()]));
 
         std::fs::write(h.sys.path("/etc/things/once"), "changed locally").unwrap();

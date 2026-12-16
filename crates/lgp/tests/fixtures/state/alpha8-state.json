@@ -1,0 +1,123 @@
+{
+  "files": {
+    "/etc/apt/apt.conf.d/52lgp-unattended-upgrades": {
+      "owner": "updates",
+      "backup": null
+    },
+    "/etc/krb5.conf": {
+      "owner": "join",
+      "backup": "/var/lib/lgp/backup/etc%krb5.conf"
+    },
+    "/etc/security/pwquality.conf.d/90-lgp.conf": {
+      "owner": "pwquality",
+      "backup": null
+    },
+    "/etc/sssd/sssd.conf": {
+      "owner": "join",
+      "backup": null
+    },
+    "/etc/sysctl.d/90-lgp.conf": {
+      "owner": "sysctl",
+      "backup": null
+    },
+    "/etc/systemd/system/lgp-task-backup-32afa6df.service": {
+      "owner": "gpp-tasks",
+      "backup": null
+    },
+    "/etc/systemd/system/lgp-task-backup-32afa6df.timer": {
+      "owner": "gpp-tasks",
+      "backup": null
+    },
+    "/var/lib/lgp/scripts/user/jdoe/Logon/001-map.sh": {
+      "owner": "user-scripts:jdoe",
+      "backup": null
+    },
+    "/var/lib/lgp/scripts/user/jdoe/manifest.json": {
+      "owner": "user-scripts:jdoe",
+      "backup": null
+    }
+  },
+  "cse": {
+    "firewall": {
+      "ruleset": "table inet lgp {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    tcp dport 22 accept\n  }\n}\n"
+    },
+    "gnome": {
+      "dirs": [
+        "/etc/dconf/db/local.d",
+        "/etc/dconf/db/local.d/locks"
+      ],
+      "local_db": true
+    },
+    "gpp-tasks": {
+      "items": {
+        "{31B2F340-016D-11D2-945F-00C04FB984F9}/{8B3F2A4C-1D2E-4F5A-9B6C-7D8E9F0A1B2C}": {
+          "gpo": "{31B2F340-016D-11D2-945F-00C04FB984F9}",
+          "gpo_name": "Linux Baseline",
+          "kind": "Scheduled task",
+          "name": "backup",
+          "record": {
+            "base": "lgp-task-backup-32afa6df",
+            "files": [
+              "/etc/systemd/system/lgp-task-backup-32afa6df.service",
+              "/etc/systemd/system/lgp-task-backup-32afa6df.timer"
+            ]
+          },
+          "seq": 1
+        }
+      },
+      "next": 2
+    },
+    "join": {
+      "before": {
+        "nsswitch_sss": [],
+        "pam_profiles": [
+          "unix"
+        ]
+      },
+      "hosts": {
+        "original": "127.0.1.1\tlinux01",
+        "written": "127.0.1.1\tlinux01.corp.example.com linux01"
+      },
+      "keytab_existed": false,
+      "pam": "debian",
+      "sssd_was_enabled": false
+    },
+    "journald": {
+      "restart_pending": true
+    },
+    "packages": {
+      "installed_by_lgp": [
+        "htop"
+      ],
+      "uninstall_when_removed": true
+    },
+    "services": {
+      "original": {
+        "cups.service": {
+          "active": true,
+          "enablement": "enabled"
+        }
+      }
+    },
+    "sysctl": {
+      "original": {
+        "net.ipv4.ip_forward": "1"
+      }
+    },
+    "time": {
+      "dcs": [
+        "dc1.corp.example.com"
+      ],
+      "reload_pending": false
+    },
+    "updates": {
+      "reload_pending": true,
+      "timer_was": ""
+    }
+  },
+  "made_dirs": {
+    "/etc/security/pwquality.conf.d/90-lgp.conf": [
+      "/etc/security/pwquality.conf.d"
+    ]
+  }
+}
