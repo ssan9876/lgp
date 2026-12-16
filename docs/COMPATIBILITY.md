@@ -181,17 +181,24 @@ an existing condition another code is a breaking change ([Semver rules](#semver-
 |---|---|---|
 | 0 | `Success` | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
 | 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
-| 2 | `Usage` | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`). |
+| 2 | `Usage` | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`, `--all-users` with `--json`). |
 
 `lgp pam` always exits 0, so that it never fails a session; its errors go to the
 journal. `lgp scripts` exits 0 when a script fails (each failure is logged, and later
 scripts still run, as on Windows); it exits 1 only when it cannot run the phase.
 
+A reader that closes standard output early (`lgp result --json | head -1`) is no
+error: `lgp result`, `update`, `admx` and `policies` stop printing and exit with the
+command's own code, with nothing on standard error. `lgp join` and `lgp leave` print
+progress that is not covered yet.
+
 ## 4. Machine-readable output
 
 `lgp result --json` (and `--user <USER> --json`) prints the saved Resultant Set of Policy,
-the struct `Rsop` in `crates/lgp/src/rsop.rs`, as pretty-printed JSON. It is the same JSON
-that `/var/lib/lgp/rsop/<key>.json` holds ([section 5](#5-files-and-paths)). No other
+the struct `Rsop` in `crates/lgp/src/rsop.rs`, as pretty-printed JSON. It reads the result from
+`/var/lib/lgp/rsop/<key>.json` ([section 5](#5-files-and-paths)), but that file is
+state, not the interface: one saved by an earlier release may lack fields, and the
+command prints it in this release's shape. Scripts read the command. No other
 command has a machine-readable output (`--all-users` has no JSON form: it needs
 `--html`); the text of `lgp update`, `lgp result` and `lgp policies` is for people
 ([Not stable](#not-stable)).
@@ -216,7 +223,7 @@ or null):
 
 | Field | Type | Meaning |
 |---|---|---|
-| `schema_version` | number | The schema version, 1 (added after 0.1.0-alpha.8). A result saved by an earlier release is printed with this release's version. |
+| `schema_version` | integer | The schema version, 1 (added after 0.1.0-alpha.8). A result saved by an earlier release is printed with this release's version; one saved by a newer release (a higher version) is refused with exit 1. |
 | `scope` | `"machine"` or `"user"` | |
 | `principal` | string | `LINUX01$`, or the user name |
 | `principal_dn` | string or null | Distinguished name |
