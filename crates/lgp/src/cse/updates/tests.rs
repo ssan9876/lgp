@@ -252,12 +252,18 @@ fn a_failed_restart_is_retried(mut h: Harness, restart: &str, retried: &[&str]) 
     h.clear();
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error, "{restart}");
     assert!(h.state.files.is_empty(), "the drop-in is gone");
+    // A failed try-restart asks whether the unit is there (issue #43): it is.
+    let load_state = restart.replace("try-restart", "show -p LoadState --value");
     for (code, status) in [(1, CseStatus::Error), (0, CseStatus::Ok)] {
         h.fake.respond(restart, code, "");
         let n = h.fake.commands().len();
         let r = h.run(&AutomaticUpdates);
         assert_eq!(r.status, status, "{restart}: {:?}", r.detail);
-        assert_eq!(systemctl_since(&h, n), retried, "{restart}");
+        let mut expected = retried.to_vec();
+        if code != 0 {
+            expected.push(&load_state);
+        }
+        assert_eq!(systemctl_since(&h, n), expected, "{restart}");
     }
     let n = h.fake.commands().len();
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Ok);

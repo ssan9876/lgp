@@ -508,8 +508,8 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
 /// What policy is still applied after a full revert, one line each: files lgp
 /// still manages, CSE records, a service restart that failed, and preference
 /// items whose removal is pending, with the reason (a safety rail's refusal, or
-/// an error). Preference items
-/// applied "once" are memory, not changes, and are not listed.
+/// an error). Preference items applied "once" are memory, not changes, and are
+/// not listed.
 fn leftovers(st: &State) -> Vec<String> {
     let mut out: Vec<String> = st.files.keys().map(|f| format!("{f} (still managed by lgp)")).collect();
     for (k, v) in &st.cse {
@@ -520,12 +520,16 @@ fn leftovers(st: &State) -> Vec<String> {
             out.push(format!("{k}: {why}"));
             continue;
         }
-        // A service that may still run with lgp's settings (`state::reload_pending`).
-        if let Some(why) = v.get("reload_pending").and_then(serde_json::Value::as_str) {
-            out.push(format!("{k}: the service may still use lgp's settings: {why}"));
-            continue;
+        // A service that may still run with lgp's settings (`state::reload_pending`),
+        // then what else the CSE holds (dnf's timer enablement to put back...).
+        let mut rest = v.clone();
+        if let Some(why) = rest.as_object_mut().and_then(|o| o.remove("reload_pending")).and_then(|w| w.as_str().map(str::to_owned)) {
+            out.push(format!("{k}: {why}; until it restarts the service keeps lgp's settings: fix the unit so that it can restart"));
+            if !state::holds_records(&rest) {
+                continue;
+            }
         }
-        match crate::cse::gpp::pending_removals(v) {
+        match crate::cse::gpp::pending_removals(&rest) {
             Some(items) if !items.is_empty() => out.extend(items.into_iter().map(|i| format!("{k}: {i}"))),
             _ => out.push(format!("{k} (records left to revert)")),
         }
@@ -1613,6 +1617,76 @@ mod tests {
     fn leave_retries_a_failed_journald_restart() {
         use crate::cse::journald::JOURNALD_DROPIN;
         leave_retries_a_failed_reload("journald", JOURNALD_DROPIN, &[], "systemctl restart systemd-journald", "systemd-journald");
+    }
+
+    /// Issue #43 review: a unit that is not there or masked has nothing running with
+    /// lgp's settings, so its failed try-restart counts as done and leave finishes in
+    /// one go, instead of keeping a reload that can never succeed. The answers are
+    /// systemd 259's (WSL Ubuntu, as root): a missing unit fails with exit 5, a masked
+    /// one succeeds; "refused" is a masked unit's answer to `restart`, as an older
+    /// systemd may give it to `try-restart` too.
+    #[test]
+    fn leave_finishes_when_the_unit_is_missing_or_masked() {
+        use crate::cse::{time::TIMESYNCD_DROPIN, updates::APT_UPGRADE_TIMER_DROPIN};
+        let timesyncd = ["/usr/lib/systemd/systemd-timesyncd"];
+        let cases: [(&str, &str, &[&str], &str); 2] =
+            [("updates", APT_UPGRADE_TIMER_DROPIN, &[], "apt-daily-upgrade.timer"), ("time", TIMESYNCD_DROPIN, &timesyncd, "systemd-timesyncd")];
+        for (owner, file, installed, unit) in cases {
+            let try_restart = format!("systemctl try-restart {unit}");
+            for (case, code, said, load) in [
+                ("not found", 5, format!("Failed to try-restart {unit}: Unit {unit} not found."), "not-found"),
+                ("masked", 0, String::new(), "masked"),
+                ("masked, refused", 1, format!("Failed to try-restart {unit}: Unit {unit} is masked."), "masked"),
+            ] {
+                let (_d, sys, fake) = testing::sys();
+                joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+                std::fs::create_dir_all(sys.path("/etc")).unwrap();
+                std::fs::write(sys.path("/etc/os-release"), "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n").unwrap();
+                for f in installed {
+                    sys.write_file(f, b"", 0o755).unwrap();
+                }
+                let mut st = State::load(&sys).unwrap();
+                state::sync_files(&sys, &mut st, owner, &[DesiredFile::new(file, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
+                st.save(&sys).unwrap();
+                fake.respond(&try_restart, code, &said);
+                fake.respond(&format!("systemctl show -p LoadState --value {unit}"), 0, &format!("{load}\n"));
+
+                leave(&sys, &REVERT).unwrap();
+                assert!(fake.ran(&try_restart), "{owner}, {case}: {:?}", fake.commands());
+                assert!(Config::load(&sys).unwrap().is_none(), "{owner}, {case}: leave did not finish");
+                assert!(!sys.exists(STATE_DIR), "{owner}, {case}: {STATE_DIR} survived");
+            }
+        }
+    }
+
+    /// Issue #43 review: on RHEL, leave's revert can fail both to put dnf-automatic.timer's
+    /// enablement back and to reload systemd. Leave names both: the reload, and the
+    /// record of the enablement still to put back.
+    #[test]
+    fn leave_names_a_failed_reload_and_the_other_records() {
+        use crate::cse::updates::DNF_TIMER_DROPIN;
+        let (_d, sys, fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/os-release"), "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n").unwrap();
+        let mut st = State::load(&sys).unwrap();
+        state::sync_files(&sys, &mut st, "updates", &[DesiredFile::new(DNF_TIMER_DROPIN, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
+        // lgp disabled the timer the admin had enabled ("Off").
+        st.cse_set("updates", &serde_json::json!({"timer_was": "enabled"}));
+        st.save(&sys).unwrap();
+        fake.respond("systemctl is-enabled dnf-automatic.timer", 1, "disabled\n");
+        fake.respond("systemctl daemon-reload", 1, "Failed to reload daemon: Transport endpoint is not connected");
+        fake.respond("systemctl enable --now dnf-automatic.timer", 1, "Failed to enable unit: Transport endpoint is not connected");
+
+        leave(&sys, &REVERT).unwrap();
+        assert!(fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", fake.commands());
+        assert!(sys.exists(state::STATE_FILE) && Config::load(&sys).unwrap().is_some(), "leave dropped what it must retry");
+        let st = State::load(&sys).unwrap();
+        assert_eq!(st.cse["updates"]["timer_was"], "enabled", "{:?}", st.cse["updates"]);
+        let left = leftovers(&st);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left[0].starts_with("updates: `systemctl daemon-reload` failed: ") && left[0].contains("fix the unit"), "{left:?}");
+        assert_eq!(left[1], "updates (records left to revert)", "{left:?}");
     }
 
     #[test]

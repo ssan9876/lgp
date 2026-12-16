@@ -71,9 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apt-daily-upgrade.timer`, `dnf-automatic.timer` or the time service, `systemctl
   restart systemd-journald`), leave still deleted `/var/lib/lgp/state.json` and
   `/etc/lgp/lgp.toml`, so the timer kept lgp's run time (the time service lgp's servers,
-  journald lgp's limits) until a reboot and a second `lgp leave` could not retry it. Leave now keeps both, names the failed restart in its "policy was not
-  fully reverted" list, and the next `lgp leave` tries it again. State saved by earlier
-  versions is still read.
+  journald lgp's limits) until a reboot and a second `lgp leave` could not retry it.
+  Leave now keeps both, names the failed restart in its "policy was not fully reverted"
+  list with what else that extension still holds, and the next `lgp leave` tries it
+  again. A unit that is not there or masked has nothing to restart, so its failed
+  restart no longer counts, at leave or at a refresh. State saved by earlier versions is
+  still read.
 
 ## [0.1.0-alpha.8] - 2026-12-15
 

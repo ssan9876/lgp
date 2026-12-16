@@ -161,7 +161,11 @@ fn reload_timers(ctx: &mut CseCtx, st: &mut UpdatesState, dropin_changed: bool, 
         (false, true) => timers,
         (false, false) => return Ok(()),
     };
-    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(|t| systemctl(ctx.sys, &["try-restart", t])));
+    let try_restart = |t: &&str| match systemctl(ctx.sys, &["try-restart", t]) {
+        Err(e) if !super::time::nothing_to_restart(ctx.sys, t)? => Err(e),
+        _ => Ok(()),
+    };
+    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(try_restart));
     let was = std::mem::replace(&mut st.reload_pending, crate::state::reload_pending(&result));
     // Saved here for apt, which returns on the error and keeps no other state:
     // only when it moves, so apt adds none. dnf saves `st` again after the timer.

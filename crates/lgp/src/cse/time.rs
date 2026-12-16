@@ -235,6 +235,16 @@ fn active(sys: &Sys, unit: &str) -> Result<bool> {
     Ok(sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok())
 }
 
+/// Asked after a `try-restart` of `unit` failed: whether the unit is not there or
+/// masked, so nothing runs with lgp's old settings and the restart counts as done.
+/// Without it the failure is retried at every refresh and `lgp leave` never
+/// finishes (issue #43). systemd 259 answers `try-restart` of a missing unit with
+/// exit 5, "Unit ... not found.", and of a masked one with success; older ones may refuse it.
+pub(super) fn nothing_to_restart(sys: &Sys, unit: &str) -> Result<bool> {
+    let load = sys.query(Cmd::new("systemctl").args(["show", "-p", "LoadState", "--value", unit]))?;
+    Ok(matches!(load.stdout.trim(), "not-found" | "masked"))
+}
+
 /// The time service in use: chrony or systemd-timesyncd; when both are
 /// installed, timesyncd only if it runs and chrony does not.
 fn detect(sys: &Sys) -> Result<Option<Daemon>> {
@@ -406,7 +416,7 @@ fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
     }
     for unit in restart {
         let out = ctx.sys.exec(Cmd::new("systemctl").args(["try-restart", unit]))?;
-        if !out.ok() {
+        if !out.ok() && !nothing_to_restart(ctx.sys, unit)? {
             bail!("cannot restart {unit}: {}", out.error_text());
         }
     }
