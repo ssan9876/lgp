@@ -109,6 +109,12 @@ Policy ids, keys and element ids are a stable contract: GPOs store values under 
 * lgp runs as root; every value from a GPO is validated before use (package, unit,
   module, variable and sysctl names; port/CIDR syntax). Arguments are passed to
   programs directly, never through a shell; scripts run only from the GPO folder.
+* Where another user can reach the path (a folder they can write to, a path named on
+  the command line, a path from SYSVOL), lgp writes as root only through helpers that
+  never write through a symlink, fifo or device put in the way; elsewhere it writes in
+  folders only root can write to, some sites directly.
+  [security/write-paths.md](security/write-paths.md) lists each place lgp writes, who
+  controls the path, what lgp assumes there, and the direct call sites with why they may.
 * Logon restrictions fail safe: an unknown allowed group keeps the previous
   configuration instead of allowing everyone or locking everyone out.
 * The firewall always allows established traffic, loopback and IPv6 neighbor

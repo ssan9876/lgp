@@ -43,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that fails earlier leaves them out and one that fails while adding them can be left. The lgp service puts back lines that went missing and adds
   them to a logon service installed since join, at each start. Joins made by an earlier
   version keep their manual setup.
+- **Signed releases**: every release file (tarballs, .deb, .rpm, `SHA256SUMS`) has
+  Sigstore build provenance, checked with `gh attestation verify` (gh 2.102.0 or later,
+  with `--signer-workflow` and the release's tag in `--source-ref`), and `SHA256SUMS` is
+  signed keylessly with cosign (`SHA256SUMS.sigstore.json`, checked with `cosign
+  verify-blob`); see README, "Verifying a release". No signing key exists to leak: the
+  signature binds the file to the release workflow running for a tag in this
+  repository. The release workflow runs those checks before publishing, and the publish
+  job checks the signature, every hash and that it uploads only the files
+  `SHA256SUMS` lists. Only the signing job can request the OIDC token that signing
+  needs; the job that publishes the release cannot. Releases up to 0.1.0-alpha.8 are
+  not signed.
 
 ### Changed
 
@@ -74,6 +85,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Any local user could stop every policy refresh**: the refresh lock `/run/lgp.lock`
+  was made readable by all (0644), and `flock` needs only a file opened for reading, so
+  a user who held the lock (`flock /run/lgp.lock sleep infinity`) made the service's
+  computer refreshes and `lgp update` wait for ever and logons give up on user policy.
+  The lock is now `/run/lgp-refresh.lock`, root's alone (0600), and never deleted or
+  replaced, so every lgp locks the same file. The old `/run/lgp.lock` is still taken
+  after it, so an older lgp's daemon running during the upgrade and the new lgp never
+  refresh at once (the wait is logged with the older lgp's pid); a lock on it is ignored
+  unless `/proc/locks` lists an older lgp running as root as its holder (a user who
+  opened it before the upgrade, also one who then started a set-uid program, or a holder
+  the kernel does not list on two checks in a row), and it is made 0600. Not yet checked
+  in the lab: that the logon hook may take the new lock on Rocky with SELinux enforcing.
+- **Any local user could make a refresh run out of memory**: lgp read the files it
+  manages whole, and the user's own environment file
+  (`/etc/lgp/user-environment/<uid>.sh`, User Configuration > Preferences > Environment)
+  was read twice per user refresh with no size check, so `truncate -s 1G` on it made
+  root's refresh take 2.1 GB. A managed file is now read through one descriptor: a regular
+  file of at most 16 MiB, never from a fifo; anything else fails that file's extension
+  with an error and changes nothing. A symlink root put there is followed and replaced by
+  the file, as before (Fedora's `/etc/issue -> ../usr/lib/issue`).
+- **`lgp admx --out link/` wrote the templates through the symlink** (issue #46): with
+  a trailing `/` or `/.` (as shell completion writes a symlink to a directory) the
+  symlink was followed, and under sudo its owner chose where root wrote. A directory
+  named with a trailing `/` or `/.` is now checked as the symlink it is and refused; the
+  same goes for `lgp result --html link/./report.html`.
+- **A GPO whose name in AD is not a GUID is refused** before anything is downloaded: its
+  `cn` named the cache folder as it was, so a `/` and `..` in it made, filled and
+  replaced folders outside `/var/cache/lgp/gpo` as root.
+- **lgp's own file writes never write through their temporary file**: the temporary
+  file next to a file lgp replaces (`.<name>.lgp-tmp`) was opened following a symlink
+  and blocking on a fifo left under its name. It is now created new after whatever had
+  its name is removed, and removed again when the write fails.
+- **`lgp join` on a tarball install replaces `/usr/sbin/lgp` with a new file** instead of
+  copying over it: the copy failed with "Text file busy" while the service ran the old
+  binary, and a copy cut short left a broken one.
 - **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
   --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
 - **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship
@@ -118,6 +164,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lgp printed "failed printing to stdout: Broken pipe" and exited 101. `lgp result`,
   `update`, `admx` and `policies` now stop printing quietly and exit with the command's
   own code.
+- **Password ages on Fedora 45 (shadow-utils 4.20)**: its `chage` has no `-m` and keeps no
+  minimum password age, so with *Apply password age policy to existing local accounts*
+  enabled every refresh failed with an ERROR on `chage -m 1 -M 60 <user>` (the Default
+  Domain Policy's minimum age of 1 day is enough), and the maximum age never reached
+  existing accounts either. lgp now asks `chage --help` when a minimum is set: where `-m`
+  is missing, *Minimum password age* is reported as skipped ("this system keeps no
+  minimum password age"), `PASS_MIN_DAYS` is not written, a minimum lgp recorded earlier
+  is forgotten instead of put back, and the maximum applies as before. Found in the
+  distribution lab (row 53).
+- **Automatic updates on Fedora 41 and later (dnf5)**: Fedora ships no dnf-automatic
+  package and no `/etc/dnf/automatic.conf` any more, so *Automatic updates* warned
+  "dnf-automatic is not installed" and changed nothing even with dnf5's plugin
+  installed (`dnf install dnf-automatic` installs `dnf5-plugin-automatic`). lgp now
+  recognises `dnf5-plugin-automatic`: it writes the same `[commands]` keys to its own
+  drop-in `/etc/dnf/automatic.conf.d/60-lgp.conf`, the run time to
+  `/etc/systemd/system/dnf5-automatic.timer.d/60-lgp.conf`, and enables, disables and
+  re-arms `dnf5-automatic.timer` (`dnf-automatic.timer` is only an alias there, which
+  `systemctl enable` refuses) by the same rules as `dnf-automatic.timer`; unlinking
+  removes both drop-ins and puts the timer back as it was. Found in the distribution lab
+  (rows 91-93).
 - **An extension's record in `state.json` that does not read is no longer taken for an
   empty one.** lgp read such a record (written by a newer lgp, or damaged) as "nothing to
   undo", so the next refresh or `lgp leave` could forget packages lgp installed, services

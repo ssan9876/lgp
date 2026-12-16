@@ -45,7 +45,7 @@ Security filtering, WMI filters                                         sshd, su
   settings and screen
   lock, Group Policy (the user refresh interval and the change watch), and System:
   time servers (chrony or systemd-timesyncd: up to four domain controllers of the
-  domain, the one in the computer's site first, or a list), automatic updates (unattended-upgrades or dnf-automatic:
+  domain, the one in the computer's site first, or a list), automatic updates (unattended-upgrades, dnf-automatic, or dnf5's automatic plugin on Fedora 41 and later:
   off, download only, security or all updates, run and restart times) and the
   system journal (journald storage, size, retention); and in User Configuration, per
   user: GNOME wallpaper, screen saver, screen lock, favorite applications, network
@@ -730,7 +730,7 @@ controllers), and **Restricted Groups** ([below](#restricted-groups)).
 | Minimum password length | pwquality `minlen` |
 | Password must meet complexity requirements | pwquality `minclass = 3` (pwquality also refuses the user name) |
 | Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts); 0 = never (`99999`). Existing accounts: see below |
-| Minimum password age | `PASS_MIN_DAYS` (new accounts) |
+| Minimum password age | `PASS_MIN_DAYS` (new accounts); skipped where shadow-utils keeps no minimum (`chage` without `-m`, shadow-utils 4.20 on Fedora 45) |
 | Enforce password history | pam_pwhistory `remember` |
 | Account lockout threshold | pam_faillock `deny`, local accounts only |
 | Reset account lockout counter after | pam_faillock `fail_interval` |
@@ -998,8 +998,8 @@ or "AD enterprise root"); `lgp leave` removes them all.
 
 | Family | Tested as | Join | PAM hook (user policy, logon scripts) |
 |---|---|---|---|
-| Debian, Ubuntu, Mint, ... | Debian 13, Ubuntu 24.04 | automatic | automatic (`pam-auth-update`) |
-| RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9 | automatic | automatic (`authselect` custom profile) |
+| Debian, Ubuntu, Mint, ... | Debian 12 and 13, Ubuntu 22.04 and 24.04 | automatic | automatic (`pam-auth-update`) |
+| RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9, AlmaLinux 10, Fedora 45 | automatic | automatic (`authselect` custom profile) |
 | SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
 | Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
@@ -1053,6 +1053,10 @@ updates gets a warning, lgp leaves automatic updates to the distribution, and
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
 Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
 (Ubuntu 24.04 and Rocky Linux 9 clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
+Ubuntu 22.04, Debian 12, AlmaLinux 10 and Fedora 45 ran the lab's core rows against
+Windows Server 2025; the per-row results, with the two open issues (an environment
+`PATH` lost over ssh on Ubuntu 22.04, and `dnf remove lgp` taking SSSD with it), are in
+the [distribution matrix](docs/LAB.md#distribution-matrix).
 
 ## Installing
 
@@ -1087,6 +1091,43 @@ OpenLDAP client (`ldapsearch`), Samba client (`smbclient`), cifs-utils (Drive Ma
 tar xf lgp-v0.1.0-alpha.8-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
 sudo ./lgp join corp.example.com -U Administrator
 ```
+
+### Verifying a release
+
+lgp runs as root, so check what you downloaded before installing it. Releases after
+0.1.0-alpha.8 are signed by the release workflow itself, keylessly with
+[Sigstore](https://www.sigstore.dev/): there is no long-lived key to steal, and a
+signature only verifies if it was made by `.github/workflows/release.yml` in this
+repository, running for a release tag on GitHub's runners.
+
+Every file of a release (tarballs, packages, `SHA256SUMS`) has build provenance, which
+the [GitHub CLI](https://cli.github.com/) checks. Use gh 2.102.0 or later: older
+versions matched `--signer-workflow` against only the start of the signer's identity
+([GHSA-wjmr-j3rp-mh2g](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g)),
+and `--source-ref` needs 2.68.0. Name the release's tag in `--source-ref`, so that a
+file built by the workflow for a branch, or for another tag, does not pass:
+
+```bash
+gh attestation verify lgp_0.1.0-alpha.9-1_amd64.deb --repo ssan9876/lgp \
+  --signer-workflow ssan9876/lgp/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0-alpha.9
+```
+
+Without the GitHub CLI, check `SHA256SUMS` with [cosign](https://github.com/sigstore/cosign)
+3 or later and its signature bundle, `SHA256SUMS.sigstore.json` (signature, short-lived
+certificate and transparency log entry), both from the release, then check your files
+against the list:
+
+```bash
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/ssan9876/lgp/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+cosign prints `Verified OK`, and `sha256sum` prints `OK` for each file you have. To
+accept one release only, replace the regexp option with the exact identity, for example
+`--certificate-identity https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v0.1.0-alpha.9`.
 
 ## Building
 
