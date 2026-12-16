@@ -78,7 +78,7 @@ authselect's), `/etc/pam.d/*` and the Debian/SUSE profiles (`pam_setup`, `stack.
 
 | Site | What it does | Why it may |
 |---|---|---|
-| engine.rs `open_lock`, `open_old_lock` (`/run/lgp/refresh.lock`, `/run/lgp.lock`) | create and `flock` the refresh lock | **fixed here**: `/run/lgp.lock` was made 0644 (the umask's), so any user could open it, hold the lock, and stop every refresh (probe below). The lock is now `/run/lgp/refresh.lock`: `/run/lgp` must be root's and writable by root only, the file is made 0600 (`O_EXCL\|O_NOFOLLOW`), must be root's and 0600, and is never unlinked or replaced, so every lgp locks the same file. The old `/run/lgp.lock` is opened `O_NOFOLLOW` (made 0600 when missing, chmodded 0600 when others can read it, never unlinked) and locked after it, so an older lgp running during an upgrade still excludes the new one; when it is held, the holders' pids come from `/proc/locks`, and a lock no root process holds is ignored |
+| engine.rs `open_lock`, `open_old_lock` (`/run/lgp-refresh.lock`, `/run/lgp.lock`) | create and `flock` the refresh lock | **fixed here**: `/run/lgp.lock` was made 0644 (the umask's), so any user could open it, hold the lock, and stop every refresh (probe below). The lock is now `/run/lgp-refresh.lock`, directly in `/run` like the old one (the logon hook runs in sshd's SELinux domain, which may not use `/run/lgp`): `/run` must be root's and writable by root only, the file is made 0600 (`O_EXCL\|O_NOFOLLOW`), must be root's and 0600, and is never unlinked or replaced, so every lgp locks the same file. The old `/run/lgp.lock` is opened `O_NOFOLLOW` (made 0600 when missing, chmodded 0600 when others can read it, never unlinked) and locked after it, so an older lgp running during an upgrade still excludes the new one. When it is held, the holders' pids come from `/proc/locks`; lgp waits only for a holder that runs as root and whose `/proc/<pid>/exe` is `/usr/sbin/lgp` or this lgp's program (` (deleted)` after an upgrade taken off), logging its pid once. Any other holder (a user's process, a set-uid program a user started) is ignored, and so is a busy lock with no holder listed on two checks in a row (its locker exited and a child kept the descriptor, or another pid namespace). **Not yet checked in the lab**: that the logon hook may create and take the new lock on Rocky with SELinux enforcing |
 | engine.rs `LogonPending` (`/run/lgp/logon-pending/<pid>`) | empty marker file, removed on drop | root's folder; content does not matter |
 | engine.rs `prune_gpo_cache` | `remove_dir_all` of `/var/cache/lgp/gpo/<entry>` | root's folder; `remove_dir_all` does not follow links |
 | join.rs `install_binary` (`/usr/sbin/lgp`) | installs the running binary on tarball installs | **moved onto `write_atomic`**: `std::fs::copy` over it failed with "Text file busy" while the service ran it (probe below), and a copy cut short left a broken binary |
@@ -120,8 +120,14 @@ No `cp`, `mv`, `install`, `tee` or `sed -i` is run.
   `lgp --root R update` was still waiting when `timeout 5` killed it (exit 124). After
   the fix: `-rw-------`, nobody's flock "Permission denied", root's update exit 0.
   With an old 0644 `/run/lgp.lock` that `nobody` had already locked: root's update
-  exits 0 at once, and the old lock is chmodded `-rw-------`; held by root instead (an
-  older lgp), root's update waits for it. Tests: `the_refresh_lock_is_root_only`.
+  exits 0 at once, and the old lock is chmodded `-rw-------`. Holders of the old lock
+  (`target/probes/lock-holders.sh` in the task's worktree): `nobody` locked it and
+  exec'd the set-uid `passwd` (uids `65534 0 0 0`): ignored, exit 0; a shell kept the
+  descriptor `flock(1)` locked and exited (no line in `/proc/locks`): ignored, exit 0;
+  an lgp started from a copy that was then replaced (`exe` reads `... (deleted)`) held
+  it: the new lgp from that path waited (exit 124 at `timeout 3`) and logged "waiting
+  for lgp process <pid>". Tests: `the_refresh_lock_is_root_only`,
+  `flock_holders_are_read_from_proc_locks`.
 - **User environment file** (found by the review of this task): `truncate -s 1G` on
   the user's own `/etc/lgp/user-environment/<uid>.sh` made root's refresh peak at
   2.1 GB; now the sync fails at once with "larger than 16 MiB".

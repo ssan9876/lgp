@@ -89,11 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was made readable by all (0644), and `flock` needs only a file opened for reading, so
   a user who held the lock (`flock /run/lgp.lock sleep infinity`) made the service's
   computer refreshes and `lgp update` wait for ever and logons give up on user policy.
-  The lock is now `/run/lgp/refresh.lock`, root's alone (0600) in a folder only root
-  can write to, and never deleted or replaced, so every lgp locks the same file. The old
-  `/run/lgp.lock` is still taken after it, so an older lgp's daemon running during the
-  upgrade and the new lgp never refresh at once; a lock on it held by a process that is
-  not root's (a user who opened it before the upgrade) is ignored, and it is made 0600.
+  The lock is now `/run/lgp-refresh.lock`, root's alone (0600), and never deleted or
+  replaced, so every lgp locks the same file. The old `/run/lgp.lock` is still taken
+  after it, so an older lgp's daemon running during the upgrade and the new lgp never
+  refresh at once (the wait is logged with the older lgp's pid); a lock on it is ignored
+  unless `/proc/locks` lists an lgp process running as root as its holder (a user who
+  opened it before the upgrade, also one who then started a set-uid program, or a holder
+  the kernel does not list on two checks in a row), and it is made 0600. Not yet checked
+  in the lab: that the logon hook may take the new lock on Rocky with SELinux enforcing.
 - **Any local user could make a refresh run out of memory**: lgp read the files it
   manages whole, and the user's own environment file
   (`/etc/lgp/user-environment/<uid>.sh`, User Configuration > Preferences > Environment)

@@ -106,13 +106,15 @@ pub fn logon_pending(sys: &Sys) -> bool {
 }
 
 /// The refresh lock. `flock` needs only an open file, so the lock must be one
-/// no other user can open: made 0600 in a folder only root can write to, and
-/// never unlinked or replaced, so every lgp locks the same file.
-pub const LOCK: &str = "/run/lgp/refresh.lock";
+/// no other user can open: made 0600, root's, and never unlinked or replaced,
+/// so every lgp locks the same file. Directly in `/run`, which only root can
+/// write to, like the old lock: under SELinux the logon hook runs in sshd's
+/// domain, which may not use `/run/lgp`.
+pub const LOCK: &str = "/run/lgp-refresh.lock";
 /// The lock of lgp 0.1.0-alpha.8 and earlier, made 0644, so any user could
 /// hold it and stop every refresh. Still taken after [`LOCK`], so an older lgp
 /// running during an upgrade (its daemon until the restart) and this one never
-/// refresh at once; a lock on it that root does not hold is ignored.
+/// refresh at once; a lock on it that no root lgp process holds is ignored.
 pub const OLD_LOCK: &str = "/run/lgp.lock";
 
 /// Serializes refreshes (daemon, `lgp update`, PAM) with an exclusive flock.
@@ -151,17 +153,34 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
     }
     let old_path = sys.path(OLD_LOCK);
     let Some(old) = open_old_lock(&old_path)? else { return Ok(RefreshLock { _file: file, _old: None }) };
-    loop {
+    let (mut unlisted, mut logged) = (0, false);
+    let ignored = loop {
         if flock(&old, libc::LOCK_EX | libc::LOCK_NB).with_context(|| format!("cannot lock {}", old_path.display()))? {
             return Ok(RefreshLock { _file: file, _old: Some(old) });
         }
-        // `None`: released since the try, or not listed; try again.
-        if old_lock_held_by_root(&old) == Some(false) {
-            log::warn!("{} is locked by a process that is not root's; ignored (an older lgp made it readable by every user)", old_path.display());
-            return Ok(RefreshLock { _file: file, _old: None });
+        match old_lock_holder(&old) {
+            OldHolder::Lgp(pid) => {
+                unlisted = 0;
+                if !logged {
+                    log::info!("waiting for lgp process {pid}, an older lgp, to release {}", old_path.display());
+                    logged = true;
+                }
+            }
+            OldHolder::Other => break "a process that is not a root lgp",
+            // Released between the try and the read, or held by a process the
+            // kernel does not list (it exited, its child kept the descriptor;
+            // or another pid namespace). An older lgp is always listed.
+            OldHolder::Unlisted => {
+                unlisted += 1;
+                if unlisted >= 2 {
+                    break "no process listed in /proc/locks";
+                }
+            }
         }
         busy()?;
-    }
+    };
+    log::warn!("{} is locked by {ignored}; ignored (an older lgp made it readable by every user)", old_path.display());
+    Ok(RefreshLock { _file: file, _old: None })
 }
 
 /// `flock` with `flags`: `Ok(false)` when another holds it (`LOCK_NB`).
@@ -178,33 +197,16 @@ fn flock(file: &std::fs::File, flags: i32) -> std::io::Result<bool> {
     }
 }
 
-/// The uid whose lock on [`OLD_LOCK`] is waited for: root (lgp's own), in
-/// tests whoever runs them, or the uid a test sets to play another user.
-fn lock_owner_uid() -> u32 {
-    #[cfg(test)]
-    if let Some(uid) = LOCK_TRUSTED_FOR_TESTS.with(|t| t.get()) {
-        return uid;
-    }
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests: the uid a holder of the old lock must have to be waited for.
-    static LOCK_TRUSTED_FOR_TESTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
 /// Opens [`LOCK`], making it (0600, `O_EXCL|O_NOFOLLOW`) the first time. Its
 /// folder must be one only root can write to, and the file root's and private:
 /// anything else is an error, never fixed by replacing the file, which another
 /// lgp may hold.
 fn open_lock(p: &std::path::Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     // SAFETY: geteuid has no preconditions.
     let owner = unsafe { libc::geteuid() };
     let dir = p.parent().context("the lock has no folder")?;
-    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let d = std::fs::symlink_metadata(dir).with_context(|| format!("cannot read {}", dir.display()))?;
     if !d.is_dir() || d.uid() != owner || d.mode() & 0o002 != 0 || (d.mode() & 0o020 != 0 && d.gid() != 0) {
         anyhow::bail!("{} must be a folder that only root can write to, for the refresh lock", dir.display());
@@ -246,19 +248,79 @@ fn open_old_lock(p: &std::path::Path) -> Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
-/// Whether a holder of `file`'s flock, as `/proc/locks` lists it, runs as root
-/// (an older lgp). `Some(false)`: only other users hold it, or holders whose
-/// process is gone; `None`: no holder listed (released since).
-fn old_lock_held_by_root(file: &std::fs::File) -> Option<bool> {
+/// Who holds the flock on [`OLD_LOCK`], as `/proc/locks` lists it.
+#[derive(Debug, PartialEq)]
+enum OldHolder {
+    /// An lgp process running as root: an older lgp, waited for.
+    Lgp(u32),
+    /// Only other processes: a user's (or a set-uid program a user started
+    /// while holding it), ignored.
+    Other,
+    /// No holder listed.
+    Unlisted,
+}
+
+fn old_lock_holder(file: &std::fs::File) -> OldHolder {
     use std::os::unix::fs::MetadataExt;
-    let m = file.metadata().ok()?;
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    let Ok(m) = file.metadata() else { return OldHolder::Unlisted };
+    #[cfg(test)]
+    let locks = LOCK_TEST.with(|t| t.borrow().proc_locks.clone()).map_or_else(|| std::fs::read_to_string("/proc/locks"), Ok);
+    #[cfg(not(test))]
+    let locks = std::fs::read_to_string("/proc/locks");
+    let Ok(locks) = locks else { return OldHolder::Unlisted };
     let holders = flock_holders(&locks, dev_major(m.dev()), dev_minor(m.dev()), m.ino());
     if holders.is_empty() {
-        return None;
+        return OldHolder::Unlisted;
     }
-    let owner = lock_owner_uid();
-    Some(holders.iter().any(|pid| euid_of(*pid) == Some(owner)))
+    holders.into_iter().find(|pid| is_root_lgp(*pid)).map_or(OldHolder::Other, OldHolder::Lgp)
+}
+
+/// Whether process `pid` runs lgp as root: its euid is root's (a set-uid
+/// program started by a user has it too) and its program is lgp's,
+/// `/usr/sbin/lgp` or this one's, also after an upgrade replaced it
+/// (`/proc/<pid>/exe` then reads `<path> (deleted)`). lgp is not set-uid, so a
+/// user cannot have both.
+fn is_root_lgp(pid: u32) -> bool {
+    #[allow(unused_mut)]
+    // SAFETY: geteuid has no preconditions.
+    let mut root = unsafe { libc::geteuid() };
+    #[allow(unused_mut)]
+    let mut programs = vec![std::path::PathBuf::from(crate::config::INSTALLED_BINARY)];
+    programs.extend(std::fs::read_link("/proc/self/exe").ok().map(|p| program_of(&p)));
+    #[cfg(test)]
+    LOCK_TEST.with(|t| {
+        let t = t.borrow();
+        root = t.root.unwrap_or(root);
+        if let Some(p) = &t.programs {
+            programs = p.clone();
+        }
+    });
+    euid_of(pid) == Some(root) && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| programs.contains(&program_of(&exe)))
+}
+
+/// A `/proc/<pid>/exe` link's program, without the ` (deleted)` the kernel adds
+/// once the file was replaced.
+fn program_of(exe: &std::path::Path) -> std::path::PathBuf {
+    let s = exe.as_os_str().as_encoded_bytes();
+    let s = s.strip_suffix(b" (deleted)").unwrap_or(s);
+    // SAFETY: a prefix of an OsStr's bytes cut before an ASCII suffix is still valid.
+    std::path::PathBuf::from(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(s) })
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct LockTest {
+    /// The euid a root lgp holder must have (default: the test's own).
+    root: Option<u32>,
+    /// The programs that count as lgp (default: `/usr/sbin/lgp` and the test binary).
+    programs: Option<Vec<std::path::PathBuf>>,
+    /// `/proc/locks` as read (default: the real one).
+    proc_locks: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCK_TEST: std::cell::RefCell<LockTest> = std::cell::RefCell::default();
 }
 
 /// The pids holding a flock on inode `ino` of device `major:minor`, from `/proc/locks`
@@ -275,12 +337,14 @@ fn flock_holders(locks: &str, major: u64, minor: u64, ino: u64) -> Vec<u32> {
         .collect()
 }
 
+/// glibc's `major()`.
 fn dev_major(dev: u64) -> u64 {
-    ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)
 }
 
+/// glibc's `minor()`.
 fn dev_minor(dev: u64) -> u64 {
-    (dev & 0xff) | ((dev >> 12) & !0xff)
+    (dev & 0xff) | ((dev >> 12) & 0xffff_ff00)
 }
 
 /// The effective uid of process `pid`, from `/proc/<pid>/status`.
@@ -778,29 +842,49 @@ mod tests {
         drop(lock_within(&sys, Some(std::time::Duration::from_secs(1))).unwrap());
 
         // A user holds the old 0644 lock (opened before the upgrade): ignored,
-        // and the old lock is no longer readable by others. The test's own uid
-        // plays the user: the uid waited for is set to another one.
+        // and its read bits are taken away. Played by this process, made not to
+        // count as a root lgp: by its uid, then by its program (a set-uid
+        // program a user started has root's euid but is not lgp).
         std::fs::set_permissions(sys.path(OLD_LOCK), std::fs::Permissions::from_mode(0o644)).unwrap();
         let theirs = std::fs::File::open(sys.path(OLD_LOCK)).unwrap();
         assert!(flock(&theirs, libc::LOCK_EX | libc::LOCK_NB).unwrap());
-        LOCK_TRUSTED_FOR_TESTS.with(|t| t.set(Some(lock_owner_uid().wrapping_add(1))));
-        let held = lock_within(&sys, Some(std::time::Duration::from_secs(2)));
-        LOCK_TRUSTED_FOR_TESTS.with(|t| t.set(None));
-        let held = held.unwrap();
-        assert!(held._old.is_none());
+        let ignored = |set: &dyn Fn(&mut LockTest)| {
+            LOCK_TEST.with(|t| set(&mut t.borrow_mut()));
+            let start = std::time::Instant::now();
+            let held = lock_within(&sys, Some(std::time::Duration::from_secs(5)));
+            LOCK_TEST.with(|t| *t.borrow_mut() = LockTest::default());
+            let held = held.unwrap();
+            assert!(held._old.is_none());
+            start.elapsed()
+        };
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        ignored(&|t| t.root = Some(me.wrapping_add(1)));
         assert_eq!(mode(OLD_LOCK), 0o600);
+        ignored(&|t| t.programs = Some(vec!["/usr/bin/passwd".into()]));
+        // Busy but no holder listed (the locker exited and its child kept the
+        // descriptor, or another pid namespace): ignored after two checks.
+        let waited = ignored(&|t| t.proc_locks = Some(String::new()));
+        assert!(waited >= std::time::Duration::from_millis(200), "{waited:?}");
         assert_eq!(ino(LOCK), first);
-        drop((held, theirs));
+        drop(theirs);
     }
 
-    /// `/proc/locks` lines: holders of a flock on the inode, not its waiters nor POSIX locks.
+    /// `/proc/locks` lines: holders of a flock on the inode, not its waiters nor
+    /// POSIX locks; device numbers split as glibc does, minors past 255 too.
     #[test]
     fn flock_holders_are_read_from_proc_locks() {
         let locks = "1: FLOCK  ADVISORY  WRITE 1234 08:01:5678 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 99 08:01:5678 0 EOF\n2: POSIX  ADVISORY  WRITE 7 08:01:5678 0 EOF\n3: FLOCK  ADVISORY  WRITE 55 08:01:9999 0 EOF\n4: FLOCK  ADVISORY  WRITE 66 103:02:5678 0 EOF\n";
         assert_eq!(flock_holders(locks, 8, 1, 5678), [1234]);
         assert_eq!(flock_holders(locks, 0x103, 2, 5678), [66]);
         assert!(flock_holders(locks, 8, 1, 1).is_empty());
-        assert_eq!((dev_major(0x801), dev_minor(0x801)), (8, 1));
+        for (major, minor) in [(8, 1), (259, 70_000), (0x12345, 0x123456)] {
+            let dev = libc::makedev(major, minor);
+            assert_eq!((dev_major(dev), dev_minor(dev)), (u64::from(major), u64::from(minor)));
+        }
+        // An older lgp's program after an upgrade replaced it.
+        assert_eq!(program_of(std::path::Path::new("/usr/sbin/lgp (deleted)")), std::path::PathBuf::from("/usr/sbin/lgp"));
+        assert_eq!(program_of(std::path::Path::new("/usr/sbin/lgp")), std::path::PathBuf::from("/usr/sbin/lgp"));
     }
 
     fn fixture<'a>(sys: &'a Sys, snap: Snapshot, wmi: HashMap<String, (String, String)>, fail: bool) -> Fixture<'a> {
