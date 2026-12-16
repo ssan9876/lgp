@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **apt and dnf repositories**: the release workflow publishes signed repositories on
+  GitHub Pages (`https://ssan9876.github.io/lgp`), channel `stable` for releases and
+  `testing` for releases and pre-releases, for x86_64 and aarch64, so `apt upgrade` and
+  `dnf upgrade` keep lgp current. apt checks the signed `InRelease`; dnf checks the
+  signed `repomd.xml` and each package's signature. Setup in README, "Installing from the
+  package repositories"; they go live once the repository key is set up
+  ([docs/maintainers.md](docs/maintainers.md)).
 - **`schema_version` in `lgp result --json`**: the JSON now starts with
   `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
   (JSON Schema draft 2020-12) describes it. The saved results in `/var/lib/lgp/rsop/`
