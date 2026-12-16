@@ -32,7 +32,15 @@ fn ac1_success_is_0() {
 
 #[test]
 fn ac1_usage_errors_are_2() {
-    for args in [&[][..], &["bogus"], &["update", "--bogus"], &["join"], &["result", "--json", "--html", "-"], &["result", "--all-users"], &["result", "--all-users", "--json"]] {
+    for args in [
+        &[][..],
+        &["bogus"],
+        &["update", "--bogus"],
+        &["join"],
+        &["result", "--json", "--html", "-"],
+        &["result", "--all-users"],
+        &["result", "--all-users", "--json"],
+    ] {
         let out = lgp(args);
         assert_eq!(out.status.code(), Some(2), "lgp {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }

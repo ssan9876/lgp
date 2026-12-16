@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
 
+### Fixed
+
+- **`lgp result --all-users --json` is a usage error (exit 2)**, as documented: the
+  parser waived `--all-users`' need for `--html` because `--html` conflicts with
+  `--json`, so the command printed the computer's JSON and exited 0, leaving out the
+  users it was asked for. `--all-users` has no JSON form; read each user's result with
+  `lgp result --user <USER> --json`.
+
 ## [0.1.0-alpha.8] - 2026-12-15
 
 ### Changed

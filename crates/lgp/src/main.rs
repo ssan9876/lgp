@@ -83,7 +83,10 @@ enum Command {
         #[arg(long, value_name = "FILE", conflicts_with = "json")]
         html: Option<PathBuf>,
         /// With --html: add every user's saved result
-        #[arg(long, requires = "html", conflicts_with = "user")]
+        // conflicts_with json too: clap waives `requires = "html"` when html
+        // conflicts with a flag given, so `--all-users --json` printed the
+        // computer's JSON and exited 0.
+        #[arg(long, requires = "html", conflicts_with_all = ["user", "json"])]
         all_users: bool,
     },
     /// Background refresh loop (run by lgp.service)
@@ -498,6 +501,7 @@ mod tests {
         // --json with --html, and --all-users without --html, are usage errors.
         assert!(cli(&[&html[..], &["--json"]].concat()).is_err());
         assert!(cli(&["--all-users"]).is_err());
+        assert!(cli(&["--all-users", "--json"]).is_err(), "clap waives --html when --json conflicts with it");
     }
 
     #[test]

@@ -28,8 +28,8 @@ use crate::sys::{self, Sys};
 use crate::{config, Cli, Exit};
 use clap::Parser;
 use lgp_core::defs::{Definitions, PolicyState, PolicySummary};
-use lgp_core::gpo::{Gpo, Scope};
 use lgp_core::gplink::{GpLink, LINK_DISABLED};
+use lgp_core::gpo::{Gpo, Scope};
 use lgp_core::regpol::{self, PolEntry, RegValue};
 use lgp_core::resolve::{AppliedGpo, DeniedGpo, DenyReason, Som, SomKind};
 use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
@@ -364,7 +364,13 @@ fn every_field(scope: Scope) -> Rsop {
     }
     let items: Vec<ItemResult> = outcomes
         .iter()
-        .map(|&outcome| ItemResult { gpo: "Linux Baseline".into(), kind: "Local user".into(), name: "svc-backup".into(), outcome, detail: Some("useradd exited 9".into()) })
+        .map(|&outcome| ItemResult {
+            gpo: "Linux Baseline".into(),
+            kind: "Local user".into(),
+            name: "svc-backup".into(),
+            outcome,
+            detail: Some("useradd exited 9".into()),
+        })
         .collect();
     let extensions = statuses
         .iter()
@@ -464,7 +470,8 @@ fn ac3_the_validator_rejects_a_renamed_removed_or_mistyped_field() {
     let good = serde_json::to_value(every_field(Scope::Machine)).unwrap();
     let mut v = Validator::new();
     v.check("every field", &good);
-    let breaks: [(&str, fn(&mut Value)); 7] = [
+    type Break = fn(&mut Value);
+    let breaks: [(&str, Break); 7] = [
         ("removed field", |d| {
             d.as_object_mut().unwrap().remove("online");
         }),

@@ -140,7 +140,7 @@ Defined with clap in `crates/lgp/src/main.rs` (`Cli`, `Command`) and
 | `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <DN>`, `--computer-name <NAME>`, `--dc <HOST>`, `--password-stdin`, `--no-install`, `--fully-qualified-names` |
 | `lgp leave` | `-U`/`--user <USER>`, `--password-stdin`, `--keep-policy` |
 | `lgp update` | `--force`, `--user <USER>`, `--dry-run` |
-| `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user`) |
+| `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user` or `--json`) |
 | `lgp admx` | `--out <DIR>` (default `admx`), `--lang <LANG>` (default `en-US`) |
 | `lgp policies` | none |
 | `lgp daemon` (hidden) | none. Run by `lgp.service`. |
