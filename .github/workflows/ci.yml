@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Daily, so a new RustSec advisory against a locked dependency shows up
+  # without a push. Only the cargo deny job runs on the schedule.
+  schedule:
+    - cron: "23 5 * * *"
 
 permissions:
   contents: read
@@ -18,6 +22,7 @@ env:
 jobs:
   fmt:
     name: rustfmt
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -28,6 +33,7 @@ jobs:
 
   clippy:
     name: clippy
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -37,8 +43,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --locked -- -D warnings
 
+  # Supply chain: RustSec advisories, licenses, banned or duplicate crates and
+  # crate sources, against the committed Cargo.lock; policy in deny.toml.
+  # Advisories run apart from the rest so a newly published advisory does not
+  # hide a license or source failure, and the job name says which one failed.
+  deny:
+    name: cargo deny (${{ matrix.checks }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [advisories, bans licenses sources]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features --locked
+          command: check
+          command-arguments: ${{ matrix.checks }}
+
   test:
     name: test (${{ matrix.toolchain }})
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -58,6 +84,7 @@ jobs:
 
   packages:
     name: packages (.deb, .rpm)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

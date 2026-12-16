@@ -10,6 +10,9 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ssan9876/lgp"
 rust-version = "1.85"
+# lgp ships as binaries and packages, not on crates.io. Unpublishable crates may
+# depend on each other by path alone (cargo deny's wildcard check, deny.toml).
+publish = false
 
 [workspace.dependencies]
 lgp-core = { path = "crates/lgp-core" }

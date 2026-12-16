@@ -338,6 +338,9 @@ fn main() {
 }
 
 #[cfg(test)]
+mod compat_doc_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
