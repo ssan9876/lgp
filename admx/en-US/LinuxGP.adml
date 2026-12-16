@@ -16,7 +16,7 @@
       <string id="Cat_Linux_Services">Services</string>
       <string id="Cat_Linux_Firewall">Firewall</string>
       <string id="Cat_Linux_Environment">Environment</string>
-      <string id="Cat_Linux_Security">Local Account Security</string>
+      <string id="Cat_Linux_Security">Security</string>
       <string id="Cat_Linux_Desktop">Desktop (GNOME)</string>
       <string id="Cat_Linux_GroupPolicy">Group Policy</string>
       <string id="Cat_Linux_System">System</string>

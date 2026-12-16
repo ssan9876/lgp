@@ -35,5 +35,8 @@ pub mod secdesc;
 pub mod sid;
 pub mod wmi;
 
+#[cfg(test)]
+mod frozen_tests;
+
 /// The built-in Linux policy definitions shipped with lgp.
 pub const BUILTIN_DEFINITIONS_YAML: &str = include_str!("../../../policies/linux.yaml");

@@ -751,7 +751,7 @@ until `libpam-pwquality` is installed (the lgp package recommends it), and `lgp 
 says "written, but not enforced" until then.
 
 **Existing local accounts keep their password ages** unless the Linux policy *Apply
-password age policy to existing local accounts* (Local Account Security) is enabled.
+password age policy to existing local accounts* (Linux > Security) is enabled.
 Windows applies the domain's maximum password age to every local account at once,
 except those with "Password never expires"; on Linux that would let the Default Domain
 Policy (42 days) start expiring the passwords of accounts that never expired before. With
@@ -947,7 +947,7 @@ on RHEL), curl, package managers and most programs read.
 * **Enterprise roots**: the certificates in `CN=Certification Authorities,CN=Public Key
   Services,CN=Services` of the configuration partition, where an enterprise CA (AD CS)
   publishes itself and `certutil -dspublish -f ca.cer RootCA` puts a CA. They are trusted
-  by default; Administrative Templates > Linux > Local Account Security > *Trust the
+  by default; Administrative Templates > Linux > Security > *Trust the
   enterprise root CAs published in Active Directory* Disabled turns them off. When the
   domain cannot be reached, the set read last stays.
 * **NTAuth (opt-in)**: *Trust the NTAuth store for smart-card logon (SSSD)* Enabled writes
