@@ -68,8 +68,11 @@ pub struct LeaveArgs {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct JoinState {
-    /// How the PAM hook was installed: "debian", "authselect:<previous profile>", or "manual".
+    /// How the PAM hook was installed: "debian", "authselect:<previous profile>",
+    /// "suse", "arch", or "manual".
     pam: String,
+    /// The PAM files lgp added its lines to ([`pam_setup::edit_stack`]: SUSE, Arch).
+    pam_files: Vec<pam_setup::Edited>,
     sssd_was_enabled: bool,
     keytab_existed: bool,
     /// PAM and NSS before join installed packages; None for joins by 0.1.0-alpha.1.
@@ -98,7 +101,8 @@ pub fn required_packages(family: Family) -> Vec<&'static str> {
             "authselect",
             "cifs-utils",
         ],
-        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client", "cifs-utils"],
+        // pam-config: how join puts SSSD in PAM (Tumbleweed and Leap 16 may come without it).
+        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client", "cifs-utils", "pam-config"],
         Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient", "cifs-utils"],
         Family::Unknown => vec![],
     }
@@ -173,10 +177,11 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
     st.save(sys)
 }
 
-/// The keytab, SSSD and /etc/hosts line as they were before the first attempt.
-/// A failed attempt may have changed all three; measured again, leave would
-/// keep the computer account's key and SSSD as the computer's own. Only a
-/// failed attempt leaves join's record without lgp.toml, so its values win.
+/// The keytab, SSSD and /etc/hosts line as they were before the first attempt,
+/// and the PAM files it added lgp's lines to. A failed attempt may have changed
+/// them all; measured again, leave would keep the computer account's key, SSSD
+/// and lgp's PAM lines as the computer's own. Only a failed attempt leaves join's
+/// record without lgp.toml, so its values win.
 fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState> {
     if st.cse.contains_key(OWNER) {
         let earlier: JoinState = st.cse_get(OWNER);
@@ -185,6 +190,7 @@ fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState
             sssd_was_enabled: earlier.sssd_was_enabled,
             before: Some(before),
             hosts: earlier.hosts,
+            pam_files: earlier.pam_files,
             ..Default::default()
         });
     }
@@ -295,6 +301,18 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
     }
     js.pam = pam_setup::configure(sys, &distro)?;
+    let (how, recorded) = (js.pam.clone(), js.pam_files.clone());
+    let stack = pam_setup::edit_stack(sys, &how, &recorded, &mut |files| {
+        js.pam_files = files.to_vec();
+        save_record(sys, &mut st, &js)
+    })?;
+    js.pam_files = stack.edited;
+    for c in &stack.changes {
+        println!("    PAM: {c}");
+    }
+    for w in &stack.warnings {
+        println!("    warning: {w}");
+    }
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
 
@@ -354,8 +372,18 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
         changed.push(format!("created {PAM_ENV_FILE}"));
     }
-    let js: JoinState = State::load(sys)?.cse_get(OWNER);
+    let mut st = State::load(sys)?;
+    let mut js: JoinState = st.cse_get(OWNER);
     changed.extend(pam_setup::refresh(sys, &js.pam)?);
+    let (how, recorded) = (js.pam.clone(), js.pam_files.clone());
+    let stack = pam_setup::edit_stack(sys, &how, &recorded, &mut |files| {
+        js.pam_files = files.to_vec();
+        save_record(sys, &mut st, &js)
+    })?;
+    for w in &stack.warnings {
+        log::warn!("PAM: {w}");
+    }
+    changed.extend(stack.changes);
     Ok(changed)
 }
 
@@ -425,8 +453,10 @@ fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<
     }
     // Writing nsswitch.conf on an authselect system would replace its symlink
     // with a file; the custom/lgp profile adds sss there instead.
+    // On SUSE with only /usr/etc/nsswitch.conf, the file written is a new one,
+    // which leave deletes.
     if !pam_setup::uses_authselect(sys, distro) {
-        if let Some(ns) = sys.read_string_opt("/etc/nsswitch.conf")?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
+        if let Some(ns) = pam_setup::nsswitch_text(sys)?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
             desired.push(DesiredFile::new("/etc/nsswitch.conf", ns, 0o644));
         }
     }
@@ -583,7 +613,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let mut warnings = Vec::new();
     step("Removing SSSD and the lgp hook from PAM");
     // Leave must get to the end even when a step fails: report it instead.
-    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &mut warnings) {
+    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &js.pam_files, &mut warnings) {
         warnings.push(format!("PAM was not restored: {e:#}"));
     }
     drop(lock);
@@ -736,6 +766,35 @@ mod tests {
         assert!(has_nsswitch(&rocky), "no authselect: lgp edits nsswitch.conf itself");
         install(&sys, "authselect");
         assert!(!has_nsswitch(&rocky));
+    }
+
+    /// AC1 (Tumbleweed, Leap 16: /usr/etc/nsswitch.conf only): join writes
+    /// /etc/nsswitch.conf from the vendor file with `sss`; leave deletes it, as there
+    /// was none, and the vendor file is never written.
+    #[test]
+    fn suse_vendor_nsswitch_gets_an_etc_copy_that_leave_deletes() {
+        let (_d, sys, _fake) = testing::sys();
+        let vendor = "passwd:\t\tcompat systemd\ngroup:\t\tcompat [SUCCESS=merge] systemd\nhosts:\t\tfiles dns\n";
+        sys.write_file("/usr/etc/nsswitch.conf", vendor.as_bytes(), 0o644).unwrap();
+        let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
+        let desired: Vec<DesiredFile> = join_files(&sys, &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
+        assert_eq!(desired[0].content, b"passwd:\t\tcompat systemd sss\ngroup:\t\tcompat [SUCCESS=merge] systemd sss\nhosts:\t\tfiles dns\n");
+        let mut st = State::default();
+        state::sync_files(&sys, &mut st, OWNER, &desired, &mut Vec::new(), None).unwrap();
+        state::sync_files(&sys, &mut st, OWNER, &[], &mut Vec::new(), None).unwrap();
+        assert!(!sys.exists("/etc/nsswitch.conf"));
+        assert_eq!(std::fs::read_to_string(sys.path("/usr/etc/nsswitch.conf")).unwrap(), vendor);
+    }
+
+    /// A join that failed after adding lgp's PAM lines keeps their record for the next
+    /// attempt, so leave still takes them out.
+    #[test]
+    fn a_retried_join_keeps_the_pam_files_record() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut st = State::default();
+        let edited = vec![pam_setup::Edited { path: "/etc/pam.d/system-login".into(), copied: None }];
+        st.cse_set(OWNER, &JoinState { pam: "arch".into(), pam_files: edited.clone(), ..Default::default() });
+        assert_eq!(record_before_join(&sys, &st, Before::default()).unwrap().pam_files, edited);
     }
 
     fn joined(sys: &Sys, js: &JoinState) {
