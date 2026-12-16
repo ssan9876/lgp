@@ -85,10 +85,7 @@ fn random() -> u64 {
 
 pub fn run(sys: &Sys) -> Result<()> {
     log::info!("lgp daemon started");
-    match crate::join::refresh_join_files(sys) {
-        Ok(changed) => changed.iter().for_each(|c| log::info!("upgraded join setup: {c}")),
-        Err(e) => log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}"),
-    }
+    upgrade_join_setup(sys);
     let watched = Mutex::new(Watched::default());
     std::thread::scope(|scope| {
         scope.spawn(|| supervise("the session watch", RESTART_PAUSE, None, || crate::sessions::watch(sys)));
@@ -96,6 +93,24 @@ pub fn run(sys: &Sys) -> Result<()> {
         scope.spawn(|| supervise("the change watch", RESTART_PAUSE, None, || watch_loop(sys, &watched)));
         refresh_loop(sys)
     })
+}
+
+/// At start: brings what an earlier lgp's join set up to this version. On a state a
+/// newer lgp wrote, leave and join refuse too, so it names the lgp to install instead.
+fn upgrade_join_setup(sys: &Sys) {
+    match crate::join::refresh_join_files(sys) {
+        Ok(changed) => changed.iter().for_each(|c| log::info!("upgraded join setup: {c}")),
+        Err(e) => match e.chain().find_map(|c| c.downcast_ref::<crate::state::NewerFormat>()) {
+            Some(n) => log::error!(
+                "{} was written by a newer lgp (format {}; this lgp reads up to {}): install that lgp version or a newer one; \
+                 until then no policy refresh runs, and the file is left as it is",
+                n.path,
+                n.found,
+                n.known
+            ),
+            None => log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}"),
+        },
+    }
 }
 
 /// How long a thread that stopped waits before it starts again.
@@ -1481,6 +1496,37 @@ mod tests {
 
     fn at(lines: &[(log::Level, String)], level: log::Level) -> Vec<String> {
         lines.iter().filter(|(l, _)| *l == level).map(|(_, m)| m.clone()).collect()
+    }
+
+    /// iface-state-version: at start on a state a newer lgp wrote, the daemon says
+    /// to install that lgp, not to leave and join (both refuse that state), and
+    /// leaves the file as it is; any other failure keeps the leave-and-join hint.
+    #[test]
+    fn state_version_a_newer_state_at_start_names_the_lgp_to_install() {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(
+            crate::config::CONFIG_PATH,
+            b"domain = \"corp.example.com\"\nrealm = \"CORP.EXAMPLE.COM\"\ncomputer_account = \"LINUX01$\"\nkeytab = \"/etc/krb5.keytab\"\n",
+            0o644,
+        )
+        .unwrap();
+        let newer = br#"{"format": 2, "files": {}, "cse": {}}"#;
+        sys.write_file(crate::state::STATE_FILE, newer, 0o600).unwrap();
+        let lines = logged(|| upgrade_join_setup(&sys));
+        let errors = at(&lines, log::Level::Error);
+        assert_eq!(errors.len(), 1, "{lines:?}");
+        assert!(
+            errors[0].contains("written by a newer lgp (format 2; this lgp reads up to 1)") && errors[0].contains("install that lgp version or a newer one"),
+            "{}",
+            errors[0]
+        );
+        assert!(lines.iter().all(|(_, m)| !m.contains("lgp leave")), "{lines:?}");
+        assert_eq!(sys.read_opt(crate::state::STATE_FILE).unwrap().unwrap(), newer);
+
+        sys.write_file(crate::state::STATE_FILE, b"{", 0o600).unwrap();
+        let lines = logged(|| upgrade_join_setup(&sys));
+        let warnings = at(&lines, log::Level::Warn);
+        assert!(warnings.len() == 1 && warnings[0].contains("run `lgp leave` and `lgp join`") && warnings[0].contains("corrupt"), "{lines:?}");
     }
 
     /// What ldapsearch printed in the lab after the client's clock stepped an

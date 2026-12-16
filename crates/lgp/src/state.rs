@@ -43,6 +43,27 @@ fn migrate_state(from: u32, value: Value) -> Result<Value> {
 /// The field that holds a record's format.
 const FORMAT_FIELD: &str = "format";
 
+/// A versioned record of a format newer than this lgp reads (a downgrade): typed,
+/// so that a caller can tell it from a damaged file and say what to install.
+#[derive(Debug)]
+pub struct NewerFormat {
+    pub path: String,
+    pub found: u32,
+    pub known: u32,
+}
+
+impl std::fmt::Display for NewerFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is in format {}, written by a newer lgp; this lgp reads formats up to {}. It was left unchanged: install the newer lgp again",
+            self.path, self.found, self.known
+        )
+    }
+}
+
+impl std::error::Error for NewerFormat {}
+
 /// Reads a versioned JSON record under `/var/lib/lgp` (`path` names it in errors):
 /// a record without a `format` field is format 0; one newer than `current` is
 /// refused, so that an older lgp never rewrites what it cannot read (a downgrade
@@ -56,10 +77,7 @@ pub(crate) fn read_versioned(path: &str, bytes: &[u8], current: u32, migrate: fn
         Some(f) => f.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| anyhow!("corrupt {path}: its format is {f}, not a number"))?,
     };
     if format > current {
-        bail!(
-            "{path} is in format {format}, written by a newer lgp; this lgp reads formats up to {current}. \
-             It was left unchanged: install the newer lgp again"
-        );
+        return Err(NewerFormat { path: path.to_owned(), found: format, known: current }.into());
     }
     for from in format..current {
         value = migrate(from, value).with_context(|| format!("cannot bring {path} from format {from} to {}", from + 1))?;
