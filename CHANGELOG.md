@@ -43,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that fails earlier leaves them out and one that fails while adding them can be left. The lgp service puts back lines that went missing and adds
   them to a logon service installed since join, at each start. Joins made by an earlier
   version keep their manual setup.
+- **Signed releases**: every release file (tarballs, .deb, .rpm, `SHA256SUMS`) has
+  Sigstore build provenance, checked with `gh attestation verify` (gh 2.102.0 or later,
+  with `--signer-workflow` and the release's tag in `--source-ref`), and `SHA256SUMS` is
+  signed keylessly with cosign (`SHA256SUMS.sigstore.json`, checked with `cosign
+  verify-blob`); see README, "Verifying a release". No signing key exists to leak: the
+  signature binds the file to the release workflow running for a tag in this
+  repository. The release workflow runs those checks before publishing, and the publish
+  job checks the signature, every hash and that it uploads only the files
+  `SHA256SUMS` lists. Only the signing job can request the OIDC token that signing
+  needs; the job that publishes the release cannot. Releases up to 0.1.0-alpha.8 are
+  not signed.
 
 ### Changed
 

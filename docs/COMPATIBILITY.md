@@ -459,7 +459,8 @@ A minor release may add properties, classes and WQL operators.
 | Package name | `lgp` (`.deb`, `.rpm`) | `packaging/nfpm.yaml` |
 | Package version | the Cargo version; a prerelease `0.1.0-alpha.8` is `0.1.0~alpha.8-1` | `packaging/nfpm.yaml` |
 | Installed files | `/usr/sbin/lgp`, `/usr/lib/systemd/system/lgp.service`, `/usr/lib/systemd/system/lgp-scripts.service`, `/usr/share/lgp/admx/LinuxGP.admx`, `/usr/share/lgp/admx/en-US/LinuxGP.adml`, `/usr/share/doc/lgp/` | `packaging/nfpm.yaml` |
-| Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS` | `.github/workflows/release.yml`, `packaging/build.sh` |
+| Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS`, `SHA256SUMS.sigstore.json` (cosign bundle) | `.github/workflows/release.yml`, `packaging/build.sh` |
+| Release signatures | every asset has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` (README, "Verifying a release") | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |
 | Package dependencies | what `lgp join` installs (`join::required_packages`), minus `krb5-user` on Debian | `packaging/nfpm.yaml`, checked by a test in `units.rs` |
 | Minimum Rust version | 1.85 (`rust-version`) | `Cargo.toml` |
 | Crates | `lgp` (the binary) and `lgp-core` (the parsers): not published; `lgp-core`'s Rust API is not stable | `Cargo.toml` |
@@ -484,7 +485,7 @@ patch-level change only if it fixes a bug against this document.
 | Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |
 | `Invoke-LgpUpdate.ps1` | Fix a status or detail | Add a parameter or an output property | Rename or remove a parameter or output property; change an exit code |
 | WMI `root\LinuxGP` | | Add a property or class | Rename or remove a namespace, class or property; change a property's values (`Family`) |
-| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
+| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
 
 Every change to a stable surface gets a CHANGELOG entry; a breaking one gets an upgrade
 note.

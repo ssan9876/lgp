@@ -1092,6 +1092,43 @@ tar xf lgp-v0.1.0-alpha.8-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
 sudo ./lgp join corp.example.com -U Administrator
 ```
 
+### Verifying a release
+
+lgp runs as root, so check what you downloaded before installing it. Releases after
+0.1.0-alpha.8 are signed by the release workflow itself, keylessly with
+[Sigstore](https://www.sigstore.dev/): there is no long-lived key to steal, and a
+signature only verifies if it was made by `.github/workflows/release.yml` in this
+repository, running for a release tag on GitHub's runners.
+
+Every file of a release (tarballs, packages, `SHA256SUMS`) has build provenance, which
+the [GitHub CLI](https://cli.github.com/) checks. Use gh 2.102.0 or later: older
+versions matched `--signer-workflow` against only the start of the signer's identity
+([GHSA-wjmr-j3rp-mh2g](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g)),
+and `--source-ref` needs 2.68.0. Name the release's tag in `--source-ref`, so that a
+file built by the workflow for a branch, or for another tag, does not pass:
+
+```bash
+gh attestation verify lgp_0.1.0-alpha.9-1_amd64.deb --repo ssan9876/lgp \
+  --signer-workflow ssan9876/lgp/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0-alpha.9
+```
+
+Without the GitHub CLI, check `SHA256SUMS` with [cosign](https://github.com/sigstore/cosign)
+3 or later and its signature bundle, `SHA256SUMS.sigstore.json` (signature, short-lived
+certificate and transparency log entry), both from the release, then check your files
+against the list:
+
+```bash
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/ssan9876/lgp/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+cosign prints `Verified OK`, and `sha256sum` prints `OK` for each file you have. To
+accept one release only, replace the regexp option with the exact identity, for example
+`--certificate-identity https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v0.1.0-alpha.9`.
+
 ## Building
 
 ```bash
