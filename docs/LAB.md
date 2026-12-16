@@ -380,8 +380,10 @@ Things worth watching closely because they are guesses until tested:
   belong to the user; while one runs, `kill -STOP <lgp pid>` as the user fails; a
   computer-scope item into `/tmp/<user's link>` or a home folder is refused.
 * **The user manager refresh** (row 49): after writing a user's variable file lgp runs
-  `systemctl --user -M <uid>@ daemon-reload` (after `unset-environment` for variables
-  that went). On systemd 259 that re-runs the environment generators and drops what
+  `systemctl --user daemon-reload` as the user through `setpriv` (after
+  `unset-environment` for variables that went), which opens no PAM session: no
+  `session opened for user ... (login:session)` line in the journal and no "session N
+  ended; running its logoff work" from the daemon while the user stays logged on. On systemd 259 that re-runs the environment generators and drops what
   they no longer print; check 252 (Rocky 9) and 255 (Ubuntu 24.04), and SELinux on
   Rocky (the hook runs from pam_exec).
 * **User environment variables** (row 41): that the systemd user generator in

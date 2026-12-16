@@ -85,6 +85,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Changed user environment variables made lgp take its own helper for a logon**:
+  after writing a user's variable file, lgp reloaded the user's systemd manager with
+  `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM
+  service `login`. lgp's session hook took that for a logon of the user: it waited 15 s
+  for the refresh lock (so every logon and background user refresh that changed the
+  file took 15 s longer), started the user's logon scripts again, and when the bridge
+  ended the daemon ran the user's logoff work while they were still logged on. lgp now
+  runs `systemctl --user` with the user's ids through `setpriv`, which opens no PAM
+  session. Found in the multi-day soak (docs/LAB.md, "Soak") on Ubuntu 24.04 and Rocky 9.
 - **A failed read of a domain controller's rootDSE named nothing**: the error said
   "LDAP search of  on dc02... failed"; it now says "LDAP search of the rootDSE on
   dc02... failed". Seen in the two-DC Samba lab with the other DC stopped.
