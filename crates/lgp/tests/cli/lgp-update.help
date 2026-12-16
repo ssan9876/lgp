@@ -1,0 +1,10 @@
+Refresh Group Policy now (like gpupdate)
+
+Usage: lgp update [OPTIONS]
+
+Options:
+      --force        Re-download every GPO instead of using cached copies (like gpupdate /force)
+  -v, --verbose...   More output (-v info, -vv debug)
+      --user <USER>  Refresh user policy for this domain user instead of computer policy
+      --dry-run      Show what would change without changing anything
+  -h, --help         Print help

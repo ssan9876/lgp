@@ -8,16 +8,31 @@
 use crate::distro::{Distro, Family};
 use crate::sys::{Cmd, Sys};
 use crate::units;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+pub(crate) mod stack;
+pub use stack::{Edited, Outcome};
 
 /// nsswitch.conf databases that join or the SSSD packages may add `sss` to.
 const SSS_DATABASES: &[&str] = &["passwd", "group", "shadow", "services", "netgroup", "sudoers", "automount"];
 
-/// pam-auth-update profiles join enables on Debian, with the file and module
-/// that show a profile is on.
+/// What join turns on in the common-* files (pam-auth-update profiles on Debian,
+/// pam-config options on SUSE), with the file and module that show it is on.
 const DEBIAN_PROFILES: &[(&str, &str, &str)] =
     &[("sss", "/etc/pam.d/common-auth", "pam_sss.so"), ("mkhomedir", "/etc/pam.d/common-session", "pam_mkhomedir.so")];
+
+/// SUSE ships nsswitch.conf here (Tumbleweed, Leap 16); /etc/nsswitch.conf, when
+/// there is one, is used instead.
+const VENDOR_NSSWITCH: &str = "/usr/etc/nsswitch.conf";
+
+/// nsswitch.conf as glibc reads it: /etc's, else SUSE's vendor file.
+pub fn nsswitch_text(sys: &Sys) -> Result<Option<String>> {
+    match sys.read_string_opt("/etc/nsswitch.conf")? {
+        Some(t) => Ok(Some(t)),
+        None => sys.read_string_opt(VENDOR_NSSWITCH),
+    }
+}
 
 const AUTHSELECT_PROFILE_DIR: &str = "/etc/authselect/custom/lgp";
 
@@ -27,7 +42,8 @@ const AUTHSELECT_PROFILE_DIR: &str = "/etc/authselect/custom/lgp";
 pub struct Before {
     /// nsswitch.conf databases that already listed `sss`.
     pub nsswitch_sss: Vec<String>,
-    /// pam-auth-update profiles that were already enabled (Debian).
+    /// What of [`DEBIAN_PROFILES`] was already on: pam-auth-update profiles
+    /// (Debian), pam-config options (SUSE).
     pub pam_profiles: Vec<String>,
 }
 
@@ -38,14 +54,14 @@ fn active_lines(text: &str) -> impl Iterator<Item = &str> {
 /// Call before installing packages: libnss-sss and libpam-sss enable
 /// themselves on install.
 pub fn record_before(sys: &Sys, family: Family) -> Result<Before> {
-    let ns = sys.read_string_opt("/etc/nsswitch.conf")?.unwrap_or_default();
+    let ns = nsswitch_text(sys)?.unwrap_or_default();
     let nsswitch_sss = active_lines(&ns)
         .filter_map(|l| l.split_once(':'))
         .filter(|(db, rest)| SSS_DATABASES.contains(&db.trim()) && rest.split_whitespace().any(|w| w == "sss"))
         .map(|(db, _)| db.trim().to_owned())
         .collect();
     let mut pam_profiles = Vec::new();
-    if family == Family::Debian {
+    if matches!(family, Family::Debian | Family::Suse) {
         for (profile, file, module) in DEBIAN_PROFILES {
             let text = sys.read_string_opt(file)?.unwrap_or_default();
             if active_lines(&text).any(|l| l.contains(module)) {
@@ -357,7 +373,9 @@ pub fn debian_profile_presence(sys: &Sys, profile: &str) -> Result<Presence> {
 }
 
 /// Enables SSSD, home directory creation and the lgp session hook in PAM, the
-/// way each distribution expects. Returns how it was done, for [`restore`].
+/// way each distribution expects. Returns how it was done, for [`restore`]. On
+/// SUSE and Arch lgp's own lines come after, from [`edit_stack`], once join has
+/// recorded what it edits.
 pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
     match distro.family {
         Family::Debian => {
@@ -381,12 +399,37 @@ pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
             let _ = sys.exec(Cmd::new("systemctl").args(["enable", "--now", "oddjobd"]));
             Ok(format!("authselect:{previous}"))
         }
-        Family::Suse if sys.have("pam-config") => {
-            let _ = sys.exec(Cmd::new("pam-config").args(["-a", "--sss", "--mkhomedir"]));
-            Ok("manual".into())
+        // lgp's session lines: edit_stack, after join has recorded what it edits.
+        Family::Suse => {
+            // As authselect's: SSSD logons without SSSD in PAM are a failed join. pam-config
+            // fails when the admin made a common-* file their own (no link to the -pc file).
+            if sys.have("pam-config") {
+                sys.exec_ok(Cmd::new("pam-config").args(["-a", "--sss", "--mkhomedir"]))
+                    .context("pam-config could not add SSSD to PAM (its own message above says why); fix it and run lgp join again")?;
+            }
+            Ok("suse".into())
         }
+        Family::Arch => Ok("arch".into()),
         _ => Ok("manual".into()),
     }
+}
+
+/// Adds lgp's session lines on SUSE and Arch, where no tool does (and on Arch
+/// SSSD's lines): see [`stack`]. `how` is what [`configure`] returned (any other
+/// changes nothing); `recorded` is join's record of the files, empty at join.
+/// `record` gets the files before the first write. Also run at the daemon's start,
+/// to put back lines that went missing.
+pub fn edit_stack(sys: &Sys, how: &str, recorded: &[Edited], record: &mut dyn FnMut(&[Edited]) -> Result<()>) -> Result<Outcome> {
+    let family = match how {
+        "suse" => Family::Suse,
+        "arch" => Family::Arch,
+        _ => return Ok(Outcome { edited: recorded.to_vec(), ..Default::default() }),
+    };
+    let mut out = stack::apply(sys, family, recorded, record)?;
+    if family == Family::Suse && !sys.have("pam-config") {
+        out.warnings.push("pam-config is not installed, so SSSD is not in PAM: add pam_sss and pam_mkhomedir to the common-* files yourself".into());
+    }
+    Ok(out)
 }
 
 /// Brings lgp's PAM lines installed by an earlier version's [`configure`] up to
@@ -429,17 +472,34 @@ pub fn refresh(sys: &Sys, how: &str) -> Result<Vec<String>> {
     Ok(changed)
 }
 
-/// Undoes [`configure`]. `before` is None for joins recorded by lgp
-/// 0.1.0-alpha.1, which did not record it; then only lgp's own hook goes.
-pub fn restore(sys: &Sys, how: &str, before: Option<&Before>, warnings: &mut Vec<String>) -> Result<()> {
-    if how == "debian" {
+/// What of [`DEBIAN_PROFILES`] join turned on: what was off before it.
+fn added_profiles(before: Option<&Before>) -> Vec<&'static str> {
+    match before {
+        Some(b) => DEBIAN_PROFILES.iter().map(|p| p.0).filter(|p| !b.pam_profiles.iter().any(|x| x == p)).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Undoes [`configure`] and [`edit_stack`] (`edited`, the files it changed).
+/// `before` is None for joins recorded by lgp 0.1.0-alpha.1, which did not
+/// record it; then only lgp's own hook goes.
+pub fn restore(sys: &Sys, how: &str, before: Option<&Before>, edited: &[Edited], warnings: &mut Vec<String>) -> Result<()> {
+    stack::restore(sys, edited, warnings);
+    if how == "suse" {
+        let added = added_profiles(before);
+        if !added.is_empty() && sys.have("pam-config") {
+            let cmd = Cmd::new("pam-config").arg("-d").args(added.iter().map(|p| format!("--{p}")));
+            let shown = cmd.display();
+            let out = sys.exec(cmd)?;
+            if !out.ok() {
+                warnings.push(format!("`{shown}` failed, so PAM may still use SSSD: {}", out.error_text()));
+            }
+        }
+    } else if how == "debian" {
         // --disable (not --remove) for profiles whose packages stay installed:
         // a removed profile counts as unseen and is enabled again by the next
         // package upgrade.
-        let added: Vec<&str> = match before {
-            Some(b) => DEBIAN_PROFILES.iter().map(|p| p.0).filter(|p| !b.pam_profiles.iter().any(|x| x == p)).collect(),
-            None => Vec::new(),
-        };
+        let added = added_profiles(before);
         let mut cmd = Cmd::new("pam-auth-update").args(["--remove", "lgp"]);
         if !added.is_empty() {
             cmd = cmd.arg("--disable").args(added);
@@ -715,18 +775,103 @@ session  required       pam_selinux.so open
         let (_d, sys, fake) = testing::sys();
         let before = Before { nsswitch_sss: vec![], pam_profiles: vec!["mkhomedir".into()] };
         let mut w = Vec::new();
-        restore(&sys, "debian", Some(&before), &mut w).unwrap();
+        restore(&sys, "debian", Some(&before), &[], &mut w).unwrap();
         assert_eq!(fake.commands(), ["pam-auth-update --remove lgp --disable sss"]);
 
         let before = Before { nsswitch_sss: vec![], pam_profiles: vec!["sss".into(), "mkhomedir".into()] };
-        restore(&sys, "debian", Some(&before), &mut w).unwrap();
-        restore(&sys, "debian", None, &mut w).unwrap();
+        restore(&sys, "debian", Some(&before), &[], &mut w).unwrap();
+        restore(&sys, "debian", None, &[], &mut w).unwrap();
         assert_eq!(fake.commands()[1..], ["pam-auth-update --remove lgp", "pam-auth-update --remove lgp"]);
         assert!(w.is_empty());
 
         fake.respond("pam-auth-update", 1, "boom");
-        restore(&sys, "debian", None, &mut w).unwrap();
+        restore(&sys, "debian", None, &[], &mut w).unwrap();
         assert!(w[0].contains("pam-auth-update --remove lgp") && w[0].contains("boom"), "{w:?}");
+    }
+
+    /// AC1 (SUSE): join turns on pam_sss and pam_mkhomedir with pam-config, and leave
+    /// turns off only what was off before (Leap 15.6: `pam-config -a --sss --mkhomedir`
+    /// then `-d --sss --mkhomedir` leaves /etc/pam.d byte for byte as it was).
+    #[test]
+    fn suse_restore_turns_off_only_what_join_turned_on() {
+        let (_d, sys, fake) = testing::sys();
+        install(&sys, "pam-config");
+        let leap = Distro::from_os_release("ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\nVERSION_ID=\"15.6\"");
+        assert_eq!(configure(&sys, &leap).unwrap(), "suse");
+        assert_eq!(fake.commands(), ["pam-config -a --sss --mkhomedir"]);
+
+        put(&sys, "/etc/pam.d/common-session", "session optional pam_mkhomedir.so\n");
+        let before = record_before(&sys, Family::Suse).unwrap();
+        assert_eq!(before.pam_profiles, ["mkhomedir"]);
+        let mut w = Vec::new();
+        restore(&sys, "suse", Some(&before), &[], &mut w).unwrap();
+        assert_eq!(fake.commands()[1..], ["pam-config -d --sss"]);
+        // Both on before join: nothing to turn off. A join without a record: nothing either.
+        restore(&sys, "suse", Some(&Before { nsswitch_sss: vec![], pam_profiles: vec!["sss".into(), "mkhomedir".into()] }), &[], &mut w).unwrap();
+        restore(&sys, "suse", None, &[], &mut w).unwrap();
+        assert_eq!(fake.commands().len(), 2);
+        assert!(w.is_empty(), "{w:?}");
+
+        fake.respond("pam-config", 1, "boom");
+        restore(&sys, "suse", Some(&Before::default()), &[], &mut w).unwrap();
+        assert!(w[0].contains("pam-config -d --sss --mkhomedir") && w[0].contains("boom"), "{w:?}");
+        // A pam-config that fails at join (a common-* file that is no link) fails the join.
+        let err = format!("{:#}", configure(&sys, &leap).unwrap_err());
+        assert!(err.contains("pam-config could not add SSSD to PAM") && err.contains("pam-config -a --sss --mkhomedir") && err.contains("boom"), "{err}");
+    }
+
+    /// AC1: Tumbleweed and Leap 16 ship nsswitch.conf in /usr/etc only: join's `sss`
+    /// goes in an /etc/nsswitch.conf made from it (which leave deletes), and what the
+    /// vendor file already had counts as there before join.
+    #[test]
+    fn nsswitch_falls_back_to_suses_vendor_file() {
+        let (_d, sys, _fake) = testing::sys();
+        let vendor = include_str!("../tests/fixtures/pam/suse/tumbleweed/nsswitch.conf");
+        put(&sys, VENDOR_NSSWITCH, vendor);
+        assert_eq!(nsswitch_text(&sys).unwrap().as_deref(), Some(vendor));
+        let with = nsswitch_with_sss(vendor).unwrap();
+        assert!(with.contains("\npasswd:\t\tcompat systemd sss\n"), "{with}");
+        put(&sys, "/etc/nsswitch.conf", "passwd: files sss\n");
+        assert_eq!(nsswitch_text(&sys).unwrap().as_deref(), Some("passwd: files sss\n"), "/etc's comes first");
+        assert_eq!(record_before(&sys, Family::Suse).unwrap().nsswitch_sss, ["passwd"]);
+    }
+
+    /// AC4: join's and leave's PAM steps on the real system it runs on, for a throwaway
+    /// SUSE or Arch container (as root): `LGP_PAM_STEP=join`, then a logon through the
+    /// edited stack, then `LGP_PAM_STEP=leave`. The record goes to /root/lgp-pam.json.
+    /// Steps and results are in the pam-distros stream notes.
+    #[test]
+    #[ignore = "edits this system's PAM: run it in a container"]
+    fn container_join_and_leave() {
+        const RECORD: &str = "/root/lgp-pam.json";
+        let sys = Sys::real(false);
+        let mut w = Vec::new();
+        match std::env::var("LGP_PAM_STEP").as_deref() {
+            Ok("join") => {
+                let distro = Distro::detect(&sys);
+                let before = record_before(&sys, distro.family).unwrap();
+                let how = configure(&sys, &distro).unwrap();
+                let save = |edited: &[Edited]| sys.write_file(RECORD, &serde_json::to_vec(&(&how, &before, edited))?, 0o600);
+                let out = edit_stack(&sys, &how, &[], &mut |e| save(e)).unwrap();
+                save(&out.edited).unwrap();
+                println!("how: {how}\nchanges: {:#?}\nwarnings: {:#?}", out.changes, out.warnings);
+                assert!(out.warnings.is_empty() && !out.changes.is_empty(), "join must edit the stock stack without a warning");
+            }
+            Ok("refresh") => {
+                let (how, before, edited): (String, Before, Vec<Edited>) = serde_json::from_slice(&sys.read_opt(RECORD).unwrap().unwrap()).unwrap();
+                let out = edit_stack(&sys, &how, &edited, &mut |e| sys.write_file(RECORD, &serde_json::to_vec(&(&how, &before, e))?, 0o600)).unwrap();
+                println!("changes: {:#?}\nwarnings: {:#?}", out.changes, out.warnings);
+                assert!(out.warnings.is_empty() && out.changes.is_empty(), "lgp's lines must have stayed");
+            }
+            Ok("leave") => {
+                let (how, before, edited): (String, Before, Vec<Edited>) = serde_json::from_slice(&sys.read_opt(RECORD).unwrap().unwrap()).unwrap();
+                restore(&sys, &how, Some(&before), &edited, &mut w).unwrap();
+                sys.remove_file(RECORD).unwrap();
+                println!("warnings: {w:#?}");
+                assert!(w.is_empty(), "leave must restore without a warning");
+            }
+            _ => panic!("set LGP_PAM_STEP to join, refresh or leave"),
+        }
     }
 
     #[test]
@@ -741,17 +886,17 @@ session  required       pam_selinux.so open
             "- minimal\t Local users only for minimal installations\n- sssd\t Enable SSSD\n- winbind\t Enable winbind\n- custom/lgp\t Enable SSSD\n",
         );
         let mut w = Vec::new();
-        restore(&sys, "authselect:", None, &mut w).unwrap();
+        restore(&sys, "authselect:", None, &[], &mut w).unwrap();
         assert!(fake.ran("authselect select minimal --force"), "{:?}", fake.commands());
         assert!(w.is_empty(), "{w:?}");
         assert!(!sys.exists(AUTHSELECT_PROFILE_DIR));
 
         // A previous profile that still exists is restored as it was.
-        restore(&sys, "authselect:sssd with-mkhomedir", None, &mut w).unwrap();
+        restore(&sys, "authselect:sssd with-mkhomedir", None, &[], &mut w).unwrap();
         assert!(fake.ran("authselect select sssd with-mkhomedir --force"));
         // authselect 1.3+ has `local`; a profile that is gone falls back to it.
         fake.respond("authselect list", 0, "- local\t Local users only\n- sssd\t Enable SSSD\n");
-        restore(&sys, "authselect:nis", None, &mut w).unwrap();
+        restore(&sys, "authselect:nis", None, &[], &mut w).unwrap();
         assert!(fake.ran("authselect select local --force"));
         assert!(w.is_empty(), "{w:?}");
     }
@@ -763,7 +908,7 @@ session  required       pam_selinux.so open
         fake.respond("authselect list", 0, "- minimal\t Local users only\n");
         fake.respond("authselect select", 1, "[error] Unable to get profile information");
         let mut w = Vec::new();
-        restore(&sys, "authselect:", None, &mut w).unwrap();
+        restore(&sys, "authselect:", None, &[], &mut w).unwrap();
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("authselect select minimal --force") && w[0].contains("custom/lgp"), "{w:?}");
         assert!(sys.exists(AUTHSELECT_PROFILE_DIR));

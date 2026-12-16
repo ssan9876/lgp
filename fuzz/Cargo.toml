@@ -1,0 +1,97 @@
+[package]
+name = "lgp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lgp-core = { path = "../crates/lgp-core" }
+
+# Not a member of the main workspace (it needs nightly): a workspace of its own.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "regpol"
+path = "fuzz_targets/regpol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inf"
+path = "fuzz_targets/inf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpp"
+path = "fuzz_targets/gpp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpp_xml"
+path = "fuzz_targets/gpp_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secdesc"
+path = "fuzz_targets/secdesc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sid"
+path = "fuzz_targets/sid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certblob"
+path = "fuzz_targets/certblob.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inifile"
+path = "fuzz_targets/inifile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gplink"
+path = "fuzz_targets/gplink.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wmi"
+path = "fuzz_targets/wmi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dn"
+path = "fuzz_targets/dn.rs"
+test = false
+doc = false
+bench = false

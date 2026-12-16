@@ -23,10 +23,13 @@ const SE_DACL_PRESENT: u16 = 0x0004;
 pub struct SdError;
 
 /// Converts `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` to its 16-byte wire form
-/// (first three fields little-endian).
+/// (first three fields little-endian); `None` unless it is 32 hex digits, with
+/// or without braces and dashes.
 pub fn guid_to_bytes(s: &str) -> Option<[u8; 16]> {
     let hex: String = s.trim_matches(|c| c == '{' || c == '}').chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
+    // Hex digits only: a multi-byte character would split the pairs below mid-character, and
+    // from_str_radix would take a '+' sign.
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut raw = [0u8; 16];
@@ -153,6 +156,20 @@ mod tests {
     fn guid_wire_format() {
         let b = guid_to_bytes(APPLY_GROUP_POLICY).unwrap();
         assert_eq!(b, [0x8f, 0xfd, 0xac, 0xed, 0xb3, 0xff, 0xd1, 0x11, 0xb4, 0x1d, 0x00, 0xa0, 0xc9, 0x68, 0xf9, 0x39]);
+    }
+
+    /// harden-fuzz AC3. Found by the secdesc fuzz target: 32 bytes of text with a multi-byte
+    /// character panicked on a slice inside it. Text that is not 32 hex digits
+    /// is not a GUID.
+    #[test]
+    fn fuzz_regression_guid_with_non_ascii_text() {
+        let euro = format!("0\u{20ac}{}", "a".repeat(28));
+        assert_eq!(euro.len(), 32);
+        assert_eq!(guid_to_bytes(&euro), None);
+        let crash = [0xff, 0xff, 0xfe, 0, 0, 0x14, 0, 0xfa, 0xff, 0, 0x14, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0];
+        assert_eq!(guid_to_bytes(&String::from_utf8_lossy(&crash)), None);
+        assert_eq!(guid_to_bytes("+dacfd8f-ffb3-11d1-b41d-00a0c968f939"), None, "a sign is not a hex digit");
+        assert!(guid_to_bytes("{EDACFD8F-FFB3-11D1-B41D-00A0C968F939}").is_some());
     }
 
     #[test]

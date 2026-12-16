@@ -7,8 +7,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`schema_version` in `lgp result --json`**: the JSON now starts with
+  `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
+  (JSON Schema draft 2020-12) describes it. The saved results in `/var/lib/lgp/rsop/`
+  carry the field too; a result saved by an earlier release prints it as well, and one
+  saved by a newer release (a higher `schema_version`) is refused (exit 1) rather than
+  printed as version 1. The version changes only with a breaking change to the JSON.
+  Upgrade note: a script that rejects unknown fields must accept `schema_version`.
+- **The command line is a tested contract**: every exit code comes from one definition
+  (`Exit`, `crates/lgp/src/exit.rs`), and golden files in `crates/lgp/tests/cli/` hold
+  the `--help` of every visible subcommand, so a flag cannot be removed or renamed by
+  accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
+- **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it
+  printed "This distribution needs manual PAM setup", and until an admin edited PAM,
+  logons ran no user policy and no logon scripts (and on Arch no domain user could log
+  on). Each block of lgp's lines follows a `# lgp:` comment line, and `lgp leave` takes
+  out exactly those lines. On SUSE (Leap 15.6, Leap 16, Tumbleweed), join keeps `pam-config -a --sss
+  --mkhomedir` for SSSD and adds lgp's session lines (pam_env for the Environment
+  policy, the `lgp pam` hook) to every logon service's file that includes
+  `common-session` (`login`, `remote`, `sshd`, display managers; not account tools such as
+  `passwd` and `chfn`, which include it too). Where a service has only a
+  vendor file in `/usr/lib/pam.d`, join writes an `/etc/pam.d` copy, and leave deletes it.
+  They do not go in `common-session` because pam-config rewrites `common-session-pc` at
+  every run, dropping or merging lines it did not write. On Arch, join adds lgp's
+  session lines to `/etc/pam.d/system-login`, and pam_sss (auth, account, password,
+  session, each skipped for local users by pam_localuser, so root and local users log on
+  and use sudo with SSSD stopped or broken) and pam_mkhomedir to
+  `/etc/pam.d/system-auth`. lgp's lines added by hand, or edited, in the file or in
+  another file of the same logons, are left alone with a warning and never added twice;
+  a PAM file that is a link is named in a warning. A `pam-config` that fails stops the
+  join. Join adds lgp's lines after SSSD restarted and `lgp.toml` is written, so a join
+  that fails earlier leaves them out and one that fails while adding them can be left. The lgp service puts back lines that went missing and adds
+  them to a logon service installed since join, at each start. Joins made by an earlier
+  version keep their manual setup.
+
+### Changed
+
+- **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
+  names are frozen; no policy id, element, registry key, value name or enum value was
+  renamed, so GPOs edited with an alpha release keep working unchanged.
+  `policies/frozen.txt` lists the names GPOs store (key, value names, list subkeys,
+  types, enum values), and a test fails when `policies/linux.yaml` no longer matches it,
+  saying whether the change is minor (a new name) or major (a renamed or removed one).
+- **The category Linux > Local Account Security is now Linux > Security** in GPMC, in
+  `lgp result` and in the `category` of `lgp result --json`: it holds SELinux, AppArmor
+  and the certificate policies, which are not about local accounts. Only the display
+  name changed (the category id `Linux_Security` and every stored name stay), so GPOs
+  are unaffected. Upgrade note: copy the new `admx/en-US/LinuxGP.adml` to the Central
+  Store; a script that matched the category text `Linux > Local Account Security` in the
+  JSON should match `Linux > Security`.
+
 ### Fixed
 
+- **`lgp leave` on SUSE turns off what join turned on in pam-config** (`pam-config -d
+  --sss --mkhomedir`, only for what was off before join); it left pam_sss in PAM.
+- **`lgp join` on Tumbleweed and Leap 16 adds `sss` to NSS**: these ship
+  `/usr/etc/nsswitch.conf` and no `/etc/nsswitch.conf`, and join edited only the latter,
+  so domain users did not resolve. Join now writes `/etc/nsswitch.conf` from the vendor
+  file with `sss`, and leave deletes it. `pam-config` is now one of the packages join installs on SUSE.
+- **Automatic Updates, a failing timer reload blocked turning updates off or on** (RHEL
+  family, a regression in 0.1.0-alpha.8): since a failed `systemctl daemon-reload` or
+  `systemctl try-restart dnf-automatic.timer` is retried at each refresh, the refresh
+  stopped at that failure before enabling or disabling the timer, so while it kept
+  failing, *Off* never ran `systemctl disable --now dnf-automatic.timer` (dnf-automatic
+  kept installing updates the policy turned off), a first apply never enabled the timer,
+  and removing the policy never put the timer back as it was. The timer is now enabled or
+  disabled whatever the reload did, the failure is still retried and reported Error until
+  it succeeds, and a timer being disabled is no longer restarted first.
+- **`lgp leave` forgot a timer or service that did not restart**: when leave's revert
+  removed lgp's update timer drop-in, time server file or journald drop-in and the
+  restart that makes systemd or the service read it again failed (`systemctl try-restart
+  apt-daily-upgrade.timer`, `dnf-automatic.timer` or the time service, `systemctl
+  restart systemd-journald`), leave still deleted `/var/lib/lgp/state.json` and
+  `/etc/lgp/lgp.toml`, so the timer kept lgp's run time (the time service lgp's servers,
+  journald lgp's limits) until a reboot and a second `lgp leave` could not retry it.
+  Leave now keeps both, names the failed restart in its "policy was not fully reverted"
+  list with what else that extension still holds, and the next `lgp leave` tries it
+  again. A unit that is not there or masked has nothing to restart, so its failed
+  restart no longer counts, at leave or at a refresh. State saved by earlier versions is
+  still read.
+- **Invoke-LgpUpdate.ps1 -Computer with an empty list**: `-Computer @()` (from an empty
+  CSV, say) refreshed nothing, printed nothing and exited 0, so a scheduled task looked
+  successful. It now gives what `-Computer ''` and `-Computer $null` give: one `Skipped` row
+  with a blank `Computer`, and exit code 1. It never refreshes the whole OU.
+  `docs/COMPATIBILITY.md` now lists the script's output properties in order and its exit
+  codes in a table, and `Test-InvokeLgpUpdate.ps1` holds a golden list of the parameter
+  sets, parameters, output properties and `Status` values, so a rename fails it (under
+  PowerShell 7 and Windows PowerShell 5.1).
+- **`lgp result --all-users --json` is a usage error (exit 2)**, as documented: the
+  parser waived `--all-users`' need for `--html` because `--html` conflicts with
+  `--json`, so the command printed the computer's JSON and exited 0, leaving out the
+  users it was asked for. `--all-users` has no JSON form; read each user's result with
+  `lgp result --user <USER> --json`.
+- **`lgp result --json | head -1` no longer panics**: when the reader closed the pipe,
+  lgp printed "failed printing to stdout: Broken pipe" and exited 101. `lgp result`,
+  `update`, `admx` and `policies` now stop printing quietly and exit with the command's
+  own code.
 - **Password ages on Fedora 45 (shadow-utils 4.20)**: its `chage` has no `-m` and keeps no
   minimum password age, so with *Apply password age policy to existing local accounts*
   enabled every refresh failed with an ERROR on `chage -m 1 -M 60 <user>` (the Default
@@ -26,8 +123,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drop-in `/etc/dnf/automatic.conf.d/60-lgp.conf`, the run time to
   `/etc/systemd/system/dnf5-automatic.timer.d/60-lgp.conf`, and enables, disables and
   re-arms `dnf5-automatic.timer` (`dnf-automatic.timer` is only an alias there, which
-  `systemctl enable` refuses); unlinking removes both drop-ins and puts the timer back
-  as it was. Found in the distribution lab (rows 91-93).
+  `systemctl enable` refuses) by the same rules as `dnf-automatic.timer`; unlinking
+  removes both drop-ins and puts the timer back as it was. Found in the distribution lab
+  (rows 91-93).
 
 ## [0.1.0-alpha.8] - 2026-12-15
 

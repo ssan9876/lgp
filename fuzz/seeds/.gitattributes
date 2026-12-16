@@ -1,0 +1,3 @@
+# Seeds are fuzz input: keep their bytes (CRLF included) as written.
+* -text
+gen.py text eol=lf

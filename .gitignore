@@ -1,5 +1,6 @@
 /target
 **/*.rs.bk
 /lab/docker/bin/
+/lab/pam/bin/
 .orchid/
 /orchid.health.json

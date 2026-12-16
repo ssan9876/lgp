@@ -1,0 +1,1 @@
+SELECT * FROM LinuxGP_OperatingSystem WHERE ID = 'rhel' OR (IDLike LIKE '%deb%' AND NOT Hostname LIKE 'web__%') AND VersionID >= 24.04 AND KernelRelease IS NOT NULL

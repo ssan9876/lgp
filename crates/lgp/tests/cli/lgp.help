@@ -1,0 +1,17 @@
+Linux Group Policy: join Linux to Active Directory and apply GPOs like Windows does
+
+Usage: lgp [OPTIONS] <COMMAND>
+
+Commands:
+  join      Join this computer to an Active Directory domain
+  leave     Leave the domain and undo every setting GPOs applied
+  update    Refresh Group Policy now (like gpupdate)
+  result    Show the result of the last refresh (like gpresult)
+  admx      Write the Linux ADMX/ADML templates for GPMC
+  policies  List the Linux policies and where they are stored
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose...  More output (-v info, -vv debug)
+  -h, --help        Print help
+  -V, --version     Print version

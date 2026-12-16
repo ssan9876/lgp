@@ -1,0 +1,47 @@
+name: Fuzz
+
+# Runs every cargo-fuzz target in fuzz/ for 60 seconds (harden-fuzz AC4):
+# weekly, and on pull requests that change the parsers or the targets. Not a
+# required check (orchid.config.json merge.requiredChecks): a crash it finds
+# is fixed with a fuzz_regression_* test in the parser's own tests.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - "crates/lgp-core/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz (60 s per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - run: fuzz/run.sh 60
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 30
+          if-no-files-found: ignore

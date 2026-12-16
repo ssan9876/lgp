@@ -33,12 +33,14 @@ fn section(heading: &str) -> &'static str {
     &body[..body.find("\n## ").unwrap_or(body.len())]
 }
 
-/// What a row must name for one argument: `--long`, `-s`, `<POSITIONAL>` and a
-/// positional's possible values.
+/// What a row must name for one argument: `--long`, with its value name as
+/// `--help` prints it (`--ou <OU>`: the doc had drifted to `<DN>`), `-s`,
+/// `<POSITIONAL>` and a positional's possible values.
 fn arg_names(a: &clap::Arg) -> Vec<String> {
     let mut names = Vec::new();
     if let Some(l) = a.get_long() {
-        names.push(format!("`--{l}"));
+        let value = a.get_value_names().and_then(|v| v.first()).map_or_else(|| a.get_id().as_str().to_uppercase(), |v| v.to_string());
+        names.push(if a.get_action().takes_values() { format!("`--{l} <{value}>`") } else { format!("`--{l}") });
     }
     if let Some(s) = a.get_short() {
         names.push(format!("`-{s}`"));
@@ -72,16 +74,38 @@ fn compat_doc_ac1_names_every_subcommand_and_flag() {
     assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 3 does not name: {missing:#?}");
 }
 
+/// The exit-code table lists every code `Exit` (crates/lgp/src/exit.rs) has,
+/// names each reason in its code's row, and lists no other code.
 #[test]
 fn compat_doc_ac1_names_every_exit_code() {
+    use crate::Exit;
     let codes = section("### Exit codes");
-    for code in ["| 0 |", "| 1 |", "| 2 |"] {
-        assert!(codes.contains(code), "no row {code}");
+    for exit in Exit::ALL {
+        let start = format!("| {} |", exit.code());
+        let row = codes.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("no row {start}"));
+        assert!(row.contains(&format!("`{exit:?}`")), "row {start} does not name `{exit:?}`");
+    }
+    for line in codes.lines().filter(|l| l.starts_with("| ") && !l.starts_with("| Code")) {
+        let code = line[2..].split(' ').next().unwrap();
+        if let Ok(code) = code.parse::<i32>() {
+            assert!(Exit::ALL.iter().any(|e| e.code() == code), "the table lists exit code {code}, which lgp does not use");
+        }
     }
 }
 
+/// Section 4 names the schema of `lgp result --json` and every top-level
+/// field the schema declares (iface-cli-contract AC4).
+#[test]
+fn compat_doc_ac4_names_the_json_schema_and_its_fields() {
+    let json = section("## 4. Machine-readable output");
+    assert!(json.contains("[docs/schema/rsop.schema.json](schema/rsop.schema.json)"), "section 4 does not link the schema");
+    let schema: serde_json::Value = serde_json::from_str(include_str!("../../../docs/schema/rsop.schema.json")).unwrap();
+    let missing: Vec<&String> = schema["properties"].as_object().unwrap().keys().filter(|k| !json.contains(&format!("`{k}`"))).collect();
+    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 4 does not name: {missing:?}");
+}
+
 /// Every `.rs` file under `dir`.
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let p = entry.unwrap().path();
         if p.is_dir() {
@@ -90,6 +114,77 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+/// `text` without its `#[cfg(test)]` modules (a `mod x;` line, or an inline
+/// `mod x { ... }` to its closing brace); each removed line stays as an empty
+/// one, so line numbers still match. A test module can sit at the top of a
+/// file (`cse/updates.rs`), so cutting at the first one would drop real code.
+pub(crate) fn non_test_code(text: &str) -> String {
+    const MARK: &str = "#[cfg(test)]\n";
+    let text = text.replace("\r\n", "\n");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(MARK) {
+        let after = &rest[i + MARK.len()..];
+        let item = after.trim_start_matches([' ', '\t']);
+        let decl = item.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ");
+        let line_end = decl.find('\n').unwrap_or(decl.len());
+        let end = if !decl.starts_with("mod ") {
+            out.push_str(&rest[..i + MARK.len()]);
+            rest = after;
+            continue;
+        } else if decl[..line_end].trim_end().ends_with(';') {
+            line_end
+        } else {
+            let open = decl.find('{').expect("an inline test module");
+            open + closing_brace(&decl[open..]) + 1
+        };
+        out.push_str(&rest[..i]);
+        let skipped_to = rest.len() - decl.len() + end;
+        out.extend(rest[i..skipped_to].chars().filter(|&c| c == '\n'));
+        rest = &rest[skipped_to..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The byte offset of the `}` that closes the `{` that `code` starts with,
+/// past braces in strings, character literals and comments.
+fn closing_brace(code: &str) -> usize {
+    let b = code.as_bytes();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < b.len() {
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => i += code[i..].find('\n').unwrap_or(code.len() - i),
+            b'/' if b.get(i + 1) == Some(&b'*') => i += code[i..].find("*/").map_or(code.len() - i, |e| e + 1),
+            b'r' if matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) => {
+                let hashes = code[i + 1..].bytes().take_while(|&c| c == b'#').count();
+                let close = format!("\"{}", "#".repeat(hashes));
+                let start = i + 2 + hashes;
+                i = start + code[start..].find(&close).unwrap_or(code.len() - start) + close.len() - 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            // A character literal ('{', '\''); a lifetime ('a) has no closing quote.
+            b'\'' if b.get(i + 1) == Some(&b'\\') => i += code[i + 3..].find('\'').map_or(0, |e| e + 3),
+            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+            _ => {}
+        }
+        i += 1;
+    }
+    panic!("no closing brace for an inline test module")
 }
 
 /// A plain file name such as `machine.ccache`.
@@ -110,8 +205,8 @@ fn state_paths() -> BTreeSet<String> {
         if name.ends_with("tests.rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-        let code = text.find("#[cfg(test)]\nmod ").map_or(text.as_str(), |i| &text[..i]);
+        let code = non_test_code(&std::fs::read_to_string(&file).unwrap());
+        let code = code.as_str();
         for marker in ["\"/var/lib/lgp/", "{STATE_DIR}/"] {
             for (i, _) in code.match_indices(marker) {
                 let rest = &code[i + marker.len()..];
@@ -165,6 +260,9 @@ fn compat_doc_ac1_names_paths_units_and_pam_lines() {
         units::DEBIAN_PAM_PROFILE_PATH,
         units::PAM_LINE,
         units::PAM_ENV_LINE,
+        // What leave finds lgp's SUSE and Arch lines by.
+        crate::pam_setup::stack::HOOK_MARKER,
+        crate::pam_setup::stack::SSSD_MARKER,
     ] {
         assert!(DOC.contains(p), "docs/COMPATIBILITY.md does not name {p}");
     }

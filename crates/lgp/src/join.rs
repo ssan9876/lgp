@@ -68,8 +68,11 @@ pub struct LeaveArgs {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct JoinState {
-    /// How the PAM hook was installed: "debian", "authselect:<previous profile>", or "manual".
+    /// How the PAM hook was installed: "debian", "authselect:<previous profile>",
+    /// "suse", "arch", or "manual".
     pam: String,
+    /// The PAM files lgp added its lines to ([`pam_setup::edit_stack`]: SUSE, Arch).
+    pam_files: Vec<pam_setup::Edited>,
     sssd_was_enabled: bool,
     keytab_existed: bool,
     /// PAM and NSS before join installed packages; None for joins by 0.1.0-alpha.1.
@@ -98,7 +101,8 @@ pub fn required_packages(family: Family) -> Vec<&'static str> {
             "authselect",
             "cifs-utils",
         ],
-        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client", "cifs-utils"],
+        // pam-config: how join puts SSSD in PAM (Tumbleweed and Leap 16 may come without it).
+        Family::Suse => vec!["adcli", "sssd", "sssd-ad", "sssd-tools", "krb5-client", "openldap2-client", "samba-client", "cifs-utils", "pam-config"],
         Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient", "cifs-utils"],
         Family::Unknown => vec![],
     }
@@ -173,10 +177,11 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
     st.save(sys)
 }
 
-/// The keytab, SSSD and /etc/hosts line as they were before the first attempt.
-/// A failed attempt may have changed all three; measured again, leave would
-/// keep the computer account's key and SSSD as the computer's own. Only a
-/// failed attempt leaves join's record without lgp.toml, so its values win.
+/// The keytab, SSSD and /etc/hosts line as they were before the first attempt,
+/// and the PAM files it added lgp's lines to. A failed attempt may have changed
+/// them all; measured again, leave would keep the computer account's key, SSSD
+/// and lgp's PAM lines as the computer's own. Only a failed attempt leaves join's
+/// record without lgp.toml, so its values win.
 fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState> {
     if st.cse.contains_key(OWNER) {
         let earlier: JoinState = st.cse_get(OWNER);
@@ -185,6 +190,7 @@ fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState
             sssd_was_enabled: earlier.sssd_was_enabled,
             before: Some(before),
             hosts: earlier.hosts,
+            pam_files: earlier.pam_files,
             ..Default::default()
         });
     }
@@ -309,6 +315,23 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         network_timeout_secs: 20,
     }
     .save(sys)?;
+    // How PAM was set up, for a leave after a failure below.
+    save_record(sys, &mut st, &js)?;
+    // lgp's own lines last, with lgp.toml written: a join that fails before here
+    // leaves them out, and one that fails while writing them can be left (leave
+    // needs lgp.toml), with the files recorded before the first write.
+    let (how, recorded) = (js.pam.clone(), js.pam_files.clone());
+    let stack = pam_setup::edit_stack(sys, &how, &recorded, &mut |files| {
+        js.pam_files = files.to_vec();
+        save_record(sys, &mut st, &js)
+    })?;
+    js.pam_files = stack.edited;
+    for c in &stack.changes {
+        println!("    PAM: {c}");
+    }
+    for w in &stack.warnings {
+        println!("    warning: {w}");
+    }
     save_record(sys, &mut st, &js)?;
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
@@ -343,8 +366,11 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
 /// start, and the packages restart the daemon after an upgrade. Returns what
 /// changed; nothing when not joined or already current. The /etc/hosts line
 /// ([`resolve_to_fqdn`]) is join's alone: name resolution changes when the
-/// admin joins, not when a package upgrades.
+/// admin joins, not when a package upgrades. Under the refresh lock, as leave
+/// and every refresh: join's record in the state is read, changed and saved.
 pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
+    let _lock = crate::engine::lock(sys)?;
+    // After the lock: a leave that held it has removed lgp.toml.
     if Config::load(sys)?.is_none() {
         return Ok(Vec::new());
     }
@@ -354,8 +380,18 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
         changed.push(format!("created {PAM_ENV_FILE}"));
     }
-    let js: JoinState = State::load(sys)?.cse_get(OWNER);
+    let mut st = State::load(sys)?;
+    let mut js: JoinState = st.cse_get(OWNER);
     changed.extend(pam_setup::refresh(sys, &js.pam)?);
+    let (how, recorded) = (js.pam.clone(), js.pam_files.clone());
+    let stack = pam_setup::edit_stack(sys, &how, &recorded, &mut |files| {
+        js.pam_files = files.to_vec();
+        save_record(sys, &mut st, &js)
+    })?;
+    for w in &stack.warnings {
+        log::warn!("PAM: {w}");
+    }
+    changed.extend(stack.changes);
     Ok(changed)
 }
 
@@ -425,8 +461,10 @@ fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<
     }
     // Writing nsswitch.conf on an authselect system would replace its symlink
     // with a file; the custom/lgp profile adds sss there instead.
+    // On SUSE with only /usr/etc/nsswitch.conf, the file written is a new one,
+    // which leave deletes.
     if !pam_setup::uses_authselect(sys, distro) {
-        if let Some(ns) = sys.read_string_opt("/etc/nsswitch.conf")?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
+        if let Some(ns) = pam_setup::nsswitch_text(sys)?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
             desired.push(DesiredFile::new("/etc/nsswitch.conf", ns, 0o644));
         }
     }
@@ -468,9 +506,10 @@ fn users_with_state(st: &State) -> BTreeSet<String> {
 }
 
 /// What policy is still applied after a full revert, one line each: files lgp
-/// still manages, CSE records, and preference items whose removal is pending,
-/// with the reason (a safety rail's refusal, or an error). Preference items
-/// applied "once" are memory, not changes, and are not listed.
+/// still manages, CSE records, a service restart that failed, and preference
+/// items whose removal is pending, with the reason (a safety rail's refusal, or
+/// an error). Preference items applied "once" are memory, not changes, and are
+/// not listed.
 fn leftovers(st: &State) -> Vec<String> {
     let mut out: Vec<String> = st.files.keys().map(|f| format!("{f} (still managed by lgp)")).collect();
     for (k, v) in &st.cse {
@@ -481,7 +520,16 @@ fn leftovers(st: &State) -> Vec<String> {
             out.push(format!("{k}: {why}"));
             continue;
         }
-        match crate::cse::gpp::pending_removals(v) {
+        // A service that may still run with lgp's settings (`state::reload_pending`),
+        // then what else the CSE holds (dnf's timer enablement to put back...).
+        let mut rest = v.clone();
+        if let Some(why) = rest.as_object_mut().and_then(|o| o.remove("reload_pending")).and_then(|w| w.as_str().map(str::to_owned)) {
+            out.push(format!("{k}: {why}; until it restarts the service keeps lgp's settings: fix the unit so that it can restart"));
+            if !state::holds_records(&rest) {
+                continue;
+            }
+        }
+        match crate::cse::gpp::pending_removals(&rest) {
             Some(items) if !items.is_empty() => out.extend(items.into_iter().map(|i| format!("{k}: {i}"))),
             _ => out.push(format!("{k} (records left to revert)")),
         }
@@ -583,7 +631,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let mut warnings = Vec::new();
     step("Removing SSSD and the lgp hook from PAM");
     // Leave must get to the end even when a step fails: report it instead.
-    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &mut warnings) {
+    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &js.pam_files, &mut warnings) {
         warnings.push(format!("PAM was not restored: {e:#}"));
     }
     drop(lock);
@@ -736,6 +784,35 @@ mod tests {
         assert!(has_nsswitch(&rocky), "no authselect: lgp edits nsswitch.conf itself");
         install(&sys, "authselect");
         assert!(!has_nsswitch(&rocky));
+    }
+
+    /// AC1 (Tumbleweed, Leap 16: /usr/etc/nsswitch.conf only): join writes
+    /// /etc/nsswitch.conf from the vendor file with `sss`; leave deletes it, as there
+    /// was none, and the vendor file is never written.
+    #[test]
+    fn suse_vendor_nsswitch_gets_an_etc_copy_that_leave_deletes() {
+        let (_d, sys, _fake) = testing::sys();
+        let vendor = "passwd:\t\tcompat systemd\ngroup:\t\tcompat [SUCCESS=merge] systemd\nhosts:\t\tfiles dns\n";
+        sys.write_file("/usr/etc/nsswitch.conf", vendor.as_bytes(), 0o644).unwrap();
+        let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
+        let desired: Vec<DesiredFile> = join_files(&sys, &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
+        assert_eq!(desired[0].content, b"passwd:\t\tcompat systemd sss\ngroup:\t\tcompat [SUCCESS=merge] systemd sss\nhosts:\t\tfiles dns\n");
+        let mut st = State::default();
+        state::sync_files(&sys, &mut st, OWNER, &desired, &mut Vec::new(), None).unwrap();
+        state::sync_files(&sys, &mut st, OWNER, &[], &mut Vec::new(), None).unwrap();
+        assert!(!sys.exists("/etc/nsswitch.conf"));
+        assert_eq!(std::fs::read_to_string(sys.path("/usr/etc/nsswitch.conf")).unwrap(), vendor);
+    }
+
+    /// A join that failed after adding lgp's PAM lines keeps their record for the next
+    /// attempt, so leave still takes them out.
+    #[test]
+    fn a_retried_join_keeps_the_pam_files_record() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut st = State::default();
+        let edited = vec![pam_setup::Edited { path: "/etc/pam.d/system-login".into(), copied: None }];
+        st.cse_set(OWNER, &JoinState { pam: "arch".into(), pam_files: edited.clone(), ..Default::default() });
+        assert_eq!(record_before_join(&sys, &st, Before::default()).unwrap().pam_files, edited);
     }
 
     fn joined(sys: &Sys, js: &JoinState) {
@@ -1173,6 +1250,155 @@ mod tests {
         assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
     }
 
+    const ARCH_PAM: [(&str, &str); 6] = [
+        ("system-login", include_str!("../tests/fixtures/pam/arch/system-login")),
+        ("system-auth", include_str!("../tests/fixtures/pam/arch/system-auth")),
+        ("system-local-login", include_str!("../tests/fixtures/pam/arch/system-local-login")),
+        ("system-remote-login", include_str!("../tests/fixtures/pam/arch/system-remote-login")),
+        ("login", include_str!("../tests/fixtures/pam/arch/login")),
+        ("sshd", include_str!("../tests/fixtures/pam/arch/sshd")),
+    ];
+
+    /// A joinable Arch computer with Arch's stock /etc/pam.d.
+    fn joinable_arch() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+        let (d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        sys.write_file("/etc/os-release", b"NAME=\"Arch Linux\"\nID=arch\n", 0o644).unwrap();
+        for (name, text) in ARCH_PAM {
+            sys.write_file(format!("/etc/pam.d/{name}"), text.as_bytes(), 0o644).unwrap();
+        }
+        (d, sys, fake)
+    }
+
+    /// /etc/pam.d's files with their text (or link target), sorted.
+    fn pam_d(sys: &Sys) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = std::fs::read_dir(sys.path("/etc/pam.d"))
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let what = std::fs::read_link(e.path()).map(|t| format!("-> {}", t.display())).or_else(|_| std::fs::read_to_string(e.path())).unwrap();
+                (e.file_name().to_string_lossy().into_owned(), what)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn pam_files(sys: &Sys) -> Vec<String> {
+        State::load(sys).unwrap().cse_get::<JoinState>(OWNER).pam_files.into_iter().map(|e| e.path).collect()
+    }
+
+    /// AC1 (Arch, join and leave): join adds lgp's lines to system-login and
+    /// system-auth and records both; the daemon's start puts back lines that went
+    /// missing and saves a record that was lost, under the refresh lock; leave puts
+    /// /etc/pam.d back byte for byte.
+    #[test]
+    fn arch_join_refresh_and_leave_edit_pam_through_the_record() {
+        let (_d, sys, _fake) = joinable_arch();
+        let stock = pam_d(&sys);
+        join(&sys, &join_args()).unwrap();
+        assert_eq!(pam_files(&sys), ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"]);
+        let joined = pam_d(&sys);
+        assert_ne!(joined, stock);
+        assert!(refresh_join_files(&sys).unwrap().is_empty(), "a start right after join changes nothing");
+
+        // The admin's package update wrote system-login back: the next start puts lgp's lines back.
+        sys.write_file("/etc/pam.d/system-login", ARCH_PAM[0].1.as_bytes(), 0o644).unwrap();
+        assert_eq!(refresh_join_files(&sys).unwrap(), ["put lgp's lines back in /etc/pam.d/system-login"]);
+        assert_eq!(pam_d(&sys), joined);
+
+        // A record without the files (lost): found again and saved, nothing written.
+        let mut st = State::load(&sys).unwrap();
+        let mut js: JoinState = st.cse_get(OWNER);
+        js.pam_files.clear();
+        st.cse_set(OWNER, &js);
+        st.save(&sys).unwrap();
+        assert!(refresh_join_files(&sys).unwrap().is_empty());
+        assert_eq!(pam_files(&sys), ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"]);
+
+        // The daemon's start waits for the refresh lock (a leave holds it while it reverts).
+        let lock = crate::engine::lock(&sys).unwrap();
+        std::thread::scope(|s| {
+            let start = s.spawn(|| refresh_join_files(&sys).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(!start.is_finished(), "refresh_join_files ran without the refresh lock");
+            drop(lock);
+            assert!(start.join().unwrap().is_empty());
+        });
+
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(pam_d(&sys), stock, "byte for byte");
+    }
+
+    /// AC1: a join that fails while writing lgp's PAM lines (system-auth cannot be
+    /// written, after system-login was) has recorded both files and lgp.toml before
+    /// the first write, so leave runs and takes out what was written.
+    #[test]
+    fn a_join_that_failed_writing_pam_can_be_left() {
+        let (_d, sys, _fake) = joinable_arch();
+        let stock = pam_d(&sys);
+        // write_atomic's temporary file: a directory there makes system-auth's write fail.
+        std::fs::create_dir_all(sys.path("/etc/pam.d/.system-auth.lgp-tmp")).unwrap();
+        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(err.contains(".system-auth.lgp-tmp"), "{err}");
+        assert_eq!(pam_files(&sys), ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"], "recorded before the first write");
+        assert!(std::fs::read_to_string(sys.path("/etc/pam.d/system-login")).unwrap().contains("/usr/sbin/lgp pam"));
+        std::fs::remove_dir(sys.path("/etc/pam.d/.system-auth.lgp-tmp")).unwrap();
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(pam_d(&sys), stock);
+    }
+
+    /// AC1: a join that fails before its PAM step (SSSD does not restart) leaves PAM
+    /// as it was, so no leave is needed; the retry adds the lines and leave takes
+    /// them out.
+    #[test]
+    fn a_join_that_failed_restarting_sssd_leaves_pam_alone() {
+        let (_d, sys, fake) = joinable_arch();
+        let stock = pam_d(&sys);
+        fake.respond("systemctl restart sssd", 1, "");
+        assert!(join(&sys, &join_args()).is_err());
+        assert_eq!(pam_d(&sys), stock);
+        assert!(Config::load(&sys).unwrap().is_none());
+        fake.respond("systemctl restart sssd", 0, "");
+        join(&sys, &join_args()).unwrap();
+        assert_ne!(pam_d(&sys), stock);
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(pam_d(&sys), stock);
+    }
+
+    /// AC1 (Tumbleweed, join and leave): pam-config adds SSSD, lgp writes /etc/pam.d
+    /// copies of the vendor's logon services with its lines; leave deletes the copies
+    /// and turns off what pam-config turned on. A pam-config that fails fails the join
+    /// before lgp writes anything.
+    #[test]
+    fn suse_join_and_leave_edit_pam_through_the_record() {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        install(&sys, "pam-config");
+        sys.write_file("/etc/os-release", b"NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n", 0o644).unwrap();
+        for name in ["login", "remote", "sshd", "su"] {
+            let text = std::fs::read_to_string(format!("{}/tests/fixtures/pam/suse/tumbleweed/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            sys.write_file(format!("/usr/lib/pam.d/{name}"), text.as_bytes(), 0o644).unwrap();
+        }
+        sys.write_file("/etc/pam.d/common-session-pc", include_bytes!("../tests/fixtures/pam/suse/tumbleweed/common-session"), 0o644).unwrap();
+        std::os::unix::fs::symlink("common-session-pc", sys.path("/etc/pam.d/common-session")).unwrap();
+        let stock = pam_d(&sys);
+
+        fake.respond("pam-config", 1, "common-session is no symlink to common-session-pc");
+        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(err.contains("pam-config could not add SSSD to PAM"), "{err}");
+        assert_eq!(pam_d(&sys), stock);
+
+        fake.respond("pam-config", 0, "");
+        join(&sys, &join_args()).unwrap();
+        assert!(fake.ran("pam-config -a --sss --mkhomedir"));
+        assert_eq!(pam_files(&sys), ["/etc/pam.d/login", "/etc/pam.d/remote", "/etc/pam.d/sshd"]);
+        assert!(std::fs::read_to_string(sys.path("/etc/pam.d/sshd")).unwrap().contains("/usr/sbin/lgp pam"));
+        leave(&sys, &REVERT).unwrap();
+        assert!(fake.ran("pam-config -d --sss --mkhomedir"), "{:?}", fake.commands());
+        assert_eq!(pam_d(&sys), stock, "the copies are gone");
+    }
+
     /// join-retry-record control: a keytab and SSSD the computer had before the
     /// first attempt are its own, through a failed attempt, a retry and leave.
     #[test]
@@ -1330,6 +1556,133 @@ mod tests {
         leave(&sys, &REVERT).unwrap();
         assert!(Config::load(&sys).unwrap().is_none());
         assert!(!sys.exists(STATE_DIR));
+    }
+
+    const UBUNTU: &str = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n";
+
+    /// A joined computer on `os_release` where CSE `owner` manages `file`, and
+    /// the files in `installed` (a service's binary) exist.
+    fn joined_with_file(os_release: &str, owner: &str, file: &str, installed: &[&str]) -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+        let (d, sys, fake) = testing::sys();
+        joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
+        sys.write_file("/etc/os-release", os_release.as_bytes(), 0o644).unwrap();
+        for f in installed {
+            sys.write_file(f, b"", 0o755).unwrap();
+        }
+        let mut st = State::load(&sys).unwrap();
+        state::sync_files(&sys, &mut st, owner, &[DesiredFile::new(file, "# lgp\n", 0o644)], &mut Vec::new(), None).unwrap();
+        st.save(&sys).unwrap();
+        (d, sys, fake)
+    }
+
+    /// Issue #43: `owner`'s file `file` is removed by leave's revert, and `failing` (the
+    /// command that makes the service read it again) fails. The service may keep lgp's
+    /// setting, so leave keeps the state and lgp.toml and names it (`named`); a second
+    /// leave runs it again; a leave after it works finishes. `installed`: files the
+    /// service needs to be found.
+    fn leave_retries_a_failed_reload(owner: &str, file: &str, installed: &[&str], failing: &str, named: &str) {
+        let (_d, sys, fake) = joined_with_file(UBUNTU, owner, file, installed);
+        let runs = || fake.commands().iter().filter(|c| c.as_str() == failing).count();
+        let kept = |when: &str| {
+            assert!(sys.exists(state::STATE_FILE), "{owner}: state.json was deleted on the {when} leave");
+            assert!(Config::load(&sys).unwrap().is_some(), "{owner}: lgp.toml was deleted on the {when} leave, so leave cannot run again");
+            let left = leftovers(&State::load(&sys).unwrap());
+            assert!(left.iter().any(|l| l.starts_with(&format!("{owner}: ")) && l.contains(named)), "{owner}: {left:?}");
+        };
+
+        fake.respond(failing, 1, "Failed to restart");
+        leave(&sys, &REVERT).unwrap();
+        assert!(!sys.exists(file));
+        assert_eq!(runs(), 1, "{owner}: {:?}", fake.commands());
+        kept("first");
+
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(runs(), 2, "{owner}: the second leave did not retry `{failing}`");
+        kept("second");
+
+        fake.respond(failing, 0, "");
+        leave(&sys, &REVERT).unwrap();
+        assert_eq!(runs(), 3, "{owner}: the last leave did not retry `{failing}`");
+        assert!(Config::load(&sys).unwrap().is_none());
+        assert!(!sys.exists(STATE_DIR), "{owner}: {STATE_DIR} survived the leave that finished");
+    }
+
+    #[test]
+    fn leave_retries_a_failed_timer_rearm() {
+        use crate::cse::updates::APT_UPGRADE_TIMER_DROPIN;
+        let failing = "systemctl try-restart apt-daily-upgrade.timer";
+        leave_retries_a_failed_reload("updates", APT_UPGRADE_TIMER_DROPIN, &[], failing, "apt-daily-upgrade.timer");
+    }
+
+    #[test]
+    fn leave_retries_a_failed_time_service_restart() {
+        use crate::cse::time::TIMESYNCD_DROPIN;
+        let timesyncd = ["/usr/lib/systemd/systemd-timesyncd"];
+        leave_retries_a_failed_reload("time", TIMESYNCD_DROPIN, &timesyncd, "systemctl try-restart systemd-timesyncd", "systemd-timesyncd");
+    }
+
+    #[test]
+    fn leave_retries_a_failed_journald_restart() {
+        use crate::cse::journald::JOURNALD_DROPIN;
+        leave_retries_a_failed_reload("journald", JOURNALD_DROPIN, &[], "systemctl restart systemd-journald", "systemd-journald");
+    }
+
+    /// Issue #43 review: a unit that is not there or masked has nothing running with
+    /// lgp's settings, so its failed try-restart counts as done and leave finishes in
+    /// one go, instead of keeping a reload that can never succeed. The answers are
+    /// systemd 259's (WSL Ubuntu, as root): a missing unit fails with exit 5, a masked
+    /// one succeeds; "refused" is a masked unit's answer to `restart`, as an older
+    /// systemd may give it to `try-restart` too.
+    #[test]
+    fn leave_finishes_when_the_unit_is_missing_or_masked() {
+        use crate::cse::{time::TIMESYNCD_DROPIN, updates::APT_UPGRADE_TIMER_DROPIN};
+        let timesyncd = ["/usr/lib/systemd/systemd-timesyncd"];
+        let cases: [(&str, &str, &[&str], &str); 2] =
+            [("updates", APT_UPGRADE_TIMER_DROPIN, &[], "apt-daily-upgrade.timer"), ("time", TIMESYNCD_DROPIN, &timesyncd, "systemd-timesyncd")];
+        for (owner, file, installed, unit) in cases {
+            let try_restart = format!("systemctl try-restart {unit}");
+            for (case, code, said, load) in [
+                ("not found", 5, format!("Failed to try-restart {unit}: Unit {unit} not found."), "not-found"),
+                ("masked", 0, String::new(), "masked"),
+                ("masked, refused", 1, format!("Failed to try-restart {unit}: Unit {unit} is masked."), "masked"),
+            ] {
+                let (_d, sys, fake) = joined_with_file(UBUNTU, owner, file, installed);
+                fake.respond(&try_restart, code, &said);
+                fake.respond(&format!("systemctl show -p LoadState --value {unit}"), 0, &format!("{load}\n"));
+
+                leave(&sys, &REVERT).unwrap();
+                assert!(fake.ran(&try_restart), "{owner}, {case}: {:?}", fake.commands());
+                assert!(Config::load(&sys).unwrap().is_none(), "{owner}, {case}: leave did not finish");
+                assert!(!sys.exists(STATE_DIR), "{owner}, {case}: {STATE_DIR} survived");
+            }
+        }
+    }
+
+    /// Issue #43 review: on RHEL, leave's revert can fail both to put dnf-automatic.timer's
+    /// enablement back and to reload systemd. Leave names both: the reload, and the
+    /// record of the enablement still to put back.
+    #[test]
+    fn leave_names_a_failed_reload_and_the_other_records() {
+        use crate::cse::updates::DNF_TIMER_DROPIN;
+        let rocky = "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
+        let (_d, sys, fake) = joined_with_file(rocky, "updates", DNF_TIMER_DROPIN, &[]);
+        let mut st = State::load(&sys).unwrap();
+        // lgp disabled the timer the admin had enabled ("Off").
+        st.cse_set("updates", &serde_json::json!({"timer_was": "enabled"}));
+        st.save(&sys).unwrap();
+        fake.respond("systemctl is-enabled dnf-automatic.timer", 1, "disabled\n");
+        fake.respond("systemctl daemon-reload", 1, "Failed to reload daemon: Transport endpoint is not connected");
+        fake.respond("systemctl enable --now dnf-automatic.timer", 1, "Failed to enable unit: Transport endpoint is not connected");
+
+        leave(&sys, &REVERT).unwrap();
+        assert!(fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", fake.commands());
+        assert!(sys.exists(state::STATE_FILE) && Config::load(&sys).unwrap().is_some(), "leave dropped what it must retry");
+        let st = State::load(&sys).unwrap();
+        assert_eq!(st.cse["updates"]["timer_was"], "enabled", "{:?}", st.cse["updates"]);
+        let left = leftovers(&st);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left[0].starts_with("updates: `systemctl daemon-reload` failed: ") && left[0].contains("fix the unit"), "{left:?}");
+        assert_eq!(left[1], "updates (records left to revert)", "{left:?}");
     }
 
     #[test]
