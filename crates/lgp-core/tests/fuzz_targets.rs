@@ -53,8 +53,7 @@ fn ac2_run_script_seeds_and_times_every_target() {
     assert!(run.contains("-timeout="), "a hang must fail the run");
     assert!(run.contains("set -eu"), "a crash in one target must fail the run");
     // Case arms such as `regpol | certblob) seeds=$fixtures/certs ;;`.
-    let fixture_seeded: Vec<&str> =
-        run.lines().filter_map(|l| l.split_once(") seeds=$fixtures")).flat_map(|(arm, _)| arm.split('|').map(str::trim)).collect();
+    let fixture_seeded: Vec<&str> = run.lines().filter_map(|l| l.split_once(") seeds=$fixtures")).flat_map(|(arm, _)| arm.split('|').map(str::trim)).collect();
     for (target, _) in TARGETS {
         let seeded_from_fixtures = fixture_seeded.contains(target);
         let own_seeds = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds").join(target).is_dir();
