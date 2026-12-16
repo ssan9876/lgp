@@ -1,15 +1,24 @@
 # lgp test lab: a Samba AD domain controller and two Linux clients.
+# LEVEL=2008_R2|2012|2012_R2|2016 sets the domain and forest functional level (default
+# 2008_R2), read when the domain is provisioned. --profile twodc adds dc02 (site Branch).
 name: lgplab
 networks:
   lab:
     ipam:
       config:
         - subnet: 172.30.50.0/24
+x-dc: &dc
+  build: ./dc
+  image: lgplab-dc
+  privileged: true
+  domainname: corp.example.com
+  volumes:
+    - ./gpos:/gpos:ro
 x-client: &client
   privileged: true
   cgroup: host
   tmpfs: [/run, /run/lock, /tmp]
-  dns: [172.30.50.10]
+  dns: [172.30.50.10, 172.30.50.11]   # .11 is dc02, there only with --profile twodc
   dns_search: [corp.example.com]
   volumes:
     - ./bin:/opt/lgp:ro   # put the lgp binary to test at lab/docker/bin/lgp (not committed)
@@ -17,17 +26,29 @@ x-client: &client
   depends_on: [dc01]
 services:
   dc01:
-    build: ./dc
+    <<: *dc
     container_name: lgplab-dc01
     hostname: dc01
-    domainname: corp.example.com
-    privileged: true
     environment:
       ADMIN_PASS: "Passw0rd!Lab"
-    volumes:
-      - ./gpos:/gpos:ro
+      LEVEL: ${LEVEL:-2008_R2}
     networks:
       lab: { ipv4_address: 172.30.50.10 }
+  dc02:
+    <<: *dc
+    profiles: [twodc]
+    container_name: lgplab-dc02
+    hostname: dc02
+    environment:
+      ADMIN_PASS: "Passw0rd!Lab"
+      LEVEL: ${LEVEL:-2008_R2}
+      ROLE: join
+      SITE: Branch
+    dns: [172.30.50.10]   # dc01's DNS, to find the domain while joining
+    dns_search: [corp.example.com]
+    depends_on: [dc01]
+    networks:
+      lab: { ipv4_address: 172.30.50.11 }
   ubu01:
     <<: *client
     build: ./client-ubuntu
