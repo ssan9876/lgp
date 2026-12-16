@@ -1033,7 +1033,9 @@ A stack that already has lgp's lines added by hand, or lgp's lines edited, is le
 is with a warning; pam_sss added by hand on Arch, likewise. That counts in any file of the
 same logons: on Arch, lgp's hook by hand in `/etc/pam.d/sshd` keeps it out of
 `system-login`, so it never runs twice. A service file that is a link is not written
-through: lgp names it in a warning. If lgp's lines go missing, the next start of
+through: lgp names it in a warning. Backups there (a name with a dot, such as
+`sshd.bak`, or ending in `~`) are not PAM files to lgp: it neither edits them nor
+lets them keep its lines out. If lgp's lines go missing, the next start of
 `lgp.service` puts them back and logs a warning.
 
 Automatic updates on an Ubuntu derivative (Linux Mint, Pop!_OS: `ID_LIKE=ubuntu`)

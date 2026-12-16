@@ -333,6 +333,38 @@ fn lines_by_hand_elsewhere_in_the_stack_are_left_alone() {
     assert_eq!(out.edited.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/pam.d/login", "/etc/pam.d/remote"]);
 }
 
+/// Backups and temporary files in /etc/pam.d are no PAM files: lgp's hook by hand in
+/// `sshd.bak`, or pam_sss in `system-login.orig`, keeps no lgp line out of the real
+/// files, and no warning names them; on SUSE a backup gets no lines of lgp's.
+#[test]
+fn backups_in_pam_d_are_not_part_of_any_stack() {
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &ARCH_FILES);
+    put(&sys, "/etc/pam.d/sshd.bak", &format!("{}session optional pam_exec.so quiet /usr/sbin/lgp pam\n", fixture!("arch/sshd")));
+    put(&sys, "/etc/pam.d/system-login.orig", &format!("auth sufficient pam_sss.so\n{ARCH_SYSTEM_LOGIN}"));
+    put(&sys, "/etc/pam.d/system-auth~", &format!("session optional pam_exec.so quiet /usr/sbin/lgp pam\n{ARCH_SYSTEM_AUTH}"));
+    put(&sys, "/etc/pam.d/.system-auth.lgp-tmp", "auth sufficient pam_sss.so\n");
+    // A line that includes a backup is not followed into it either.
+    put(&sys, "/etc/pam.d/login", &format!("{}session include sshd.bak\n", fixture!("arch/login")));
+    let (out, _) = run(&sys, Family::Arch, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.edited.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"]);
+    assert_eq!(find(&read(&sys, "/etc/pam.d/system-login").unwrap(), Kind::Hook), Found::Present);
+    assert_eq!(find(&read(&sys, "/etc/pam.d/system-auth").unwrap(), Kind::Sssd), Found::Present);
+
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, ETC, &LEAP15_FILES);
+    std::os::unix::fs::symlink("common-session-pc", sys.path("/etc/pam.d/common-session")).unwrap();
+    put(&sys, "/etc/pam.d/sshd.bak", &format!("{}session optional pam_exec.so quiet /usr/sbin/lgp pam\n", LEAP15_FILES[2].1));
+    put(&sys, "/etc/pam.d/login.rpmsave", LEAP15_FILES[0].1);
+    put(&sys, "/etc/pam.d/remote~", LEAP15_FILES[1].1);
+    let (out, _) = run(&sys, Family::Suse, &[]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.edited.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/pam.d/login", "/etc/pam.d/remote", "/etc/pam.d/sshd"]);
+    assert_eq!(read(&sys, "/etc/pam.d/login.rpmsave").as_deref(), Some(LEAP15_FILES[0].1));
+    assert_eq!(read(&sys, "/etc/pam.d/remote~").as_deref(), Some(LEAP15_FILES[1].1));
+}
+
 /// A service file that is a link is not written through: a warning names it, and
 /// the other files still get lgp's lines.
 #[test]

@@ -268,13 +268,22 @@ fn vendor_file(sys: &Sys, name: &str) -> Result<Option<(String, String)>> {
 
 type Files = BTreeMap<String, String>;
 
+/// Whether a name in /etc/pam.d can be a PAM file: not a backup or an editor's or
+/// lgp's temporary file (`sshd.bak`, `system-login.orig`, `login~`,
+/// `.login.lgp-tmp`), whose lines no logon runs. Shared by the scan of the stacks and
+/// the choice of SUSE's services, so a backup neither gets lgp's lines nor keeps them
+/// out of the real file.
+fn pam_name(n: &str) -> bool {
+    !n.is_empty() && !n.contains('.') && !n.ends_with('~')
+}
+
 /// Every PAM file by name, as PAM reads it: /etc/pam.d's (a link followed), else
 /// the vendor's. A file that cannot be read is no PAM file PAM can use either.
 fn all_files(sys: &Sys) -> Result<Files> {
     let mut names = BTreeSet::new();
     for d in std::iter::once(ETC).chain(VENDOR_DIRS) {
         let Ok(entries) = std::fs::read_dir(sys.path(d)) else { continue };
-        names.extend(entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()));
+        names.extend(entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| pam_name(n)));
     }
     let mut out = Files::new();
     for name in names {
@@ -295,7 +304,7 @@ fn included<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
         .filter(|l| active(l) && pam_type(l) == Some(ty))
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
-            (w.len() >= 3 && matches!(w[1], "include" | "substack")).then_some(w[2])
+            (w.len() >= 3 && matches!(w[1], "include" | "substack") && pam_name(w[2])).then_some(w[2])
         })
         .collect()
 }
@@ -377,7 +386,7 @@ const ACCOUNT_TOOLS: &[&str] =
 /// an /etc/pam.d copy.
 fn suse_targets(sys: &Sys, files: &Files, links: &mut Vec<(String, Kind)>) -> Result<Vec<Target>> {
     let service = |n: &str| {
-        !n.contains('.')
+        pam_name(n)
             && !n.starts_with("common-")
             && !n.starts_with("postlogin-")
             && n != "other"
