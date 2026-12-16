@@ -12,6 +12,10 @@
 #   <PolicyId>_<ElementId>   element value
 #   <PolicyId>_<ElementId>\  subkey holding list items
 #
+# policies/frozen.txt lists these names as GPOs store them, frozen for 1.x; a test
+# fails when this file no longer matches it. Adding a policy, element or enum value
+# is fine (add the line the test prints); renaming or removing one is a major change.
+#
 # Element types: boolean, decimal, text, multitext, enum, list (explicit_value: true
 # for name/value pairs).
 
@@ -34,7 +38,7 @@ categories:
   - { id: Linux_Services, parent: Linux, name: Services }
   - { id: Linux_Firewall, parent: Linux, name: Firewall }
   - { id: Linux_Environment, parent: Linux, name: Environment }
-  - { id: Linux_Security, parent: Linux, name: Local Account Security }
+  - { id: Linux_Security, parent: Linux, name: Security }
   - { id: Linux_Desktop, parent: Linux, name: Desktop (GNOME) }
   - { id: Linux_GroupPolicy, parent: Linux, name: Group Policy }
   - { id: Linux_System, parent: Linux, name: System }

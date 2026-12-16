@@ -21,8 +21,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
 
+### Changed
+
+- **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
+  names are frozen; no policy id, element, registry key, value name or enum value was
+  renamed, so GPOs edited with an alpha release keep working unchanged.
+  `policies/frozen.txt` lists the names GPOs store (key, value names, list subkeys,
+  types, enum values), and a test fails when `policies/linux.yaml` no longer matches it,
+  saying whether the change is minor (a new name) or major (a renamed or removed one).
+- **The category Linux > Local Account Security is now Linux > Security** in GPMC, in
+  `lgp result` and in the `category` of `lgp result --json`: it holds SELinux, AppArmor
+  and the certificate policies, which are not about local accounts. Only the display
+  name changed (the category id `Linux_Security` and every stored name stay), so GPOs
+  are unaffected. Upgrade note: copy the new `admx/en-US/LinuxGP.adml` to the Central
+  Store; a script that matched the category text `Linux > Local Account Security` in the
+  JSON should match `Linux > Security`.
+
 ### Fixed
 
+- **Automatic Updates, a failing timer reload blocked turning updates off or on** (RHEL
+  family, a regression in 0.1.0-alpha.8): since a failed `systemctl daemon-reload` or
+  `systemctl try-restart dnf-automatic.timer` is retried at each refresh, the refresh
+  stopped at that failure before enabling or disabling the timer, so while it kept
+  failing, *Off* never ran `systemctl disable --now dnf-automatic.timer` (dnf-automatic
+  kept installing updates the policy turned off), a first apply never enabled the timer,
+  and removing the policy never put the timer back as it was. The timer is now enabled or
+  disabled whatever the reload did, the failure is still retried and reported Error until
+  it succeeds, and a timer being disabled is no longer restarted first.
 - **`lgp result --all-users --json` is a usage error (exit 2)**, as documented: the
   parser waived `--all-users`' need for `--html` because `--html` conflicts with
   `--json`, so the command printed the computer's JSON and exited 0, leaving out the
