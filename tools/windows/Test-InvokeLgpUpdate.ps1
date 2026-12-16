@@ -7,7 +7,11 @@
     the script with a stand-in for ssh.exe: the arguments ssh gets, invalid
     host names skipped, a sudo refusal, a changed and an unknown host key,
     another ssh failure, and a computer that does not answer
-    (its ssh stopped). Takes about half a minute. Exits 1 on a failure.
+    (its ssh stopped). It also pins the interface docs/COMPATIBILITY.md
+    freezes: a golden list of the parameter sets, parameters, output
+    properties and Status values, the exit codes, and that the document names
+    them all. Run it under both PowerShell 7 and Windows PowerShell 5.1.
+    Takes about a minute. Exits 1 on a failure.
 
 .EXAMPLE
     powershell -NoProfile -File tools\windows\Test-InvokeLgpUpdate.ps1
@@ -25,8 +29,70 @@ function Test-That([string]$What, [bool]$Ok, [string]$Shown) {
 
 $tokens = $null
 $errors = $null
-[void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
 Test-That 'the script parses' (-not $errors) ($errors -join "`n")
+
+# The frozen interface (docs/COMPATIBILITY.md section 6): each parameter set
+# with its parameters (name:type[:Mandatory]), the output properties in order,
+# and every Status. A rename or removal fails here (iface-ps-contract AC1).
+$goldenSets = [ordered]@{
+    Gpo = @('Gpo:String:Mandatory')
+    OU  = @('OU:String:Mandatory', 'Computer:String[]', 'Force:SwitchParameter', 'User:String', 'AcceptNewHostKey:SwitchParameter',
+        'ThrottleLimit:Int32', 'TimeoutSeconds:Int32', 'SshPath:String')
+}
+$goldenGpoProperties = 'Gpo,ComputerVersion,RefreshRequest,Note'
+$goldenRowProperties = 'Computer,Status,ExitCode,Detail'
+$goldenStatuses = @('Succeeded', 'Failed', 'Failed (ssh)', 'Failed (timeout; ssh stopped)', 'Skipped (invalid host name)', 'Skipped')
+
+$command = Get-Command -Name $script
+$common = @([System.Management.Automation.PSCmdlet]::CommonParameters) + @([System.Management.Automation.PSCmdlet]::OptionalCommonParameters)
+Test-That 'AC1: two parameter sets, Gpo and OU, Gpo the default' (
+    (@($command.ParameterSets | ForEach-Object { $_.Name } | Sort-Object) -join ',') -eq 'Gpo,OU' -and
+    (@($command.ParameterSets | Where-Object { $_.IsDefault } | ForEach-Object { $_.Name }) -join ',') -eq 'Gpo'
+) ($command.ParameterSets | Out-String)
+foreach ($set in $goldenSets.Keys) {
+    $info = @($command.ParameterSets | Where-Object { $_.Name -eq $set })
+    $have = @($info | ForEach-Object { $_.Parameters } | Where-Object { $common -notcontains $_.Name } | ForEach-Object {
+            "$($_.Name):$($_.ParameterType.Name)" + $(if ($_.IsMandatory) { ':Mandatory' } else { '' })
+        })
+    Test-That "AC1: parameter set $set has exactly its golden parameters" (
+        (@($have | Sort-Object) -join ',') -eq (@($goldenSets[$set] | Sort-Object) -join ',')
+    ) ("have: " + ($have -join ', ') + "`nwant: " + ($goldenSets[$set] -join ', '))
+}
+Test-That 'AC1: -WhatIf and -Confirm (SupportsShouldProcess)' ($command.Parameters.ContainsKey('WhatIf') -and $command.Parameters.ContainsKey('Confirm')) ''
+function Get-Attribute([string]$Name, [type]$Type) { @($command.Parameters[$Name].Attributes | Where-Object { $_ -is $Type }) }
+$defaults = @{}
+foreach ($p in $ast.ParamBlock.Parameters) { if ($p.DefaultValue) { $defaults[$p.Name.VariablePath.UserPath] = $p.DefaultValue.Extent.Text } }
+$ranges = foreach ($name in 'ThrottleLimit', 'TimeoutSeconds') {
+    $r = @(Get-Attribute $name ([System.Management.Automation.ValidateRangeAttribute]))
+    "$name $(@($r | ForEach-Object { "$($_.MinRange)..$($_.MaxRange)" }) -join ',') = $($defaults[$name])"
+}
+Test-That 'AC1: -ThrottleLimit 1..100 (default 10), -TimeoutSeconds 10..3600 (default 300), no other default' (
+    ($ranges -join '; ') -eq 'ThrottleLimit 1..100 = 10; TimeoutSeconds 10..3600 = 300' -and $defaults.Count -eq 2
+) ($ranges -join "`n")
+Test-That 'AC1: -Gpo and -OU refuse a blank value; -SshPath is hidden' (
+    @(Get-Attribute 'Gpo' ([System.Management.Automation.ValidateNotNullOrEmptyAttribute])).Count -eq 1 -and
+    @(Get-Attribute 'OU' ([System.Management.Automation.ValidateNotNullOrEmptyAttribute])).Count -eq 1 -and
+    @(Get-Attribute 'SshPath' ([System.Management.Automation.ParameterAttribute]) | Where-Object { $_.DontShow }).Count -eq 1
+) ''
+
+# AC3: docs/COMPATIBILITY.md section 6 names every parameter, property, Status and exit code above.
+$doc = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\docs\COMPATIBILITY.md'))
+$at = $doc.IndexOf("`n## 6. Invoke-LgpUpdate.ps1")
+$section = if ($at -ge 0) { $doc.Substring($at + 1) } else { '' }
+$end = $section.IndexOf("`n## ", 1)
+if ($end -gt 0) { $section = $section.Substring(0, $end) }
+$undocumented = @(@(
+        $goldenSets.Values | ForEach-Object { $_ } | ForEach-Object { "| ``-$(($_ -split ':')[0])`` |" }
+        '| `-WhatIf`, `-Confirm` |'
+        (@($goldenGpoProperties -split ',' | ForEach-Object { "``$_``" }) -join ', ')
+        (@($goldenRowProperties -split ',' | ForEach-Object { "``$_``" }) -join ', ')
+        $goldenStatuses | ForEach-Object { "``$_``" }
+        '| 0 |', '| 1 |'
+    ) | Where-Object { -not $section.Contains($_) })
+Test-That 'AC3: COMPATIBILITY.md section 6 lists every parameter, output property, Status and exit code' (
+    $section -and $undocumented.Count -eq 0
+) ("missing: " + ($undocumented -join "`n         "))
 
 $analyzer = Get-Module -ListAvailable PSScriptAnalyzer
 if ($analyzer) {
@@ -61,11 +127,13 @@ function Get-ADComputer {
     Set-Content -Path (Join-Path $stubs 'GroupPolicy\GroupPolicy.psm1') -Value @'
 function Get-GPO {
     param($Name, $Guid)
+    if ($Name -eq 'Missing GPO') { throw "A GPO with the display name 'Missing GPO' was not found." }
     [pscustomobject]@{ DisplayName = 'Linux Baseline'; Id = [guid]'b0c1a2d3-0000-4000-8000-000000000001'; Computer = [pscustomobject]@{ DSVersion = 3 } }
 }
+# Writes only when the test lets it (LGP_STUB_GP_WRITE=1): -WhatIf must never get here.
 function Set-GPRegistryValue {
     param($Guid, $Key, $ValueName, $Type, $Value)
-    throw "Set-GPRegistryValue ran: $Key $ValueName"
+    if ($env:LGP_STUB_GP_WRITE -ne '1') { throw "Set-GPRegistryValue ran: $Key $ValueName" }
 }
 '@
     $env:PSModulePath = "$stubs;$env:PSModulePath"
@@ -76,6 +144,7 @@ function Set-GPRegistryValue {
 
     $ou = 'OU=Linux,DC=corp,DC=example,DC=com'
     $out = Invoke-Child -OU $ou -Force -User jdoe -WhatIf
+    $whatIfCode = $LASTEXITCODE
     Test-That '-OU -WhatIf lists each Linux computer with its ssh command (no ticket delegation, -- before the host)' (
         $out -match 'linux01\.corp\.example\.com' -and $out -match 'rocky01\.corp\.example\.com' -and
         $out -match [regex]::Escape('ssh -o GSSAPIAuthentication=yes -o GSSAPIDelegateCredentials=no -o BatchMode=yes -o ConnectTimeout=15 -l jdoe -- linux01.corp.example.com sudo -n lgp update --force') -and
@@ -91,9 +160,12 @@ function Set-GPRegistryValue {
     ) $out
 
     Test-That 'host keys are checked unless asked' ($out -notmatch 'StrictHostKeyChecking') $out
+    Test-That 'AC3: -OU -WhatIf with computers skipped (invalid host names): exit code 1' ($whatIfCode -eq 1) "exit code $whatIfCode`n$out"
 
     $out = Invoke-Child -OU $ou -Computer rocky01 -AcceptNewHostKey -WhatIf
+    $code = $LASTEXITCODE
     Test-That '-Computer keeps only the named computer' ($out -match 'rocky01' -and $out -notmatch 'linux01' -and $out -match 'sudo -n lgp update"') $out
+    Test-That 'AC3: -OU -WhatIf with no computer skipped: no row, exit code 0' ($code -eq 0 -and $out -notmatch 'Skipped') "exit code $code`n$out"
     Test-That '-AcceptNewHostKey trusts a new key only' ($out -match 'StrictHostKeyChecking=accept-new') $out
 
     # "No Linux computer found in <OU>" is for an OU that has none; when only
@@ -158,9 +230,58 @@ class FakeSsh {
         if ($LASTEXITCODE -ne 0) { throw "cannot build the ssh stand-in: $built" }
     }
     $env:LGP_FAKE_MARKER = $marker
-    # The rows, as objects, from a child PowerShell; $LASTEXITCODE is then the script's exit code.
+    # The rows, as objects, from a child PowerShell; $LASTEXITCODE is then the
+    # script's exit code. Every -OU row is kept for the property and Status check at the end.
+    $seenRows = @()
     function Invoke-ChildRow([hashtable]$Params) {
-        & $exe -NoProfile -ExecutionPolicy Bypass -Command { param($s, $p) & $s @p; exit $LASTEXITCODE } -args $script, $Params
+        $out = & $exe -NoProfile -ExecutionPolicy Bypass -Command { param($s, $p) & $s @p; exit $LASTEXITCODE } -args $script, $Params
+        if ($Params.ContainsKey('OU')) { $script:seenRows += @($out) }
+        $out
+    }
+    # A run that must fail, under -File: what it printed, errors included, on
+    # one line (Windows PowerShell 5.1 wraps an error over several stderr lines), and its exit code.
+    function Invoke-ChildError([string[]]$Arguments) {
+        $ErrorActionPreference = 'Continue'
+        $items = @(& $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @Arguments 2>&1)
+        $code = $LASTEXITCODE
+        $text = @($items | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }) -join ' '
+        [pscustomobject]@{ Text = ($text -replace '\s+', ' '); Code = $code }
+    }
+
+    # -Gpo for real (the stub lets the write through): one object with the golden properties, exit code 0 (AC1).
+    $env:LGP_STUB_GP_WRITE = '1'
+    try {
+        $gpoOut = @(Invoke-ChildRow @{ Gpo = 'Linux Baseline' })
+        $code = $LASTEXITCODE
+        $printed = & $exe -NoProfile -ExecutionPolicy Bypass -File $script -Gpo 'Linux Baseline' 2>&1 | Out-String -Width 400
+        $fileCode = $LASTEXITCODE
+    }
+    finally {
+        Remove-Item Env:\LGP_STUB_GP_WRITE -ErrorAction SilentlyContinue
+    }
+    Test-That 'AC1: -Gpo gives one object with exactly Gpo, ComputerVersion, RefreshRequest, Note; exit code 0' (
+        $gpoOut.Count -eq 1 -and ($gpoOut[0].PSObject.Properties.Name -join ',') -ceq $goldenGpoProperties -and
+        $gpoOut[0].Gpo -eq 'Linux Baseline' -and $gpoOut[0].ComputerVersion -eq 3 -and $gpoOut[0].RefreshRequest -match '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z' -and
+        $code -eq 0
+    ) ("exit code $code`n" + ($gpoOut | Format-List | Out-String -Width 400))
+    Test-That 'AC1: -Gpo under -File: the object printed, exit code 0' ($printed -match 'RefreshRequest' -and $fileCode -eq 0) "exit code $fileCode`n$printed"
+    $r = Invoke-ChildError @('-Gpo', 'Missing GPO')
+    Test-That 'AC1: -Gpo with a GPO that is not found: the error, no object, exit code 1' (
+        $r.Code -eq 1 -and $r.Text -match 'was not found' -and $r.Text -notmatch 'RefreshRequest'
+    ) ("exit code $($r.Code)`n$($r.Text)")
+    # Parameters from both sets, or out of range: a parameter error, exit code 1, nothing run.
+    foreach ($bad in @(
+            @('-Gpo', 'Linux Baseline', '-OU', $ou),
+            @('-Gpo', 'Linux Baseline', '-Computer', 'linux01'),
+            @('-OU', $ou, '-ThrottleLimit', '0'),
+            @('-OU', $ou, '-TimeoutSeconds', '5'),
+            @())) {
+        $r = Invoke-ChildError $bad
+        $what = if ($bad.Count) { $bad -join ' ' } else { 'no parameter' }
+        Test-That "AC1: $($what): a parameter error, exit code 1" (
+            $r.Code -eq 1 -and $r.Text -match 'Parameter set cannot be resolved|Cannot validate argument|missing mandatory parameters' -and
+            $r.Text -notmatch 'Succeeded|Skipped|RefreshRequest'
+        ) ("exit code $($r.Code)`n$($r.Text)")
     }
     # ssh.exe that cannot start: each job fails; each is a row, and the run goes on.
     $rows = @(Invoke-ChildRow @{ OU = $ou; SshPath = (Join-Path $stubs 'no-such-ssh.exe') })
@@ -222,6 +343,26 @@ class FakeSsh {
                 $rows[0].Detail -eq "not found in $ou or not a Linux computer" -and $code -eq 1
             ) ("exit code $code`n" + ($rows | Format-List | Out-String -Width 400))
         }
+        # An empty list (@() from an empty CSV, say) and $null are blank names
+        # too: the same row and exit code as -Computer '' (AC2, REV-ps-followups-1).
+        $blankRows = @(Invoke-ChildRow @{ OU = $ou; Computer = ''; SshPath = $fake })
+        $blankCode = $LASTEXITCODE
+        $blankShown = ($blankRows | Format-List | Out-String -Width 400) + "exit code $blankCode"
+        foreach ($case in @(@{ Name = '@()'; Value = [string[]]@() }, @{ Name = '$null'; Value = $null })) {
+            $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = $case.Value; SshPath = $fake })
+            $shown = ($rows | Format-List | Out-String -Width 400) + "exit code $LASTEXITCODE"
+            Test-That "AC2: -Computer $($case.Name) gives the same as -Computer '': one Skipped row, nothing refreshed, exit code 1" (
+                $rows.Count -eq 1 -and $shown -eq $blankShown -and $rows[0].Status -eq 'Skipped' -and $LASTEXITCODE -eq 1
+            ) "-Computer $($case.Name):`n$shown`n-Computer '':`n$blankShown"
+        }
+        # Typed in a command (-Command), not through a hashtable. No "; exit
+        # $LASTEXITCODE" after it: a top-level exit in -Command drops the table
+        # PowerShell has not printed yet; the script's own exit 1 is the process's.
+        $printed = & $exe -NoProfile -ExecutionPolicy Bypass -Command "& '$script' -OU '$ou' -Computer @() -SshPath '$fake'" 2>&1 | Out-String -Width 400
+        $code = $LASTEXITCODE
+        Test-That "AC2: -Computer @() typed in a command: the Skipped row, exit code 1" (
+            $printed -match 'Skipped\s+not found in' -and $printed -notmatch 'Succeeded' -and $code -eq 1
+        ) "exit code $code`n$printed"
         $rows = @(Invoke-ChildRow @{ OU = $ou; Computer = @('', 'linux01'); SshPath = $fake })
         $code = $LASTEXITCODE
         Test-That "-Computer @('', 'linux01'): linux01 refreshed, the blank name Skipped, nothing else" (
@@ -270,6 +411,20 @@ class FakeSsh {
         # The stand-in would write its marker 20 seconds after it started had it not been stopped.
         Start-Sleep -Seconds ([math]::Max(0, [int](23 - ((Get-Date) - $started).TotalSeconds)))
         Test-That 'the stopped ssh did not go on' (-not (Test-Path $marker)) 'the stand-in finished after the timeout'
+
+        # Every -OU row of every run above has the golden properties in order,
+        # and a Status from the golden list; each Status was seen at least once (AC1).
+        $shapes = @($seenRows | ForEach-Object { $_.PSObject.Properties.Name -join ',' } | Sort-Object -Unique -CaseSensitive)
+        Test-That "AC1: every -OU row has exactly $goldenRowProperties ($($seenRows.Count) rows)" (
+            $seenRows.Count -gt 0 -and ($shapes -join ';') -ceq $goldenRowProperties
+        ) ($shapes -join "`n")
+        # Case-sensitive: a script may compare Status with -ceq, or read it from JSON.
+        $statuses = @($seenRows | ForEach-Object { $_.Status } | Sort-Object -Unique -CaseSensitive)
+        $unknown = @($statuses | Where-Object { $goldenStatuses -cnotcontains $_ })
+        $unseen = @($goldenStatuses | Where-Object { $statuses -cnotcontains $_ })
+        Test-That 'AC1: every Status is a golden one, and each golden Status was seen' ($unknown.Count -eq 0 -and $unseen.Count -eq 0) (
+            "not golden: $($unknown -join ', ')`nnot seen: $($unseen -join ', ')"
+        )
     }
     else {
         'skip  runs with an ssh stand-in: no .NET Framework C# compiler'
