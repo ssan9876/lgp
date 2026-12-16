@@ -50,11 +50,11 @@ Not Group Policy features, but done:
 
 ## 1.0
 
-1.0 is the release whose interfaces stay stable across 1.x. What it freezes will be
-listed in `docs/COMPATIBILITY.md`, and what is supported (distributions, domain
-controllers) in `docs/support.md`; neither is in the repository yet. Until they are,
-the README's [Supported distributions](../README.md#supported-distributions) is the
-reference.
+1.0 is the release whose interfaces stay stable across 1.x. What it freezes is listed
+in [docs/COMPATIBILITY.md](COMPATIBILITY.md). What is supported (distributions, domain
+controllers) will be listed in `docs/support.md`, which is not in the repository yet;
+until it is, the README's [Supported distributions](../README.md#supported-distributions)
+is the reference.
 
 ## After 1.0 (1.x)
 
