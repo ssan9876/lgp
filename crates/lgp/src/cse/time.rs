@@ -104,10 +104,11 @@ struct TimeState {
     /// The domain controllers adcli gave last: used while it finds none.
     #[serde(default)]
     dcs: Vec<String>,
-    /// Restarting or reloading the time service failed: try again at the next
-    /// refresh, even if no file changes.
-    #[serde(default)]
-    reload_pending: bool,
+    /// Why restarting or reloading the time service failed: tried again at the
+    /// next refresh, even if no file changes, and by `lgp leave` (see
+    /// [`crate::state::reload_pending`]).
+    #[serde(default, deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
+    reload_pending: Option<String>,
 }
 
 impl Cse for TimeSync {
@@ -174,8 +175,8 @@ impl Cse for TimeSync {
             }
         };
         let changed = ctx.sync_files_changed(&desired)?;
-        let reloaded = reload(ctx, &changed, st.reload_pending);
-        st.reload_pending = reloaded.is_err();
+        let reloaded = reload(ctx, &changed, st.reload_pending.is_some());
+        st.reload_pending = crate::state::reload_pending(&reloaded);
         ctx.state.cse_set(ID, &st);
         reloaded?;
         Ok(Outcome::Applied)

@@ -34,6 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and removing the policy never put the timer back as it was. The timer is now enabled or
   disabled whatever the reload did, the failure is still retried and reported Error until
   it succeeds, and a timer being disabled is no longer restarted first.
+- **`lgp leave` forgot a timer or time service that did not restart**: when leave's
+  revert removed lgp's update timer drop-in or time server file and the restart that
+  makes systemd or the time service read it again failed (`systemctl try-restart
+  apt-daily-upgrade.timer`, `dnf-automatic.timer` or the time service), leave still
+  deleted `/var/lib/lgp/state.json` and `/etc/lgp/lgp.toml`, so the timer kept lgp's run
+  time (or the time service lgp's servers) until a reboot and a second `lgp leave` could
+  not retry it. Leave now keeps both, names the failed restart in its "policy was not
+  fully reverted" list, and the next `lgp leave` tries it again. State saved by earlier
+  versions is still read.
 
 ## [0.1.0-alpha.8] - 2026-12-15
 

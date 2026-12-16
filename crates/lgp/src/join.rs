@@ -481,6 +481,11 @@ fn leftovers(st: &State) -> Vec<String> {
             out.push(format!("{k}: {why}"));
             continue;
         }
+        // A service that may still run with lgp's settings (`state::reload_pending`).
+        if let Some(why) = v.get("reload_pending").and_then(serde_json::Value::as_str) {
+            out.push(format!("{k}: the service may still use lgp's settings: {why}"));
+            continue;
+        }
         match crate::cse::gpp::pending_removals(v) {
             Some(items) if !items.is_empty() => out.extend(items.into_iter().map(|i| format!("{k}: {i}"))),
             _ => out.push(format!("{k} (records left to revert)")),
