@@ -39,8 +39,15 @@ pub fn gpo_cache_dir(guid: &str) -> String {
 
 /// Whether `guid` is `{...}` of letters, digits and dashes: a GPO's cn comes
 /// from AD, and as a folder name a `/` or `..` in it would lead out of the cache.
-fn plain_guid(guid: &str) -> bool {
-    guid.strip_prefix('{').and_then(|g| g.strip_suffix('}')).is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+/// A GPO of another domain of the forest is keyed `{GUID}@DOMAIN` (a DNS name
+/// of letters, digits, hyphens and inner dots; see `ad::gpo_key`).
+fn plain_guid(key: &str) -> bool {
+    let (guid, domain) = key.split_once('@').map_or((key, None), |(g, d)| (g, Some(d)));
+    let domain_ok = domain.is_none_or(|d| {
+        !d.is_empty() && d.split('.').all(|l| !l.is_empty() && !l.starts_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    });
+    domain_ok
+        && guid.strip_prefix('{').and_then(|g| g.strip_suffix('}')).is_some_and(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 impl<'a> Sysvol<'a> {
@@ -54,12 +61,25 @@ impl<'a> Sysvol<'a> {
         // A copy taken while SYSVOL on that domain controller was behind (or
         // ahead of) AD is not the version its marker names: it is downloaded
         // again, until SYSVOL has caught up, rather than kept for good.
-        if !self.force
-            && std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(gpo.version.to_string().as_str())
-            && gpt_version(&dir).is_none_or(|v| v == gpo.version)
-        {
+        let marked = std::fs::read_to_string(&marker).ok().as_deref().map(str::trim) == Some(gpo.version.to_string().as_str());
+        let behind = gpt_version(&dir).filter(|v| *v != gpo.version);
+        if !self.force && marked && behind.is_none() {
             return Ok(dir);
         }
+        match self.download(gpo, &dir) {
+            // That copy is still what the last refresh applied: a failed
+            // download does not take the refresh offline (as it did not before
+            // the copy was downloaded again).
+            Err(e) if marked && !self.force => {
+                log::warn!("{e:#}; applying the cached copy taken while SYSVOL had version {}", behind.unwrap_or(gpo.version));
+                Ok(dir)
+            }
+            r => r,
+        }
+    }
+
+    fn download(&self, gpo: &Gpo, dir: &std::path::Path) -> Result<PathBuf> {
+        let dir = dir.to_path_buf();
         let (share, rel) = parse_unc(&gpo.file_sys_path)?;
         let tmp = self.sys.path(format!("{CACHE_DIR}/gpo/.{}.download", gpo.guid));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -191,6 +211,45 @@ mod tests {
         std::fs::remove_file(dir.join("gpt.ini")).unwrap();
         sv.sync(&gpo).unwrap();
         assert_eq!(downloads(), 3);
+    }
+
+    /// The copy taken while SYSVOL was behind is downloaded again at each
+    /// refresh; when that download fails (the domain controller went away),
+    /// the cached copy is applied, as before it was downloaded again, rather
+    /// than the refresh going offline. Without a cached copy of that version,
+    /// or with `--force`, the failure stands.
+    #[test]
+    fn a_failed_download_again_keeps_the_cached_copy() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let tmp = sys.path(format!("{CACHE_DIR}/gpo/.{{G}}.download"));
+        fake.on_run("smbclient", move || {
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(tmp.join("GPT.INI"), "[General]\r\nVersion=4\r\n").unwrap();
+        });
+        let gpo =
+            Gpo { guid: "{G}".into(), file_sys_path: r"\\corp.example.com\SysVol\corp.example.com\Policies\{G}".into(), version: 5, ..Default::default() };
+        let mut sv = Sysvol { sys: &sys, server: "dc02.corp.example.com".into(), ccache: "FILE:/tmp/cc".into(), timeout_secs: 5, force: false };
+        let dir = sv.sync(&gpo).unwrap();
+        fake.respond("smbclient", 1, "");
+        assert_eq!(sv.sync(&gpo).unwrap(), dir, "the cached copy");
+        assert_eq!(fake.cmds_of("smbclient").len(), 2, "it was tried");
+        assert!(dir.join("GPT.INI").exists());
+        sv.force = true;
+        assert!(sv.sync(&gpo).is_err(), "--force wants a new copy");
+        sv.force = false;
+        assert!(sv.sync(&Gpo { version: 6, ..gpo }).is_err(), "no copy of version 6");
+    }
+
+    /// A GPO of another domain is cached under `{GUID}@DOMAIN`, beside the own
+    /// domain's GPO of the same GUID; nothing else that is not a GUID passes.
+    #[test]
+    fn a_gpo_of_another_domain_has_its_own_cache_folder() {
+        for ok in ["{31B2F340-016D-11D2-945F-00C04FB984F9}", "{G}@LGPMULTI.TEST", "{G}@CHILD.LGPMULTI-1.TEST"] {
+            assert!(plain_guid(ok), "{ok}");
+        }
+        for bad in ["{G}@", "{G}@../x", "{G}@a..b", "{G}@-x.test", "{G}@a/b", "{G}@a b", "G@X.TEST", "{G}@X.TEST@Y"] {
+            assert!(!plain_guid(bad), "{bad}");
+        }
     }
 
     /// harden-root-writes AC2: the GPO's cn (from AD) named the cache folder as

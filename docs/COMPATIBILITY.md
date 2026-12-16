@@ -319,7 +319,7 @@ reports a damaged result file, and `lgp scripts` a damaged manifest).
 
 | Path | What |
 |---|---|
-| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version) |
+| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
 | `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |

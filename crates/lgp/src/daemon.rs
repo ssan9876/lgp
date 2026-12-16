@@ -393,10 +393,11 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
                 refresh_dc_down: None,
             })
         };
-        let found = match cached {
-            Some(f) => f,
+        // `fresh`: found by this poll, so a second discovery would find the same.
+        let (found, fresh) = match cached {
+            Some(f) => (f, false),
             None if logon_waits(sys) => return Ok(Polled::default()),
-            None => discover()?,
+            None => (discover()?, true),
         };
         let mut at = found.conn.clone();
         // The last computer refresh's domain controller, unless it did not answer.
@@ -425,14 +426,13 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
         // That domain controller is away (stopped, unreachable): the one a
         // discovery finds now, if another, until the next computer refresh
         // finds one itself, as a refresh would.
-        let again = discover()?;
+        let again = if fresh { found } else { discover()? };
         if again.conn.dc.eq_ignore_ascii_case(&dc) {
             return Err(error);
         }
-        log::info!(
-            "change watch: {dc}, the domain controller of the last refresh, does not answer ({error:#}); reading from {} until the next refresh",
-            again.conn.dc
-        );
+        let error = format!("{error:#}");
+        let what = if no_answer(&error) { "does not answer" } else { "failed" };
+        log::info!("change watch: {dc}, the domain controller of the last refresh, {what} ({error}); reading from {} until the next refresh", again.conn.dc);
         let polled = read_at(crate::ad::Connection { site: at.site.clone(), ..again.conn.clone() })?;
         watched(shared).connection = Some(Found { refresh_dc_down: Some((dc, time)), ..again });
         Ok(polled)
@@ -451,10 +451,19 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
     result
 }
 
+/// Whether a failed read says the domain controller did not answer at all
+/// (ldapsearch's "Can't contact LDAP server", a timeout, a refused or
+/// unroutable connection), for the change watch's log; any other failure is
+/// logged as what it is.
+fn no_answer(error: &str) -> bool {
+    ["Can't contact LDAP server", "timed out", "Connection refused", "No route to host"].iter().any(|s| error.contains(s))
+}
+
 /// What a new ticket can cure in a failed check of the change watch, for its
 /// log: `None` when the error is not a Kerberos one of those (the network,
-/// LDAP, the domain controller away). The one place that reads the error text;
-/// [`poll_domain`] retries on it only after a read with a reused ticket.
+/// LDAP, the domain controller away). With [`no_answer`], the only places that
+/// read the error text; [`poll_domain`] retries on it only after a read with a
+/// reused ticket.
 pub fn kerberos_retry_cause(error: &str) -> Option<&'static str> {
     // MIT Kerberos messages (krb5 error tables), as ldapsearch prints them.
     const CAUSES: [(&str, &str); 6] = [
@@ -1222,7 +1231,7 @@ mod tests {
         let expires = chrono::Local::now() + chrono::Duration::hours(9);
         fake.respond("klist -s", 0, "");
         fake.respond("klist -c", 0, &format!("{0}  {0}  krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM\n", expires.format("%m/%d/%y %H:%M:%S")));
-        fake.respond("adcli info", 0, "domain-controller = dc9.corp.example.com\ncomputer-site = Branch\n");
+        fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc9.corp.example.com\ncomputer-site = Branch\n");
         // Any other search: the rootDSE (and SOMs without links).
         fake.respond(
             "ldapsearch",
@@ -1296,7 +1305,7 @@ mod tests {
         // The next polls go to dc9 at once.
         assert!(poll_domain(&sys, &shared, &none).is_ok());
         assert!(poll_domain(&sys, &shared, &none).is_ok());
-        assert_eq!((ran(&computer), ran(&on("dc9")), ran("adcli info")), (1, 3, 2), "{:?}", fake.commands());
+        assert_eq!((ran(&computer), ran(&on("dc9")), ran("adcli info")), (1, 3, 1), "one discovery: {:?}", fake.commands());
 
         // A computer refresh from dc2: the watch follows it.
         refresh_machine_from(&sys, &Fixture::new(&sys, Snapshot { dc: "dc2.corp.example.com".into(), site: Some("HQ".into()), ..domain() }));
@@ -1305,11 +1314,28 @@ mod tests {
         assert!(poll_domain(&sys, &shared, &none).is_ok());
         assert_eq!((ran(&on("dc2")), ran(&on("dc9"))), (1, 0), "{:?}", fake.commands());
 
-        // The refresh's domain controller is the one discovery finds: no other to read from.
+        // The refresh's domain controller is the one discovery finds: no other to
+        // read from, and it is not asked twice.
         fake.respond(&on("dc2"), 255, "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)");
-        fake.respond("adcli info", 0, "domain-controller = dc2.corp.example.com\ncomputer-site = HQ\n");
+        fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc2.corp.example.com\ncomputer-site = HQ\n");
+        fake.log.lock().unwrap().clear();
         assert!(poll_domain(&sys, &shared, &none).is_err());
         assert!(watched(&shared).connection.is_none());
+        assert_eq!((ran(&on("dc2")), ran("adcli info")), (1, 1), "{:?}", fake.commands());
+        // Found by that same poll (no connection kept): discovery is not asked twice.
+        fake.log.lock().unwrap().clear();
+        assert!(poll_domain(&sys, &shared, &none).is_err());
+        assert_eq!((ran(&on("dc2")), ran("adcli info")), (1, 1), "{:?}", fake.commands());
+    }
+
+    /// The watch's log names a domain controller that answers nothing as not
+    /// answering, and any other failure as what it is.
+    #[test]
+    fn the_watch_says_why_the_refreshs_domain_controller_failed() {
+        assert!(no_answer("LDAP search of DC=corp on dc1 failed: ldap_sasl_interactive_bind: Can't contact LDAP server (-1)"));
+        assert!(no_answer("LDAP search of DC=corp on dc1 failed: ldapsearch timed out after 30s"));
+        assert!(!no_answer("LDAP search of DC=corp on dc1 failed: Insufficient access (50)"));
+        assert!(!no_answer("LDAP search of DC=corp on dc1 failed: Referral (10)"));
     }
 
     /// A domain controller configured in lgp.toml wins, and a new one there

@@ -90,7 +90,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but
   cached it under the AD version, so later refreshes kept applying the old settings
   until the GPO was edited again or `lgp update --force` ran. The copy is now downloaded
-  again at each refresh until both versions agree; the warning says so.
+  again at each refresh until both versions agree; the warning says so. When that
+  download fails, the cached copy is applied with a warning, so the refresh stays online
+  as it did before.
 - **The change watch reads from another domain controller when the last refresh's is
   away** (several domain controllers): it read only from the domain controller of the
   last computer refresh, so after that one stopped every check failed, and changes went
@@ -102,14 +104,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read them from its own domain's controller, which only refers to the other domain
   (LDAP "Referral (10)"), so the whole refresh went offline. lgp now reads such a GPO,
   and downloads its SYSVOL folder, from a domain controller of the GPO's domain, found
-  once for each connection (the change watch's polls keep it).
+  once for each connection (the change watch's polls keep it). That domain must be one
+  of the forest's, as its crossRef in the configuration's Partitions container names it
+  (read once for each connection); a link to a GPO in any other DN is ignored with a
+  warning, since whoever may link GPOs to an OU writes it. Such a GPO is keyed by its
+  domain and GUID (cached in `/var/cache/lgp/gpo/{GUID}@DOMAIN`), so the forest root's
+  Default Domain Policy linked to a site no longer hides the child domain's own (every
+  domain has one of the same GUID); the own domain's GPOs keep their folders. When no
+  domain controller of that domain answers, the refresh fails and runs offline on the
+  cached GPOs, as Windows stops its processing then.
 - **A domain controller that answers nothing no longer stops lgp from finding another**
   (several domain controllers): `adcli info` waited about two minutes for a TCP
   connection to the site's domain controller when it was stopped behind a router or a
   firewall dropped its packets, and lgp gave up after 30 seconds, so the refresh went
-  offline although another domain controller was up. lgp now gives `adcli` a 5-second
-  connect timeout (libldap's `LDAPNETWORK_TIMEOUT`); the lab found the other domain
-  controller in about 10 seconds.
+  offline although another domain controller was up. lgp now gives `adcli` a connect
+  timeout (libldap's `LDAPNETWORK_TIMEOUT`) of a quarter of `network_timeout_secs`,
+  2 to 10 seconds (5 at the default 20); the lab found the other domain controller in
+  about 10 seconds. The domain is now passed to `adcli info` after `--`, and adcli must
+  answer for that domain.
 - **A failed read of a domain controller's rootDSE named nothing**: the error said
   "LDAP search of  on dc02... failed"; it now says "LDAP search of the rootDSE on
   dc02... failed". Seen in the two-DC Samba lab with the other DC stopped.
