@@ -120,7 +120,11 @@ fn arch_stock_stack_gets_lgps_lines_once_and_leave_restores_it() {
     // jump changes target), pam_mkhomedir and pam_sss after the last session line.
     let auth = read(&sys, "/etc/pam.d/system-auth").unwrap();
     let expected = ARCH_SYSTEM_AUTH
-        .replacen("auth       required                    pam_faillock.so      preauth\n", &format!("{SSSD_MARKER}\n{ARCH_SSSD_AUTH}\nauth       required                    pam_faillock.so      preauth\n"), 1)
+        .replacen(
+            "auth       required                    pam_faillock.so      preauth\n",
+            &format!("{SSSD_MARKER}\n{ARCH_SSSD_AUTH}\nauth       required                    pam_faillock.so      preauth\n"),
+            1,
+        )
         .replacen("-account   [success=1", &format!("{SSSD_MARKER}\n{ARCH_SSSD_ACCOUNT}\n-account   [success=1"), 1);
     assert_eq!(auth, format!("{expected}{SSSD_MARKER}\n{ARCH_MKHOMEDIR}\n{ARCH_SSSD_SESSION}\n"));
     assert_eq!(find(&auth, Kind::Sssd), Found::Present);
@@ -159,7 +163,10 @@ fn leap_service_files_get_lgps_lines_once_and_leave_restores_them() {
         assert_eq!(read(&sys, &format!("/etc/pam.d/{name}")).unwrap(), format!("{text}{}", hook_block()), "{name}");
     }
     for name in ["su", "su-l", "common-session-pc", "chfn", "passwd", "chpasswd"] {
-        assert!(stock.iter().any(|(p, t)| p == &format!("/etc/pam.d/{name}") && Some(t) == read(&sys, &format!("/etc/pam.d/{name}")).as_ref()), "{name} changed");
+        assert!(
+            stock.iter().any(|(p, t)| p == &format!("/etc/pam.d/{name}") && Some(t) == read(&sys, &format!("/etc/pam.d/{name}")).as_ref()),
+            "{name} changed"
+        );
     }
     let edited = out.edited.clone();
     let (again, saved) = run(&sys, Family::Suse, &edited);
@@ -242,7 +249,9 @@ fn a_hook_added_by_hand_is_left_alone() {
     let (_d, sys, _fake) = testing::sys();
     tree(&sys, ETC, &ARCH_FILES);
     // By hand, the other way round and laid out differently.
-    let by_hand = format!("{ARCH_SYSTEM_LOGIN}session optional pam_exec.so quiet /usr/sbin/lgp pam\nsession optional pam_env.so readenv=1 envfile=/etc/lgp/environment\n");
+    let by_hand = format!(
+        "{ARCH_SYSTEM_LOGIN}session optional pam_exec.so quiet /usr/sbin/lgp pam\nsession optional pam_env.so readenv=1 envfile=/etc/lgp/environment\n"
+    );
     put(&sys, "/etc/pam.d/system-login", &by_hand);
     let (out, _) = run(&sys, Family::Arch, &[]);
     assert_eq!(read(&sys, "/etc/pam.d/system-login").unwrap(), by_hand);
@@ -283,7 +292,11 @@ fn changed_lgp_lines_are_left_alone() {
     let (_d, sys, _fake) = testing::sys();
     tree(&sys, ETC, &ARCH_FILES);
     put(&sys, "/etc/pam.d/system-login", &reordered);
-    let sss = ARCH_SYSTEM_AUTH.replacen("auth       required                    pam_faillock.so      preauth", "auth sufficient pam_sss.so\nauth       required                    pam_faillock.so      preauth", 1);
+    let sss = ARCH_SYSTEM_AUTH.replacen(
+        "auth       required                    pam_faillock.so      preauth",
+        "auth sufficient pam_sss.so\nauth       required                    pam_faillock.so      preauth",
+        1,
+    );
     put(&sys, "/etc/pam.d/system-auth", &sss);
     let (out, saved) = run(&sys, Family::Arch, &[]);
     assert_eq!(

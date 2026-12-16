@@ -89,8 +89,7 @@ impl Kind {
         match self {
             Kind::Hook => {
                 let envfile = units::PAM_ENV_LINE.split_whitespace().last().unwrap_or_default();
-                (words.contains(&"pam_exec.so") && words.iter().any(|w| w.ends_with("/lgp")))
-                    || (words.contains(&"pam_env.so") && words.contains(&envfile))
+                (words.contains(&"pam_exec.so") && words.iter().any(|w| w.ends_with("/lgp"))) || (words.contains(&"pam_env.so") && words.contains(&envfile))
             }
             Kind::Sssd => words.contains(&"pam_sss.so"),
         }
@@ -140,7 +139,8 @@ fn scan<'a>(lines: &[&'a str], kind: Kind) -> Scan<'a> {
         }
         blocks.push(block);
     }
-    let by_hand = lines.iter().zip(&mine).find(|(l, m)| !**m && active(l) && kind.does(&l.split_whitespace().collect::<Vec<_>>())).map(|(l, _)| l.trim().to_owned());
+    let by_hand =
+        lines.iter().zip(&mine).find(|(l, m)| !**m && active(l) && kind.does(&l.split_whitespace().collect::<Vec<_>>())).map(|(l, _)| l.trim().to_owned());
     Scan { mine, blocks, by_hand }
 }
 
@@ -165,7 +165,8 @@ pub fn find(text: &str, kind: Kind) -> Found {
         return s.by_hand.map_or(Found::Missing, Found::ByHand);
     }
     let expected = kind.blocks();
-    let same = |found: &Vec<Vec<&str>>, b: &Block| found.len() == b.lines.len() && found.iter().zip(b.lines).all(|(w, l)| w.iter().copied().eq(l.split_whitespace()));
+    let same =
+        |found: &Vec<Vec<&str>>, b: &Block| found.len() == b.lines.len() && found.iter().zip(b.lines).all(|(w, l)| w.iter().copied().eq(l.split_whitespace()));
     let intact = s.by_hand.is_none() && s.blocks.len() == expected.len() && expected.iter().all(|b| s.blocks.iter().any(|f| same(f, b)));
     if intact {
         Found::Present
@@ -316,7 +317,9 @@ fn suse_targets(sys: &Sys) -> Result<Vec<Target>> {
 /// every service already, so no service file gets lgp's.
 fn shared_files(family: Family) -> &'static [&'static str] {
     match family {
-        Family::Suse => &["common-session", "common-session-pc", "common-session-nonlogin", "common-session-nonlogin-pc", "postlogin-session", "postlogin-session-pc"],
+        Family::Suse => {
+            &["common-session", "common-session-pc", "common-session-nonlogin", "common-session-nonlogin-pc", "postlogin-session", "postlogin-session-pc"]
+        }
         Family::Arch => &["system-auth", "system-local-login", "system-remote-login"],
         _ => &[],
     }
