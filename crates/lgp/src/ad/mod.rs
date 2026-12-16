@@ -196,6 +196,43 @@ pub struct Connection {
     pub site: Option<String>,
     pub default_nc: String,
     pub config_nc: String,
+    pub other_domains: DomainDcs,
+}
+
+/// A domain controller of each other domain of the forest that a GPO linked
+/// here lives in (a site's GPO, a parent domain's GPO linked to an OU), by
+/// the domain's DNS name in lower case: found once for a [`Connection`] and
+/// shared by its clones, so the change watch's polls do not find it again.
+#[derive(Debug, Clone, Default)]
+pub struct DomainDcs(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>);
+
+impl DomainDcs {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl PartialEq for DomainDcs {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.map() == *other.map()
+    }
+}
+
+impl Eq for DomainDcs {}
+
+/// The DNS name of the domain `dn` is in (its trailing `DC=` parts), when that
+/// is not the domain whose naming context is `default_nc`.
+fn other_domain(dn: &str, default_nc: &str) -> Option<String> {
+    let mut labels: Vec<&str> = dn
+        .split(',')
+        .rev()
+        .map(str::trim)
+        .map_while(|part| part.get(..3).filter(|k| k.eq_ignore_ascii_case("DC=")).map(|_| &part[3..]))
+        .collect();
+    labels.reverse();
+    let nc = labels.iter().map(|l| format!("DC={l}")).collect::<Vec<_>>().join(",");
+    let own = default_nc.split(',').map(str::trim).collect::<Vec<_>>().join(",");
+    (!labels.is_empty() && !nc.eq_ignore_ascii_case(&own)).then(|| labels.join(".").to_ascii_lowercase())
 }
 
 pub struct AdSource<'a> {
@@ -205,6 +242,7 @@ pub struct AdSource<'a> {
     site: Option<String>,
     default_nc: String,
     config_nc: String,
+    other_domains: DomainDcs,
     machine_ccache: String,
     force_download: bool,
     /// What this source read, by (ticket, DN): a principal and the computer
@@ -233,6 +271,7 @@ impl<'a> AdSource<'a> {
             site,
             default_nc: root.str("defaultNamingContext").context("rootDSE has no defaultNamingContext")?,
             config_nc: root.str("configurationNamingContext").context("rootDSE has no configurationNamingContext")?,
+            other_domains: DomainDcs::default(),
         })
     }
 
@@ -244,6 +283,7 @@ impl<'a> AdSource<'a> {
             site: conn.site,
             default_nc: conn.default_nc,
             config_nc: conn.config_nc,
+            other_domains: conn.other_domains,
             machine_ccache,
             force_download,
             soms: RefCell::default(),
@@ -253,6 +293,23 @@ impl<'a> AdSource<'a> {
 
     fn ldap(&self, ccache: Option<&str>) -> Ldap<'a> {
         Ldap { sys: self.sys, server: self.dc.clone(), ccache: ccache.unwrap_or(&self.machine_ccache).to_owned(), timeout_secs: self.cfg.network_timeout_secs }
+    }
+
+    /// The domain controller to read `dn` from, in LDAP and SYSVOL: this
+    /// source's, or for an object of another domain of the forest one of that
+    /// domain, as Windows asks there (this source's would answer with a
+    /// referral, and its SYSVOL holds only its own domain's GPOs).
+    fn dc_for(&self, dn: &str) -> Result<String> {
+        let Some(domain) = other_domain(dn, &self.default_nc) else { return Ok(self.dc.clone()) };
+        if let Some(dc) = self.other_domains.map().get(&domain) {
+            return Ok(dc.clone());
+        }
+        let dc = discover::adcli_info(self.sys, &domain, None)
+            .with_context(|| format!("cannot find a domain controller of {domain} for its GPO {dn}"))?
+            .domain_controller;
+        log::debug!("GPOs of {domain}: read from {dc}");
+        self.other_domains.map().insert(domain, dc.clone());
+        Ok(dc)
     }
 
     fn read_som(&self, ldap: &Ldap, dn: &str, kind: SomKind) -> Result<Option<Som>> {
@@ -349,6 +406,14 @@ impl<'a> AdSource<'a> {
 
     fn read_gpo_from(&self, ldap: &Ldap, dn: &str, sd: bool) -> Result<Option<Gpo>> {
         const FILTER: &str = "(objectClass=groupPolicyContainer)";
+        let dc = self.dc_for(dn)?;
+        let there;
+        let ldap = if dc == ldap.server {
+            ldap
+        } else {
+            there = Ldap { sys: self.sys, server: dc, ccache: ldap.ccache.clone(), timeout_secs: ldap.timeout_secs };
+            &there
+        };
         let found =
             if sd { ldap.search_with_sd(dn, LScope::Base, FILTER, GPO_ATTRS)? } else { ldap.search(dn, LScope::Base, FILTER, &gpo_attrs_without_sd())? };
         Ok(found.first().map(gpo_from))
@@ -478,7 +543,7 @@ impl<'a> PolicySource for AdSource<'a> {
     fn fetch_gpo(&self, gpo: &Gpo) -> Result<PathBuf> {
         sysvol::Sysvol {
             sys: self.sys,
-            server: self.dc.clone(),
+            server: self.dc_for(&gpo.dn)?,
             ccache: self.machine_ccache.clone(),
             timeout_secs: self.cfg.network_timeout_secs,
             force: self.force_download,
@@ -527,6 +592,7 @@ mod tests {
             site: None,
             default_nc: "DC=corp,DC=example,DC=com".into(),
             config_nc: "CN=Configuration,DC=corp,DC=example,DC=com".into(),
+            other_domains: DomainDcs::default(),
         }
     }
 
@@ -743,6 +809,8 @@ mod tests {
     const STAFF: &str = "F0000000-0000-4000-8000-00000000000F";
     const DELETED: &str = "DE1E7ED0-0000-4000-8000-000000000000";
     const OTHER_DOMAIN_GPO: &str = "cn={E0000000-0000-4000-8000-00000000000E},cn=policies,cn=system,DC=other,DC=example,DC=com";
+    const OTHER_DC: &str = "dc7.other.example.com";
+    const OTHER_LDAP_SEARCH: &str = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=5 -l 5 -Q -N -Y GSSAPI -H ldap://dc7.other.example.com -b ";
 
     fn with_site() -> Connection {
         Connection { site: Some("HQ".into()), ..connection() }
@@ -870,8 +938,11 @@ mod tests {
             entries.push(entry);
         }
         fake.respond(&format!("{LDAP_SEARCH}cn={{{DELETED}}},cn=policies,cn=system,{DOMAIN} -s base"), 32, "");
+        // Its own domain's controller refers elsewhere; a controller of that domain answers.
+        fake.respond(&format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base"), 10, "");
+        fake.respond("adcli info other.example.com", 0, &format!("domain-controller = {OTHER_DC}\n"));
         fake.respond(
-            &format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base"),
+            &format!("{OTHER_LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base"),
             0,
             &format!("dn: {OTHER_DOMAIN_GPO}\ncn: {{E0000000-0000-4000-8000-00000000000E}}\nversionNumber: 5\nflags: 0\n"),
         );
@@ -921,10 +992,58 @@ mod tests {
         assert_eq!(batches.len(), 4, "SOMs and GPOs, for each: {batches:?}");
         assert!(batches.iter().any(|c| c.contains(&format!("(distinguishedName=OU=Linux \\28prod\\29,OU=Corp,{DOMAIN})"))), "{batches:?}");
         assert!(batches.iter().all(|c| !c.contains("(prod)")), "{batches:?}");
-        assert!(fake.ran(&format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base")), "another domain's GPO is read alone");
+        assert!(fake.ran(&format!("{OTHER_LDAP_SEARCH}{OTHER_DOMAIN_GPO} -s base")), "another domain's GPO is read alone, there");
         // The user alone, in a poll of its own.
         let alone = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
         assert_eq!(alone.fingerprint(&jdoe()).unwrap(), user_fp);
+    }
+
+    /// A GPO of another domain of the forest (linked from a parent domain, or
+    /// to a site) is read from a domain controller of that domain, and its
+    /// SYSVOL folder downloaded from there: the own domain's controller only
+    /// refers to it (LDAP result 10), and its SYSVOL holds only its own
+    /// domain's GPOs (docs/LAB.md, "Several domain controllers", row M4). That
+    /// controller is found once for a connection, so each poll of the change
+    /// watch adds only the search there.
+    #[test]
+    fn a_gpo_of_another_domain_is_read_and_downloaded_there() {
+        assert_eq!(other_domain(OTHER_DOMAIN_GPO, DOMAIN).as_deref(), Some("other.example.com"));
+        assert_eq!(other_domain(&format!("CN={{{LINUX}}},CN=Policies,CN=System,{DOMAIN}"), DOMAIN), None);
+        assert_eq!(other_domain("cn={X},cn=policies,cn=system,dc=Corp, dc=example,dc=com", DOMAIN), None, "case and spaces");
+        assert_eq!(other_domain("CN={X},CN=Policies,CN=System,DC=example,DC=com", DOMAIN).as_deref(), Some("example.com"), "the parent");
+        assert_eq!(other_domain("CN=x", DOMAIN), None);
+
+        let (_d, sys, fake, entries) = by_dn();
+        let cfg = config();
+        directory(&fake, &entries, true);
+        let conn = with_site();
+        let refresh = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
+        let machine = refresh.snapshot(&Principal::Machine).unwrap();
+        refresh.snapshot(&jdoe()).unwrap();
+        let other = machine.gpos.values().find(|g| g.dn == OTHER_DOMAIN_GPO).expect("the other domain's GPO is applied");
+        assert_eq!(other.version, 5);
+        assert!(!fake.ran(&format!("{LDAP_SEARCH}{OTHER_DOMAIN_GPO}")), "not asked of the own domain's controller: {:?}", fake.commands());
+        assert_eq!(fake.cmds_of("adcli info").len(), 1, "found once: {:?}", fake.commands());
+
+        // SYSVOL: the other domain's GPO from its controller, the own domain's from this one.
+        let own = machine.gpos.values().find(|g| g.dn.ends_with(DOMAIN) && g.dn.contains(LINUX)).unwrap().clone();
+        for (gpo, server) in [(other.clone(), OTHER_DC), (own, "dc1.corp.example.com")] {
+            let gpo = Gpo { file_sys_path: format!(r"\\x\SysVol\x\Policies\{}", gpo.guid), ..gpo };
+            refresh.fetch_gpo(&gpo).unwrap();
+            assert!(fake.ran(&format!("smbclient //{server}/SysVol")), "{} from {server}: {:?}", gpo.dn, fake.commands());
+        }
+
+        // The change watch: polls with the same connection read there without finding it again.
+        for _ in 0..2 {
+            let poll = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
+            poll.fingerprint(&Principal::Machine).unwrap();
+        }
+        assert_eq!(fake.cmds_of("adcli info").len(), 1, "{:?}", fake.commands());
+        assert_eq!(fake.cmds_of(&format!("{OTHER_LDAP_SEARCH}{OTHER_DOMAIN_GPO}")).len(), 3, "one search there for each read");
+        // A connection found anew finds it again.
+        let found_again = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+        found_again.fingerprint(&Principal::Machine).unwrap();
+        assert_eq!(fake.cmds_of("adcli info").len(), 2);
     }
 
     /// One poll of the change watch makes at most four searches (each an

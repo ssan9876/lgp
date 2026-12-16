@@ -86,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unseen until the next regular refresh (up to two hours). It now reads from the domain
   controller a new discovery finds, with the refresh's site, until the next computer
   refresh, and says so once in the journal.
+- **GPOs of another domain of the forest apply** (a child domain's computer, with a GPO
+  of the parent domain linked to its OU, or a site's GPO kept in the forest root): lgp
+  read them from its own domain's controller, which only refers to the other domain
+  (LDAP "Referral (10)"), so the whole refresh went offline. lgp now reads such a GPO,
+  and downloads its SYSVOL folder, from a domain controller of the GPO's domain, found
+  once for each connection (the change watch's polls keep it).
 - **A domain controller that answers nothing no longer stops lgp from finding another**
   (several domain controllers): `adcli info` waited about two minutes for a TCP
   connection to the site's domain controller when it was stopped behind a router or a
