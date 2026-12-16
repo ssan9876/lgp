@@ -8,7 +8,13 @@
 //! release before anything is uploaded. AC2: SHA256SUMS is signed, and the
 //! README's verification commands are the ones the workflow runs on itself
 //! before publishing, and docs/COMPATIBILITY.md freezes the same identity and
-//! file names. AC3: no other job (in any workflow) has id-token.
+//! file names. AC3: no other job (in any workflow) has id-token, except the
+//! Pages deploy job.
+//!
+//! Task dist-repo AC2: the apt and dnf repositories' jobs keep the signing key
+//! in one job that cannot write or deploy, give id-token only to a job that runs
+//! nothing but actions/deploy-pages, and are skipped with a warning when the
+//! key's secrets are missing. packaging/repo/e2e-test.sh tests the repositories.
 //! What these cannot show is that GitHub and Sigstore accept the run: the
 //! sign job's own verify step does that on every release.
 
@@ -79,7 +85,8 @@ fn harden_signing_ac3_only_the_sign_job_can_mint_an_oidc_token() {
     // The job that can write to the repository runs a third-party action: it must not also sign.
     assert_eq!(permissions(job(&wf, "release")), Some(map(&[("contents", "write")])), "the publish job's permissions");
 
-    // Every workflow, every job: id-token belongs to release.yml's sign job alone.
+    // Every workflow, every job: id-token belongs to release.yml's sign job, and to the Pages
+    // deploy job, which only runs actions/deploy-pages (ADR #59; dist_repo_ac2_* below).
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
     let mut holders = Vec::new();
     for entry in std::fs::read_dir(&dir).expect("read .github/workflows") {
@@ -98,7 +105,100 @@ fn harden_signing_ac3_only_the_sign_job_can_mint_an_oidc_token() {
             }
         }
     }
-    assert_eq!(holders, ["release.yml: sign"], "jobs with id-token permission");
+    assert_eq!(holders, ["release.yml: sign", "release.yml: pages-deploy"], "jobs with id-token permission");
+}
+
+/// A pinned action: `owner/name@<40 hex>`.
+fn pinned(uses: &str) -> bool {
+    uses.split_once('@').is_some_and(|(_, rev)| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The text of a job, for searching.
+fn text(job: &Value) -> String {
+    serde_yaml::to_string(job).unwrap()
+}
+
+#[test]
+fn dist_repo_ac2_the_pages_deploy_job_only_deploys() {
+    // With id-token, a job of release.yml could get a Sigstore certificate for the release
+    // workflow's identity: this one runs nothing but the pinned deploy action.
+    let wf = release();
+    let deploy = job(&wf, "pages-deploy");
+    assert_eq!(permissions(deploy), Some(map(&[("pages", "write"), ("id-token", "write")])));
+    let steps = deploy["steps"].as_sequence().unwrap();
+    assert_eq!(steps.len(), 1, "pages-deploy has other steps: {steps:?}");
+    let uses = steps[0]["uses"].as_str().unwrap_or_default();
+    assert!(uses.starts_with("actions/deploy-pages@") && pinned(uses), "pages-deploy runs {uses:?}");
+    assert!(steps[0].get("run").is_none() && steps[0].get("with").is_none());
+    assert_eq!(deploy["needs"].as_str(), Some("pages"));
+    assert_eq!(deploy["environment"]["name"].as_str(), Some("github-pages"));
+    assert!(!text(deploy).contains("secrets."), "pages-deploy reads a secret");
+}
+
+#[test]
+fn dist_repo_ac2_the_signing_key_stays_in_the_pages_job() {
+    let wf = release();
+    let (check, pages) = (job(&wf, "repo-key"), job(&wf, "pages"));
+    assert_eq!(permissions(check), Some(map(&[])), "repo-key's permissions");
+    assert_eq!(permissions(pages), Some(map(&[("contents", "read")])), "the pages job's permissions");
+    // After the release is published, and only with the key.
+    assert_eq!(check["needs"].as_str(), Some("release"));
+    assert_eq!(pages["needs"].as_str(), Some("repo-key"));
+    assert_eq!(pages["if"].as_str(), Some("needs.repo-key.outputs.present == 'true'"));
+
+    // Only these two jobs read the key's secrets; the one that uses it runs pinned actions.
+    for (name, j) in wf["jobs"].as_mapping().unwrap() {
+        let name = name.as_str().unwrap();
+        if !matches!(name, "repo-key" | "pages") {
+            assert!(!text(j).contains("LGP_REPO_GPG"), "job {name} reads the repository key");
+        }
+    }
+    for s in pages["steps"].as_sequence().unwrap() {
+        if let Some(uses) = s["uses"].as_str() {
+            assert!(pinned(uses), "the pages job runs {uses} unpinned");
+        }
+    }
+    let fetch = step(pages, "fetches the releases", runs("packaging/repo/fetch-releases.sh"));
+    let build = step(pages, "builds the site", runs("packaging/repo/build.sh"));
+    let upload = position(pages, "uploads the site", uses("actions/upload-pages-artifact@"));
+    let at = |s: &Value| pages["steps"].as_sequence().unwrap().iter().position(|x| x == s).unwrap();
+    assert!(at(fetch) < at(build) && at(build) < upload, "the pages job's order");
+}
+
+/// Runs repo-key's check with the two secrets set to `key` and `passphrase`: (stdout, GITHUB_OUTPUT).
+fn check_repo_key(key: &str, passphrase: &str) -> (String, String) {
+    let wf = release();
+    let s = step(job(&wf, "repo-key"), "checks the secrets", |s| s["id"].as_str() == Some("check"));
+    assert_eq!(s["env"]["KEY"].as_str(), Some("${{ secrets.LGP_REPO_GPG_PRIVATE_KEY }}"));
+    assert_eq!(s["env"]["PASSPHRASE"].as_str(), Some("${{ secrets.LGP_REPO_GPG_PASSPHRASE }}"));
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output");
+    // GitHub's default shell for a run step.
+    let run = std::process::Command::new("bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", s["run"].as_str().unwrap()])
+        .env("KEY", key)
+        .env("PASSPHRASE", passphrase)
+        .env("GITHUB_OUTPUT", &output)
+        .output()
+        .expect("run bash");
+    assert!(run.status.success(), "the check failed: {run:?}");
+    (String::from_utf8(run.stdout).unwrap(), std::fs::read_to_string(&output).unwrap())
+}
+
+#[test]
+fn dist_repo_ac2_missing_secrets_skip_the_repositories_with_a_warning() {
+    for (key, passphrase) in [("", ""), ("-----BEGIN PGP PRIVATE KEY BLOCK-----", ""), ("", "secret")] {
+        let (stdout, output) = check_repo_key(key, passphrase);
+        assert_eq!(output, "present=false\n");
+        assert!(
+            stdout.starts_with("::warning title=apt and dnf repositories not published::")
+                && stdout.contains("LGP_REPO_GPG_PRIVATE_KEY and LGP_REPO_GPG_PASSPHRASE")
+                && stdout.contains("docs/maintainers.md"),
+            "the warning: {stdout}"
+        );
+    }
+    let (stdout, output) = check_repo_key("-----BEGIN PGP PRIVATE KEY BLOCK-----", "secret");
+    assert_eq!((stdout.as_str(), output.as_str()), ("", "present=true\n"));
 }
 
 #[test]
