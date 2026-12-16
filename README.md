@@ -1090,8 +1090,20 @@ cargo test                 # no domain needed
 To build the packages, install nfpm (`packaging/install-nfpm.sh` fetches the pinned
 version) and run `packaging/build.sh <version> <x86_64|aarch64> <lgp binary> <output dir>`.
 
+## Compatibility
+
+From 1.0, lgp follows semantic versioning.
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists what it keeps stable: the Linux
+policies' names and registry values (what GPOs store), the subcommands, flags and exit
+codes, `lgp result --json`, the files under `/etc/lgp` and `/var/lib/lgp`, the units and
+PAM lines, `Invoke-LgpUpdate.ps1`, the WMI namespace `root\LinuxGP` and the packages,
+with what a patch, minor or major release may change in each. Human-readable output,
+the HTML report and log lines are not stable: scripts should read `--json` and the exit
+code.
+
 ## Documentation
 
+* [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — what 1.0 keeps stable, and the semver rules
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works, file layout, how to add a policy
 * [docs/LAB.md](docs/LAB.md) — build a test domain on Hyper-V
 * [lab/docker](lab/docker/README.md) — or a Samba AD test domain in Docker, in minutes
