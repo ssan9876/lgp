@@ -273,19 +273,47 @@ are messages for people: their wording is not stable.
 lgp's own records, read again by later releases. Mode 0600 for `state.json` and the
 credential caches.
 
-| Path | What | Code |
-|---|---|---|
-| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original), each extension's records of what to undo, the directories lgp made | `state.rs` (`STATE_FILE`) |
-| `/var/lib/lgp/backup/` | Originals of the files lgp replaced, restored when the policy stops applying | `state.rs` |
-| `/var/lib/lgp/backup/gpp` | Originals that Files preferences replaced | `cse/gpp/files.rs` |
-| `/var/lib/lgp/join-before.json` | PAM and NSS as they were before the first `lgp join` attempt, kept until a join succeeds | `join.rs` |
-| `/var/lib/lgp/rsop/<key>.json` | The last result of each principal, for `lgp result` ([section 4](#4-machine-readable-output)). `<key>` is `machine` or `user-<name>` (lower case; characters other than letters, digits, `.`, `_` and `-` become `_`). | `rsop.rs` |
-| `/var/lib/lgp/scripts/machine/`, `/var/lib/lgp/scripts/user/<user>/` | The GPO scripts of each phase (`<Phase>/NNN-<name>`) and their `manifest.json` | `cse/scripts.rs` |
-| `/var/lib/lgp/machine.ccache` | The computer's Kerberos ticket for refreshes | `ad/mod.rs` |
-| `/var/lib/lgp/watch.ccache` | The change watch's own ticket | `ad/mod.rs` |
+| Path | What | Format | Code |
+|---|---|---|---|
+| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state.rs` (`STATE_FILE`, `STATE_FORMAT`) |
+| `/var/lib/lgp/backup/` | Originals of the files lgp replaced, restored when the policy stops applying | not parsed: copies of files, named in `state.json` | `state.rs` |
+| `/var/lib/lgp/backup/gpp` | Originals that Files preferences replaced | not parsed: copies of files, named in `state.json` | `cse/gpp/files.rs` |
+| `/var/lib/lgp/join-before.json` | PAM and NSS as they were before the first `lgp join` attempt, kept until a join succeeds | versioned, `"format": 1` | `join.rs` (`PENDING_BEFORE_FORMAT`) |
+| `/var/lib/lgp/rsop/<key>.json` | The last result of each principal, for `lgp result` ([section 4](#4-machine-readable-output)). `<key>` is `machine` or `user-<name>` (lower case; characters other than letters, digits, `.`, `_` and `-` become `_`). | cache: each refresh writes it again | `rsop.rs` |
+| `/var/lib/lgp/scripts/machine/`, `/var/lib/lgp/scripts/user/<user>/` | The GPO scripts of each phase (`<Phase>/NNN-<name>`) and their `manifest.json` | cache: each refresh writes it again from the GPOs | `cse/scripts.rs` |
+| `/var/lib/lgp/machine.ccache` | The computer's Kerberos ticket for refreshes | cache: `kinit` gets a new ticket; lgp does not parse it | `ad/mod.rs` |
+| `/var/lib/lgp/watch.ccache` | The change watch's own ticket | cache: replaced when it expires or the domain refuses it | `ad/mod.rs` |
 
-None of these files carries a format version yet; iface-state-version adds one before 1.0.
-The JSON inside them other than `rsop/*.json` is internal: only lgp reads it.
+The JSON inside these files other than `rsop/*.json` is internal: only lgp reads it.
+
+**Versioned** files start with `"format": <n>`, the format this lgp writes; a file
+without one is format 0 (the 0.1.0 alphas). lgp reads every older format, migrating it
+one format at a time, and writes the current one at its next save. A file of a format
+newer than the running lgp knows is refused: `lgp update`, `lgp leave`, `lgp join` and
+the daemon's refreshes stop before they change anything, with an error naming both
+formats, and leave the file byte for byte as it was. So a downgrade, after an upgrade,
+to a release with format numbers stops safely, and installing the newer lgp again
+continues. The 0.1.0 alphas have no format check: one reads a format 1 file as its own
+(it ignores the field) and writes it back without one. `lgp result` reads only the
+result files and keeps working.
+
+An extension's record in `state.json` that does not read (written by a newer lgp, or
+damaged) is never taken for an empty one: that extension fails with an error in
+`lgp result`, does nothing, and its record is kept in the file unchanged. The other
+extensions apply, except those that read that record too, which fail with it by
+design: Security Settings (Restricted Groups) reads the Local Users and Groups
+preferences' record (`gpp-groups`); Local Users and Groups, and Local Account Security
+offline, read the Security Settings record (`security`); Environment reads the
+Environment preferences' variables (`gpp-environment-vars`, and per user
+`gpp-environment-vars:<user>`); Desktop (GNOME) for the computer and for users share the
+record `gnome`. `lgp join` and `lgp leave` stop before they change anything on join's own
+record, and `lgp leave` on a Drive Maps record (`gpp-drives:<user>`). `lgp leave` keeps
+`state.json` and `lgp.toml` while a record could not be read, whatever it holds, and
+names it.
+
+**Caches** may be deleted, or found damaged, at any time: lgp treats a missing or
+damaged one as absent and the next refresh writes it again (until then `lgp result`
+reports a damaged result file, and `lgp scripts` a damaged manifest).
 
 ### Cache and runtime
 
@@ -451,7 +479,7 @@ patch-level change only if it fixes a bug against this document.
 | Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
 | Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
 | `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value. Each raises `schema_version` and changes the schema in `docs/schema/`. |
-| State files (`/var/lib/lgp`) | | Add a file, or a field lgp ignores when absent | Drop the reading of an older format. Every 1.x release reads the state of every earlier 1.x (and of the last alpha, migrated on first run) and refuses a state written by a newer format rather than misread it. |
+| State files (`/var/lib/lgp`) | | Add a file, or a field lgp ignores when absent; raise a versioned file's `format` with a migration from every earlier one | Drop the reading of an older format. Every 1.x release reads the state of every earlier 1.x (and of the last alpha, migrated on first run) and refuses a state written by a newer format rather than misread it. |
 | Configuration (`/etc/lgp`) | | Add an optional key | Rename or remove a key; change a default's meaning |
 | Units, PAM lines, binary path | Change a unit's ordering or timeouts | Add a unit or a PAM line | Rename a unit or move `/usr/sbin/lgp`; change a PAM line so that an earlier join's line stops working |
 | Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |

@@ -148,12 +148,13 @@ pub fn effective(value: &Value, base: &[String]) -> Option<String> {
 
 /// The system variables preferences set, with their values: what the
 /// Environment CSE writes before the policy's own variables.
-pub fn system_variables(sys: &Sys, state: &State) -> Vec<(String, String)> {
-    let map: VarMap = state.cse_get(VARS_KEY);
-    map.iter()
+pub fn system_variables(sys: &Sys, state: &State) -> Result<Vec<(String, String)>> {
+    let map: VarMap = state.cse_get(VARS_KEY)?;
+    Ok(map
+        .iter()
         .filter(|(k, _)| unsafe_system_variable(k).is_none())
         .filter_map(|(k, v)| effective(v, &base_elements(sys, Scope::Machine, k)).map(|v| (k.clone(), v)))
-        .collect()
+        .collect())
 }
 
 /// Variables that change how programs load libraries or how shells and
@@ -289,13 +290,18 @@ impl Env {
         Env { scope, vars: ScopeVars::new(ctx, scope), key: vars_key(ctx.user.filter(|_| scope == Scope::User).map(|u| u.name.as_str())) }
     }
 
-    /// `%NAME%` of an environment variable: what preferences set (the user's,
-    /// then the computer's), then `/etc/environment`.
-    fn lookup(&self, ctx: &CseCtx, name: &str) -> Option<String> {
-        let mut maps: Vec<VarMap> = vec![ctx.state.cse_get(&self.key)];
+    /// The variables preferences set, which `%NAME%` reads: the user's, then the computer's.
+    fn maps(&self, ctx: &CseCtx) -> Result<Vec<VarMap>> {
+        let mut maps: Vec<VarMap> = vec![ctx.state.cse_get(&self.key)?];
         if self.scope == Scope::User {
-            maps.push(ctx.state.cse_get(VARS_KEY));
+            maps.push(ctx.state.cse_get(VARS_KEY)?);
         }
+        Ok(maps)
+    }
+
+    /// `%NAME%` of an environment variable: what preferences set (`maps`, from
+    /// [`Env::maps`]), then `/etc/environment`.
+    fn lookup(&self, ctx: &CseCtx, maps: &[VarMap], name: &str) -> Option<String> {
         for (i, m) in maps.iter().enumerate() {
             let scope = if i == 0 { self.scope } else { Scope::Machine };
             if let Some(v) = m.get(name).and_then(|v| effective(v, &base_elements(ctx.sys, scope, name))) {
@@ -344,7 +350,8 @@ impl Handler for Env {
             }
             _ => {}
         }
-        let expanded = match self.vars.expand(item.prop("value"), &|n| self.lookup(ctx, n)) {
+        let maps = self.maps(ctx)?;
+        let expanded = match self.vars.expand(item.prop("value"), &|n| self.lookup(ctx, &maps, n)) {
             Ok(e) => e,
             Err(why) => return Ok(Some(format!("{why}; skipped"))),
         };
@@ -356,7 +363,7 @@ impl Handler for Env {
             return Ok(Some("the value contains a control character (a line break?); skipped".into()));
         }
         record.name = name.clone();
-        let mut map: VarMap = ctx.state.cse_get(&self.key);
+        let mut map: VarMap = ctx.state.cse_get(&self.key)?;
         let base = base_elements(ctx.sys, self.scope, &name);
         if item.prop_bool("partial") {
             let elements = split_elements(&value);
@@ -404,7 +411,7 @@ impl Handler for Env {
     }
 
     fn revert(&mut self, ctx: &mut CseCtx, _key: &str, record: &EnvRecord) -> Result<Option<String>> {
-        let mut map: VarMap = ctx.state.cse_get(&self.key);
+        let mut map: VarMap = ctx.state.cse_get(&self.key)?;
         let name = record.name.as_str();
         if name.is_empty() {
             return Ok(None);
@@ -494,7 +501,7 @@ impl Cse for EnvironmentPrefsUser {
             ctx.state.cse.remove(&h.key);
         }
         // An empty user variable is no variable: the map holds exactly what the file sets.
-        let mut map: VarMap = ctx.state.cse_get(&h.key);
+        let mut map: VarMap = ctx.state.cse_get(&h.key)?;
         map.retain(|_, v| effective(v, &[]).is_some());
         save(ctx, &h.key, &map);
         // The user Environment policy's CSE, which runs next, writes them with its own.
@@ -510,7 +517,7 @@ impl Cse for EnvironmentPrefsUser {
 /// [`EnvironmentPrefsUser`]; `ctx.owner` keeps the names it wrote, to unset
 /// them in the user's manager when they go.
 pub fn write_user_file(ctx: &mut CseCtx, user: &UserInfo, policy: &[(String, String)]) -> Result<()> {
-    let map: VarMap = ctx.state.cse_get(&vars_key(Some(&user.name)));
+    let map: VarMap = ctx.state.cse_get(&vars_key(Some(&user.name)))?;
     let mut vars: Vec<(String, String)> = Vec::new();
     for (k, v) in map.iter().filter_map(|(k, v)| effective(v, &[]).map(|v| (k.clone(), v))) {
         if policy.iter().any(|(p, _)| *p == k) {
@@ -532,7 +539,7 @@ pub fn write_user_file(ctx: &mut CseCtx, user: &UserInfo, policy: &[(String, Str
             m.owner = ctx.owner.clone();
         }
     }
-    let mut before: Vec<String> = ctx.state.cse_get(&ctx.owner);
+    let mut before: Vec<String> = ctx.state.cse_get(&ctx.owner)?;
     if before.is_empty() && ctx.state.files.get(&path).is_some_and(|m| m.owner == ctx.owner) {
         // A file taken over: the names it lists, which the user's manager may have.
         before = listed_vars(ctx.sys, &path);
@@ -851,7 +858,7 @@ mod tests {
         h.gpo_dirs.clear();
         run(&mut h);
         assert_eq!(pam_vars(&h), vec!["COMPANY=\"Acme on LINUX01\""]);
-        let st: Records<EnvRecord> = h.state.cse_get("gpp-environment");
+        let st: Records<EnvRecord> = h.state.cse_get("gpp-environment").unwrap();
         assert!(st.items.is_empty(), "the tattooed item's record is dropped");
 
         // A Delete item removes it, and with it every file.
@@ -1031,10 +1038,10 @@ mod tests {
         assert!(r[0].items[0].detail.as_deref().unwrap().contains("LD_PRELOAD changes how programs load libraries"), "{:?}", r[0].items);
         assert_eq!(pam_vars(&h), vec!["FINE=\"ok\"".to_string()]);
         // One already in the state (an older lgp) is not written either.
-        let mut map: VarMap = h.state.cse_get(VARS_KEY);
+        let mut map: VarMap = h.state.cse_get(VARS_KEY).unwrap();
         map.insert("LD_PRELOAD".into(), Value::Set("/tmp/evil.so".into()));
         h.state.cse_set(VARS_KEY, &map);
-        assert_eq!(system_variables(&h.sys, &h.state), vec![("FINE".to_string(), "ok".to_string())]);
+        assert_eq!(system_variables(&h.sys, &h.state).unwrap(), vec![("FINE".to_string(), "ok".to_string())]);
     }
 
     #[test]

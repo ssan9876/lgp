@@ -68,6 +68,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are unaffected. Upgrade note: copy the new `admx/en-US/LinuxGP.adml` to the Central
   Store; a script that matched the category text `Linux > Local Account Security` in the
   JSON should match `Linux > Security`.
+- **`/var/lib/lgp/state.json` and `/var/lib/lgp/join-before.json` carry a format
+  number** (`"format": 1`). A file without one (every alpha) is read as before and written
+  as format 1 at the next refresh. A file of a newer format than the running lgp knows (a
+  downgrade after an upgrade) is refused: `lgp update`, `lgp leave`, `lgp join` and the
+  daemon's refreshes stop before they change anything, with an error naming both formats,
+  and leave the file as it is (the daemon logs at start that a newer lgp wrote it, and to
+  install that version or a newer one); installing the newer lgp again continues. The result files,
+  the scripts manifests and the credential caches are caches a refresh writes again
+  ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#state-varliblgp)). Upgrade note: the
+  refusal protects downgrades to this release or a later one. An alpha has no format
+  check: it reads a format 1 file as its own (it ignores the field) and writes it back
+  without one, so going back to an alpha works as before, with no protection.
 
 ### Fixed
 
@@ -86,6 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and removing the policy never put the timer back as it was. The timer is now enabled or
   disabled whatever the reload did, the failure is still retried and reported Error until
   it succeeds, and a timer being disabled is no longer restarted first.
+- **`lgp leave` forgot a timer or service that did not restart**: when leave's revert
+  removed lgp's update timer drop-in, time server file or journald drop-in and the
+  restart that makes systemd or the service read it again failed (`systemctl try-restart
+  apt-daily-upgrade.timer`, `dnf-automatic.timer` or the time service, `systemctl
+  restart systemd-journald`), leave still deleted `/var/lib/lgp/state.json` and
+  `/etc/lgp/lgp.toml`, so the timer kept lgp's run time (the time service lgp's servers,
+  journald lgp's limits) until a reboot and a second `lgp leave` could not retry it.
+  Leave now keeps both, names the failed restart in its "policy was not fully reverted"
+  list with what else that extension still holds, and the next `lgp leave` tries it
+  again. A unit that is not there or masked has nothing to restart, so its failed
+  restart no longer counts, at leave or at a refresh. State saved by earlier versions is
+  still read.
 - **Invoke-LgpUpdate.ps1 -Computer with an empty list**: `-Computer @()` (from an empty
   CSV, say) refreshed nothing, printed nothing and exited 0, so a scheduled task looked
   successful. It now gives what `-Computer ''` and `-Computer $null` give: one `Skipped` row
@@ -103,6 +127,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lgp printed "failed printing to stdout: Broken pipe" and exited 101. `lgp result`,
   `update`, `admx` and `policies` now stop printing quietly and exit with the command's
   own code.
+- **An extension's record in `state.json` that does not read is no longer taken for an
+  empty one.** lgp read such a record (written by a newer lgp, or damaged) as "nothing to
+  undo", so the next refresh or `lgp leave` could forget packages lgp installed, services
+  and kernel parameters to put back, and the like. That extension now fails with an
+  error in `lgp result` naming the record, does nothing, and the record is kept in the
+  file unchanged. The other extensions apply, except those that read that record too,
+  which fail with it by design: Security Settings (Restricted Groups) with the Local
+  Users and Groups preferences' record, Local Users and Groups and (offline) Local
+  Account Security with the Security Settings record, Environment with the Environment
+  preferences' variables, and Desktop (GNOME) for the computer and for users with each
+  other's. `lgp join` and `lgp leave` stop before they change anything when join's own
+  record does not read, and `lgp leave` when a Drive Maps record does not; `lgp leave`
+  keeps `state.json` and `lgp.toml`, and names the record, while a record could not be
+  read, whatever it holds. A damaged `join-before.json` stops `lgp join` instead of
+  being measured again from what a failed attempt left.
 
 ## [0.1.0-alpha.8] - 2026-12-15
 

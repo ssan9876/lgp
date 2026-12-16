@@ -243,12 +243,12 @@ impl Overrides {
 /// What Restricted Groups sets at this refresh: the groups from the templates (or,
 /// when they cannot be read, from the last refresh), the `__Memberof` members from
 /// the last refresh. Nothing on `lgp leave`, where everything is reverted.
-pub fn overrides(ctx: &CseCtx) -> Overrides {
+pub fn overrides(ctx: &CseCtx) -> Result<Overrides> {
     let mut o = Overrides::default();
     if ctx.target.leaving {
-        return o;
+        return Ok(o);
     }
-    let st: SecState = ctx.state.cse_get(ID);
+    let st: SecState = ctx.state.cse_get(ID)?;
     for (g, r) in &st.restricted.groups {
         if !r.memberof.is_empty() {
             o.keep.insert(g.clone(), r.memberof.iter().cloned().collect());
@@ -257,10 +257,10 @@ pub fn overrides(ctx: &CseCtx) -> Overrides {
             o.added.insert(g.clone(), r.added.iter().map(|e| e.name.clone()).collect());
         }
     }
-    let t = super::load(ctx);
+    let t = super::load(ctx)?;
     if t.hold.is_some() {
         o.exact = st.restricted.groups.iter().filter_map(|(g, r)| r.exact.clone().map(|gpo| (g.clone(), gpo))).collect();
-        return o;
+        return Ok(o);
     }
     let computer = Resolver::new(ctx).computer;
     for l in lines(&t) {
@@ -270,7 +270,7 @@ pub fn overrides(ctx: &CseCtx) -> Overrides {
             }
         }
     }
-    o
+    Ok(o)
 }
 
 // ------------------------------------------------------------------- reading
@@ -903,7 +903,7 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
         }
     }
     let listed = want.listed();
-    let (pref_added, pref_removed) = preference_members(ctx.state, group);
+    let (pref_added, pref_removed) = preference_members(ctx.state, group)?;
 
     // Members lgp added that no line asks for any more go (that account only;
     // while an entry is not resolved, only those its line no longer names); those
@@ -1188,7 +1188,7 @@ fn converge(ctx: &mut CseCtx, f: &Facts, group: &str, want: &Want, rec: &mut Gro
             take(&mut rec.added, m);
         }
         if theirs {
-            settle_preference_added(ctx.state, group, m);
+            settle_preference_added(ctx.state, group, m)?;
         }
         if ours || theirs {
             checkpoint(ctx, st, group, rec);
