@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/lgp-core", "crates/lgp"]
+# cargo-fuzz targets need nightly: a workspace of their own keeps stable builds clean.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0-alpha.8"
