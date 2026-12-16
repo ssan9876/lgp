@@ -290,18 +290,10 @@ jobs:
           KEY: ${{ secrets.LGP_REPO_GPG_PRIVATE_KEY }}
           PASSPHRASE: ${{ secrets.LGP_REPO_GPG_PASSPHRASE }}
         run: |
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          mkdir -m 0700 "$GNUPGHOME"
-          printf '%s\n' "$KEY" | gpg --batch --quiet --import
-          printf '%s' "$PASSPHRASE" >"$RUNNER_TEMP/passphrase"
-          fprs=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { sec = 1; next } sec && $1 == "fpr" { print $10; sec = 0 }')
-          if [ "$(printf '%s\n' "$fprs" | grep -c .)" -ne 1 ]; then
-            echo "::error::LGP_REPO_GPG_PRIVATE_KEY must hold exactly one secret key (found: ${fprs:-none})"
-            exit 1
-          fi
-          echo "GNUPGHOME=$GNUPGHOME" >>"$GITHUB_ENV"
+          fingerprint=$(packaging/repo/import-key.sh "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/passphrase")
+          echo "GNUPGHOME=$RUNNER_TEMP/gnupg" >>"$GITHUB_ENV"
           echo "LGP_REPO_GPG_PASSPHRASE_FILE=$RUNNER_TEMP/passphrase" >>"$GITHUB_ENV"
-          echo "fingerprint=$fprs" >>"$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >>"$GITHUB_OUTPUT"
       - name: Download and check the signed releases
         env:
           GH_TOKEN: ${{ github.token }}

@@ -158,11 +158,13 @@ fn dist_repo_ac2_the_signing_key_stays_in_the_pages_job() {
             assert!(pinned(uses), "the pages job runs {uses} unpinned");
         }
     }
+    // The steps packaging/repo/e2e-test.sh runs, in this order.
+    let import = step(pages, "imports the key", runs("packaging/repo/import-key.sh"));
     let fetch = step(pages, "fetches the releases", runs("packaging/repo/fetch-releases.sh"));
     let build = step(pages, "builds the site", runs("packaging/repo/build.sh"));
     let upload = position(pages, "uploads the site", uses("actions/upload-pages-artifact@"));
     let at = |s: &Value| pages["steps"].as_sequence().unwrap().iter().position(|x| x == s).unwrap();
-    assert!(at(fetch) < at(build) && at(build) < upload, "the pages job's order");
+    assert!(at(import) < at(build) && at(fetch) < at(build) && at(build) < upload, "the pages job's order");
 }
 
 /// Runs repo-key's check with the two secrets set to `key` and `passphrase`: (stdout, GITHUB_OUTPUT).

@@ -8,7 +8,9 @@
 #   packaging/repo/e2e-test.sh target/x86_64-unknown-linux-musl/release/lgp
 #
 # 1. In ubuntu:24.04 (the release runner's system): runs fetch-releases-test.sh,
-#    makes two throwaway signing keys (with a passphrase, as the real one has), builds
+#    makes two throwaway signing keys (with a passphrase, as the real one has), takes
+#    one through import-key.sh as the pages job takes the secrets (and checks that a
+#    wrong passphrase, two keys or no key are refused), builds
 #    the .deb and .rpm with packaging/build.sh for two versions, 0.0.1 as a stable
 #    release and the Cargo version as a pre-release, and builds the site with
 #    packaging/repo/build.sh: stable holds 0.0.1, testing holds both. Then copies of
@@ -77,10 +79,24 @@ builder() {
     cp /work/pkgs/"$STABLE"/* /work/packages/stable/
     cp /work/pkgs/"$STABLE"/* /work/pkgs/"$LGP_E2E_VERSION"/* /work/packages/testing/
 
+    # The pages job's path: the armored key and its passphrase, as the secrets hold
+    # them, imported by import-key.sh into a keyring of their own.
+    step "the key imported as the pages job does"
+    gpg --batch --pinentry-mode loopback --passphrase-file "$pass" --armor --export-secret-keys "$(fpr good)" >"$GNUPGHOME/good.asc"
+    gpg --batch --pinentry-mode loopback --passphrase-file "$pass" --armor --export-secret-keys "$(fpr good)" "$(fpr other)" >"$GNUPGHOME/both.asc"
+    import_key() { KEY=$(cat "$1") PASSPHRASE=$2 sh /src/packaging/repo/import-key.sh "$3" "$3.pass"; }
+    ci=$(mktemp -u)
+    [ "$(import_key "$GNUPGHOME/good.asc" "$(cat "$pass")" "$ci")" = "$(fpr good)" ] || fail "import-key.sh did not print the key's fingerprint"
+    for bad in "$GNUPGHOME/good.asc:wrong passphrase" "$GNUPGHOME/both.asc:$(cat "$pass")" "/dev/null:$(cat "$pass")"; do
+        if import_key "${bad%%:*}" "${bad#*:}" "$(mktemp -u)" 2>"$GNUPGHOME/err"; then
+            fail "import-key.sh accepted ${bad%%:*} with that passphrase"
+        fi
+        echo "  refused: $(cat "$GNUPGHOME/err")"
+    done
+
     step "the site"
-    export LGP_REPO_GPG_PASSPHRASE_FILE="$pass"
-    sh /src/packaging/repo/build.sh /work/packages /work/site/good "$(fpr good)"
-    sh /src/packaging/repo/build.sh /work/packages /work/site/other-key "$(fpr other)"
+    GNUPGHOME=$ci LGP_REPO_GPG_PASSPHRASE_FILE="$ci.pass" sh /src/packaging/repo/build.sh /work/packages /work/site/good "$(fpr good)"
+    LGP_REPO_GPG_PASSPHRASE_FILE="$pass" sh /src/packaging/repo/build.sh /work/packages /work/site/other-key "$(fpr other)"
     cd /work/site
     find good -type f | sort
     want=$(pkg_version "$LGP_E2E_VERSION")
@@ -122,7 +138,7 @@ builder() {
     gpg --batch --yes --pinentry-mode loopback --passphrase-file "$pass" --local-user "$(fpr good)" \
         --armor --detach-sign --output unsigned-pkg/rpm/stable/repodata/repomd.xml.asc unsigned-pkg/rpm/stable/repodata/repomd.xml
 
-    rm -rf "$GNUPGHOME" "$pass"
+    rm -rf "$GNUPGHOME" "$pass" "$ci" "$ci.pass"
     chown -R "$HOST_UID" /work 2>/dev/null || true
 }
 
