@@ -62,7 +62,8 @@ fn state_version_ac3_an_unreadable_record_fails_its_extension_alone() {
 }
 
 /// AC1: every computer extension reads its record in the alpha's state.json (none
-/// fails on reading it), and the refresh saves it as format 1.
+/// fails on reading it, the alphas' `reload_pending` and `restart_pending` bools
+/// included), and the refresh saves it as format 1.
 #[test]
 fn state_version_ac1_every_extension_reads_the_alpha8_records() {
     let (_d, sys, _fake) = testing::sys();

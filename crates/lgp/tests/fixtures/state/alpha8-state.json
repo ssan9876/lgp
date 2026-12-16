@@ -78,6 +78,9 @@
       "pam": "pam-auth-update",
       "sssd_was_enabled": false
     },
+    "journald": {
+      "restart_pending": true
+    },
     "packages": {
       "installed_by_lgp": [
         "htop"
@@ -104,7 +107,7 @@
       "reload_pending": false
     },
     "updates": {
-      "reload_pending": false,
+      "reload_pending": true,
       "timer_was": ""
     }
   },

@@ -25,7 +25,9 @@ const BACKUP_DIR: &str = "/var/lib/lgp/backup";
 /// The format of `state.json` this lgp writes. A file without a format is 0 (every
 /// 0.1.0 alpha). Changing what the file holds in a way an older lgp would misread
 /// means a new format: bump this, add the step to [`migrate_state`], and add a
-/// fixture of the old format under `crates/lgp/tests/fixtures/state/`.
+/// fixture of the old format under `crates/lgp/tests/fixtures/state/`. A CSE record
+/// field changing type (a bool becoming a string, say) is such a change once a
+/// release has written the current format; before that release it is still format 1.
 pub const STATE_FORMAT: u32 = 1;
 
 /// Brings a `state.json` value of format `from` to format `from + 1` (without its
@@ -415,6 +417,8 @@ mod tests {
     use serde_json::json;
 
     /// A state.json as 0.1.0-alpha.8 wrote it: files, several CSEs' records, made_dirs.
+    /// Its `reload_pending` and `restart_pending` are the alphas' bools: a later
+    /// change of those fields must still read them (the engine's AC1 test checks).
     const ALPHA8: &str = include_str!("../tests/fixtures/state/alpha8-state.json");
 
     /// iface-state-version AC1: the alpha's file (format 0) loads, and saving it
@@ -427,7 +431,7 @@ mod tests {
         // The fixture is what the alpha's serializer wrote: no format field, this layout.
         assert_eq!(serde_json::to_string_pretty(&st).unwrap(), ALPHA8.trim_end(), "the fixture is not as an alpha wrote it");
         assert_eq!(st.files.len(), 8);
-        assert_eq!(st.cse.len(), 9);
+        assert_eq!(st.cse.len(), 10);
         assert_eq!(st.made_dirs.len(), 1);
 
         st.save(&sys).unwrap();
