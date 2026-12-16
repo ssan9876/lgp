@@ -24,6 +24,17 @@ const OWNER: &str = "join";
 /// PAM and NSS as they were before the first join attempt, kept until a join
 /// succeeds (see [`before_first_attempt`]).
 const PENDING_BEFORE: &str = "/var/lib/lgp/join-before.json";
+/// The format of [`PENDING_BEFORE`] this lgp writes (the alphas wrote none: format 0).
+pub(crate) const PENDING_BEFORE_FORMAT: u32 = 1;
+
+/// Brings a [`PENDING_BEFORE`] value of format `from` to `from + 1`.
+fn migrate_pending_before(from: u32, value: serde_json::Value) -> Result<serde_json::Value> {
+    match from {
+        // The alphas' file: format 1 holds the same fields.
+        0 => Ok(value),
+        _ => bail!("no migration from {PENDING_BEFORE} format {from}"),
+    }
+}
 
 #[derive(clap::Args, Debug)]
 pub struct JoinArgs {
@@ -150,16 +161,27 @@ pub fn login_name(user: &str) -> &str {
 /// in PAM and NSS when they are installed, so a join that failed after
 /// installing them (wrong password, unreachable DC) leaves those changes; the
 /// next attempt must not record them as the computer's own, or leave would keep
-/// them. The first attempt's record is kept until a join succeeds.
+/// them. The first attempt's record is kept until a join succeeds. A record
+/// that does not read (a newer lgp's format, a damaged file) stops the join
+/// rather than be measured again from what the failed attempt left.
 fn before_first_attempt(sys: &Sys, family: Family) -> Result<Before> {
-    if let Some(saved) = sys.read_opt(PENDING_BEFORE)?.and_then(|b| serde_json::from_slice(&b).ok()) {
-        return Ok(saved);
+    if let Some(b) = sys.read_opt(PENDING_BEFORE)? {
+        let value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
+        return serde_json::from_value(value)
+            .with_context(|| format!("corrupt {PENDING_BEFORE}: remove it to record PAM and NSS as they are now, if no join attempt changed them"));
     }
     let before = pam_setup::record_before(sys, family)?;
     if !sys.dry_run {
-        sys.write_file(PENDING_BEFORE, &serde_json::to_vec(&before)?, 0o600)?;
+        sys.write_file(PENDING_BEFORE, &state::versioned_json(PENDING_BEFORE_FORMAT, &before)?, 0o600)?;
     }
     Ok(before)
+}
+
+/// Join's record, read before join or leave changes anything: a state of a newer
+/// lgp's format, or a record of join's that does not read, stops them there and
+/// leaves the file as it is.
+fn readable_record(sys: &Sys) -> Result<JoinState> {
+    State::load(sys)?.cse_get(OWNER)
 }
 
 /// Saves join's record: what leave needs to undo it (`js`, and in `st` the files
@@ -179,7 +201,7 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
 /// failed attempt leaves join's record without lgp.toml, so its values win.
 fn record_before_join(sys: &Sys, st: &State, before: Before) -> Result<JoinState> {
     if st.cse.contains_key(OWNER) {
-        let earlier: JoinState = st.cse_get(OWNER);
+        let earlier: JoinState = st.cse_get(OWNER)?;
         return Ok(JoinState {
             keytab_existed: earlier.keytab_existed,
             sssd_was_enabled: earlier.sssd_was_enabled,
@@ -210,6 +232,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
     }
+    readable_record(sys)?;
     let distro = Distro::detect(sys);
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
@@ -354,7 +377,7 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
         changed.push(format!("created {PAM_ENV_FILE}"));
     }
-    let js: JoinState = State::load(sys)?.cse_get(OWNER);
+    let js: JoinState = State::load(sys)?.cse_get(OWNER)?;
     changed.extend(pam_setup::refresh(sys, &js.pam)?);
     Ok(changed)
 }
@@ -510,7 +533,7 @@ fn leave_preferences(sys: &Sys) -> Result<Vec<String>> {
     let mut users: BTreeSet<String> = st.users_of("gpp-drives");
     users.extend(drives::runtime_users(sys));
     for name in users {
-        let records: Records<drives::Record> = st.cse_get(&format!("gpp-drives:{name}"));
+        let records: Records<drives::Record> = st.cse_get(&format!("gpp-drives:{name}"))?;
         let records: Vec<drives::Record> = records.items.into_values().map(|r| r.record).collect();
         let user = crate::pam::lookup_user(sys, &name).ok().flatten().unwrap_or(UserInfo { name, uid: 0, gid: 0, home: String::new() });
         let (done, failed) = drives::leave(sys, &user, &records);
@@ -540,6 +563,7 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 
 pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let cfg = Config::require(sys)?;
+    readable_record(sys)?;
     let password = match &args.user {
         Some(u) => Some(read_password(&format!("Password for {}@{}: ", login_name(u), cfg.realm), args.password_stdin)?),
         None => None,
@@ -579,7 +603,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
 
     let mut st = State::load(sys)?;
-    let mut js: JoinState = st.cse_get(OWNER);
+    let mut js: JoinState = st.cse_get(OWNER)?;
     let mut warnings = Vec::new();
     step("Removing SSSD and the lgp hook from PAM");
     // Leave must get to the end even when a step fails: report it instead.
@@ -940,6 +964,80 @@ mod tests {
         assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap().nsswitch_sss, ["passwd", "group"]);
     }
 
+    /// iface-state-version AC4: join-before.json is versioned like state.json: the
+    /// alphas' file (no format) reads, a new one is written as format 1, and a
+    /// newer format or a damaged file stops the join instead of being measured again.
+    #[test]
+    fn state_version_ac4_join_before_is_versioned() {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file("/etc/nsswitch.conf", b"passwd: files sss\ngroup: files\n", 0o644).unwrap();
+        let alpha = br#"{"nsswitch_sss":[],"pam_profiles":["unix"]}"#;
+        sys.write_file(PENDING_BEFORE, alpha, 0o600).unwrap();
+        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), Before { nsswitch_sss: vec![], pam_profiles: vec!["unix".into()] });
+
+        sys.remove_file(PENDING_BEFORE).unwrap();
+        let first = before_first_attempt(&sys, Family::Debian).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
+        assert_eq!(written["format"], 1, "{written}");
+        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), first);
+
+        for (text, says) in [(r#"{"format":2,"nsswitch_sss":[]}"#, "format 2"), ("{", "corrupt")] {
+            sys.write_file(PENDING_BEFORE, text.as_bytes(), 0o600).unwrap();
+            let e = format!("{:#}", before_first_attempt(&sys, Family::Debian).unwrap_err());
+            assert!(e.contains(says) && e.contains(PENDING_BEFORE), "{e}");
+            assert_eq!(sys.read_opt(PENDING_BEFORE).unwrap().unwrap(), text.as_bytes());
+        }
+    }
+
+    /// iface-state-version AC1: join's record in the alpha's state.json reads.
+    #[test]
+    fn state_version_ac1_join_reads_its_alpha8_record() {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(state::STATE_FILE, include_bytes!("../tests/fixtures/state/alpha8-state.json"), 0o600).unwrap();
+        let js = readable_record(&sys).unwrap();
+        assert_eq!(js.pam, "pam-auth-update");
+        assert_eq!(js.before.unwrap().pam_profiles, ["unix"]);
+        assert_eq!(js.hosts.unwrap().written, "127.0.1.1\tlinux01.corp.example.com linux01");
+    }
+
+    /// iface-state-version AC2: `lgp leave` and `lgp join` on a state of a newer
+    /// format stop before they change anything, naming both formats, and leave
+    /// the file byte for byte as it was; so do they on a join record that does
+    /// not read.
+    #[test]
+    fn state_version_ac2_leave_and_join_refuse_a_newer_state() {
+        let (_d, sys, fake) = testing::sys();
+        joined_with_policy_state(&sys);
+        let current = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
+        let newer = String::from_utf8(current).unwrap().replacen("\"format\": 1", "\"format\": 2", 1);
+        sys.write_file(state::STATE_FILE, newer.as_bytes(), 0o600).unwrap();
+        for args in [&REVERT, &KEEP_POLICY] {
+            let e = format!("{:#}", leave(&sys, args).unwrap_err());
+            assert!(e.contains("format 2") && e.contains("up to 1"), "{e}");
+            assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), newer.as_bytes());
+        }
+        assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "joined\n");
+
+        // Not joined (a state kept by `leave --keep-policy`): join stops too.
+        sys.remove_file(crate::config::CONFIG_PATH).unwrap();
+        let e = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        assert!(e.contains("format 2"), "{e}");
+        assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), newer.as_bytes());
+        assert!(!sys.exists(PENDING_BEFORE));
+
+        // Join's own record unreadable: leave stops before anything too.
+        joined(&sys, &JoinState::default());
+        let mut st = State::load(&sys).unwrap();
+        st.cse.insert(OWNER.into(), serde_json::json!({"pam": ["a", "newer", "shape"]}));
+        st.save(&sys).unwrap();
+        let saved = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
+        let e = format!("{:#}", leave(&sys, &REVERT).unwrap_err());
+        assert!(e.contains("\"join\""), "{e}");
+        assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), saved);
+        assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
+    }
+
     #[test]
     fn refresh_join_files_upgrades_an_older_join() {
         let (_d, sys, fake) = testing::sys();
@@ -978,7 +1076,7 @@ mod tests {
         );
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { hosts: Some(edit.clone()), ..Default::default() });
-        assert_eq!(st.cse_get::<JoinState>(OWNER).hosts, Some(edit));
+        assert_eq!(st.cse_get::<JoinState>(OWNER).unwrap().hosts, Some(edit));
         let written: Vec<String> =
             walk(sys.path("/")).into_iter().filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("GSSAPIStrictAcceptorCheck"))).collect();
         assert!(written.is_empty(), "{written:?}");
@@ -1115,7 +1213,7 @@ mod tests {
         st.cse_set(OWNER, &JoinState { hosts: Some(stale), ..Default::default() });
         st.save(&sys).unwrap();
         join(&sys, &join_args()).unwrap();
-        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert_eq!(js.hosts.map(|e| e.original).as_deref(), Some("127.0.1.1 lgp-ubu24 lgp-ubu24"));
     }
 
@@ -1143,7 +1241,7 @@ mod tests {
         assert!(sys.exists("/etc/krb5.keytab") && fake.ran("systemctl enable sssd"), "the failed attempt got past both");
         fake.respond("systemctl restart sssd", 0, "");
         join(&sys, &join_args()).unwrap();
-        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert_eq!((js.keytab_existed, js.sssd_was_enabled), (false, false));
         leave(&sys, &REVERT).unwrap();
         assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
@@ -1164,10 +1262,10 @@ mod tests {
         assert!(sys.exists("/etc/krb5.keytab"), "adcli wrote the keytab");
         let st = State::load(&sys).unwrap();
         assert!(st.cse.contains_key(OWNER), "the failed attempt left no record: {:?}", st.cse);
-        assert!(!st.cse_get::<JoinState>(OWNER).keytab_existed);
+        assert!(!st.cse_get::<JoinState>(OWNER).unwrap().keytab_existed);
         std::fs::remove_dir(sys.path("/etc/krb5.conf")).unwrap();
         join(&sys, &join_args()).unwrap();
-        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert!(!js.keytab_existed, "the retry took the failed attempt's keytab for the computer's own");
         leave(&sys, &REVERT).unwrap();
         assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
@@ -1199,7 +1297,7 @@ mod tests {
         leave(&sys, &REVERT).unwrap();
         assert!(Config::load(&sys).unwrap().is_some(), "leave must run again");
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
-        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER);
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert_eq!((js.pam.as_str(), js.hosts), ("manual", None));
     }
 
@@ -1227,7 +1325,7 @@ mod tests {
         let st = State::load(&sys).unwrap();
         assert!(sys.exists(state::STATE_FILE), "state.json was deleted");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
-        assert_eq!(st.cse_get::<JoinState>(OWNER).pam, "manual", "join's record was dropped");
+        assert_eq!(st.cse_get::<JoinState>(OWNER).unwrap().pam, "manual", "join's record was dropped");
         assert!(st.owned_by("user-scripts:jdoe").is_empty(), "what could be reverted was reverted");
         assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
 

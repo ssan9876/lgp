@@ -107,7 +107,7 @@ fn gpmc_fixture_applies_and_removal_reverts_only_remove_policy_items() {
     assert_eq!(h.file(ADMIN_SUDOERS).unwrap().lines().last(), Some("%linux\\ admins ALL=(ALL:ALL) ALL"));
     assert!(h.fake.ran("visudo -c -q -f"));
     // Only the removePolicy item (devs) is recorded to be reverted; the user create is applied once.
-    let st: Records<Record> = h.state.cse_get("gpp-groups");
+    let st: Records<Record> = h.state.cse_get("gpp-groups").unwrap();
     let to_revert: Vec<_> = st.items.values().filter(|r| !r.tattoo).collect();
     assert_eq!(to_revert.len(), 1);
     let devs = to_revert[0];
@@ -347,7 +347,7 @@ fn users_create_update_rename_and_exact_revert() {
     let r = run(&mut h);
     assert_eq!(changes(&h), vec!["usermod -c Alice Liddell,,,,Ops -- alice", "chage -E 1 alice", "chage -M -1 alice", "usermod -l aliddell -- alice"]);
     assert!(r.warnings.iter().any(|w| w.contains("MS14-025")), "{:?}", r.warnings);
-    let st: Records<Record> = h.state.cse_get("gpp-groups");
+    let st: Records<Record> = h.state.cse_get("gpp-groups").unwrap();
     let rec = st.items.values().next().unwrap().record.user.clone().unwrap();
     assert_eq!(
         rec,

@@ -577,6 +577,9 @@ impl<'a> Engine<'a> {
 mod slow_link_tests;
 
 #[cfg(test)]
+mod state_version_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::source::testing::Fixture;

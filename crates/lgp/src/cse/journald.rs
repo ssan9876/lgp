@@ -64,7 +64,7 @@ impl Cse for Journald {
             vec![DesiredFile::new(JOURNALD_DROPIN, format!("{}[Journal]\n{body}", header("#", "system journal")), 0o644)]
         };
         let changed = ctx.sync_files(&desired)?;
-        let mut st: JournaldState = ctx.state.cse_get(ID);
+        let mut st: JournaldState = ctx.state.cse_get(ID)?;
         if changed || st.restart_pending {
             let out = ctx.sys.exec(Cmd::new("systemctl").args(["restart", "systemd-journald"]))?;
             st.restart_pending = !out.ok();

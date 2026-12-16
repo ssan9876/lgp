@@ -182,7 +182,7 @@ fn item<'a>(r: &'a CseResult, name: &str) -> &'a ItemResult {
 }
 
 fn state(h: &Harness) -> RgState {
-    let st: SecState = h.state.cse_get(ID);
+    let st: SecState = h.state.cse_get(ID).unwrap();
     st.restricted
 }
 
@@ -787,7 +787,7 @@ fn each_change_is_recorded_on_disk_before_the_next() {
     let r = h.run_with(&SecuritySettings, Some(&Dir), None);
     assert_eq!(r.status, CseStatus::Error);
     // What a crash at the failed removal would leave: the addition, and the removal's intent.
-    let saved: SecState = crate::state::State::load(&h.sys).unwrap().cse_get(ID);
+    let saved: SecState = crate::state::State::load(&h.sys).unwrap().cse_get(ID).unwrap();
     let devs = &saved.restricted.groups["devs"];
     assert_eq!(names(&devs.added), ["mlee"]);
     assert_eq!(names(&devs.removed), ["bob"]);
@@ -868,7 +868,7 @@ fn a_reverted_removal_of_a_deleted_account_is_dropped() {
 
 /// The members the preference items' records say they added to `group`.
 fn pref_added(h: &Harness, group: &str) -> Vec<String> {
-    crate::cse::gpp::local_users_groups::preference_members(&h.state, group).0.into_iter().collect()
+    crate::cse::gpp::local_users_groups::preference_members(&h.state, group).unwrap().0.into_iter().collect()
 }
 
 #[test]
@@ -900,7 +900,7 @@ fn a_member_the_preference_added_and_restricted_groups_removed_is_never_put_back
         run_prefs(&mut h);
         run(&mut h);
         assert_eq!(members(&h, admin), ["admin", "alice"], "{family}");
-        let records: crate::cse::gpp::Records<crate::cse::gpp::local_users_groups::Record> = h.state.cse_get("gpp-groups");
+        let records: crate::cse::gpp::Records<crate::cse::gpp::local_users_groups::Record> = h.state.cse_get("gpp-groups").unwrap();
         assert!(records.items.is_empty(), "{family}: {:?}", records.items.keys());
         assert!(!h.state.cse.contains_key(ID), "{family}");
     }

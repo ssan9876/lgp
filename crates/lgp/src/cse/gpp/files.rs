@@ -646,7 +646,7 @@ mod tests {
         assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
         assert_eq!(h.file("/etc/app.conf").as_deref(), Some("from gpo\n"));
         assert_eq!(mode(&h, "/etc/app.conf"), 0o440, "mode kept, write bits removed");
-        let st: Records<FileRecord> = h.state.cse_get("gpp-files");
+        let st: Records<FileRecord> = h.state.cse_get("gpp-files").unwrap();
         let w = &st.items.values().next().unwrap().record.files[0];
         assert_eq!((w.created, w.mode), (false, Some(0o640)));
         let backup = w.backup.clone().unwrap();

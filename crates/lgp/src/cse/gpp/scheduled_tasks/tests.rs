@@ -304,7 +304,7 @@ fn remove_policy_reverts_and_tattoo_stays() {
     let mut h = harness();
     gpo(&mut h, FIXTURE);
     run(&mut h);
-    let st: Records<Record> = h.state.cse_get("gpp-tasks");
+    let st: Records<Record> = h.state.cse_get("gpp-tasks").unwrap();
     assert_eq!(st.items.values().filter(|r| !r.tattoo).count(), 1);
     h.fake.respond("systemctl is-enabled lgp-task-nightly-backup-5804d938.timer", 0, "enabled\n");
 
@@ -549,7 +549,7 @@ fn an_edit_lgp_cannot_apply_stops_the_earlier_schedule() {
         assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{what}: {:?}", r.items[0]);
         assert!(r.items[0].detail.as_deref().unwrap().ends_with("the task's earlier schedule is stopped"), "{what}: {:?}", r.items[0]);
         assert_eq!(count(&h, &timer), 1, "{what}: the old root timer keeps firing");
-        let st: Records<Record> = h.state.cse_get("gpp-tasks");
+        let st: Records<Record> = h.state.cse_get("gpp-tasks").unwrap();
         assert_eq!(st.items.values().next().unwrap().record.files.len(), 2, "{what}: still recorded, so removing the item removes them");
 
         // Fixed in GPMC: enabled and started again.
@@ -637,7 +637,7 @@ fn units_are_recorded_before_they_are_written_and_until_they_are_gone() {
     let base = unit_base("Dated");
     let xml = |triggers: &str| tasks_xml(&[("Dated", "DA000000-0000-0000-0000-000000000000", SYSTEM, "", triggers, EXEC)]);
     let recorded = |h: &Harness| -> Vec<String> {
-        let st: Records<Record> = h.state.cse_get("gpp-tasks");
+        let st: Records<Record> = h.state.cse_get("gpp-tasks").unwrap();
         st.items.values().next().map(|r| r.record.files.clone()).unwrap_or_default()
     };
     // First apply, and the second unit cannot be written: the first is recorded all the same.
@@ -690,7 +690,7 @@ fn of_same_named_tasks_the_one_with_precedence_wins() {
     add_gpo(&mut h, "Servers", &task("BACKUP", "B0000000-0000-0000-0000-000000000000", "/bin/b"));
     run(&mut h);
     assert!(unit(&h, &format!("{base}.service")).unwrap().contains("\nExecStart=/bin/b\n"));
-    let st: Records<Record> = h.state.cse_get("gpp-tasks");
+    let st: Records<Record> = h.state.cse_get("gpp-tasks").unwrap();
     let files: Vec<usize> = st.items.values().map(|r| r.record.files.len()).collect();
     assert_eq!(files, vec![0, 2], "only the winner holds the units");
 }

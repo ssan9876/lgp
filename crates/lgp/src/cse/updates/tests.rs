@@ -325,7 +325,7 @@ fn a_failed_timer_revert_is_tried_again() {
     h.fake.respond("systemctl enable --now dnf-automatic.timer", 1, "");
     h.clear();
     assert_eq!(h.run(&AutomaticUpdates).status, CseStatus::Error);
-    let st: UpdatesState = h.state.cse_get(ID);
+    let st: UpdatesState = h.state.cse_get(ID).unwrap();
     assert_eq!(st.timer_was, "enabled", "kept until put back");
     h.fake.respond("systemctl enable --now dnf-automatic.timer", 0, "");
     let r = h.run(&AutomaticUpdates);

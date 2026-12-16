@@ -255,7 +255,7 @@ fn remove_policy_and_delete_disconnect_and_remove_the_link() {
     let mut h = logon();
     gpo(&mut h, DRIVES_XML);
     run(&mut h);
-    let st: Records<Record> = h.state.cse_get("gpp-drives");
+    let st: Records<Record> = h.state.cse_get("gpp-drives").unwrap();
     assert_eq!(st.items.len(), 2);
 
     // GPO unlinked: H (removePolicy) is disconnected, S (no removePolicy) stays.
@@ -342,7 +342,7 @@ fn leave_disconnects_everything_and_removes_the_links() {
     let mut h = logon();
     gpo(&mut h, DRIVES_XML);
     run(&mut h);
-    let st: Records<Record> = h.state.cse_get("gpp-drives");
+    let st: Records<Record> = h.state.cse_get("gpp-drives").unwrap();
     let records: Vec<Record> = st.items.into_values().map(|r| r.record).collect();
     let (done, failed) = leave(&h.sys, &user(), &records);
     assert!(failed.is_empty(), "{failed:?}");

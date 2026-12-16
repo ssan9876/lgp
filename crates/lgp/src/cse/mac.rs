@@ -119,7 +119,7 @@ impl Cse for MacMode {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut st: MacState = ctx.state.cse_get(ID);
+        let mut st: MacState = ctx.state.cse_get(ID)?;
         let mut errors = Vec::new();
 
         let p = ctx.settings.policy("SelinuxMode");

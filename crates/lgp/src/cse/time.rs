@@ -124,7 +124,7 @@ impl Cse for TimeSync {
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
         let (servers, keep) = wanted(ctx);
         let dcs = servers == Servers::DomainControllers;
-        let mut st: TimeState = ctx.state.cse_get(ID);
+        let mut st: TimeState = ctx.state.cse_get(ID)?;
         let hosts = match servers {
             Servers::Leave => {
                 st.dcs.clear();

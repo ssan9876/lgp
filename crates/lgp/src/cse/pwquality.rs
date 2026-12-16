@@ -42,7 +42,7 @@ impl Cse for PasswordQuality {
             }
             vec![DesiredFile::new(FILE, format!("{}{body}", header("#", "password quality for local accounts")), 0o644)]
         } else {
-            let t = security::load(ctx);
+            let t = security::load(ctx)?;
             if t.hold.is_some() {
                 // What applies is not known (the Security Settings extension says why): no change.
                 return Ok(Outcome::Applied);

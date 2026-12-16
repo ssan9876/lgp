@@ -149,7 +149,7 @@ impl Cse for LocalUsersGroups {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut handler = Lug::new(ctx);
+        let mut handler = Lug::new(ctx)?;
         process(ctx, Scope::Machine, FILE, &mut handler)
     }
 }
@@ -516,21 +516,21 @@ pub(crate) fn sudoers_groups(text: &str) -> Vec<String> {
 
 /// The members the preferences' items added to and removed from local group
 /// `group`, from their records (for Restricted Groups, which runs after them).
-pub(crate) fn preference_members(state: &crate::state::State, group: &str) -> (BTreeSet<String>, BTreeSet<String>) {
-    let records: Records<Record> = state.cse_get("gpp-groups");
+pub(crate) fn preference_members(state: &crate::state::State, group: &str) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let records: Records<Record> = state.cse_get("gpp-groups")?;
     let (mut added, mut removed) = (BTreeSet::new(), BTreeSet::new());
     for g in records.items.values().filter_map(|r| r.record.group.as_ref()).filter(|g| g.name == group) {
         added.extend(g.added.iter().cloned());
         removed.extend(g.removed.iter().cloned());
     }
-    (added, removed)
+    Ok((added, removed))
 }
 
 /// Restricted Groups removed `member` from `group`, which a preference item had
 /// added (its removal may be pending): the items' records forget it, so that
 /// neither side puts it back.
-pub(crate) fn settle_preference_added(state: &mut crate::state::State, group: &str, member: &str) {
-    let mut records: Records<Record> = state.cse_get("gpp-groups");
+pub(crate) fn settle_preference_added(state: &mut crate::state::State, group: &str, member: &str) -> Result<()> {
+    let mut records: Records<Record> = state.cse_get("gpp-groups")?;
     let mut changed = false;
     for g in records.items.values_mut().filter_map(|r| r.record.group.as_mut()).filter(|g| g.name == group) {
         let before = g.added.len();
@@ -540,6 +540,7 @@ pub(crate) fn settle_preference_added(state: &mut crate::state::State, group: &s
     if changed {
         state.cse_set("gpp-groups", &records);
     }
+    Ok(())
 }
 
 /// Whether `/etc/sudoers` or a file in `/etc/sudoers.d` names group `name`.
@@ -674,20 +675,20 @@ struct Lug {
 }
 
 impl Lug {
-    fn new(ctx: &CseCtx) -> Self {
+    fn new(ctx: &CseCtx) -> Result<Self> {
         let sys = ctx.sys;
-        Lug {
+        Ok(Lug {
             admin: admin_group(sys, ctx.distro),
             uid_min: login_defs(sys, "UID_MIN", 1000),
             uid_max: login_defs(sys, "UID_MAX", 60000),
             gid_min: login_defs(sys, "GID_MIN", 1000),
             gid_max: login_defs(sys, "GID_MAX", 60000),
             resolver: Resolver::new(ctx),
-            overrides: restricted_groups::overrides(ctx),
+            overrides: restricted_groups::overrides(ctx)?,
             sudo_counts: sys.have("sudo") && sudoers_reads_dropins(sys),
             plans: BTreeMap::new(),
             sudo: None,
-        }
+        })
     }
 
     fn is_admin(&self, group: &str) -> bool {
@@ -1464,7 +1465,14 @@ impl Handler for Lug {
         // to the group as it was: allowed if it had no member before the
         // preferences (or Restricted Groups) added theirs.
         let reverting_only = plan.removed_by.iter().chain(sudo_plan.iter().flat_map(|s| s.removed_by.iter())).all(|(_, k)| k.ends_with("#revert"));
-        let added_by_lgp = preference_members(ctx.state, &admin).0;
+        let added_by_lgp = match preference_members(ctx.state, &admin) {
+            Ok((added, _)) => added,
+            Err(e) => {
+                let keys = plan.keys.iter().chain(sudo_plan.iter().flat_map(|s| s.keys.iter()));
+                out.extend(keys.map(|k| (k.clone(), Unfinished::Failed(format!("group {admin}: {e:#}")))));
+                return out;
+            }
+        };
         let empty_before = humans(live.iter().filter(|m| !added_by_lgp.contains(*m) && !self.overrides.added(&admin, m))) == 0;
         if after_members + sudo_after == 0 && humans(live.iter()) + sudo_now > 0 && !(reverting_only && empty_before) {
             let mut keys = plan.keep_all();

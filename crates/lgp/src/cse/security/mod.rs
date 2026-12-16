@@ -88,7 +88,7 @@ impl Templates {
 }
 
 /// Reads every applied GPO's security template.
-pub fn load(ctx: &CseCtx) -> Templates {
+pub fn load(ctx: &CseCtx) -> Result<Templates> {
     let mut t = Templates::default();
     for gd in ctx.gpo_dirs {
         let Some(path) = find_case_insensitive(&gd.dir, INF_PATH) else { continue };
@@ -100,7 +100,7 @@ pub fn load(ctx: &CseCtx) -> Templates {
         }
     }
     if ctx.target.offline {
-        let st: SecState = ctx.state.cse_get(ID);
+        let st: SecState = ctx.state.cse_get(ID)?;
         let read: Vec<String> = ctx.gpo_dirs.iter().map(|g| g.applied.guid.to_ascii_uppercase()).collect();
         if let Some(missing) = st.gpos.iter().find(|g| !read.contains(g)) {
             t.hold.get_or_insert(format!(
@@ -108,7 +108,7 @@ pub fn load(ctx: &CseCtx) -> Templates {
             ));
         }
     }
-    t
+    Ok(t)
 }
 
 /// `[System Access]` keys: (key, GPMC folder, GPMC name, applied by lgp).
@@ -149,12 +149,12 @@ impl Cse for SecuritySettings {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let t = load(ctx);
+        let t = load(ctx)?;
         if let Some(why) = &t.hold {
             ctx.warnings.push(why.clone());
             return Ok(Outcome::Applied);
         }
-        let mut st: SecState = ctx.state.cse_get(ID);
+        let mut st: SecState = ctx.state.cse_get(ID)?;
         let settings = t.system_access();
         let policy = account::Policy::from_settings(&settings);
         let mut notes = Notes::new();
