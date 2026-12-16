@@ -124,10 +124,12 @@ In this order:
 1. **Protect the tags.** Settings > Rules > Rulesets > New tag ruleset: target tags
    matching `v*`, restrict creation, update and deletion, and let only maintainers bypass
    it. Whoever can push a `v*` tag can have the key sign a release.
-2. **Create the environment.** Settings > Environments > New environment
-   **lgp-repo-signing**; under Deployment branches and tags choose *Selected branches and
-   tags* and add one rule, for tags matching `v*`, and no branch. Only a job of this
-   environment receives its secrets, and only a run for a `v*` tag can enter it, so a
+2. **Create or open the environment** **lgp-repo-signing** (Settings > Environments).
+   The first release run after this workflow landed may already have created it, with no
+   rules at all. Under Deployment branches and tags choose *Selected branches and tags* and
+   add one rule, for tags matching `v*`, and no branch. Set this rule before the secrets go
+   in: until it is there, any branch can enter the environment. With it, only a job of
+   this environment receives its secrets, and only a run for a `v*` tag can enter it, so a
    workflow pushed on a branch cannot read the key.
 3. **Add the secrets to that environment** (Settings > Environments > lgp-repo-signing >
    Environment secrets > Add secret), not as repository secrets, which every workflow on
