@@ -1116,8 +1116,9 @@ up ([docs/maintainers.md](docs/maintainers.md)); until then, use the packages fr
 release page as above.
 
 There are two channels: `stable` has releases, `testing` has releases and
-pre-releases (`-alpha`, `-rc`); each keeps its ten newest. Every version before 1.0
-is a pre-release, so until then only `testing` has packages.
+pre-releases; each keeps its ten newest. A pre-release is a tag with a `-`
+(`v0.1.0-alpha.9`, `v1.0.0-rc.1`). Every tag so far is one, so for now only `testing`
+has packages.
 
 Debian 12/13, Ubuntu 22.04/24.04 (install `curl` first if it is missing):
 

@@ -34,6 +34,7 @@ fail() {
 [ -d "$pkgs" ] || fail "no packages directory $pkgs"
 [ ! -e "$site" ] || fail "$site already exists"
 gpg --batch --list-secret-keys "$key" >/dev/null 2>&1 || fail "no secret key $key in gpg's keyring"
+created=$(gpg --batch --with-colons --list-secret-keys "$key" | awk -F: '$1 == "sec" { print $6; exit }')
 
 pkgs=$(cd "$pkgs" && pwd)
 mkdir -p "$site"
@@ -106,8 +107,19 @@ for channel in $channels; do
         -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
         -o APT::FTPArchive::Release::Components=main \
         -o APT::FTPArchive::Release::Description="lgp packages, $channel channel" \
+        -o APT::FTPArchive::Release::Acquire-By-Hash=yes \
         release .) >"$tmp/Release"
     mv "$tmp/Release" "$dist/Release"
+    # Acquire-By-Hash: apt fetches each index by its hash from InRelease, so a cached
+    # older Packages (GitHub Pages caches for minutes) cannot stand in for the new one.
+    for index in "$dist"/main/binary-*; do
+        for f in Packages Packages.gz; do
+            for h in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum SHA512:sha512sum; do
+                mkdir -p "$index/by-hash/${h%%:*}"
+                cp "$index/$f" "$index/by-hash/${h%%:*}/$("${h#*:}" <"$index/$f" | cut -d' ' -f1)"
+            done
+        done
+    done
     gpg "$@" --clearsign --output "$dist/InRelease" "$dist/Release"
     gpg "$@" --armor --detach-sign --output "$dist/Release.gpg" "$dist/Release"
 done
@@ -120,14 +132,25 @@ for channel in $channels; do
         [ -e "$rpm" ] || continue
         cp "$rpm" "$repo/"
     done
-    if ls "$repo"/*.rpm >/dev/null 2>&1; then
+    # The same release signed again must give the same bytes: dnf has the old sha256
+    # in cached metadata, and a mismatch fails its download. So the signature's time
+    # is the package's build time (or the key's creation, if later: gpg cannot sign
+    # before it), not the clock's. RSA and EdDSA signatures are otherwise deterministic.
+    for rpm in "$repo"/*.rpm; do
+        [ -e "$rpm" ] || continue
+        when=$(rpm -qp --qf '%{BUILDTIME}' "$rpm" 2>/dev/null)
+        case "$when" in
+            '' | *[!0-9]*) fail "no build time in $rpm" ;;
+        esac
+        [ "$when" -ge "$created" ] || when=$created
         # __gpg: Debian's and Ubuntu's rpm look for gpg2.
         rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" \
-            --define "_gpg_sign_cmd_extra_args $sign_extra" --addsign "$repo"/*.rpm >/dev/null 2>"$tmp/rpmsign" || {
+            --define "_gpg_sign_cmd_extra_args $sign_extra --faked-system-time $when!" \
+            --addsign "$rpm" >/dev/null 2>"$tmp/rpmsign" || {
             cat "$tmp/rpmsign" >&2
-            fail "rpmsign failed"
+            fail "rpmsign failed on $rpm"
         }
-    fi
+    done
     # gzip, not zstd: every dnf and yum reads it.
     createrepo_c --quiet --no-database --general-compress-type=gz "$repo"
     gpg "$@" --armor --detach-sign --output "$repo/repodata/repomd.xml.asc" "$repo/repodata/repomd.xml"

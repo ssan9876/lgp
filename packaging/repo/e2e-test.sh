@@ -96,6 +96,17 @@ builder() {
 
     step "the site"
     GNUPGHOME=$ci LGP_REPO_GPG_PASSPHRASE_FILE="$ci.pass" sh /src/packaging/repo/build.sh /work/packages /work/site/good "$(fpr good)"
+    # The next release rebuilds the site: what it had must come out byte for byte the
+    # same, or a client's cached metadata no longer matches the packages.
+    step "a rebuild gives the same packages and indexes"
+    sleep 2
+    GNUPGHOME=$ci LGP_REPO_GPG_PASSPHRASE_FILE="$ci.pass" sh /src/packaging/repo/build.sh /work/packages /work/rebuilt "$(fpr good)" >/dev/null
+    (cd /work/site/good && find . -name '*.rpm' -o -name '*.deb' -o -name 'Packages*' -path '*/binary-*' | sort) >/work/same
+    [ "$(grep -c '\.rpm$' /work/same)" -eq 6 ] && [ "$(grep -c '\.deb$' /work/same)" -eq 4 ] || fail "not the files expected: $(cat /work/same)"
+    while read -r f; do
+        cmp -s "/work/site/good/$f" "/work/rebuilt/$f" || fail "$f changed on a rebuild"
+    done </work/same
+    rm -rf /work/rebuilt /work/same
     LGP_REPO_GPG_PASSPHRASE_FILE="$pass" sh /src/packaging/repo/build.sh /work/packages /work/site/other-key "$(fpr other)"
     cd /work/site
     find good -type f | sort
@@ -205,14 +216,15 @@ debian_client() {
 
     step "apt installs lgp from stable"
     use good stable
-    update
+    # force: only by-hash URLs, so the by-hash files must be there.
+    update -o Acquire::By-Hash=force
     apt-get install -y -q lgp </dev/null
     [ "$(dpkg-query -W -f '${Version}' lgp)" = "$STABLE-1" ] || fail "stable installed $(dpkg-query -W -f '${Version}' lgp)"
     lgp --version
 
     step "apt upgrades lgp from testing"
     use good testing
-    update
+    update -o Acquire::By-Hash=force
     apt-get install -y -q lgp </dev/null
     want=$(pkg_version "$LGP_E2E_VERSION")
     [ "$(dpkg-query -W -f '${Version}' lgp)" = "$want-1" ] || fail "testing installed $(dpkg-query -W -f '${Version}' lgp)"

@@ -28,18 +28,44 @@ The site, `https://ssan9876.github.io/lgp`, is built by `packaging/repo/build.sh
 | `lgp-archive-keyring.gpg`, `RPM-GPG-KEY-lgp` | the public key, binary for apt's `Signed-By` and armored for dnf's `gpgkey` |
 
 **Channels.** `stable` has releases (tags without `-`); `testing` has releases and
-pre-releases (`-alpha`, `-rc`, any tag with `-`, the rule the release job uses to mark a
-pre-release). Each keeps its ten newest releases, so users can go back a few versions and
-the site stays far below GitHub Pages' 1 GB (a release is about 13 MB). Before 1.0 every
-tag is a pre-release: `stable` is empty and the pipeline is tried on `testing`.
+pre-releases (any tag with `-`, the rule the release job uses to mark a pre-release).
+Each keeps its ten newest releases, so users can go back a few versions and the site
+stays far below GitHub Pages' 1 GB (a release is about 13 MB). The rule is the `-` alone,
+not the version: a tag such as `v0.2.0` goes to `stable` even before 1.0, so tag every
+version that is not meant for `stable` with `-alpha` or `-rc`. The workflow does not
+refuse such a tag; so far every tag has a `-`, `stable` is empty and the pipeline is tried
+on `testing`.
 
 **Rebuilt from the releases.** Every run starts from nothing: `packaging/repo/fetch-releases.sh`
 lists the releases, takes each one whose `SHA256SUMS` is signed by this workflow for that
-very tag (cosign, the exact identity) and whose packages match it, and the key signs only
-those. Nothing is kept between runs: no `gh-pages` branch the workflow would need write
-access to, and no download of the live site, whose content could not be trusted again. A
-broken site is fixed by the next run; releases made before signing (0.1.0-alpha.8 and
-older) are not in the repositories.
+very tag, run by a tag push in this repository (cosign, the exact identity), and whose
+packages match it. Only then does the job import the key, which signs only those, and it
+removes the key before uploading the site. Nothing is kept between runs: no `gh-pages`
+branch the workflow would need write access to, and no download of the live site, whose
+content could not be trusted again. A broken site is fixed by the next run; releases made
+before signing (0.1.0-alpha.8 and older) are not in the repositories.
+
+**Same bytes on every rebuild.** The `.deb` files are copied unchanged; each `.rpm` is
+signed with its build time as the signature's time, so signing it again gives the same
+file and a dnf client's cached metadata still matches. Only `Release`, `InRelease` and
+`repomd.xml` change (their date).
+
+**Caching.** GitHub Pages caches files for about ten minutes. apt fetches the indexes by
+their hash (`Acquire-By-Hash`), so a new `InRelease` never meets a cached older
+`Packages`; dnf's metadata files are named by their hash too. A client that still gets a
+cached older `InRelease` or `repomd.xml` in those minutes sees the previous release, or,
+if a file it names has left the site, a download error that a retry after ten minutes
+fixes.
+
+**No `Valid-Until`.** The repositories are signed only when a release is made, which can
+be months apart; a `Valid-Until` shorter than that would make apt refuse them in between.
+The cost: a mirror or proxy could keep serving an old, validly signed state without apt
+noticing (a freeze), which only fresh signatures on a schedule would prevent.
+
+**Builds and deploys** run one at a time (concurrency groups `lgp-pages-build` and
+`lgp-pages-deploy`, never cancelling a running one), so a site never goes back to an
+older state; when several releases queue up, the pending one is replaced by the newer,
+which includes it.
 
 `packaging/repo/e2e-test.sh` tests all of this with throwaway keys in containers: Debian 12
 and AlmaLinux 10 install from a local copy, configured as the README says, and refuse an
@@ -57,8 +83,8 @@ Fingerprint: not created yet. *(Replace this line with the fingerprint, as
 `gpg --fingerprint` prints it, when the key is made: README "Installing from the package
 repositories" sends users here to check it.)*
 
-Only the owner handles the private key. It lives in two places: the repository's Actions
-secrets and an offline backup.
+Only the owner handles the private key. It lives in two places: the secrets of the
+`lgp-repo-signing` environment and an offline backup.
 
 ### Creating it
 
@@ -93,10 +119,21 @@ Do this before adding the secrets: once they are set, every release deploys.
 
 ### Adding the secrets
 
-Settings > Secrets and variables > Actions > New repository secret:
+In this order:
 
-- `LGP_REPO_GPG_PRIVATE_KEY`: the whole content of `lgp-repo-private.asc`
-- `LGP_REPO_GPG_PASSPHRASE`: its passphrase
+1. **Protect the tags.** Settings > Rules > Rulesets > New tag ruleset: target tags
+   matching `v*`, restrict creation, update and deletion, and let only maintainers bypass
+   it. Whoever can push a `v*` tag can have the key sign a release.
+2. **Create the environment.** Settings > Environments > New environment
+   **lgp-repo-signing**; under Deployment branches and tags choose *Selected branches and
+   tags* and add one rule, for tags matching `v*`, and no branch. Only a job of this
+   environment receives its secrets, and only a run for a `v*` tag can enter it, so a
+   workflow pushed on a branch cannot read the key.
+3. **Add the secrets to that environment** (Settings > Environments > lgp-repo-signing >
+   Environment secrets > Add secret), not as repository secrets, which every workflow on
+   every branch can read:
+   - `LGP_REPO_GPG_PRIVATE_KEY`: the whole content of `lgp-repo-private.asc`
+   - `LGP_REPO_GPG_PASSPHRASE`: its passphrase
 
 Then put the fingerprint in this file (above) and take out of the README the sentence
 saying the repositories appear with the first release after the key is set up, once they
@@ -108,6 +145,8 @@ Push the next pre-release tag: its run publishes the `testing` channel. To publi
 without a new tag (after adding the secrets, or after fixing the Pages settings), open the
 latest Release run that has the pages jobs (Actions > Release) and re-run its
 **repo-key** job, which re-runs the jobs after it too (GitHub allows a re-run for 30 days).
+After 30 days, push a new pre-release tag. There is deliberately no manual
+(`workflow_dispatch`) run: it would run for a branch, and the key is only for `v*` tags.
 Then install on a test computer as the README says, with `Suites: testing` or
 `rpm/testing`.
 

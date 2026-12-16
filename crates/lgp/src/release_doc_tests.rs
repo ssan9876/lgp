@@ -158,13 +158,30 @@ fn dist_repo_ac2_the_signing_key_stays_in_the_pages_job() {
             assert!(pinned(uses), "the pages job runs {uses} unpinned");
         }
     }
-    // The steps packaging/repo/e2e-test.sh runs, in this order.
-    let import = step(pages, "imports the key", runs("packaging/repo/import-key.sh"));
-    let fetch = step(pages, "fetches the releases", runs("packaging/repo/fetch-releases.sh"));
-    let build = step(pages, "builds the site", runs("packaging/repo/build.sh"));
+    // The secrets live in an environment whose rule admits only v* tags (docs/maintainers.md):
+    // environment secrets reach only that environment's jobs, so both jobs that read them are in it.
+    for j in [check, pages] {
+        assert_eq!(j["environment"].as_str(), Some("lgp-repo-signing"));
+    }
+
+    // The key is imported only after the untrusted release assets are checked, and removed,
+    // even after a failure, before anything leaves the job.
+    let fetch = position(pages, "fetches the releases", runs("packaging/repo/fetch-releases.sh"));
+    let import = position(pages, "imports the key", runs("packaging/repo/import-key.sh"));
+    let build = position(pages, "builds the site", runs("packaging/repo/build.sh"));
+    let cleanup = position(pages, "removes the key", runs("gpgconf --kill all"));
     let upload = position(pages, "uploads the site", uses("actions/upload-pages-artifact@"));
-    let at = |s: &Value| pages["steps"].as_sequence().unwrap().iter().position(|x| x == s).unwrap();
-    assert!(at(import) < at(build) && at(fetch) < at(build) && at(build) < upload, "the pages job's order");
+    assert!(fetch < import && import < build && build < cleanup && cleanup < upload, "the pages job's order");
+    let cleanup = &pages["steps"][cleanup];
+    assert_eq!(cleanup["if"].as_str(), Some("always()"));
+    assert!(cleanup["run"].as_str().unwrap().contains("rm -rf \"$RUNNER_TEMP/gnupg\" \"$RUNNER_TEMP/passphrase\""));
+
+    // One build and one deploy at a time, none cancelled; separate groups, so that a
+    // queued deploy cannot cancel the next release's pending build.
+    for (name, group) in [("pages", "lgp-pages-build"), ("pages-deploy", "lgp-pages-deploy")] {
+        let c = &job(&wf, name)["concurrency"];
+        assert_eq!((c["group"].as_str(), c["cancel-in-progress"].as_bool()), (Some(group), Some(false)), "{name}");
+    }
 }
 
 /// Runs repo-key's check with the two secrets set to `key` and `passphrase`: (stdout, GITHUB_OUTPUT).

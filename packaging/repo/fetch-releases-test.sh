@@ -53,11 +53,16 @@ esac
 EOF
 cat >"$work/bin/cosign" <<'EOF'
 #!/bin/bash
-# cosign verify-blob <file> --bundle <b> --certificate-identity <id> --certificate-oidc-issuer <i>:
-# the stand-in "bundle" holds the identity and the file's hash.
+# cosign verify-blob <file> --bundle <b> --certificate-identity <id> --certificate-oidc-issuer <i>
+#   --certificate-github-workflow-repository <repo> --certificate-github-workflow-trigger push:
+# the stand-in "bundle" holds the identity and the file's hash; the other options
+# must be the release workflow's.
 set -eu
 [ "$1" = verify-blob ] && [ "$3" = --bundle ] && [ "$5" = --certificate-identity ] || exit 2
-[ "$7" = --certificate-oidc-issuer ] && [ "$8" = https://token.actions.githubusercontent.com ] || exit 2
+[ "${*:7}" = "--certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-repository example/lgp --certificate-github-workflow-trigger push" ] || {
+    echo "cosign stand-in: unexpected options: ${*:7}" >&2
+    exit 2
+}
 [ "$(sed -n 1p "$4")" = "$6" ] && [ "$(sed -n 2p "$4")" = "$(sha256sum <"$2" | cut -d' ' -f1)" ] || {
     echo "Error: none of the expected identities matched" >&2
     exit 1
@@ -81,23 +86,25 @@ release() {
     printf '%s\n%s\n' "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag" \
         "$(sha256sum <"$d/SHA256SUMS" | cut -d' ' -f1)" >"$d/SHA256SUMS.sigstore.json"
 }
-# Newest first, as gh lists them. v0.1.0-alpha.8 predates signing: no bundle.
+# Newest first, as gh lists them. Pre-releases of both kinds the project tags (-rc,
+# -alpha); v0.1.0-alpha.8 predates signing: no bundle.
+tags=(v0.3.0-rc.1 v0.2.0 v0.2.0-rc.1 v0.1.1 v0.1.1-alpha.2 v0.1.0-alpha.8)
 fixtures() {
     rm -rf "$FIXTURES"
     mkdir -p "$FIXTURES"
-    printf '%s\n' v0.3.0-rc.1 v0.2.0 v0.2.0-rc.1 v0.1.1 v0.1.0-alpha.8 >"$FIXTURES/tags"
-    for t in v0.3.0-rc.1 v0.2.0 v0.2.0-rc.1 v0.1.1 v0.1.0-alpha.8; do release "$t"; done
+    printf '%s\n' "${tags[@]}" >"$FIXTURES/tags"
+    for t in "${tags[@]}"; do release "$t"; done
     rm "$FIXTURES/v0.1.0-alpha.8/SHA256SUMS.sigstore.json"
 }
 # The versions in a channel, sorted.
-versions() { (cd "$1" && ls) | sed -n 's/^lgp_\(.*\)-1_amd64\.deb$/\1/p' | sort | tr '\n' ' '; }
+versions() { (cd "$1" && ls) | sed -n 's/^lgp_\(.*\)-1_amd64\.deb$/\1/p' | LC_ALL=C sort | tr '\n' ' '; }
 fetch() { bash "$here/fetch-releases.sh" "$repo" "$@"; }
 
 step "every signed release; pre-releases only in testing"
 fixtures
 fetch "$work/all" >"$work/out" || fail "fetch failed: $(cat "$work/out")"
 cat "$work/out"
-[ "$(versions "$work/all/testing")" = "0.1.1 0.2.0 0.2.0-rc.1 0.3.0-rc.1 " ] || fail "testing: $(versions "$work/all/testing")"
+[ "$(versions "$work/all/testing")" = "0.1.1 0.1.1-alpha.2 0.2.0 0.2.0-rc.1 0.3.0-rc.1 " ] || fail "testing: $(versions "$work/all/testing")"
 [ "$(versions "$work/all/stable")" = "0.1.1 0.2.0 " ] || fail "stable: $(versions "$work/all/stable")"
 [ "$(find "$work/all/stable" -type f | wc -l)" -eq 8 ] || fail "stable should have 4 packages per release: $(ls "$work/all/stable")"
 if ls "$work/all"/*/*.tar.gz >/dev/null 2>&1; then fail "a tarball was taken"; fi

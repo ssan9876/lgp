@@ -8,7 +8,8 @@
 # stable gets the newest <keep> releases whose tag has no "-" (the release job's
 # rule for a pre-release). A release is taken only after the checks of README
 # "Verifying a release": its SHA256SUMS is signed by the release workflow for that
-# very tag (cosign, Sigstore bundle), and every package matches its hash there.
+# very tag, run by a tag push in this repository (cosign, Sigstore bundle), and every
+# package matches its hash there.
 # A release without a signature bundle (0.1.0-alpha.8 and older) is left out; a
 # bundle or a hash that does not verify stops the script.
 #
@@ -54,7 +55,8 @@ for tag in $tags; do
     gh release download "$tag" --repo "$repo" --dir "$dir" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json
     cosign verify-blob "$dir/SHA256SUMS" --bundle "$dir/SHA256SUMS.sigstore.json" \
         --certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag" \
-        --certificate-oidc-issuer https://token.actions.githubusercontent.com ||
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        --certificate-github-workflow-repository "$repo" --certificate-github-workflow-trigger push ||
         fail "$tag: SHA256SUMS is not signed by the release workflow for $tag"
     gh release download "$tag" --repo "$repo" --dir "$dir" --pattern '*.deb' --pattern '*.rpm'
     (
