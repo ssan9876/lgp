@@ -1394,6 +1394,12 @@ mod tests {
     }
 
     #[test]
+    fn leave_retries_a_failed_journald_restart() {
+        use crate::cse::journald::JOURNALD_DROPIN;
+        leave_retries_a_failed_reload("journald", JOURNALD_DROPIN, &[], "systemctl restart systemd-journald", "systemd-journald");
+    }
+
+    #[test]
     fn leave_keep_policy_keeps_the_state() {
         let (_d, sys, _fake) = testing::sys();
         joined_with_policy_state(&sys);
