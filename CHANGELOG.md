@@ -129,6 +129,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lgp printed "failed printing to stdout: Broken pipe" and exited 101. `lgp result`,
   `update`, `admx` and `policies` now stop printing quietly and exit with the command's
   own code.
+- **Password ages on Fedora 45 (shadow-utils 4.20)**: its `chage` has no `-m` and keeps no
+  minimum password age, so with *Apply password age policy to existing local accounts*
+  enabled every refresh failed with an ERROR on `chage -m 1 -M 60 <user>` (the Default
+  Domain Policy's minimum age of 1 day is enough), and the maximum age never reached
+  existing accounts either. lgp now asks `chage --help` when a minimum is set: where `-m`
+  is missing, *Minimum password age* is reported as skipped ("this system keeps no
+  minimum password age"), `PASS_MIN_DAYS` is not written, a minimum lgp recorded earlier
+  is forgotten instead of put back, and the maximum applies as before. Found in the
+  distribution lab (row 53).
+- **Automatic updates on Fedora 41 and later (dnf5)**: Fedora ships no dnf-automatic
+  package and no `/etc/dnf/automatic.conf` any more, so *Automatic updates* warned
+  "dnf-automatic is not installed" and changed nothing even with dnf5's plugin
+  installed (`dnf install dnf-automatic` installs `dnf5-plugin-automatic`). lgp now
+  recognises `dnf5-plugin-automatic`: it writes the same `[commands]` keys to its own
+  drop-in `/etc/dnf/automatic.conf.d/60-lgp.conf`, the run time to
+  `/etc/systemd/system/dnf5-automatic.timer.d/60-lgp.conf`, and enables, disables and
+  re-arms `dnf5-automatic.timer` (`dnf-automatic.timer` is only an alias there, which
+  `systemctl enable` refuses) by the same rules as `dnf-automatic.timer`; unlinking
+  removes both drop-ins and puts the timer back as it was. Found in the distribution lab
+  (rows 91-93).
 - **An extension's record in `state.json` that does not read is no longer taken for an
   empty one.** lgp read such a record (written by a newer lgp, or damaged) as "nothing to
   undo", so the next refresh or `lgp leave` could forget packages lgp installed, services
