@@ -33,12 +33,14 @@ fn section(heading: &str) -> &'static str {
     &body[..body.find("\n## ").unwrap_or(body.len())]
 }
 
-/// What a row must name for one argument: `--long`, `-s`, `<POSITIONAL>` and a
-/// positional's possible values.
+/// What a row must name for one argument: `--long`, with its value name as
+/// `--help` prints it (`--ou <OU>`: the doc had drifted to `<DN>`), `-s`,
+/// `<POSITIONAL>` and a positional's possible values.
 fn arg_names(a: &clap::Arg) -> Vec<String> {
     let mut names = Vec::new();
     if let Some(l) = a.get_long() {
-        names.push(format!("`--{l}"));
+        let value = a.get_value_names().and_then(|v| v.first()).map_or_else(|| a.get_id().as_str().to_uppercase(), |v| v.to_string());
+        names.push(if a.get_action().takes_values() { format!("`--{l} <{value}>`") } else { format!("`--{l}") });
     }
     if let Some(s) = a.get_short() {
         names.push(format!("`-{s}`"));
