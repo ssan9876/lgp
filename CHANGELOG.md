@@ -85,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed read of a domain controller's rootDSE named nothing**: the error said
+  "LDAP search of  on dc02... failed"; it now says "LDAP search of the rootDSE on
+  dc02... failed". Seen in the two-DC Samba lab with the other DC stopped.
 - **Any local user could stop every policy refresh**: the refresh lock `/run/lgp.lock`
   was made readable by all (0644), and `flock` needs only a file opened for reading, so
   a user who held the lock (`flock /run/lgp.lock sleep infinity`) made the service's

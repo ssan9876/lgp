@@ -4,6 +4,7 @@
 
 > **Alpha.** lgp has been tested against Windows Server 2025 (domain functional level
 > 2025) with Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients, and against Samba 4.19
+> (domain functional levels 2008 R2, 2012, 2012 R2 and 2016, and two DCs in two sites)
 > with Ubuntu 24.04 and Rocky Linux 9 clients. It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
 > not in production.
 
@@ -1052,7 +1053,10 @@ updates gets a warning, lgp leaves automatic updates to the distribution, and
 
 Computer policy works everywhere systemd does. Tested domain controllers: Windows
 Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
-(Ubuntu 24.04 and Rocky Linux 9 clients); see [docs/LAB.md](docs/LAB.md) to set up a lab of your own.
+(Ubuntu 24.04 and Rocky Linux 9 clients) at the domain functional levels 2008 R2, 2012,
+2012 R2 and 2016, with one DC and with two in two sites (results in
+[docs/LAB.md, section 7](docs/LAB.md#7-samba-functional-levels-docker-lab)); see
+[docs/LAB.md](docs/LAB.md) to set up a lab of your own.
 Ubuntu 22.04, Debian 12, AlmaLinux 10 and Fedora 45 ran the lab's core rows against
 Windows Server 2025; the per-row results, with the two open issues (an environment
 `PATH` lost over ssh on Ubuntu 22.04, and `dnf remove lgp` taking SSSD with it), are in
