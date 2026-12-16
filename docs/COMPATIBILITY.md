@@ -180,7 +180,7 @@ an existing condition another code is a breaking change ([Semver rules](#semver-
 | Code | `Exit` | Meaning |
 |---|---|---|
 | 0 | `Success` | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
-| 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
+| 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, a GPO's SYSVOL did not answer and its cached copy was applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
 | 2 | `Usage` | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`, `--all-users` with `--json`). |
 
 `lgp pam` always exits 0, so that it never fails a session; its errors go to the
@@ -319,7 +319,7 @@ reports a damaged result file, and `lgp scripts` a damaged manifest).
 
 | Path | What |
 |---|---|
-| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version) |
+| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
 | `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |

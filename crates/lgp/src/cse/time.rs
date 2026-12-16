@@ -82,8 +82,8 @@ pub fn servers_from_w32time(reg: &PolicyRegistry) -> Option<Servers> {
 /// The domain controllers `adcli info` finds, at most [`MAX_DCS`]. adcli names
 /// the site of only the DC it picked: that one comes first when it is in the
 /// computer's site, otherwise adcli's order stays.
-pub fn domain_controllers(sys: &Sys, domain: &str) -> Result<Vec<String>> {
-    let info = discover::adcli_info(sys, domain, None)?;
+pub fn domain_controllers(sys: &Sys, domain: &str, network_timeout_secs: u64) -> Result<Vec<String>> {
+    let info = discover::adcli_info(sys, domain, None, network_timeout_secs)?;
     let picked = info.domain_controller.to_ascii_lowercase();
     let mut dcs: Vec<String> = Vec::new();
     let in_site = info.computer_site.is_some() && info.domain_controller_site == info.computer_site;
@@ -141,7 +141,7 @@ impl Cse for TimeSync {
             }
             Servers::DomainControllers => {
                 let found = match ctx.cfg {
-                    Some(cfg) => domain_controllers(ctx.sys, &cfg.domain),
+                    Some(cfg) => domain_controllers(ctx.sys, &cfg.domain, cfg.network_timeout_secs),
                     None => Err(anyhow::anyhow!("the computer is not joined to a domain")),
                 };
                 match found {

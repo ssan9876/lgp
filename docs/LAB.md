@@ -305,7 +305,7 @@ the 90-minute background refresh) and check. Each row is independent; restore th
 | 107 | With 105: block ssh to ROCKY01 so that it does not answer (`sudo iptables -I INPUT -p tcp --dport 22 -j DROP` on ROCKY01); on the DC `.\Invoke-LgpUpdate.ps1 -OU "OU=Linux,DC=corp,DC=example,DC=com" -Computer rocky01 -TimeoutSeconds 10`, then at once `Get-Process ssh -ErrorAction SilentlyContinue`; then `sudo iptables -D INPUT 1` | the table; the process list | after 10 to 15 seconds `ROCKY01 Failed (timeout; ssh stopped)` "no answer within 10 seconds"; no `ssh` process left (close any other ssh session first); `lgp update` on ROCKY01 may still have run (its journal), which the README says |
 | 108 | Change watch, a refresh that cannot finish online: the watch at 1 minute (row 101); on UBU01 block SYSVOL only (`sudo iptables -I OUTPUT -d 192.168.50.10 -p tcp --dport 445 -j REJECT`); edit "Linux Base"; wait 10 minutes; then `sudo iptables -D OUTPUT 1` | `journalctl -u lgp -f`; `sudo lgp result` | while blocked: one "changed in the domain" line and one refresh, which applies the cached GPOs (`lgp result` offline, a SYSVOL error); no other "changed" line in the 10 minutes; after unblocking: no refresh until the regular one, or `sudo lgp update`, which applies the edit; a later edit gives one "changed" line again |
 | 109 | Change watch after a logon, a GPO only the computer may read: GPO "Hidden From Users" linked to the domain, in its Delegation tab Authenticated Users removed and Domain Computers given Read and Apply; `sudo lgp update` on UBU01. Log jdoe on over ssh (session kept open) | `journalctl -u lgp -f` for 15 minutes; `sudo lgp result --user jdoe` | no "Group Policy for jdoe changed" line and no user refresh for jdoe started by the watch after the logon (the time in `lgp result --user jdoe` stays the logon's, until the regular user refresh); then edit row 67's wallpaper: one "changed" line for jdoe |
-| 110 | Change watch load: watch at 1 minute, nothing edited, nobody logged on, for 30 minutes | on UBU01 `sudo tcpdump -ni any 'port 88 or udp port 389'` (Kerberos and adcli's CLDAP ping) and `sudo tcpdump -ni any 'tcp port 389'` side by side; `journalctl -u lgp` | LDAP traffic each minute: 4 new LDAP connections per check for up to 49 OUs and 50 GPOs (3 without a site; count them with `sudo tcpdump -ni any 'tcp dst port 389 and tcp[tcpflags] & (tcp-syn\|tcp-ack) == tcp-syn'`), plus 3 per logged-on user, plus 1 for each GPO linked from another domain, plus a rootDSE read at the hourly domain controller rediscovery; Kerberos and CLDAP only around a refresh, about once an hour (finding a domain controller again) and when the watch's ticket is within 10 minutes of its end, not each minute; no "changed" line. `ls -l /var/lib/lgp/watch.ccache`: `-rw-------` root |
+| 110 | Change watch load: watch at 1 minute, nothing edited, nobody logged on, for 30 minutes | on UBU01 `sudo tcpdump -ni any 'port 88 or udp port 389'` (Kerberos and adcli's CLDAP ping) and `sudo tcpdump -ni any 'tcp port 389'` side by side; `journalctl -u lgp` | LDAP traffic each minute: 4 new LDAP connections per check for up to 49 OUs and 50 GPOs (3 without a site; count them with `sudo tcpdump -ni any 'tcp dst port 389 and tcp[tcpflags] & (tcp-syn\|tcp-ack) == tcp-syn'`), plus 3 per logged-on user, plus 1 for each GPO linked from another domain, plus a rootDSE read at the hourly domain controller rediscovery (and, with a GPO linked from another domain, a read of the forest's domains at the first check after it); Kerberos and CLDAP only around a refresh, about once an hour (finding a domain controller again) and when the watch's ticket is within 10 minutes of its end, not each minute; no "changed" line. `ls -l /var/lib/lgp/watch.ccache`: `-rw-------` root |
 | 111 | Change watch with a domain controller that hangs: watch at 1 minute; on UBU01 `sudo iptables -I OUTPUT -d 192.168.50.10 -p tcp --dport 389 -j DROP` (LDAP hangs until its 20-second timeout); for 5 minutes log jdoe on over ssh every 30 seconds; then `sudo iptables -D OUTPUT 1`. Afterwards `sudo lgp leave` | each logon's `sudo lgp result --user jdoe` and `journalctl -u lgp -t lgp`; after leave `ls /var/lib/lgp` | no logon says "another policy refresh is still running" (the watch takes no refresh lock); the logons apply the cached GPOs (offline); after unblocking the watch goes on. After leave neither `machine.ccache` nor `watch.ccache` is left |
 | 121 | Change watch, what its search of several objects costs the domain controller (out of order: it belongs with rows 96-111). On the DC as Administrator, note the values first (`Get-ItemProperty` of both keys), then: `Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Diagnostics' '15 Field Engineering' 5`; `$p = 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters'`; `'Expensive Search Results Threshold', 'Inefficient Search Results Threshold', 'Search Time Threshold (msecs)' \| % { New-ItemProperty $p $_ -PropertyType DWord -Value 1 -Force }` (1, not 0: a threshold of 0 means the default and logs nothing). Then on UBU01 (in OU=Servers,OU=Linux) wait for one check of the watch at 1 minute (row 101), or run its search by hand: `sudo KRB5CCNAME=FILE:/var/lib/lgp/watch.ccache ldapsearch -LLL -Q -N -Y GSSAPI -H ldap://dc01.corp.example.com -b DC=corp,DC=example,DC=com -s sub '(\|(distinguishedName=DC=corp,DC=example,DC=com)(distinguishedName=OU=Linux,DC=corp,DC=example,DC=com)(distinguishedName=OU=Servers,OU=Linux,DC=corp,DC=example,DC=com))' gPLink gPOptions` (`-N` as lgp does: without it ldapsearch asks for a ticket for the name the DC's IP resolves back to, "Server not found in Kerberos database" when the DC has no PTR record) | DC: `Get-WinEvent -LogName 'Directory Service' -FilterXPath '*[System[EventID=1644]]' -MaxEvents 5 \| fl TimeCreated, Message`; afterwards set the values back (`'15 Field Engineering'` to what it was, usually 0; `Remove-ItemProperty $p` the thresholds that were not there before) | an event 1644 for the search with the filter's `distinguishedName` terms, "Visited entries" equal to the number of terms, and "Used indexes: idx_distinguishedName": each term is found by index, so the search costs the same in a large domain (README, *Change watch*; `prefetch_chain` in `crates/lgp/src/ad/mod.rs`). Measured on Server 2025: 3 terms, 3 entries visited, 3 returned. A search that visits every entry under the domain ("Used indexes" naming an ancestors index, visited entries in the thousands) is the thing to report |
 | 112 | **SELinux mode** (Rocky 9; copy the new `admx/` to the Central Store first). Before: `getenforce` (Enforcing); `sudo cp -a /etc/selinux/config /root/selinux-config.before`. Computer Configuration > ... > Linux > Security > *SELinux mode* = Permissive, GPO on the computer's OU | `sudo lgp update`; `getenforce`; `grep -n SELINUX /etc/selinux/config`; `sudo lgp result`; then unlink the GPO, `sudo lgp update`; `getenforce`; `sudo cmp /etc/selinux/config /root/selinux-config.before && echo same`; `sudo ausearch -m AVC -ts recent \| grep -c lgp` | Permissive, `SELINUX=permissive` with lgp's comment line right above it, "AppArmor and SELinux Mode" lists `SELinux mode: enforcing -> permissive`; after the unlink: Enforcing, `same`, 0 AVC denials naming lgp. Link it again, update, `sudo lgp leave`: Enforcing and `same` again. On Ubuntu the same GPO gives the warning "SELinux is disabled; ..." and changes nothing |
@@ -518,6 +518,67 @@ bug; n/a says why the row does not apply. lgp commits: Ubuntu 22.04 and Debian 1
    pulled in (dnf's `clean_requirements_on_remove`), so the domain user's ssh login
    fails; the warning, the local admin's login and the re-enable hint on reinstall held.
 
+### Several domain controllers
+
+Run on 2026-12-16 against a throwaway Windows Server 2025 forest (Server Core, domain and
+forest level 2025) on Proxmox, on one bridge without uplink: `lgpmulti.test` with DCA
+(10.230.1.10, site Hub, subnet 10.230.1.0/24) and DCB (10.230.2.10, site Branch, subnet
+10.230.2.0/24), SYSVOL replicated by DFS-R, the site link at its 15-minute minimum; for
+row 4 a child domain `child.lgpmulti.test` with DCC (10.230.1.30, site Hub). One Ubuntu
+24.04 client (1 GB) moves between 10.230.1.50 (Hub) and 10.230.2.50 (Branch) and uses
+DCB, then DCA, as DNS. GPOs: "MDC Base" (MOTD, change watch at 1 minute) on OU=Linux,
+"MDC Site Hub" and "MDC Site Branch" (logon banner naming the site) linked to the sites.
+"Stopped" means the DC drops everything from the client (`iptables -I OUTPUT -d <DC> -j
+DROP`, as a DC that is off behind a router), unless it says powered off; `REJECT` is the
+quick case. lgp `d291771` for rows 1-2, `13bffea` for rows 3 and 5, `1739ed5` for
+row 4 (fixes in CHANGELOG.md).
+
+| Row | What | How | Result |
+|---|---|---|---|
+| M1 | Site-aware DC choice | client in Branch: `adcli info`; `lgp join` without `--dc`; `lgp result`; move to Hub, `lgp update`; back to Branch | PASS: Branch gives "from DCB", Site Branch, "MDC Site Branch" applied; in Hub "from DCA", Site Hub, "MDC Site Hub" (1); back in Branch DCB again |
+| M2 | Replication lag: GPT.INI against the AD version | on DCB stop DFS-R (`Stop-Service DFSR`), edit "MDC Base" on DCA, `repadmin /replicate DCB DCA` for AD only (DCB: AD 5, SYSVOL 4); client in Branch; then start DFS-R, `lgp update`. Then the other way: DCB's inbound AD replication off (`repadmin /options DCB +DISABLE_INBOUND_REPL`), edit (DCB: AD 5, SYSVOL 6) | PASS after `d291771` (2), run again with `1739ed5`: the watch sees the AD change, the refresh warns "GPO MDC Base is version 9 in AD but 8 in SYSVOL on DCB.lgpmulti.test: replication in progress; applying the SYSVOL copy, downloaded again at the next refresh" and keeps the old MOTD; the first refresh after DFS-R caught up applies the new one. AD behind SYSVOL: the refresh keeps the cache (AD version unchanged) until AD catches up; `--force` takes SYSVOL's copy |
+| M3a | Failover between refreshes | after a refresh from DCB, stop DCB, edit "MDC Base" on DCA; wait for the watch | PASS after `d291771` (3): within a minute "change watch: DCB.lgpmulti.test, the domain controller of the last refresh, does not answer (...); reading from DCA.lgpmulti.test until the next refresh", "changed", and the refresh 18 s later applies the edit (the new MOTD) from DCA |
+| M3b | Failover mid-refresh | `lgp update` with 150 ms latency (`tc qdisc add dev eth1 root netem delay 150ms`), DCB stopped 3 s in; then `lgp update` again with DCB still stopped | PASS after `13bffea` (4): the refresh DCB left goes offline on the cached GPOs (exit 1, the error names DCB); the next one finds DCA in about 10 s and applies, "(from DCA.lgpmulti.test)" |
+| M4 | GPO linked from the parent domain | DCB shut down, DCC built (`Install-ADDSDomain -DomainType ChildDomain`, site Hub). GPO "MDC Parent" (MOTD) made on DCA and linked to `OU=Linux,DC=child,...` (its `gPLink` names the parent's DN, as GPMC writes it), "MDC Child" (logon banner, watch at 1 minute) linked there too; client in Hub, DNS DCC then DCA, `lgp join child.lgpmulti.test`; `lgp result`; row 110's SYN count for 4 minutes; then edit "MDC Parent" on DCA | PASS after `1739ed5` (5): "(from DCC.child.lgpmulti.test)", Site Hub, applied "MDC Site Hub" (the site's GPO lives in the parent too), Default Domain Policy, "MDC Parent", "MDC Child"; MOTD "parent GPO v1". Each watch check makes 4 LDAP connections to DCC and 1 to DCA for each of the 2 parent GPOs (row 110's count holds), with no Kerberos traffic between refreshes (the cross-realm tickets stay in the watch's cache); the edit on DCA is seen within a minute and applied, "parent GPO v2". Measured before the forest check of (5) was added, which reads the forest's domains once for each connection (each hour) |
+| M5a | Join and leave naming a DC | `lgp join --dc dcb.lgpmulti.test`; `Get-ADComputer` on each DC; `lgp leave -U`; `lgp join --dc dca...` | PASS: `--dc dcb` creates the account on DCB; `--dc dca` refreshes from DCA, and `leave -U` deletes the account there. lgp's option is `--dc` (Windows: `Add-Computer -Server`) |
+| M5b | Join and leave with the preferred DC stopped | client in Branch, DCB stopped: `lgp leave -U`, `lgp join` without `--dc`; DCB `REJECT`ed, then `DROP`ped | REJECT: PASS, leave in 5 s, join in about 40 s through DCA (the account is on DCA). DROP: leave takes 124 s and keeps the computer account ("could not delete the computer account: adcli timed out after 120s"), bug #40 |
+| M5c | After `join --dc`, the named DC stopped | `lgp join --dc dcb.lgpmulti.test`; stop DCB; `lgp update` | FAIL: `/etc/lgp/lgp.toml` keeps `domain_controller = "dcb.lgpmulti.test"`, so every refresh and the watch stay on DCB and go offline though DCA is up, bug #39. Windows uses `-Server` for the join only |
+
+1. The first refresh in Hub was offline, "computer MDC-CLI$ not found": the join had
+   created the account on DCB, and it reached DCA only with the next inter-site
+   replication. lgp kept the cached GPOs and said so; after `repadmin /replicate DCA DCB`
+   the refresh found it. A Windows client that moves sites right after its join meets
+   the same replication window.
+2. Before `d291771` the copy taken while DCB's SYSVOL was behind was cached under the AD
+   version, and every later refresh reused it: the old MOTD stayed until `--force`.
+   Windows also applies a GPO whose GPT is behind its GPC (since Server 2003) and reads
+   it again at the next refresh, which `d291771` now does: a copy whose GPT.INI version
+   differs from AD's is downloaded again.
+3. Before `d291771` the watch kept polling the last refresh's DC and, when that failed,
+   waited for its next rediscovery an hour later: the edit stayed unseen for the whole
+   7 minutes watched.
+4. Before `13bffea` the second refresh was offline too, "cannot find a domain
+   controller for lgpmulti.test: adcli timed out after 30s": `adcli info` waited for
+   the kernel's SYN retries (about two minutes) on DCB's LDAP port before it asked DCA.
+   With DCB powered off and DCB REJECTed, discovery found DCA at once. The connect
+   timeout is a quarter of `network_timeout_secs`, 2 to 10 seconds (5 at the default
+   20, as measured).
+5. Before `1739ed5` the join's first refresh was offline ("local policy only"): "LDAP
+   search of cn={...},cn=policies,cn=system,DC=lgpmulti,DC=test on
+   DCC.child.lgpmulti.test failed: Referral (10)", `ref 1: 'lgpmulti.test'`. A DC holds
+   only its own domain's objects, and its SYSVOL share only its own domain's GPOs; lgp
+   now reads such a GPO, and downloads it, from a DC of the GPO's domain, as Windows
+   does, when that domain is one of the forest's (its crossRef in
+   `CN=Partitions,CN=Configuration,...`; a link naming any other domain is ignored with
+   a warning, once for each connection). Such a GPO is cached as `{GUID}@DOMAIN`, apart
+   from the own domain's GPO of the same GUID. When the child's DC is new, DCA may answer NXDOMAIN for
+   `_ldap._tcp.child.lgpmulti.test` for up to 15 minutes (it cached the answer from
+   before DCC registered): `Clear-DnsServerCache` on DCA, or wait.
+6. A computer account deleted while a DC is off lives on there: a join through that DC
+   reuses it, and replication deletes it again a moment later ("Client 'MDC-CLI$' not
+   found in Kerberos database"; `lgp leave` and join again). This is AD's, not lgp's;
+   delete accounts with every DC up.
+
 ### Upgrades
 
 From the released 0.1.0-alpha.8 packages to a package built from main at `9669a6a`,
@@ -664,6 +725,11 @@ dc02. Why T5b passed on ubu01 although every lookup waits for the stopped DC fir
 (hence two to three minutes) was not established: the timing sits on that limit. Behind Docker's own resolver (127.0.0.11), which asks the
 stopped DC first on every query, both clients ran offline: `rows.sh` points the
 clients' resolver at the DCs directly for T5 and T5b, as a host's resolver would be.
+T5 and T5b were measured before `13bffea` (section 5, *Several domain controllers*,
+row M3b), which bounds each of adcli's connections to a DC; whether it fixes T5 is not
+known until `rows.sh --two-dc` runs again: a stopped container's address may fail fast
+(no ARP answer) rather than wait for SYN retries, and a slow DNS lookup is not bounded
+by it.
 
 What the Samba lab taught, beyond lgp:
 
