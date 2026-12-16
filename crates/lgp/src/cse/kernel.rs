@@ -42,7 +42,7 @@ impl Cse for Sysctl {
                 }
             }
         }
-        let mut st: SysctlState = ctx.state.cse_get(self.id());
+        let mut st: SysctlState = ctx.state.cse_get(self.id())?;
         for (k, _) in &wanted {
             if !st.original.contains_key(k) {
                 let out = ctx.sys.query(Cmd::new("sysctl").args(["-n", k]))?;

@@ -248,6 +248,9 @@ impl Cse for Gnome {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        // The record of what lgp created, read again below once files changed: an
+        // unreadable one stops the extension before any change.
+        ctx.state.cse_get::<Created>(CREATED_KEY)?;
         let s = ctx.settings;
         let mut db = Db::default();
 
@@ -267,7 +270,7 @@ impl Cse for Gnome {
         if !db.is_empty() {
             if !ctx.sys.have("dconf") {
                 ctx.sync_files(&[])?;
-                cleanup_created(ctx.sys, ctx.state, &mut ctx.changes);
+                cleanup_created(ctx.sys, ctx.state, &mut ctx.changes)?;
                 return Ok(Outcome::NotApplicable("dconf is not installed (no GNOME desktop)".into()));
             }
             desired.push(DesiredFile::new(DB_FILE, db.keyfile("GNOME settings"), 0o644));
@@ -285,21 +288,21 @@ impl Cse for Gnome {
             }
         }
         if !desired.is_empty() {
-            note_dirs(ctx.sys, ctx.state, &DCONF_DIRS);
+            note_dirs(ctx.sys, ctx.state, &DCONF_DIRS)?;
         }
         let local = format!("{DB_DIR}/{LOCAL_DB}");
         let had_local = ctx.sys.exists(&local);
         if ctx.sync_files(&desired)? && ctx.sys.have("dconf") {
             let updated = ctx.sys.exec_ok(Cmd::new("dconf").arg("update"));
             if !had_local && ctx.sys.exists(&local) {
-                note_local_db(ctx.state);
+                note_local_db(ctx.state)?;
             }
             // The users' databases and runtime profiles follow, even when another
             // database in /etc/dconf/db failed to compile.
             refresh_users(ctx);
             updated?;
         }
-        cleanup_created(ctx.sys, ctx.state, &mut ctx.changes);
+        cleanup_created(ctx.sys, ctx.state, &mut ctx.changes)?;
         Ok(Outcome::Applied)
     }
 }
@@ -565,18 +568,18 @@ fn compile(sys: &Sys, db: &str, src: &str) -> Result<()> {
 
 /// The runtime profile lists `local`: when it does not exist, an empty (or the
 /// admin's never compiled) one. A warning when that fails.
-fn ensure_local_db(sys: &Sys, state: &mut State, changes: &mut Vec<String>) -> Option<String> {
+fn ensure_local_db(sys: &Sys, state: &mut State, changes: &mut Vec<String>) -> Result<Option<String>> {
     let local = format!("{DB_DIR}/{LOCAL_DB}");
     if sys.exists(&local) {
-        return None;
+        return Ok(None);
     }
     match sys.create_dir_all(LOCAL_DIR).and_then(|_| compile(sys, LOCAL_DB, LOCAL_DIR)) {
         Ok(()) => {
             changes.push(format!("compiled {local}"));
-            note_local_db(state);
-            None
+            note_local_db(state)?;
+            Ok(None)
         }
-        Err(e) => Some(format!("there is no {local} (Computer Configuration): {e:#}")),
+        Err(e) => Ok(Some(format!("there is no {local} (Computer Configuration): {e:#}"))),
     }
 }
 
@@ -597,20 +600,22 @@ const CREATED_KEY: &str = "gnome";
 const DCONF_DIRS: [&str; 5] = ["/etc/dconf", "/etc/dconf/profile", DB_DIR, LOCAL_DIR, "/etc/dconf/db/local.d/locks"];
 
 /// Before lgp writes GNOME files: notes the folders that do not exist yet.
-fn note_dirs(sys: &Sys, state: &mut State, dirs: &[&str]) {
-    let mut c: Created = state.cse_get(CREATED_KEY);
+fn note_dirs(sys: &Sys, state: &mut State, dirs: &[&str]) -> Result<()> {
+    let mut c: Created = state.cse_get(CREATED_KEY)?;
     for &d in dirs {
         if !sys.exists(d) && !c.dirs.iter().any(|x| x == d) {
             c.dirs.push(d.to_owned());
         }
     }
     state.cse_set(CREATED_KEY, &c);
+    Ok(())
 }
 
-fn note_local_db(state: &mut State) {
-    let mut c: Created = state.cse_get(CREATED_KEY);
+fn note_local_db(state: &mut State) -> Result<()> {
+    let mut c: Created = state.cse_get(CREATED_KEY)?;
     c.local_db = true;
     state.cse_set(CREATED_KEY, &c);
+    Ok(())
 }
 
 /// Whether `dir` (and its subfolders) holds anything but folders.
@@ -626,11 +631,11 @@ fn has_files(sys: &Sys, dir: &str) -> bool {
 /// removes the `local` database lgp created, unless something went into
 /// `local.d` since (then it is the admin's), and the folders lgp created, when
 /// they are empty; then forgets them.
-fn cleanup_created(sys: &Sys, state: &mut State, changes: &mut Vec<String>) {
+fn cleanup_created(sys: &Sys, state: &mut State, changes: &mut Vec<String>) -> Result<()> {
     if !state.cse.contains_key(CREATED_KEY) || state.files.values().any(|m| m.owner == CREATED_KEY || is_user_owner(&m.owner)) {
-        return;
+        return Ok(());
     }
-    let c: Created = state.cse_get(CREATED_KEY);
+    let c: Created = state.cse_get(CREATED_KEY)?;
     let local = format!("{DB_DIR}/{LOCAL_DB}");
     if c.local_db && sys.exists(&local) && !has_files(sys, LOCAL_DIR) && sys.remove_file(&local).is_ok() {
         changes.push(format!("removed {local} (lgp made it, empty)"));
@@ -643,6 +648,7 @@ fn cleanup_created(sys: &Sys, state: &mut State, changes: &mut Vec<String>) {
         }
     }
     state.cse.remove(CREATED_KEY);
+    Ok(())
 }
 
 /// Makes `owner`'s files the key files and runtime profile of user `uid` with
@@ -664,8 +670,8 @@ fn sync_user(
     let previous: BTreeSet<String> = state.owned_by(owner).iter().filter_map(|p| db_of(p).map(str::to_owned)).collect();
     let mut desired = Vec::new();
     if let Some(db) = db {
-        note_dirs(sys, state, &["/etc/dconf", DB_DIR, LOCAL_DIR]);
-        warnings.extend(ensure_local_db(sys, state, changes));
+        note_dirs(sys, state, &["/etc/dconf", DB_DIR, LOCAL_DIR])?;
+        warnings.extend(ensure_local_db(sys, state, changes)?);
         let what = format!("GNOME settings of user {name} (User Configuration)");
         desired.push(DesiredFile::new(user_keyfile(&db_name), db.keyfile(&what), 0o644));
         if let Some(locks) = db.locks_file(&format!("locked {what}")) {
@@ -693,8 +699,7 @@ fn sync_user(
             let _ = std::fs::remove_dir(sys.path(USER_SOURCE_DIR));
         }
     }
-    cleanup_created(sys, state, changes);
-    Ok(())
+    cleanup_created(sys, state, changes)
 }
 
 /// After the computer's database or the default profile changed: every user
@@ -747,6 +752,8 @@ impl Cse for GnomeUser {
         let Some(user) = ctx.user else {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
+        // As the computer's: an unreadable record stops it before any change.
+        ctx.state.cse_get::<Created>(CREATED_KEY)?;
         // uid 0: root, or (lgp leave) a user that cannot be resolved; leave still
         // removes the user's database, which the state names.
         if user.uid == 0 && !ctx.target.leaving {
@@ -1226,5 +1233,25 @@ mod tests {
         let mut w = Vec::new();
         db.without(&["/org/a/k".to_owned()].into(), &mut w);
         assert!(db.locks.is_empty() && w.len() == 1 && db.keyfile("t").contains("[org/b]\nn=2\n"));
+    }
+
+    /// iface-state-version: a record of what lgp created that does not read stops
+    /// the computer's and the user's extension before any change.
+    #[test]
+    fn state_version_an_unreadable_record_changes_nothing() {
+        let mut h = Harness::new();
+        install(&h.sys, "dconf");
+        h.enable("GnomeScreenLock", &[("IdleDelaySeconds", Val::Num(600))]);
+        let newer = serde_json::json!({"dirs": "a newer shape"});
+        h.state.cse.insert(CREATED_KEY.into(), newer.clone());
+        let r = h.run(&Gnome);
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(h.file(DB_FILE).is_none() && h.file(PROFILE).is_none());
+        assert!(h.fake.commands().is_empty(), "{:?}", h.fake.commands());
+        let user = crate::cse::UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let r = h.run_with(&GnomeUser, None, Some(&user));
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(h.state.files.is_empty(), "{:?}", h.state.files);
+        assert_eq!(h.state.cse[CREATED_KEY], newer);
     }
 }

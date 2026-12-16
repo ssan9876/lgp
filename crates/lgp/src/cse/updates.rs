@@ -203,10 +203,11 @@ fn apt(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
             ctx.warnings.push(missing("unattended-upgrades"));
         }
     }
+    // Before the files change: a record that does not read stops the extension here.
+    let mut st: UpdatesState = ctx.state.cse_get(ID)?;
     let changed = ctx.sync_files_changed(&desired)?;
     let all = [(APT_DOWNLOAD_TIMER_DROPIN, "apt-daily.timer"), (APT_UPGRADE_TIMER_DROPIN, "apt-daily-upgrade.timer")];
     let timers: Vec<&str> = all.iter().filter(|(p, _)| changed.iter().any(|c| c == p)).map(|(_, t)| *t).collect();
-    let mut st: UpdatesState = ctx.state.cse_get(ID);
     reload_timers(ctx, &mut st, !timers.is_empty(), &timers, &all.map(|(_, t)| t))?;
     Ok(unset.map_or(Outcome::Applied, Outcome::NotApplicable))
 }
@@ -308,9 +309,10 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
             ctx.warnings.push(format!("{DNF_AUTOMATIC_CONF} does not exist: automatic updates not changed"));
         }
     }
+    // Before the files change: a record that does not read stops the extension here.
+    let mut st: UpdatesState = ctx.state.cse_get(ID)?;
     let changed = ctx.sync_files_changed(&desired)?;
     let dropin_changed = changed.iter().any(|p| p == DNF_TIMER_DROPIN);
-    let mut st: UpdatesState = ctx.state.cse_get(ID);
     if timer.is_none() && st.timer_was.is_empty() && !dropin_changed && st.reload_pending.is_none() {
         return Ok(Outcome::Applied);
     }

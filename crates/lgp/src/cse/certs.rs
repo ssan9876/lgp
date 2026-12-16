@@ -305,7 +305,7 @@ impl Cse for TrustedRoots {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut st: RootsState = ctx.state.cse_get(self.id());
+        let mut st: RootsState = ctx.state.cse_get(self.id())?;
         let leaving = ctx.target.leaving;
         let b64 = base64::engine::general_purpose::STANDARD;
 

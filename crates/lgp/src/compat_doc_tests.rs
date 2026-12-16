@@ -246,6 +246,22 @@ fn compat_doc_ac1_names_every_var_lib_lgp_path() {
     assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 5 does not name: {missing:#?}");
 }
 
+/// iface-state-version AC4: every file under /var/lib/lgp says whether it is
+/// versioned (with the format this lgp writes), a cache lgp writes again, or a
+/// file lgp does not parse.
+#[test]
+fn compat_doc_state_version_ac4_every_state_file_is_versioned_or_a_cache() {
+    let rows: Vec<&str> = section("## 5. Files and paths").lines().filter(|l| l.starts_with("| `/var/lib/lgp/")).collect();
+    assert!(rows.len() >= 8, "{rows:#?}");
+    for r in &rows {
+        let format = r.split('|').nth(3).unwrap_or_default().trim();
+        assert!(["versioned, ", "cache: ", "not parsed: "].iter().any(|k| format.starts_with(k)), "no format kind in {r}");
+    }
+    for (path, format) in [("/var/lib/lgp/state.json", crate::state::STATE_FORMAT), ("/var/lib/lgp/join-before.json", crate::join::PENDING_BEFORE_FORMAT)] {
+        assert!(row(path).contains(&format!("| versioned, `\"format\": {format}` |")), "{path} does not say format {format}");
+    }
+}
+
 #[test]
 fn compat_doc_ac1_names_paths_units_and_pam_lines() {
     use crate::{config, cse, state, units};

@@ -70,7 +70,7 @@ impl Cse for Services {
                 *e = (*e).max(action);
             }
         }
-        let mut st: SvcState = ctx.state.cse_get(self.id());
+        let mut st: SvcState = ctx.state.cse_get(self.id())?;
         if wanted.is_empty() && st.original.is_empty() {
             return Ok(Outcome::Applied);
         }
