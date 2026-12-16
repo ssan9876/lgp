@@ -272,7 +272,10 @@ mod tests {
         assert_eq!(fake.cmds_of("smbclient").len(), 2, "it was tried");
         assert!(dir.join("GPT.INI").exists());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("cannot download GPO") && warnings[0].contains("applying the cached copy taken while SYSVOL had version 4"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("cannot download GPO") && warnings[0].contains("applying the cached copy taken while SYSVOL had version 4"),
+            "{warnings:?}"
+        );
         sv.force = true;
         assert!(sv.sync(&gpo, &mut vec![]).is_err(), "--force wants a new copy");
         sv.force = false;
