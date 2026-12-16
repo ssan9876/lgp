@@ -154,7 +154,8 @@ fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
 /// kept in `st` and retried at every refresh until it succeeds: without that,
 /// the timer keeps lgp's old time while the extension reports OK. `retry`: all
 /// the timers that may hold lgp's time, since the state does not say which
-/// drop-in the failed refresh changed.
+/// drop-in the failed refresh changed; one that is not there or masked counts
+/// as re-armed, or the retry would never end.
 fn reload_timers(ctx: &mut CseCtx, st: &mut UpdatesState, dropin_changed: bool, timers: &[&str], retry: &[&str]) -> Result<()> {
     let timers = match (st.reload_pending.is_some(), dropin_changed) {
         (true, _) => retry,
