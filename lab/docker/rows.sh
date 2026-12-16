@@ -212,6 +212,14 @@ for c in "${CLIENTS[@]}"; do
 done
 dc /gpo.sh dellink "$LINUX" "$ENV" >/dev/null
 
+# SSSD registers the client in DNS (dyndns_update) about 5 minutes after it starts
+# (after row 10's restart); before the two-DC rows, which stop dc01 for a while.
+for c in "${CLIENTS[@]}"; do
+  if wait_for 400 "docker exec lgplab-dc01 host $c.corp.example.com 127.0.0.1 | grep -q '${IP[$c]}'"; then
+    report J "$c" PASS "$c.corp.example.com in DNS (SSSD's update)"
+  else report J "$c" FAIL "$c.corp.example.com in DNS (SSSD's update)"; fi
+done
+
 # --- two DCs: dc02 in site Branch, rocky01's subnet in Branch ---
 if [ "$TWO_DC" = 1 ]; then
   declare -A SITE=([ubu01]=Default-First-Site-Name [rocky01]=Branch)
@@ -254,15 +262,9 @@ if [ "$TWO_DC" = 1 ]; then
   dc /gpo.sh dellink "$LINUX" "$DC2GPO" >/dev/null
 fi
 
-# SSSD registers the client in DNS (dyndns_update) about 5 minutes after it starts.
-for c in "${CLIENTS[@]}"; do
-  if wait_for 400 "docker exec lgplab-dc01 host $c.corp.example.com 127.0.0.1 | grep -q '${IP[$c]}'"; then
-    report J "$c" PASS "$c.corp.example.com in DNS (SSSD's update)"
-  else report J "$c" FAIL "$c.corp.example.com in DNS (SSSD's update)"; fi
-done
-
 # --- 16: leave, deleting the computer account ---
 both 'echo "$P" | lgp leave -U Administrator --password-stdin > /var/tmp/leave.log 2>&1; echo $? > /var/tmp/leave.rc'
+sync_dcs   # rocky01 in Branch leaves through dc02; the check reads dc01
 for c in "${CLIENTS[@]}"; do
   if dc samba-tool computer show "${c^^}" >/dev/null 2>&1; then report 16 "$c" FAIL "computer account deleted"
   else report 16 "$c" PASS "computer account deleted"; fi

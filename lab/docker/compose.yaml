@@ -12,6 +12,10 @@ x-dc: &dc
   image: lgplab-dc
   privileged: true
   domainname: corp.example.com
+  # dc01's DNS, which forwards the rest to 8.8.8.8: a DC finds the other DCs by
+  # their _msdcs names, which only the domain's DNS knows.
+  dns: [172.30.50.10]
+  dns_search: [corp.example.com]
   volumes:
     - ./gpos:/gpos:ro
 x-client: &client
@@ -44,8 +48,6 @@ services:
       LEVEL: ${LEVEL:-2008_R2}
       ROLE: join
       SITE: Branch
-    dns: [172.30.50.10]   # dc01's DNS, to find the domain while joining
-    dns_search: [corp.example.com]
     depends_on: [dc01]
     networks:
       lab: { ipv4_address: 172.30.50.11 }
