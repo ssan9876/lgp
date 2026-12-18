@@ -150,6 +150,17 @@ mod tests {
         assert!(NFPM.contains(&format!("dst: {}\n", crate::config::INSTALLED_BINARY)));
     }
 
+    /// The soak lab (docs/LAB.md, "Soak"): on Rocky 9 the service's journal had
+    /// ~430 lines an hour, all but ~10 cyrus-sasl's "GSSAPI client step" at debug
+    /// priority from the adcli and ldapsearch lgp runs. The service stores info
+    /// and above; lgp logs to stderr, which journald stores at info.
+    #[test]
+    fn the_service_keeps_debug_lines_of_its_tools_out_of_the_journal() {
+        let service: Vec<&str> = LGP_SERVICE.lines().skip_while(|l| *l != "[Service]").take_while(|l| *l != "[Install]").collect();
+        assert!(service.contains(&"LogLevelMax=info"), "{service:?}");
+        assert!(!LGP_SERVICE.contains("SyslogLevel=") && !LGP_SERVICE.contains("StandardError="), "lgp's stderr must stay at info");
+    }
+
     #[test]
     fn ac4_package_dependencies_are_what_join_installs() {
         let deb = nfpm_depends("deb");

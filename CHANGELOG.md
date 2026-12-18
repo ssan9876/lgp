@@ -94,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ended the daemon ran the user's logoff work while they were still logged on. lgp now
   runs `systemctl --user` with the user's ids through `setpriv`, which opens no PAM
   session. Found in the multi-day soak (docs/LAB.md, "Soak") on Ubuntu 24.04 and Rocky 9.
+- **The service's journal on RHEL-family systems was mostly SASL debug lines**: the
+  `adcli` and `ldapsearch` that lgp runs at every refresh and change-watch check log
+  each GSSAPI step ("GSSAPI client step 1") at debug priority through cyrus-sasl,
+  about 420 of the 433 lines an hour in `journalctl -u lgp` on Rocky 9. `lgp.service`
+  now stores info and above (`LogLevelMax=info`); lgp's own lines, debug output
+  included, are stored at info as before.
 - **A failed read of a domain controller's rootDSE named nothing**: the error said
   "LDAP search of  on dc02... failed"; it now says "LDAP search of the rootDSE on
   dc02... failed". Seen in the two-DC Samba lab with the other DC stopped.
