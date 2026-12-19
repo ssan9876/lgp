@@ -161,6 +161,24 @@ mod tests {
         assert!(!LGP_SERVICE.contains("SyslogLevel=") && !LGP_SERVICE.contains("StandardError="), "lgp's stderr must stay at info");
     }
 
+    /// The package one rpm dependency installs on `family`: the RHEL family takes the
+    /// first name of "(a or b)" and what "(x if authselect)" names; SUSE takes the
+    /// second name, and nothing of "(x if authselect)" (SUSE has no authselect).
+    fn rpm_dependency_on(dep: &str, family: Family) -> Option<String> {
+        let Some(inner) = dep.strip_prefix('(').and_then(|d| d.strip_suffix(')')) else {
+            assert!(!dep.contains(' '), "{dep:?}: a plain dependency is one package name");
+            return Some(dep.to_owned());
+        };
+        if let Some((rhel, suse)) = inner.split_once(" or ") {
+            return Some(if family == Family::Suse { suse } else { rhel }.to_owned());
+        }
+        let (x, cond) = inner.split_once(" if ").unwrap_or_else(|| panic!("{dep:?}: neither (a or b) nor (x if authselect)"));
+        assert_eq!(cond, "authselect", "{dep:?}");
+        (family != Family::Suse).then(|| x.to_owned())
+    }
+
+    /// One .rpm for both families: zypper on openSUSE Leap 16 and Tumbleweed refused
+    /// the plain RHEL names (no authselect, krb5-workstation or openldap-clients there).
     #[test]
     fn ac4_package_dependencies_are_what_join_installs() {
         let deb = nfpm_depends("deb");
@@ -171,11 +189,13 @@ mod tests {
         let mut join_deb: Vec<String> = required_packages(Family::Debian).into_iter().map(str::to_owned).collect();
         join_deb.sort();
         assert_eq!(deb_and_join_only, join_deb, "packaging/nfpm.yaml deb depends + DEB_JOIN_ONLY must equal what join installs on Debian");
-        let mut join_rpm: Vec<String> = required_packages(Family::RedHat).into_iter().map(str::to_owned).collect();
-        join_rpm.sort();
-        let mut rpm = rpm;
-        rpm.sort();
-        assert_eq!(rpm, join_rpm, "packaging/nfpm.yaml rpm depends must equal what join installs on RHEL");
+        for family in [Family::RedHat, Family::Suse] {
+            let mut join: Vec<String> = required_packages(family).into_iter().map(str::to_owned).collect();
+            join.sort();
+            let mut installed: Vec<String> = rpm.iter().filter_map(|d| rpm_dependency_on(d, family)).collect();
+            installed.sort();
+            assert_eq!(installed, join, "packaging/nfpm.yaml rpm depends must install what join installs on {family:?}");
+        }
         assert!(NFPM.contains("recommends:\n  - nftables\n"), "nftables is a weak dependency (only the firewall policy needs it)");
     }
 

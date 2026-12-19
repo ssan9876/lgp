@@ -92,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed
+  (nothing provides `authselect`; `krb5-workstation` and `openldap-clients` have other
+  names there). Its dependencies now name both families' packages with rpm's rich
+  dependencies (`(krb5-workstation or krb5-client)`, `(openldap-clients or
+  openldap2-client)`, `(authselect or pam-config)`, oddjob only with authselect), so
+  `zypper install ./lgp-<version>-1.x86_64.rpm` pulls in what `lgp join` installs on
+  SUSE, and dnf on Rocky 8 and 9, AlmaLinux 10 and Fedora 45 pulls in the same packages
+  as before.
 - **Changed user environment variables made lgp take its own helper for a logon**:
   after writing a user's variable file, lgp reloaded the user's systemd manager with
   `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM
