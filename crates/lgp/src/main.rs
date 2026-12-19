@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), Exit::Success);
         let html = std::fs::read_to_string(&out).unwrap();
         assert!(html.contains("LINUX01$") && html.contains("<span class=\"scope\">USER</span> jdoe"), "{html}");
-        assert!(html.contains("<h2>Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
+        assert!(html.contains("<h2 id=\"errors\">Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
     }
 
     /// `main` turns an error from `run` into exit 1, so an error here is the command failing.
