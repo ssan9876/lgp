@@ -180,7 +180,7 @@ an existing condition another code is a breaking change ([Semver rules](#semver-
 | Code | `Exit` | Meaning |
 |---|---|---|
 | 0 | `Success` | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
-| 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
+| 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, a GPO's SYSVOL did not answer and its cached copy was applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). |
 | 2 | `Usage` | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`, `--all-users` with `--json`). |
 
 `lgp pam` always exits 0, so that it never fails a session; its errors go to the
@@ -319,7 +319,7 @@ reports a damaged result file, and `lgp scripts` a damaged manifest).
 
 | Path | What |
 |---|---|
-| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version) |
+| `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
 | `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |
@@ -461,6 +461,7 @@ A minor release may add properties, classes and WQL operators.
 | Installed files | `/usr/sbin/lgp`, `/usr/lib/systemd/system/lgp.service`, `/usr/lib/systemd/system/lgp-scripts.service`, `/usr/share/lgp/admx/LinuxGP.admx`, `/usr/share/lgp/admx/en-US/LinuxGP.adml`, `/usr/share/doc/lgp/` | `packaging/nfpm.yaml` |
 | Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS`, `SHA256SUMS.sigstore.json` (cosign bundle) | `.github/workflows/release.yml`, `packaging/build.sh` |
 | Release signatures | every asset has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` (README, "Verifying a release") | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |
+| Package repositories | apt: `https://ssan9876.github.io/lgp/deb`, suites `stable` and `testing`, component `main`, architectures `amd64` and `arm64`; dnf: `https://ssan9876.github.io/lgp/rpm/stable` and `https://ssan9876.github.io/lgp/rpm/testing` (x86_64 and aarch64); public key `lgp-archive-keyring.gpg` (binary) and `RPM-GPG-KEY-lgp` (armored) at the site's root; `stable` has releases, `testing` releases and pre-releases (README, "Installing from the package repositories") | `.github/workflows/release.yml`, `packaging/repo/`, checked by `packaging/repo/e2e-test.sh` |
 | Package dependencies | what `lgp join` installs (`join::required_packages`), minus `krb5-user` on Debian | `packaging/nfpm.yaml`, checked by a test in `units.rs` |
 | Minimum Rust version | 1.85 (`rust-version`) | `Cargo.toml` |
 | Crates | `lgp` (the binary) and `lgp-core` (the parsers): not published; `lgp-core`'s Rust API is not stable | `Cargo.toml` |
@@ -485,7 +486,7 @@ patch-level change only if it fixes a bug against this document.
 | Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |
 | `Invoke-LgpUpdate.ps1` | Fix a status or detail | Add a parameter or an output property | Rename or remove a parameter or output property; change an exit code |
 | WMI `root\LinuxGP` | | Add a property or class | Rename or remove a namespace, class or property; change a property's values (`Family`) |
-| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
+| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); move a package repository, rename a channel or a key file (clients are configured with them); raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
 
 Every change to a stable surface gets a CHANGELOG entry; a breaking one gets an upgrade
 note.

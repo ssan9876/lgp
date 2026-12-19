@@ -16,12 +16,27 @@ pub struct DomainInfo {
     pub computer_site: Option<String>,
 }
 
-pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>) -> Result<DomainInfo> {
-    let mut cmd = Cmd::new("adcli").arg("info").timeout_secs(30);
+/// How long `adcli` waits for a TCP connection to one domain controller
+/// (libldap's `NETWORK_TIMEOUT`, which `adcli` has no option for), from lgp's
+/// network timeout (`network_timeout_secs`, 20 by default): a quarter of it,
+/// 2 to 10 seconds, so that two silent domain controllers still leave time for
+/// a third within `adcli info`'s 30 seconds. Without it a domain controller
+/// that answers nothing (stopped behind a router, a firewall that drops) holds
+/// `adcli info` for the kernel's SYN retries, about two minutes, before it tries
+/// the next one (docs/LAB.md "Several domain controllers", row M3b).
+pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
+    (network_timeout_secs / 4).clamp(2, 10)
+}
+
+/// `adcli info` for `domain`, given after `--` so that no name can be read as
+/// one of adcli's options; adcli must report that domain back.
+pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>, network_timeout_secs: u64) -> Result<DomainInfo> {
+    let connect = connect_timeout_secs(network_timeout_secs).to_string();
+    let mut cmd = Cmd::new("adcli").arg("info").env("LDAPNETWORK_TIMEOUT", connect).timeout_secs(30);
     if let Some(dc) = dc {
         cmd = cmd.arg(format!("--domain-controller={dc}"));
     }
-    let out = sys.query(cmd.arg(domain))?;
+    let out = sys.query(cmd.args(["--", domain]))?;
     if !out.ok() {
         bail!(
             "cannot find a domain controller for {domain}: {}\n\
@@ -32,6 +47,9 @@ pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>) -> Result<DomainInf
     let info = parse_info(&out.stdout);
     if info.domain_controller.is_empty() {
         bail!("adcli info returned no domain controller for {domain}");
+    }
+    if !info.domain_name.trim_end_matches('.').eq_ignore_ascii_case(domain.trim_end_matches('.')) {
+        bail!("adcli info for {domain} answered for the domain {:?} (domain controller {})", info.domain_name, info.domain_controller);
     }
     Ok(info)
 }
@@ -74,5 +92,37 @@ mod tests {
         assert_eq!(i.domain_short, "CORP");
         assert_eq!(i.computer_site.as_deref(), Some("Branch"));
         assert_eq!(parse_info("domain-controller = dc\ndomain-controller-site = HQ").computer_site.as_deref(), Some("HQ"));
+    }
+
+    /// Row M3b of the multi-DC lab: `adcli info` gets a short connect timeout
+    /// from lgp's network timeout, so a site's domain controller that answers
+    /// nothing does not hold the discovery past its own 30 seconds; also with
+    /// a domain controller named.
+    #[test]
+    fn discovery_bounds_each_connection() {
+        assert_eq!([1, 8, 20, 40, 300].map(connect_timeout_secs), [2, 2, 5, 10, 10]);
+        for (dc, net, connect) in [(None, 20, "5"), (Some("dc2.corp.example.com"), 40, "10")] {
+            let (_d, sys, fake) = crate::sys::testing::sys();
+            fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+            assert_eq!(adcli_info(&sys, "corp.example.com", dc, net).unwrap().domain_controller, "dc1.corp.example.com");
+            let ran = fake.cmds_of("adcli info");
+            assert_eq!(ran.len(), 1);
+            assert!(ran[0].env.iter().any(|(k, v)| k == "LDAPNETWORK_TIMEOUT" && v == connect), "{:?}", ran[0].env);
+            assert!(ran[0].timeout.is_some_and(|t| t.as_secs() >= 3 * 10), "time for three domain controllers");
+        }
+    }
+
+    /// A domain name from AD (a GPO link names its domain) is never read as
+    /// an option of adcli, and adcli must answer for the domain asked.
+    #[test]
+    fn the_domain_is_no_option_and_must_be_answered_for() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+        let err = adcli_info(&sys, "--domain-controller=evil.example.net", None, 20).unwrap_err();
+        assert_eq!(fake.commands(), ["adcli info -- --domain-controller=evil.example.net"]);
+        assert!(format!("{err:#}").contains("answered for the domain \"corp.example.com\""), "{err:#}");
+        assert!(adcli_info(&sys, "CORP.example.com.", None, 20).is_ok(), "case and a final dot");
+        fake.respond("adcli info", 0, "domain-controller = dc1.corp.example.com\n");
+        assert!(adcli_info(&sys, "corp.example.com", None, 20).is_err(), "no domain reported");
     }
 }

@@ -154,6 +154,9 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
     )
 }
 
+/// The `network_timeout_secs` join writes to lgp.toml, and uses itself.
+const NETWORK_TIMEOUT_SECS: u64 = 20;
+
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
 /// would look up as a user named `DOMAIN\user`; `user@domain` and `user` pass
 /// through unchanged.
@@ -263,7 +266,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     }
 
     step("Finding a domain controller");
-    let info = discover::adcli_info(sys, &domain, args.dc.as_deref())?;
+    let info = discover::adcli_info(sys, &domain, args.dc.as_deref(), NETWORK_TIMEOUT_SECS)?;
     let dc = args.dc.clone().unwrap_or(info.domain_controller.clone());
     println!("    domain controller {dc}, site {}", info.computer_site.as_deref().unwrap_or("(none)"));
 
@@ -335,7 +338,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         domain_controller: args.dc.clone(),
         site: None,
         sssd_domain: None,
-        network_timeout_secs: 20,
+        network_timeout_secs: NETWORK_TIMEOUT_SECS,
     }
     .save(sys)?;
     // How PAM was set up, for a leave after a failure below.
@@ -697,6 +700,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
                     &format!("--domain={}", cfg.domain),
                     &format!("--login-user={}", login_name(user)),
                     "--stdin-password",
+                    "--",
                     cfg.computer_name(),
                 ])
                 .stdin(format!("{pw}\n"))

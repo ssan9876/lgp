@@ -7,10 +7,15 @@ name: Release
 # Every asset gets Sigstore build provenance, and SHA256SUMS is signed keylessly
 # with cosign (task harden-signing); README "Verifying a release" has the user's
 # commands. No key or secret is involved beyond GITHUB_TOKEN and the job's OIDC
-# token. Only the sign job can mint that token (harden-signing AC3, pinned by
-# crates/lgp/src/release_doc_tests.rs); the publish job, which can write to the
-# repository, cannot. Every action the sign and publish jobs run is pinned by
+# token. Only the sign job can mint that token for signing (harden-signing AC3,
+# pinned by crates/lgp/src/release_doc_tests.rs); the publish job, which can write
+# to the repository, cannot. pages-deploy also holds it, for actions/deploy-pages
+# alone (ADR #59). Every action the sign, publish and pages jobs run is pinned by
 # commit; elsewhere, third-party actions are.
+#
+# After the release, the pages jobs rebuild the signed apt and dnf repositories on
+# GitHub Pages; they need the secrets LGP_REPO_GPG_PRIVATE_KEY and
+# LGP_REPO_GPG_PASSPHRASE and are skipped without them (docs/maintainers.md).
 #
 # A signature says which tag the release workflow ran for, not who pushed it:
 # protect v* tags with a repository ruleset (Settings > Rules > Rulesets: target
@@ -232,3 +237,112 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  # The apt and dnf repositories on GitHub Pages (task dist-repo, docs/maintainers.md),
+  # rebuilt at every release from the newest signed releases: stable gets releases,
+  # testing gets releases and pre-releases. They are signed with the repository key
+  # from the secrets LGP_REPO_GPG_PRIVATE_KEY and LGP_REPO_GPG_PASSPHRASE, kept in the
+  # environment lgp-repo-signing, whose rule admits only v* tags: a workflow pushed
+  # on a branch cannot read them. Without them the repositories are skipped with a
+  # warning and the release stands.
+  repo-key:
+    name: repository signing key present?
+    needs: release
+    runs-on: ubuntu-latest
+    # Environment secrets reach only the jobs of their environment.
+    environment: lgp-repo-signing
+    permissions: {}
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - name: Check the secrets
+        id: check
+        env:
+          KEY: ${{ secrets.LGP_REPO_GPG_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.LGP_REPO_GPG_PASSPHRASE }}
+        run: |
+          if [ -n "$KEY" ] && [ -n "$PASSPHRASE" ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning title=apt and dnf repositories not published::The secrets LGP_REPO_GPG_PRIVATE_KEY and LGP_REPO_GPG_PASSPHRASE are not both set, so the package repositories were skipped (docs/maintainers.md). The release itself is published."
+            echo "present=false" >>"$GITHUB_OUTPUT"
+          fi
+
+  pages:
+    name: build the apt and dnf repositories
+    needs: repo-key
+    if: needs.repo-key.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    environment: lgp-repo-signing
+    # Holds the repository signing key: reads the releases, nothing more. Every
+    # action it runs is pinned by commit. The key is imported only after the
+    # releases are downloaded and checked, and removed before the upload.
+    permissions:
+      contents: read
+    # Builds run one at a time, in tag order, so a build always includes every
+    # release published before it. Its own group, not pages-deploy's: a deploy queued
+    # in a shared group would cancel the next release's pending build.
+    concurrency:
+      group: lgp-pages-build
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Install apt-ftparchive, createrepo_c and rpmsign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends apt-utils createrepo-c rpm gnupg
+      - name: Download and check the signed releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: packaging/repo/fetch-releases.sh "$REPO" packages
+      - name: Import the signing key
+        id: key
+        env:
+          KEY: ${{ secrets.LGP_REPO_GPG_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.LGP_REPO_GPG_PASSPHRASE }}
+        run: |
+          fingerprint=$(packaging/repo/import-key.sh "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/passphrase")
+          echo "GNUPGHOME=$RUNNER_TEMP/gnupg" >>"$GITHUB_ENV"
+          echo "LGP_REPO_GPG_PASSPHRASE_FILE=$RUNNER_TEMP/passphrase" >>"$GITHUB_ENV"
+          echo "fingerprint=$fingerprint" >>"$GITHUB_OUTPUT"
+      - name: Build and sign the repositories
+        env:
+          FINGERPRINT: ${{ steps.key.outputs.fingerprint }}
+        run: packaging/repo/build.sh packages site "$FINGERPRINT"
+      - name: Remove the signing key
+        # Also after a failed build: nothing later in the job needs the key.
+        if: always()
+        run: |
+          gpgconf --kill all
+          rm -rf "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/passphrase"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  pages-deploy:
+    name: deploy the repositories to GitHub Pages
+    needs: pages
+    runs-on: ubuntu-latest
+    # id-token lets actions/deploy-pages prove the run to GitHub Pages. This job has
+    # no secret, no checkout and no other step (ADR #59: the only id-token holder
+    # besides the sign job).
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    # Deploys in the order their builds finished; a pending deploy replaced by a
+    # newer one is no loss, as the newer site includes its release.
+    concurrency:
+      group: lgp-pages-deploy
+      cancel-in-progress: false
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

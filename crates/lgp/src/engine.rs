@@ -1,7 +1,9 @@
 //! The Group Policy engine: gather (online or from cache) -> resolve ->
 //! merge Registry.pol -> run CSEs -> save RSoP.
 
-use crate::ad::sysvol::{find_case_insensitive, gpo_cache_dir};
+#[cfg(test)]
+use crate::ad::sysvol::gpo_cache_dir;
+use crate::ad::sysvol::{cached_dir, find_case_insensitive};
 use crate::config::{Config, CACHE_DIR, LOCAL_POLICY_DIR};
 use crate::cse::{self, Cse, CseCtx, CseResult, CseStatus, GpoDir, Identity, Logon, SlowLink, Target, UserInfo};
 use crate::distro::Distro;
@@ -493,6 +495,8 @@ impl<'a> Engine<'a> {
     /// One complete policy refresh for `principal`. `source` is `None` when
     /// the domain is unreachable (`errors` then says why); cached GPOs are used,
     /// and the RSOP keeps the watch fingerprint of the last online read, and when.
+    /// What the source took in its stride (a cached GPO copy applied because
+    /// SYSVOL did not answer) joins `errors`, so the RSOP shows it.
     pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
         let scope = match principal {
             Principal::Machine => Scope::Machine,
@@ -512,6 +516,9 @@ impl<'a> Engine<'a> {
             },
             None => self.gather_cached(previous.as_ref(), &mut errors),
         };
+        if let Some(src) = source {
+            errors.extend(src.take_warnings());
+        }
 
         let (reg, has_local) = self.merge(scope, &gathered.dirs, &mut errors);
         let directory = if gathered.online { source.and_then(|s| s.directory()) } else { None };
@@ -784,7 +791,7 @@ impl<'a> Engine<'a> {
         g.sids = (!prev.sids.is_empty()).then(|| prev.sids.iter().filter_map(|s| s.parse().ok()).collect());
         g.resolution.denied = prev.denied.clone();
         for a in prev.applied.iter().filter(|a| a.guid != "Local") {
-            let dir = self.sys.path(gpo_cache_dir(&a.guid));
+            let dir = cached_dir(self.sys, &a.guid);
             let cached = std::fs::read_to_string(dir.join(".lgp-version")).ok();
             if cached.as_deref().map(str::trim) == Some(a.version.to_string().as_str()) {
                 g.resolution.applied.push(a.clone());
@@ -1058,6 +1065,43 @@ mod tests {
         assert!(r.settings.is_empty(), "{:?}", r.settings);
         assert!(r.extensions.iter().all(|x| x.status != crate::cse::CseStatus::Error && x.warnings.is_empty()), "{:?}", r.extensions);
         assert_eq!(r.native, NativeSettings::default());
+    }
+
+    /// A GPO's cached copy applied because SYSVOL did not answer is no clean
+    /// refresh: why is in the RSOP's errors, which `lgp result` shows.
+    #[test]
+    fn a_cached_copy_applied_for_sysvol_is_in_the_refreshs_errors() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, &motd("hello"));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link], block_inheritance: false }];
+        let src = fixture(&sys, snap, HashMap::new(), false);
+        let why = "cannot download GPO Linux Baseline from SYSVOL on dc1.corp.example.com: timed out; applying the cached copy";
+        src.warnings.borrow_mut().push(why.into());
+        let r = Engine::new(&sys, None).refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(r.online);
+        assert_eq!(r.applied.len(), 1, "{:?}", r.applied);
+        assert_eq!(r.errors, [why]);
+        assert!(rsop::render(&r, false).contains(why), "{}", rsop::render(&r, false));
+        let again = Engine::new(&sys, None).refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(again.errors.is_empty(), "taken once: {:?}", again.errors);
+    }
+
+    /// lgp stopped mid-download, the GPO's cached copy left aside: an offline
+    /// refresh puts it back and applies it.
+    #[test]
+    fn an_offline_refresh_applies_a_copy_left_aside() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let link = add_gpo(&sys, &mut snap, "Linux Baseline", None, &motd("hello"));
+        snap.soms = vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links: vec![link.clone()], block_inheritance: false }];
+        let online = Engine::new(&sys, None).refresh(Some(&fixture(&sys, snap, HashMap::new(), false)), &Principal::Machine, None, vec![]).unwrap();
+        assert_eq!(online.applied.len(), 1);
+        std::fs::rename(sys.path(gpo_cache_dir(&link.guid)), sys.path(format!("{}/gpo/.{}.old", crate::config::CACHE_DIR, link.guid))).unwrap();
+        let offline = Engine::new(&sys, None).refresh(None, &Principal::Machine, None, vec!["the domain is away".into()]).unwrap();
+        assert!(!offline.online);
+        assert_eq!(offline.applied.len(), 1, "{:?}", offline.errors);
+        assert_eq!(offline.errors, ["the domain is away"]);
     }
 
     /// The fingerprint a refresh saves is the one of what it read online; an

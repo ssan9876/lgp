@@ -30,7 +30,7 @@ sourcedir /run/chrony-dhcp\n\
 driftfile /var/lib/chrony/drift\n\
 makestep 1.0 3";
 
-const ADCLI_INFO: &str = "adcli info corp.example.com";
+const ADCLI_INFO: &str = "adcli info -- corp.example.com";
 
 /// `adcli info` naming `picked` (in `picked_site`) out of `dcs`, for a computer in `site`.
 fn adcli(h: &Harness, picked: &str, picked_site: &str, dcs: &str, site: &str) {

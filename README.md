@@ -1104,6 +1104,59 @@ tar xf lgp-v0.1.0-alpha.8-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
 sudo ./lgp join corp.example.com -U Administrator
 ```
 
+### Installing from the package repositories
+
+The same packages are in signed apt and dnf repositories at `https://ssan9876.github.io/lgp`,
+for x86_64 and aarch64, so `apt upgrade` and `dnf upgrade` keep lgp current. They
+are published by the release workflow, which takes a release's packages only after
+checking them as [Verifying a release](#verifying-a-release) does, and signs the
+repositories with lgp's repository key: apt checks the signed `InRelease` and through
+it every package's hash; dnf checks the signed `repomd.xml` and each package's own
+signature. The repositories appear with the first release made after the key is set
+up ([docs/maintainers.md](docs/maintainers.md)); until then, use the packages from the
+release page as above.
+
+There are two channels: `stable` has releases, `testing` has releases and
+pre-releases; each keeps its ten newest. A pre-release is a tag with a `-`
+(`v0.1.0-alpha.9`, `v1.0.0-rc.1`). Every tag so far is one, so for now only `testing`
+has packages.
+
+Debian 12/13, Ubuntu 22.04/24.04 (install `curl` first if it is missing):
+
+```bash
+sudo curl -fsSLo /usr/share/keyrings/lgp-archive-keyring.gpg https://ssan9876.github.io/lgp/lgp-archive-keyring.gpg
+sudo tee /etc/apt/sources.list.d/lgp.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://ssan9876.github.io/lgp/deb
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/lgp-archive-keyring.gpg
+EOF
+sudo apt update && sudo apt install lgp
+```
+
+RHEL, Rocky, Alma 9/10, Fedora (`dnf` shows the key's fingerprint and asks before
+importing it):
+
+```bash
+sudo tee /etc/yum.repos.d/lgp.repo >/dev/null <<'EOF'
+[lgp]
+name=lgp
+baseurl=https://ssan9876.github.io/lgp/rpm/stable
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://ssan9876.github.io/lgp/RPM-GPG-KEY-lgp
+EOF
+sudo dnf install lgp
+```
+
+For the testing channel, write `Suites: testing` in `lgp.sources`, or end the
+`baseurl` with `/rpm/testing` in `lgp.repo`. The key's fingerprint is in
+[docs/maintainers.md](docs/maintainers.md#the-repository-key). Then join as above.
+`packaging/repo/e2e-test.sh` runs these exact steps against a local copy of the
+repositories in Debian 12 and AlmaLinux 10 containers.
+
 ### Verifying a release
 
 lgp runs as root, so check what you downloaded before installing it. Releases after
@@ -1171,6 +1224,7 @@ code.
 * [docs/ROADMAP.md](docs/ROADMAP.md) — parity with Windows Group Policy: done and to do
 * [CHANGELOG.md](CHANGELOG.md) — what changed in each release
 * [CONTRIBUTING.md](CONTRIBUTING.md) — building, testing and adding a policy
+* [docs/maintainers.md](docs/maintainers.md) — releases, the package repositories and their signing key
 * [SECURITY.md](SECURITY.md) — reporting a vulnerability
 
 ## License
