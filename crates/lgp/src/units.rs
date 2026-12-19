@@ -151,7 +151,7 @@ mod tests {
     }
 
     /// The soak lab (docs/LAB.md, "Soak"): on Rocky 9 the service's journal had
-    /// ~430 lines an hour, all but ~10 cyrus-sasl's "GSSAPI client step" at debug
+    /// ~450 lines an hour, nearly all cyrus-sasl's "GSSAPI client step" at debug
     /// priority from the adcli and ldapsearch lgp runs. The service stores info
     /// and above; lgp logs to stderr, which journald stores at info.
     #[test]

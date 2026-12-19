@@ -1184,11 +1184,7 @@ mod tests {
         assert!(r.warnings.iter().any(|w| w.contains("next logon")), "{:?}", r.warnings);
     }
 
-    /// The soak lab: `systemctl --user -M <uid>@` reached the manager through a
-    /// bridge started with PAM service `login`, a logon that lgp's session hook
-    /// took for the user's (it waited 15 s for this refresh's lock, ran the logon
-    /// scripts again, and the daemon ran the logoff work after it). The manager
-    /// is reached with the user's ids and runtime folder, without PAM.
+    /// The soak lab's bug (see `refresh_manager`): `-M <uid>@` opens a PAM `login` session.
     #[test]
     fn the_user_manager_is_reached_without_a_pam_logon() {
         let mut h = Harness::new();
