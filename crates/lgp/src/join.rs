@@ -306,8 +306,13 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     }
 
     step("Configuring Kerberos, SSSD and lgp");
-    let desired =
-        join_files(sys, &st, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
+    let desired = join_files(
+        sys,
+        &st,
+        &distro,
+        &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names),
+        &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")),
+    )?;
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
     // The backups are on disk now; without the record of them a later failure
@@ -860,7 +865,8 @@ mod tests {
         let vendor = "passwd:\t\tcompat systemd\ngroup:\t\tcompat [SUCCESS=merge] systemd\nhosts:\t\tfiles dns\n";
         sys.write_file("/usr/etc/nsswitch.conf", vendor.as_bytes(), 0o644).unwrap();
         let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
-        let desired: Vec<DesiredFile> = join_files(&sys, &State::default(), &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
+        let desired: Vec<DesiredFile> =
+            join_files(&sys, &State::default(), &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
         assert_eq!(desired[0].content, b"passwd:\t\tcompat systemd sss\ngroup:\t\tcompat [SUCCESS=merge] systemd sss\nhosts:\t\tfiles dns\n");
         let mut st = State::default();
         state::sync_files(&sys, &mut st, OWNER, &desired, &mut Vec::new(), None).unwrap();
