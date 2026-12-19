@@ -98,10 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to enforcing, lgp took that permissive start for the mode before lgp. Unlinking
   the policy in the same boot then left SELinux permissive while the config it put back
   says enforcing, or, with the policy switched to Enforcing first, ran `setenforce 0`
-  against it. lgp now records the boot it wrote its line in, and judges whether this boot
-  started from its line by that, not by the file as it is now; the unlink leaves SELinux
-  in the mode the restored line names. A record from an earlier lgp, without that boot,
-  is judged by the file as before until lgp writes its line again.
+  against it. When a refresh finds lgp's line in force in a config not changed since the
+  boot began (its change time is before the boot time in `/proc/stat`), lgp now notes
+  that this boot started from its line, and a later hand edit in the same boot no longer
+  hides it: the unlink leaves SELinux in the mode the restored line names. lgp's daemon
+  refreshes at boot, so this covers an edit made after that refresh; an edit made before
+  any refresh in the boot is judged by the file as it is, as before.
 - **Changed user environment variables made lgp take its own helper for a logon**:
   after writing a user's variable file, lgp reloaded the user's systemd manager with
   `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM
