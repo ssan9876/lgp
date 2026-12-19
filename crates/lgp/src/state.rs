@@ -17,7 +17,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
 
 pub const STATE_FILE: &str = "/var/lib/lgp/state.json";
 const BACKUP_DIR: &str = "/var/lib/lgp/backup";
@@ -272,25 +271,61 @@ pub fn read_reload_pending<'de, D: serde::Deserializer<'de>>(d: D) -> std::resul
     })
 }
 
-type Snapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
+/// A managed file as one read found it: its content, and the mode and owner
+/// of the same open file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    content: Vec<u8>,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+/// Each file a sync touches, as it was before (`None`: there was none).
+type Snapshot = BTreeMap<String, Option<Found>>;
 
 /// The most a managed file (or its backup) may hold when lgp reads it.
 pub const MAX_MANAGED: u64 = 16 << 20;
 
-/// A managed file's content and mode, read through one descriptor: not
+/// The mode a file is put back with from a snapshot or a backup: never set-uid,
+/// set-gid or sticky, and never writable by group or others. Whoever owned the
+/// file may have chosen its mode; lgp writes it back as root.
+fn restorable(mode: u32) -> u32 {
+    mode & 0o777 & !0o022
+}
+
+/// The user and group lgp runs as: the owner a file it writes gets.
+fn running_as() -> (u32, u32) {
+    // SAFETY: geteuid and getegid have no preconditions.
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// A managed file's content, mode and owner, read through one descriptor: not
 /// blocking on a fifo, a regular file only, and at most [`MAX_MANAGED`]
 /// bytes. A user owns their environment file (`/etc/lgp/user-environment/<uid>.sh`);
 /// a whole-file read let them make root allocate whatever size they gave it
-/// (`truncate -s 1G`: 2.1 GB at the peak). A symlink is followed: managed
-/// paths are in folders only root can write to, so only root put it there
-/// (Fedora's `/etc/issue -> ../usr/lib/issue`), and writing the file replaces
-/// the link with a regular file. That holds for the environment file too: its
-/// user owns the file, not its name in lgp's folder, so cannot swap it for a link.
-fn read_with_mode(sys: &Sys, path: &str) -> Result<Option<(Vec<u8>, u32)>> {
+/// (`truncate -s 1G`: 2.1 GB at the peak). The last part of the path is opened
+/// without following a link; a link is then followed only when it belongs to
+/// the user lgp runs as: managed paths are in folders only root can write to, so
+/// root put it there (Fedora's `/etc/issue -> ../usr/lib/issue`), and writing the
+/// file replaces the link with a regular file. A link anyone else owns is refused.
+fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let real = sys.path(path);
-    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(&real) {
+    let open = |follow: bool| {
+        let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if follow { 0 } else { libc::O_NOFOLLOW };
+        std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&real)
+    };
+    let opened = match open(false) {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => match std::fs::symlink_metadata(&real) {
+            Ok(l) if l.file_type().is_symlink() && l.uid() == running_as().0 => open(true),
+            Ok(l) if l.file_type().is_symlink() => bail!("{} is a link that uid {} made; lgp follows only its own", real.display(), l.uid()),
+            _ => Err(e),
+        },
+        other => other,
+    };
+    let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", real.display())),
@@ -308,7 +343,7 @@ fn read_with_mode(sys: &Sys, path: &str) -> Result<Option<(Vec<u8>, u32)>> {
     if content.len() as u64 > MAX_MANAGED {
         return Err(too_big());
     }
-    Ok(Some((content, m.permissions().mode() & 0o7777)))
+    Ok(Some(Found { content, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid() }))
 }
 
 fn backup_path(path: &str) -> String {
@@ -317,8 +352,9 @@ fn backup_path(path: &str) -> String {
 
 /// Makes the files owned by `owner` exactly `desired`: writes what changed,
 /// removes or restores what is no longer wanted, then runs `validate`. If any
-/// step fails, every touched file is put back as it was. Returns whether
-/// anything changed; describes each change in `changes`.
+/// step fails, every touched file is put back as it was read (see [`put_back`]).
+/// Each file is read once: what is written is decided from that same read.
+/// Returns whether anything changed; describes each change in `changes`.
 pub fn sync_files(
     sys: &Sys,
     state: &mut State,
@@ -336,15 +372,15 @@ pub fn sync_files(
     }
     let previously = state.owned_by(owner);
     let affected: BTreeSet<String> = desired.iter().map(|d| d.path.clone()).chain(previously.iter().cloned()).collect();
-    let mut snapshot: Snapshot = Vec::new();
+    let mut snapshot = Snapshot::new();
     for p in &affected {
-        snapshot.push((p.clone(), read_with_mode(sys, p)?));
+        snapshot.insert(p.clone(), read_managed(sys, p)?);
     }
     let files_before = state.files.clone();
     let dirs_before = state.made_dirs.clone();
 
     let mut local = Vec::new();
-    let result = apply_files(sys, state, owner, desired, &previously, &mut local).and_then(|changed| {
+    let result = apply_files(sys, state, owner, desired, &previously, &snapshot, &mut local).and_then(|changed| {
         if changed {
             if let Some(v) = validate {
                 v()?;
@@ -360,13 +396,7 @@ pub fn sync_files(
         }
         Err(e) => {
             if !sys.dry_run {
-                for (p, snap) in snapshot {
-                    let real = sys.path(&p);
-                    let _ = match snap {
-                        Some((content, mode)) => write_atomic(&real, &content, mode),
-                        None => std::fs::remove_file(&real).or(Ok(())),
-                    };
-                }
+                put_back(sys, &snapshot);
                 // Drop backups taken during this failed attempt.
                 for (p, m) in &state.files {
                     if !files_before.contains_key(p) {
@@ -383,10 +413,37 @@ pub fn sync_files(
     }
 }
 
-fn apply_files(sys: &Sys, state: &mut State, owner: &str, desired: &[DesiredFile], previously: &[String], changes: &mut Vec<String>) -> Result<bool> {
+/// Puts the files of a failed sync back as `snapshot` read them, best effort:
+/// content as it was, but the mode through [`restorable`]. A file someone other
+/// than lgp's user owned (a user's environment file is theirs) goes back with
+/// that owner, given before it takes its name, or, when it cannot be, is removed:
+/// lgp never makes someone's file its own.
+fn put_back(sys: &Sys, snapshot: &Snapshot) {
+    for (p, found) in snapshot {
+        let real = sys.path(p);
+        let Some(f) = found else {
+            let _ = std::fs::remove_file(&real);
+            continue;
+        };
+        let owner = Some((f.uid, f.gid)).filter(|&o| o != running_as());
+        if crate::sys::write_atomic_as(&real, &f.content, restorable(f.mode), owner).is_err() && owner.is_some() {
+            let _ = std::fs::remove_file(&real);
+        }
+    }
+}
+
+fn apply_files(
+    sys: &Sys,
+    state: &mut State,
+    owner: &str,
+    desired: &[DesiredFile],
+    previously: &[String],
+    snapshot: &Snapshot,
+    changes: &mut Vec<String>,
+) -> Result<bool> {
     let mut changed = false;
     for d in desired {
-        if write_managed(sys, state, owner, d)? {
+        if write_managed(sys, state, owner, d, snapshot.get(&d.path).and_then(Option::as_ref))? {
             changed = true;
             changes.push(format!("wrote {}", d.path));
         }
@@ -401,14 +458,14 @@ fn apply_files(sys: &Sys, state: &mut State, owner: &str, desired: &[DesiredFile
     Ok(changed)
 }
 
-fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile) -> Result<bool> {
-    let current = read_with_mode(sys, &d.path)?;
+/// Writes `d` unless `current` (the file as the sync's snapshot read it) is it.
+fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, current: Option<&Found>) -> Result<bool> {
     if !state.files.contains_key(&d.path) {
-        let backup = match &current {
-            Some((content, mode)) => {
+        let backup = match current {
+            Some(f) => {
                 let b = backup_path(&d.path);
                 if !sys.dry_run {
-                    write_atomic(&sys.path(&b), content, *mode)?;
+                    write_atomic(&sys.path(&b), &f.content, restorable(f.mode))?;
                 }
                 Some(b)
             }
@@ -426,10 +483,8 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile) -> 
             state.made_dirs.insert(d.path.clone(), made);
         }
     }
-    if let Some((content, mode)) = &current {
-        if *content == d.content && *mode == d.mode {
-            return Ok(false);
-        }
+    if current.is_some_and(|f| f.content == d.content && f.mode == d.mode) {
+        return Ok(false);
     }
     if !sys.dry_run {
         write_atomic(&sys.path(&d.path), &d.content, d.mode)?;
@@ -481,9 +536,9 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile) -> Result<bool> {
     match m.backup {
         Some(b) => {
             let saved = sys.path(&b);
-            match read_with_mode(sys, &b)? {
-                Some((content, mode)) => {
-                    write_atomic(&real, &content, mode)?;
+            match read_managed(sys, &b)? {
+                Some(f) => {
+                    write_atomic(&real, &f.content, restorable(f.mode))?;
                     let _ = std::fs::remove_file(saved);
                     Ok(true)
                 }
@@ -509,6 +564,7 @@ mod tests {
     use super::*;
     use crate::sys::testing;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     /// A state.json as 0.1.0-alpha.8 wrote it: files, several CSEs' records, made_dirs.
     /// Its `reload_pending` and `restart_pending` are the alphas' bools: a later
@@ -754,6 +810,118 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sys.path("/etc/a")).unwrap(), "good");
         assert!(!sys.path("/etc/b").exists());
         assert_eq!(st.owned_by("ssh"), vec!["/etc/a".to_string()]);
+    }
+
+    /// rollback-modes: a sync that fails after reading the files puts each one
+    /// back with its content, never with set-uid, set-gid or sticky bits, and a
+    /// file another user owns (their environment file, given to them) comes back
+    /// with that owner or not at all, never as lgp's own. (Unprivileged, the
+    /// kernel drops the set-uid bit when the file is written, so 0o6777 also
+    /// checks the bits it keeps; as root it keeps them all.)
+    #[test]
+    fn a_failed_sync_puts_a_file_back_without_special_bits_and_with_its_owner() {
+        use std::os::unix::fs::MetadataExt;
+        for mode in [0o4755, 0o6777] {
+            let (_d, sys, _) = testing::sys();
+            let path = "/etc/lgp/user-environment/1500.sh";
+            let want = [DesiredFile::new(path, "export A='1'\n", 0o600)];
+            let mut st = State::default();
+            let mut ch = Vec::new();
+            sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, None).unwrap();
+            let real = sys.path(path);
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                // As root, what the environment CSE does: the user owns their file.
+                std::os::unix::fs::lchown(&real, Some(65534), Some(65534)).unwrap();
+            }
+            std::fs::write(&real, "#!/bin/sh\nid\n").unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = std::fs::metadata(&real).unwrap();
+
+            let fail = || -> Result<()> { bail!("a later step failed") };
+            assert!(sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, Some(&fail)).is_err());
+            match std::fs::symlink_metadata(&real) {
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+                Ok(m) => {
+                    assert_eq!((m.uid(), m.gid()), (before.uid(), before.gid()), "{mode:o}: the owner it had");
+                    assert_eq!(m.mode() & 0o7777, 0o755, "{mode:o}: no special bits, nor group or other write");
+                    assert_eq!(std::fs::read_to_string(&real).unwrap(), "#!/bin/sh\nid\n");
+                }
+            }
+        }
+    }
+
+    /// rollback-modes: a file whose owner cannot be given back (lgp is not root)
+    /// is removed rather than put back as lgp's own; as root it keeps its owner.
+    #[test]
+    fn a_file_is_put_back_with_its_owner_or_removed() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, sys, _) = testing::sys();
+        let path = "/etc/lgp/user-environment/65534.sh";
+        let real = sys.path(path);
+        write_atomic(&real, b"lgp's\n", 0o600).unwrap();
+        let theirs = Found { content: b"theirs\n".to_vec(), mode: 0o4755, uid: 65534, gid: 65534 };
+        put_back(&sys, &Snapshot::from([(path.to_owned(), Some(theirs))]));
+        if running_as().0 == 0 {
+            let m = std::fs::symlink_metadata(&real).unwrap();
+            assert_eq!((m.uid(), m.gid(), m.mode() & 0o7777), (65534, 65534, 0o755));
+            assert_eq!(std::fs::read(&real).unwrap(), b"theirs\n");
+        } else {
+            assert!(!real.exists(), "not made lgp's own");
+        }
+        assert!(std::fs::read_dir(real.parent().unwrap()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("lgp-tmp")));
+
+        // lgp's own file comes back as it was, the mode masked.
+        let (uid, gid) = running_as();
+        let own = Found { content: b"mine\n".to_vec(), mode: 0o1666, uid, gid };
+        put_back(&sys, &Snapshot::from([(path.to_owned(), Some(own))]));
+        assert_eq!(std::fs::read(&real).unwrap(), b"mine\n");
+        assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o7777, 0o644);
+
+        // Read once: content, mode and owner of the same file.
+        let f = read_managed(&sys, path).unwrap().unwrap();
+        assert_eq!((f.content.as_slice(), f.mode, f.uid, f.gid), (&b"mine\n"[..], 0o644, uid, gid));
+    }
+
+    /// rollback-modes: an original lgp saved and restores comes back without
+    /// special bits or group and other write, in the backup too.
+    #[test]
+    fn a_restored_original_has_no_special_bits() {
+        for (mode, back) in [(0o4755, 0o755), (0o2755, 0o755), (0o666, 0o644), (0o1777, 0o755), (0o640, 0o640)] {
+            let (_d, sys, _) = testing::sys();
+            std::fs::create_dir_all(sys.path("/etc")).unwrap();
+            std::fs::write(sys.path("/etc/motd"), b"original\n").unwrap();
+            std::fs::set_permissions(sys.path("/etc/motd"), std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut st = State::default();
+            let mut ch = Vec::new();
+            sync_files(&sys, &mut st, "messages", &[DesiredFile::new("/etc/motd", "policy\n", 0o644)], &mut ch, None).unwrap();
+            let saved = sys.path(backup_path("/etc/motd"));
+            assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o7777, back, "{mode:o}: the backup");
+            sync_files(&sys, &mut st, "messages", &[], &mut ch, None).unwrap();
+            assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "original\n");
+            assert_eq!(std::fs::metadata(sys.path("/etc/motd")).unwrap().permissions().mode() & 0o7777, back, "{mode:o}");
+        }
+    }
+
+    /// rollback-modes: a link at a managed path is followed only when lgp's user
+    /// made it (root, in a folder only root writes to); as root, one another
+    /// user owns is refused, and the sync changes nothing.
+    #[test]
+    fn only_a_link_lgp_s_user_made_is_followed() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/usr/lib")).unwrap();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/usr/lib/issue"), "vendor\n").unwrap();
+        std::os::unix::fs::symlink("../usr/lib/issue", sys.path("/etc/issue")).unwrap();
+        assert_eq!(read_managed(&sys, "/etc/issue").unwrap().unwrap().content, b"vendor\n");
+        if running_as().0 == 0 {
+            std::os::unix::fs::lchown(sys.path("/etc/issue"), Some(65534), Some(65534)).unwrap();
+            let mut st = State::default();
+            let err = sync_files(&sys, &mut st, "messages", &[DesiredFile::new("/etc/issue", "policy\n", 0o644)], &mut Vec::new(), None).unwrap_err();
+            assert!(format!("{err:#}").contains("is a link that uid 65534 made"), "{err:#}");
+            assert!(std::fs::symlink_metadata(sys.path("/etc/issue")).unwrap().file_type().is_symlink());
+            assert!(st.files.is_empty());
+        }
     }
 
     #[test]

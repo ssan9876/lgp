@@ -286,6 +286,13 @@ impl Sys {
 /// unlinked, so a symlink, fifo or hard link left there is never written
 /// through; a failed write removes it and leaves `path` as it was.
 pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
+    write_atomic_as(path, content, mode, None)
+}
+
+/// [`write_atomic`], the new file given to `owner` (uid, gid) before it takes
+/// `path`'s name. When it cannot be given (lgp is not root), nothing is
+/// written: `path` is left as it was and the error returned.
+pub fn write_atomic_as(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path.parent().context("path has no parent")?;
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -297,6 +304,9 @@ pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     }
     let written = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+        }
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(content)?;
         f.sync_all()
