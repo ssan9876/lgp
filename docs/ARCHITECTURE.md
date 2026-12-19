@@ -16,6 +16,7 @@ crates/lgp-core   I/O-free Group Policy logic (unit-tested without a domain)
                   (%LogonUser%, %ProgramData%, %DesktopDir%...) to Linux, per scope
   defs.rs         policy definitions (policies/linux.yaml) and typed setting access
   admx.rs         ADMX/ADML rendering of the same definitions
+  policydoc.rs    the same definitions as the policy reference, docs/policies.md
   sid.rs, dn.rs, gpo.rs, inifile.rs
 
 crates/lgp        the agent and CLI
@@ -99,7 +100,8 @@ successful refresh is re-applied from the cache (so drift is still corrected).
    `ctx.sync_files(...)`; for things that are not files, keep the original state in
    `ctx.state.cse_get/cse_set` and restore it when the policy goes away.
 3. Add a test with `cse::testing::Harness` (enable → assert → clear → assert reverted).
-4. `lgp admx` and copy the new ADMX/ADML to the Central Store.
+4. `lgp admx --out admx` and copy the new ADMX/ADML to the Central Store;
+   `LGP_BLESS=1 cargo test -p lgp-core policy_doc` rewrites [policies.md](policies.md).
 
 Policy ids, keys and element ids are a stable contract: GPOs store values under them.
 

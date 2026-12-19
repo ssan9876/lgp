@@ -86,9 +86,13 @@ If you disable or do not configure this policy, USB storage is allowed.</string>
       <string id="SoftwareInstall">Install packages</string>
       <string id="SoftwareInstall_Help">If you enable this policy, the listed packages are installed with the distribution&apos;s package manager (apt, dnf, zypper or pacman). Use the package names of your distributions; use WMI filters on the GPO to target a distribution.
 
-&quot;Uninstall packages when they leave this list&quot; mirrors the Windows option &quot;Uninstall this application when it falls out of the scope of management&quot;: packages lgp installed are removed again when they are no longer listed or the GPO no longer applies. Packages that were already installed are never removed.</string>
+&quot;Uninstall packages when they leave this list&quot; mirrors the Windows option &quot;Uninstall this application when it falls out of the scope of management&quot;: packages lgp installed are removed again when they are no longer listed or the GPO no longer applies. Packages that were already installed are never removed.
+
+If you disable or do not configure this policy, lgp installs nothing, and the packages it installed are removed only if &quot;Uninstall packages when they leave this list&quot; was checked.</string>
       <string id="SoftwareRemove">Remove packages</string>
-      <string id="SoftwareRemove_Help">If you enable this policy, the listed packages are removed if they are installed. A package listed in both &quot;Install packages&quot; and &quot;Remove packages&quot; is left installed.</string>
+      <string id="SoftwareRemove_Help">If you enable this policy, the listed packages are removed if they are installed. A package listed in both &quot;Install packages&quot; and &quot;Remove packages&quot; is left installed.
+
+If you disable or do not configure this policy, lgp removes nothing, and packages it removed are not installed again.</string>
       <string id="ServicesEnable">Services that must run</string>
       <string id="ServicesEnable_Help">If you enable this policy, the listed systemd units are enabled and started (startup type Automatic). When a unit leaves the list, it is returned to the state it had before lgp changed it.</string>
       <string id="ServicesDisable">Services that must not run</string>
@@ -100,7 +104,7 @@ If you disable or do not configure this policy, USB storage is allowed.</string>
 
 &quot;Always allow SSH&quot; keeps TCP port 22 open even when the default is to block, so a policy mistake cannot lock administrators out of remote servers.
 
-If you disable this policy, the lgp table is removed. Other firewalls (firewalld, ufw) keep working alongside it: traffic must be allowed by all of them.</string>
+If you disable or do not configure this policy, the lgp table is removed. Other firewalls (firewalld, ufw) keep working alongside it: traffic must be allowed by all of them.</string>
       <string id="FirewallEnable_DefaultInbound_0">Block (default)</string>
       <string id="FirewallEnable_DefaultInbound_1">Allow</string>
       <string id="FirewallAllowTcp">Allow inbound TCP ports</string>
