@@ -113,6 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 420 of the 433 lines an hour in `journalctl -u lgp` on Rocky 9. `lgp.service`
   now stores info and above (`LogLevelMax=info`); lgp's own lines, debug output
   included, are stored at info as before.
+- **The change watch's warning blamed a refused ticket when kinit had failed**: with the
+  clock off and no ticket to reuse, every check's kinit failed with "Clock skew too great
+  while getting initial credentials", and the warning for checks that keep failing said
+  "the domain controller refused the watch's ticket", though no ticket was ever got. It
+  now says "the watch could not get a ticket: the clock differs from the domain
+  controller's" (or only that no ticket was got, for another kinit error), and names a
+  refused ticket only when the last check had one; with several domain controllers, the
+  last check's cause is named. Retries are unchanged.
 - **A GPO copied while SYSVOL replication was behind is downloaded again** (several
   domain controllers): when the domain controller's `gpt.ini` had another version than
   its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but
