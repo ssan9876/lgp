@@ -575,6 +575,7 @@ mod tests {
     use crate::cse::gpp::{ItemOutcome, Records};
     use crate::cse::testing::Harness;
     use crate::cse::CseStatus;
+    use std::os::unix::fs::MetadataExt;
 
     fn file(uid: &str, from: &str, to: &str, action: &str, extra: &str, props: &str) -> String {
         let name = to.rsplit(['\\', '/']).next().unwrap_or(to);
@@ -981,6 +982,54 @@ mod tests {
         // Done: nothing left to retry at the next refresh.
         let r = h.run(&Files);
         assert!(r.items.is_empty(), "{:?}", r.items);
+        assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+    }
+
+    /// A Replace item over an existing file in a sticky folder others can write
+    /// to, which then gained a second link: Replace is refused meanwhile, and
+    /// removing the item puts lgp's backup back as a new file under that name
+    /// only; the other name keeps the GPO's content and mode.
+    #[test]
+    fn removal_restores_a_replaced_file_under_its_name_only() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        std::fs::create_dir_all(h.sys.path("/tmp")).unwrap();
+        std::fs::set_permissions(h.sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        h.put("/tmp/app.conf", "original");
+        std::fs::set_permissions(h.sys.path("/tmp/app.conf"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &files_xml(&[format!(
+                r#"<File clsid="{{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}}" name="app.conf" image="1" uid="{{1}}" {RP}><Properties action="R" fromPath="{SRC}" targetPath="/tmp/app.conf" readOnly="1" archive="0" hidden="0" suppress="0"/></File>"#
+            )]),
+        );
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!((h.file("/tmp/app.conf").as_deref(), mode(&h, "/tmp/app.conf")), (Some("from gpo"), 0o440));
+        let backup_dir = h.sys.path(BACKUP_DIR);
+        let backups = || std::fs::read_dir(&backup_dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(backups(), 1, "the original is backed up");
+        std::fs::hard_link(h.sys.path("/tmp/app.conf"), h.sys.path("/srv/other")).unwrap();
+
+        // While the link is there, Replace is refused (it reads the file first).
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("/tmp/app.conf has other links")), "{:?}", r.items);
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!((h.file("/tmp/app.conf").as_deref(), mode(&h, "/tmp/app.conf")), (Some("original"), 0o640), "the original is back");
+        assert_eq!(std::fs::metadata(h.sys.path("/tmp/app.conf")).unwrap().nlink(), 1, "as a new file");
+        assert_eq!((h.file("/srv/other").as_deref(), mode(&h, "/srv/other")), (Some("from gpo"), 0o440), "the other name is left");
+        assert_eq!(backups(), 0, "the backup is gone");
+        let r = h.run(&Files);
+        assert!(r.items.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.items, r.warnings);
         assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
     }
 
