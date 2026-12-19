@@ -113,6 +113,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp join --dc` no longer holds every refresh to that domain controller**
+  ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
+  `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller
+  stopped, every refresh and the change watch went offline although others were up.
+  `--dc` is now for the join only, as `Add-Computer -Server` on Windows, and refreshes
+  find a domain controller by DNS and site. A `domain_controller` already in `lgp.toml`
+  (an earlier join's, or set by hand) is now a preferred domain controller, not a pin:
+  a refresh, the change watch and `lgp leave -U` try it first, and when it does not
+  answer within `network_timeout_secs` they use the one discovery finds and log one
+  warning naming both. That costs a refresh at most one attempt on it: when it answers
+  nothing, the network timeout (20 seconds by default). Preference Files read a path on the
+  domain name from the domain controller the refresh reads from. Computers joined with
+  `--dc` need no change.
 - **`lgp join` and `lgp leave` no longer stop part way when their output's reader goes
   away**: with `lgp join ... | head`, or `ssh host sudo lgp join ...` (no terminal) whose
   connection closed during a join, the next progress line panicked ("failed printing to

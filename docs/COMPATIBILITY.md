@@ -144,7 +144,7 @@ Defined with clap in `crates/lgp/src/main.rs` (`Cli`, `Command`) and
 | Command | Arguments and flags |
 |---|---|
 | `lgp` (global, before or after the subcommand) | `-v`/`--verbose` (repeatable: `-v` info, `-vv` debug), `--root <ROOT>` (a directory; hidden, for tests; not stable), `-h`/`--help`, `-V`/`--version` |
-| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>`, `--password-stdin`, `--no-install`, `--fully-qualified-names` |
+| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>` (the join only, as Windows' `Add-Computer -Server`: not written to `lgp.toml`, so refreshes discover a domain controller), `--password-stdin`, `--no-install`, `--fully-qualified-names` |
 | `lgp leave` | `-U`/`--user <USER>`, `--password-stdin`, `--keep-policy` |
 | `lgp update` | `--force`, `--user <USER>`, `--dry-run` |
 | `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user` or `--json`) |
@@ -264,7 +264,7 @@ are messages for people: their wording is not stable.
 
 | Path | What | Code |
 |---|---|---|
-| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. | `config.rs` |
+| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. `domain_controller` is a preferred domain controller, not a pin: a refresh, the change watch and `lgp leave -U` try it first, and when it does not answer within `network_timeout_secs` they use the one discovery finds and log a warning naming it. `lgp join` does not write it (earlier releases wrote it for `--dc`; such a value now works as a preference). | `config.rs` |
 | `/etc/lgp/local/Machine/Registry.pol`, `/etc/lgp/local/User/Registry.pol` | Local Group Policy: applied before every GPO, and alone when the computer is not joined. Kept by `lgp leave`. | `config.rs` (`LOCAL_POLICY_DIR`), `engine.rs` |
 | `/etc/lgp/environment` | The Environment policy's variables, read by `pam_env` | `cse/environment.rs` |
 | `/etc/lgp/user-environment/<uid>.sh` | A user's variables (Environment preferences) | `cse/gpp/environment.rs` |

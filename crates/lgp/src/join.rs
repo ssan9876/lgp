@@ -49,7 +49,7 @@ pub struct JoinArgs {
     /// Computer account name (default: the host name, upper case, 15 characters max)
     #[arg(long)]
     pub computer_name: Option<String>,
-    /// Use this domain controller instead of discovering one
+    /// Join through this domain controller instead of discovering one (the join only: refreshes discover one)
     #[arg(long)]
     pub dc: Option<String>,
     /// Read the password from standard input (for automation)
@@ -166,6 +166,10 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
 
 /// The `network_timeout_secs` join writes to lgp.toml, and uses itself.
 const NETWORK_TIMEOUT_SECS: u64 = 20;
+
+/// How long `lgp leave -U` gives to deleting the computer account, the
+/// preferred domain controller's `adcli info` included.
+const DELETE_SECS: u64 = 120;
 
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
 /// would look up as a user named `DOMAIN\user`; `user@domain` and `user` pass
@@ -347,7 +351,9 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         realm: realm.clone(),
         computer_account: format!("{computer}$"),
         keytab: "/etc/krb5.keytab".into(),
-        domain_controller: args.dc.clone(),
+        // `--dc` is for the join only, as `Add-Computer -Server` on Windows:
+        // in lgp.toml it would be every refresh's first choice for good.
+        domain_controller: None,
         site: None,
         sssd_domain: None,
         network_timeout_secs: NETWORK_TIMEOUT_SECS,
@@ -713,19 +719,22 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
 
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(out, &format!("Deleting computer account {}", cfg.computer_account));
-        let deleted = sys.exec(
-            Cmd::new("adcli")
-                .args([
-                    "delete-computer",
-                    &format!("--domain={}", cfg.domain),
-                    &format!("--login-user={}", login_name(user)),
-                    "--stdin-password",
-                    "--",
-                    cfg.computer_name(),
-                ])
-                .stdin(format!("{pw}\n"))
-                .timeout_secs(120),
-        )?;
+        let mut cmd =
+            Cmd::new("adcli").args(["delete-computer", &format!("--domain={}", cfg.domain), &format!("--login-user={}", login_name(user)), "--stdin-password"]);
+        let mut limit = DELETE_SECS;
+        // The preferred domain controller first, as a refresh; adcli's own
+        // discovery when it does not answer. Its time comes out of adcli's, so
+        // that the step's worst case stays DELETE_SECS.
+        if let Some(preferred) = cfg.domain_controller.as_deref() {
+            limit -= discover::preferred_info_secs(cfg.network_timeout_secs);
+            match discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs) {
+                Ok(_) => cmd = cmd.arg(format!("--domain-controller={preferred}")),
+                Err(e) => {
+                    say!(out, "    warning: {}", discover::preferred_dc_warning(preferred, &e, "deleting through the domain controller adcli finds instead"));
+                }
+            }
+        }
+        let deleted = sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(limit))?;
         if !deleted.ok() {
             say!(out, "    could not delete the computer account: {}", deleted.error_text());
         }
@@ -813,6 +822,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod dc_pin_tests;
 
 #[cfg(test)]
 mod tests {

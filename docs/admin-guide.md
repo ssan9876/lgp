@@ -29,6 +29,24 @@ FQDN already, or one `/etc/hosts` does not name on a line of its own, is not tou
 cloud-init with `manage_etc_hosts: true` writes `/etc/hosts` again at each boot: give
 it the FQDN there (`fqdn:` in the user data).
 
+`lgp join --dc <DC>` finds the domain and creates the computer account through that
+domain controller, like `Add-Computer -Server` on Windows, and for the join only:
+it is not written to `/etc/lgp/lgp.toml`, and every refresh finds a domain controller
+the way Windows does (DNS and the computer's site). Right after a join through a
+domain controller of another site, a refresh may find the account missing on its own
+site's domain controller until replication brings it there; that refresh is then
+offline and says so, and a later refresh finds the account.
+
+To prefer a domain controller, set `domain_controller = "<DC>"` in
+`/etc/lgp/lgp.toml` (earlier releases wrote it for `--dc`). It is a preference, not
+a pin: a refresh, the change watch and `lgp leave -U` try it first, and when it does
+not answer within `network_timeout_secs` (20 seconds by default) they use the domain
+controller discovery finds and log one warning naming both, for example `the
+preferred domain controller dcb.corp.example.com (domain_controller in
+/etc/lgp/lgp.toml) did not answer (...); reading from dca.corp.example.com, which
+discovery found, instead`. A refresh whose preferred domain controller does not
+answer takes at most that one attempt longer.
+
 ## The HTML report
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file
@@ -193,7 +211,8 @@ ticket in its own cache, `/var/lib/lgp/watch.ccache` (`kinit` only when it has l
 than 10 minutes left or the domain refused it, below), and the naming contexts it found (`adcli info` and the rootDSE
 again after a check failed, every hour, and when `domain_controller` in
 `/etc/lgp/lgp.toml` changes); it reads from the domain controller and site the last
-refresh used (the configured domain controller, if one is). It takes no refresh lock,
+refresh used (the preferred domain controller of `lgp.toml` while it answers: see
+[Join and leave](#join-and-leave)). It takes no refresh lock,
 so a slow domain controller never keeps a logon waiting, and it stops its check when
 a logon is waiting. When the fingerprints differ, the computer,
 or that user, refreshes after a random wait of up to two minutes, so that a whole OU
@@ -457,7 +476,8 @@ rules.
 **Files.** The source is a network path, `\\server\share\dir\file` or a wildcard such
 as `\\server\share\conf\*.conf` (the target is then a folder), fetched with
 `smbclient` and the computer's Kerberos ticket like SYSVOL; a path on the domain name
-(`\\corp.example.com\NETLOGON\...`) is read from the domain controller lgp uses. Like
+(`\\corp.example.com\NETLOGON\...`) is read from the domain controller the refresh reads
+from (offline, the last online computer refresh's). Like
 SYSVOL, the download requires Kerberos (no NTLM or guest fallback) and SMB signing.
 In User Configuration it also uses the **computer's** ticket, where Windows uses the
 user's: the share must let the computer account read it. Local sources are refused. Create copies a missing file, Replace copies it (keeping the

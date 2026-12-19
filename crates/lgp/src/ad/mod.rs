@@ -301,11 +301,38 @@ impl<'a> AdSource<'a> {
     }
 
     /// A domain controller and the computer's site (`adcli info`), and the
-    /// naming contexts (the rootDSE).
+    /// naming contexts (the rootDSE). The preferred domain controller
+    /// (`domain_controller` in lgp.toml) first, within the network timeout
+    /// ([`discover::preferred_info`]); when it fails, the one discovery finds,
+    /// with one warning naming both: a preference, not a pin (docs/LAB.md
+    /// "Several domain controllers", row M5c). So a refresh whose preferred
+    /// domain controller does not answer takes at most one attempt on it longer
+    /// than one without it.
     pub fn discover(sys: &Sys, cfg: &Config, ccache: &str) -> Result<Connection> {
-        let info = discover::adcli_info(sys, &cfg.domain, cfg.domain_controller.as_deref(), cfg.network_timeout_secs)?;
-        let dc = cfg.domain_controller.clone().unwrap_or(info.domain_controller);
-        let site = cfg.site.clone().or(info.computer_site);
+        let found = || -> Result<Connection> {
+            let info = discover::adcli_info(sys, &cfg.domain, None, cfg.network_timeout_secs)?;
+            Self::read_root(sys, cfg, ccache, info.domain_controller, info.computer_site)
+        };
+        let Some(preferred) = cfg.domain_controller.as_deref() else { return found() };
+        let error = match discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs)
+            .and_then(|info| Self::read_root(sys, cfg, ccache, preferred.to_owned(), info.computer_site))
+        {
+            Ok(conn) => return Ok(conn),
+            Err(e) => e,
+        };
+        let found = found();
+        let instead = match &found {
+            Ok(conn) => format!("reading from {}, which discovery found, instead", conn.dc),
+            Err(e) => format!("discovery found none either ({e:#})"),
+        };
+        log::warn!("{}", discover::preferred_dc_warning(preferred, &error, &instead));
+        found
+    }
+
+    /// [`Self::discover`]'s connection to `dc`: the naming contexts from its
+    /// rootDSE, and the site lgp.toml names, or else the one `adcli info` found.
+    fn read_root(sys: &Sys, cfg: &Config, ccache: &str, dc: String, found_site: Option<String>) -> Result<Connection> {
+        let site = cfg.site.clone().or(found_site);
         let probe = Ldap { sys, server: dc.clone(), ccache: ccache.to_owned(), timeout_secs: cfg.network_timeout_secs };
         let root = probe.base("", &["defaultNamingContext", "configurationNamingContext"])?.context("cannot read the rootDSE")?;
         Ok(Connection {
@@ -675,6 +702,10 @@ impl<'a> PolicySource for AdSource<'a> {
 }
 
 impl<'a> Directory for AdSource<'a> {
+    fn domain_controller(&self) -> Option<&str> {
+        Some(&self.dc)
+    }
+
     fn group_dn(&self, name: &str) -> Result<Option<String>> {
         let sam = Principal::sam_account_name(name);
         let filter = format!("(&(objectCategory=group)(|(sAMAccountName={0})(cn={0})))", escape_filter(sam));

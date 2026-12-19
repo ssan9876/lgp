@@ -1423,6 +1423,31 @@ pub(crate) mod tests {
         assert!(!reads.is_empty() && reads.iter().all(|c| c.contains("ldap://dc2.corp.example.com")), "{reads:?}");
     }
 
+    /// Issue #69 (docs/LAB.md row M5c): the configured domain controller is a
+    /// preference. When it does not answer, the watch reads from the one
+    /// discovery finds, with the refresh's site, and logs one warning naming
+    /// both, once for the connection it keeps, not at each poll.
+    #[test]
+    fn the_poll_falls_back_from_a_configured_domain_controller_that_does_not_answer() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+        fake.respond("adcli info --domain-controller=dc1.corp.example.com", 1, "");
+        fake.respond("ldapsearch -LLL -o ldif-wrap=no -o nettimeout=20 -l 20 -Q -N -Y GSSAPI -H ldap://dc1.", 255, NO_SERVER);
+        fake.respond(&computer.replace("ldap://dc1.", "ldap://dc9."), 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+        let shared = Mutex::new(Watched::default());
+        let none = BTreeMap::new();
+        let mut polled = Vec::new();
+        let lines = logged(|| polled = (0..2).map(|_| poll_domain(&sys, &shared, &none).map(|p| p.machine.is_some())).collect());
+        assert!(polled.iter().all(|p| matches!(p, Ok(true))), "{polled:?} {:?}", fake.commands());
+        let infos: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("adcli info")).collect();
+        assert_eq!(infos, ["adcli info --domain-controller=dc1.corp.example.com -- corp.example.com", "adcli info -- corp.example.com"]);
+        let reads: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("ldapsearch")).collect();
+        assert!(reads.iter().all(|c| c.contains("ldap://dc9.")), "{reads:?}");
+        assert!(reads.iter().any(|c| c.contains("-b CN=HQ,CN=Sites,CN=Configuration")), "the refresh's site: {reads:?}");
+        let warned: Vec<String> = at(&lines, log::Level::Warn).into_iter().filter(|w| w.contains("dc1.corp.example.com")).collect();
+        assert!(warned.len() == 1 && warned[0].contains("reading from dc9.corp.example.com"), "{lines:?}");
+    }
+
     /// The poll takes no refresh lock: a logon (or any refresh) can take it at
     /// any moment of a poll, also one that fails; and the poll stops before
     /// its next read when a logon waits.

@@ -28,11 +28,44 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
     (network_timeout_secs / 4).clamp(2, 10)
 }
 
+/// How long `adcli info` may take: time for three domain controllers that
+/// answer nothing, at [`connect_timeout_secs`] each.
+const INFO_SECS: u64 = 30;
+
 /// `adcli info` for `domain`, given after `--` so that no name can be read as
 /// one of adcli's options; adcli must report that domain back.
 pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>, network_timeout_secs: u64) -> Result<DomainInfo> {
+    info_within(sys, domain, dc, network_timeout_secs, INFO_SECS)
+}
+
+/// How long the preferred domain controller has to answer `adcli info`: the
+/// network timeout, as it is one domain controller, not the three
+/// [`INFO_SECS`] leaves time for (at least the connect timeout, at most
+/// [`INFO_SECS`]).
+pub fn preferred_info_secs(network_timeout_secs: u64) -> u64 {
+    network_timeout_secs.clamp(connect_timeout_secs(network_timeout_secs), INFO_SECS)
+}
+
+/// [`adcli_info`] of the preferred domain controller (`domain_controller` in
+/// lgp.toml), within [`preferred_info_secs`]. A refresh, the change watch and
+/// `lgp leave` try it first and fall back to discovery when it fails: a
+/// preference, not a pin (docs/LAB.md "Several domain controllers", row M5c).
+pub fn preferred_info(sys: &Sys, domain: &str, dc: &str, network_timeout_secs: u64) -> Result<DomainInfo> {
+    info_within(sys, domain, Some(dc), network_timeout_secs, preferred_info_secs(network_timeout_secs))
+}
+
+/// The one warning when the preferred domain controller `dc` failed with
+/// `error` (its first line: the DNS hint of [`adcli_info`] is about discovery),
+/// and what was done `instead`.
+pub fn preferred_dc_warning(dc: &str, error: &anyhow::Error, instead: &str) -> String {
+    let error = format!("{error:#}");
+    let first = error.lines().next().unwrap_or_default();
+    format!("the preferred domain controller {dc} (domain_controller in {}) did not answer ({first}); {instead}", crate::config::CONFIG_PATH)
+}
+
+fn info_within(sys: &Sys, domain: &str, dc: Option<&str>, network_timeout_secs: u64, limit_secs: u64) -> Result<DomainInfo> {
     let connect = connect_timeout_secs(network_timeout_secs).to_string();
-    let mut cmd = Cmd::new("adcli").arg("info").env("LDAPNETWORK_TIMEOUT", connect).timeout_secs(30);
+    let mut cmd = Cmd::new("adcli").arg("info").env("LDAPNETWORK_TIMEOUT", connect).timeout_secs(limit_secs);
     if let Some(dc) = dc {
         cmd = cmd.arg(format!("--domain-controller={dc}"));
     }
@@ -110,6 +143,25 @@ mod tests {
             assert!(ran[0].env.iter().any(|(k, v)| k == "LDAPNETWORK_TIMEOUT" && v == connect), "{:?}", ran[0].env);
             assert!(ran[0].timeout.is_some_and(|t| t.as_secs() >= 3 * 10), "time for three domain controllers");
         }
+    }
+
+    /// The preferred domain controller is one domain controller: it must
+    /// answer within the network timeout, not `adcli info`'s 30 seconds.
+    #[test]
+    fn the_preferred_domain_controller_answers_within_the_network_timeout() {
+        assert_eq!([1, 8, 20, 40, 300].map(preferred_info_secs), [2, 8, 20, 30, 30]);
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc2.corp.example.com\n");
+        assert!(preferred_info(&sys, "corp.example.com", "dc2.corp.example.com", 20).is_ok());
+        let ran = fake.cmds_of("adcli info");
+        assert_eq!(ran[0].display(), "adcli info --domain-controller=dc2.corp.example.com -- corp.example.com");
+        assert_eq!(ran[0].timeout, Some(std::time::Duration::from_secs(20)));
+        let warning = preferred_dc_warning("dc2.corp.example.com", &anyhow::anyhow!("cannot find a domain controller: x\nCheck DNS"), "reading from dc1");
+        assert_eq!(
+            warning,
+            "the preferred domain controller dc2.corp.example.com (domain_controller in /etc/lgp/lgp.toml) did not answer \
+             (cannot find a domain controller: x); reading from dc1"
+        );
     }
 
     /// A domain name from AD (a GPO link names its domain) is never read as

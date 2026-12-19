@@ -20,7 +20,10 @@ pub struct Config {
     pub computer_account: String,
     #[serde(default = "default_keytab")]
     pub keytab: String,
-    /// Pin a domain controller instead of discovering one.
+    /// A preferred domain controller, an admin's choice (`lgp join --dc` does
+    /// not write it): refreshes, the change watch and `lgp leave` try it first,
+    /// and use the one discovery finds when it does not answer within
+    /// `network_timeout_secs`, with a warning. Not a pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_controller: Option<String>,
     /// Override the AD site instead of discovering it.
