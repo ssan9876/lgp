@@ -291,19 +291,21 @@ impl Unc {
 }
 
 /// The server to connect to: a domain-based path goes to the domain
-/// controller lgp uses (pinned in lgp.toml, or the one of the last refresh).
-fn server_for(sys: &Sys, cfg: &Config, server: &str) -> String {
+/// controller this refresh reads from (`refresh_dc`: the preferred one of
+/// lgp.toml only when it answered), or else the one of the last computer refresh.
+fn server_for(sys: &Sys, cfg: &Config, refresh_dc: Option<&str>, server: &str) -> String {
     let netbios_like = !server.contains('.') && cfg.domain.split('.').next().is_some_and(|l| l.eq_ignore_ascii_case(server));
     if server.eq_ignore_ascii_case(&cfg.domain) || netbios_like {
-        if let Some(dc) = cfg.domain_controller.clone().or_else(|| crate::rsop::load(sys, "machine").ok().flatten().and_then(|r| r.dc)) {
+        if let Some(dc) = refresh_dc.map(str::to_owned).or_else(|| crate::rsop::load(sys, "machine").ok().flatten().and_then(|r| r.dc)) {
             return dc;
         }
     }
     server.to_owned()
 }
 
-/// Downloads the files `unc` names: `(name, content)`, with the computer's
-/// Kerberos ticket, in User Configuration too (Windows uses the user's).
+/// Downloads the files `unc` names: `(name, content)`, a domain path from the
+/// refresh's domain controller ([`server_for`]), with the computer's Kerberos
+/// ticket, in User Configuration too (Windows uses the user's).
 // TODO: use the user's ticket in User Configuration once the logon context
 // carrying the user's KRB5CCNAME (branch feat/gpp-drives-tasks) is merged.
 fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(String, Vec<u8>)>> {
@@ -326,7 +328,7 @@ fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(St
         script.push_str(&format!("cd \"{}\"; ", unc.dir));
     }
     script.push_str(&format!("mget \"{}\"", unc.mask));
-    let server = server_for(sys, cfg, &unc.server);
+    let server = server_for(sys, cfg, ctx.directory.and_then(|d| d.domain_controller()), &unc.server);
     let timeout = cfg.network_timeout_secs;
     // Kerberos only (no NTLM or guest fallback), and signed, like SYSVOL.
     let out = sys.query(
@@ -598,13 +600,40 @@ mod tests {
         std::fs::metadata(h.sys.path(p)).unwrap().permissions().mode() & 0o7777
     }
 
+    /// The domain controller a refresh reads from, as [`crate::ad::AdSource`] reports it.
+    struct ReadFrom(&'static str);
+
+    impl crate::source::Directory for ReadFrom {
+        fn domain_controller(&self) -> Option<&str> {
+            Some(self.0)
+        }
+        fn group_dn(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn sid_name(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    /// A path on the domain name is read from the domain controller the
+    /// refresh reads from, not lgp.toml's preferred one, which may be the one
+    /// that did not answer (issue #69).
+    #[test]
+    fn a_domain_path_is_read_from_the_refreshs_domain_controller() {
+        let mut h = Harness::new();
+        h.cfg.domain_controller = Some("dcb.corp.example.com".into());
+        assert_eq!(server_for(&h.sys, &h.cfg, Some("dca.corp.example.com"), "corp.example.com"), "dca.corp.example.com");
+        assert_eq!(server_for(&h.sys, &h.cfg, Some("dca.corp.example.com"), "CORP"), "dca.corp.example.com");
+        assert_eq!(server_for(&h.sys, &h.cfg, Some("dca.corp.example.com"), "fs01.corp.example.com"), "fs01.corp.example.com");
+        assert_eq!(server_for(&h.sys, &h.cfg, None, "corp.example.com"), "corp.example.com", "no refresh saved, no preferred one: the domain name");
+    }
+
     #[test]
     fn copies_from_the_share_with_the_computer_ticket() {
         let mut h = Harness::new();
-        h.cfg.domain_controller = Some("dc01.corp.example.com".into());
         serve(&h, &[("app.conf", "setting=1\n")]);
         gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "%ProgramData%\\acme\\app.conf", "U", RP, "")]));
-        let r = h.run(&Files);
+        let r = h.run_with(&Files, Some(&ReadFrom("dc01.corp.example.com")), None);
         assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
         assert_eq!(h.file("/var/lib/acme/app.conf").as_deref(), Some("setting=1\n"));
         assert_eq!(mode(&h, "/var/lib/acme/app.conf"), 0o644);
@@ -917,13 +946,12 @@ mod tests {
     #[test]
     fn gpmc_fixture() {
         let mut h = Harness::new();
-        h.cfg.domain_controller = Some("dc01.corp.example.com".into());
         h.put("/var/tmp/acme/x.tmp", "x");
         h.put("/var/tmp/acme/keep.log", "k");
         serve(&h, &[("acme.conf", "conf\n"), ("b.conf", "b\n")]);
         let xml = include_str!("../../../../lgp-core/tests/fixtures/gpp/Files.xml");
         gpo(&mut h, "Linux Base", "Machine", FILE, xml);
-        let r = h.run(&Files);
+        let r = h.run_with(&Files, Some(&ReadFrom("dc01.corp.example.com")), None);
         assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
         let o: Vec<_> = r.items.iter().map(|i| i.outcome).collect();
         assert_eq!(o, vec![ItemOutcome::Applied, ItemOutcome::Applied, ItemOutcome::Applied, ItemOutcome::Skipped]);

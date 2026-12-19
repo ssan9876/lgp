@@ -113,6 +113,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp join --dc` no longer holds every refresh to that domain controller**
+  ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
+  `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller
+  stopped, every refresh and the change watch went offline although others were up.
+  `--dc` now covers the join and its first refresh only, as `Add-Computer -Server` on
+  Windows: join hands it to that refresh (run by lgp.service) in `/run/lgp/join-dc`,
+  0600, which the refresh removes before it asks that domain controller first (falling
+  back to discovery with one warning); a file older than 10 minutes or about another
+  domain is ignored and removed, and `lgp leave` removes one left. Later refreshes
+  find a domain controller by DNS and site. A `domain_controller` already in `lgp.toml`
+  (an earlier join's, or set by hand) is now a preferred domain controller, not a pin:
+  a refresh, the change watch and `lgp leave -U` try it first, and use the one
+  discovery finds when it does not answer `adcli info` within `network_timeout_secs`
+  or its LDAP read fails. The refresh that finds it failing takes at most that one
+  attempt longer (20 seconds by default when it answers nothing; 50 when only its LDAP
+  fails, which waits for the LDAP limit, `network_timeout_secs` plus 10 seconds). The
+  failure is then remembered in `/run/lgp/preferred-dc.json` for an hour, so later
+  refreshes and the change watch do not ask it again, and once a failure is recorded,
+  a logon does not ask it again (the first logon before any record does). A refresh
+  warns once when it starts failing, naming both, and once when it answers again; the
+  change watch logs it at debug only. When `/run/lgp` cannot be written, every refresh
+  that falls back warns, saying why the failure cannot be recorded.
+  `lgp leave -U` deletes through the preferred domain controller when it answers, and
+  lets adcli find a writable one when the delete through it fails because of that
+  domain controller (adcli's exit code 4, such as a read-only domain controller's
+  referral or a busy server; 5, no usable domain controller; or lgp's timeout),
+  within the step's 120 seconds; any other failure, a refused login or permission
+  error included, is not tried again, so a wrong password counts once toward
+  lockout. Preference Files read
+  a path on the domain name from the domain controller the refresh reads from.
+  Computers joined with `--dc` need no change.
 - **Putting files back after a failed policy write**: when a step fails, lgp puts back
   the files it was changing. It no longer restores set-uid, set-gid or sticky bits or
   group and other write permission, from those files or from the originals it saved, and
