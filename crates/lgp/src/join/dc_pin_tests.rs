@@ -4,6 +4,7 @@
 //! a refresh and `lgp leave` try it first and fall back to discovery when it
 //! does not answer, and a refresh warns once for each change ([`preferred`]).
 //! The change watch's tests are in daemon.rs.
+use super::example_test_join_args as join_args;
 use super::*;
 use crate::ad::preferred::{self, Asker};
 use crate::ad::{discover::preferred_info_secs, AdSource};
@@ -51,19 +52,6 @@ fn domain() -> (tempfile::TempDir, Sys, FakeRunner) {
 fn dcb_down(fake: &FakeRunner) {
     fake.respond(&preferred_info(DCB), 1, "");
     fake.respond(&ldap(DCB), 255, NO_SERVER);
-}
-
-fn join_args(dc: Option<&str>) -> JoinArgs {
-    JoinArgs {
-        domain: "example.test".into(),
-        user: "Administrator".into(),
-        ou: None,
-        computer_name: None,
-        dc: dc.map(str::to_owned),
-        password_stdin: true,
-        no_install: true,
-        fully_qualified_names: false,
-    }
 }
 
 /// Joined without `--dc`, then lgp.toml given `domain_controller = "dcb..."`,

@@ -19,11 +19,12 @@
 //! its 15 s wait when adcli asks it again; before it uses a domain controller
 //! outside the computer's site, adcli pings the site's again (row M3b's
 //! "about 10 s" is 5 + 5); when none answers, adcli runs to lgp's time
-//! limit. lgp's own port check is on the clock too. A domain controller named with `--domain-controller`
-//! that drops packets or stalls holds adcli until lgp's limit kills it (the
-//! SYN retries for one that drops, 140 s measured with the variable set;
-//! both ran to a 31 s limit).
-//! The model adds up the seconds, as the lab's clock did.
+//! limit. lgp's own port check is on the clock too. A domain controller
+//! named with `--domain-controller` that drops packets or stalls holds adcli
+//! until lgp's limit kills it (the SYN retries for one that drops, 140 s
+//! measured with the variable set; both ran to a 31 s limit). The model adds
+//! up the seconds, as the lab's clock did.
+use super::example_test_join_args as join_args;
 use super::*;
 use crate::ad::discover::{connect_timeout_secs, port_check};
 use crate::sys::testing::{self, install, FakeRunner};
@@ -232,19 +233,6 @@ fn joined() -> (Keep, Sys, SilentDcs) {
 
 fn verbs(v: &[&str]) -> BTreeSet<String> {
     v.iter().map(|s| s.to_string()).collect()
-}
-
-fn join_args(dc: Option<&str>) -> JoinArgs {
-    JoinArgs {
-        domain: "example.test".into(),
-        user: "Administrator".into(),
-        ou: None,
-        computer_name: None,
-        dc: dc.map(str::to_owned),
-        password_stdin: true,
-        no_install: true,
-        fully_qualified_names: false,
-    }
 }
 
 fn prefer(sys: &Sys, dc: &str) {

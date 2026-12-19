@@ -117,16 +117,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
   docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with
   no connect timeout (`adcli join`, which lgp always gives a domain controller, gets
-  the same setting), so adcli waited out the kernel's connection
-  retries (about two minutes) on one that answers nothing before it tried another, and
-  lgp's 120-second limit ended the delete first. adcli's search now waits at most a
-  quarter of `network_timeout_secs` (2 to 10 seconds, 5 by default) for each domain
-  controller, as `adcli info`'s already did (`LDAPNETWORK_TIMEOUT`), so with the site's
-  domain controller dropping packets the delete goes through another one within
-  seconds. That variable does not bound adcli's connection to a domain controller lgp
-  names with `--domain-controller` (adcli 0.9.2 on Ubuntu 26.04 connects to it without a timeout:
-  140 s measured), so lgp first checks that the named one accepts a connection on its
-  LDAP port (389) within the same few seconds: `lgp leave -U` skips a preferred domain
+  the same setting), so adcli waited out the kernel's connection retries (about two
+  minutes) on one that answers nothing before it tried another, and lgp's 120-second
+  limit ended the delete first. adcli's search now waits at most a quarter of
+  `network_timeout_secs` (2 to 10 seconds, 5 by default) for each domain controller,
+  as `adcli info`'s already did (`LDAPNETWORK_TIMEOUT`), so with the site's domain
+  controller dropping packets the delete goes through another one within seconds.
+  That variable does not bound adcli's connection to a domain controller lgp names
+  with `--domain-controller` (adcli 0.9.2 on Ubuntu 26.04 connects to it without a
+  timeout: 140 s measured), so lgp first checks that the named one accepts a
+  connection on its LDAP port (389) within the same few seconds: `lgp leave -U` skips a preferred domain
   controller that fails the check, and `lgp join` stops before it asks for the password
   and says to name another with `--dc`. The delete through the preferred domain
   controller now gets a third of the time left (31 of the 120 seconds by default, after

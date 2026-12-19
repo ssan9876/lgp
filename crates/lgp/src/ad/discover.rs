@@ -16,14 +16,18 @@ pub struct DomainInfo {
     pub computer_site: Option<String>,
 }
 
-/// How long `adcli` waits for a TCP connection to one domain controller
-/// (libldap's `NETWORK_TIMEOUT`, which `adcli` has no option for), from lgp's
-/// network timeout (`network_timeout_secs`, 20 by default): a quarter of it,
-/// 2 to 10 seconds, so that two silent domain controllers still leave time for
-/// a third within `adcli info`'s 30 seconds. Without it a domain controller
-/// that answers nothing (stopped behind a router, a firewall that drops) holds
-/// `adcli info` for the kernel's SYN retries, about two minutes, before it tries
-/// the next one (docs/LAB.md "Several domain controllers", row M3b).
+/// The connect timeout, from lgp's network timeout (`network_timeout_secs`,
+/// 20 by default): a quarter of it, 2 to 10 seconds, so that two silent
+/// domain controllers still leave time for a third within `adcli info`'s 30
+/// seconds. It bounds two things: adcli's discovery, which waits that long
+/// for each domain controller (libldap's `NETWORK_TIMEOUT`, which `adcli` has
+/// no option for; see [`adcli`]), and lgp's own check of a domain
+/// controller's LDAP port ([`ldap_port_accepts`]). It does not bound adcli's
+/// connection to a domain controller named with `--domain-controller`.
+/// Without it a domain controller that answers nothing (stopped behind a
+/// router, a firewall that drops) holds adcli's discovery for the kernel's
+/// SYN retries, about two minutes, before it tries the next one (docs/LAB.md
+/// "Several domain controllers", row M3b).
 pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
     (network_timeout_secs / 4).clamp(2, 10)
 }
@@ -41,9 +45,9 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
 /// the site's again. It does not bound a connection to a domain controller
 /// named with `--domain-controller`: adcli 0.9.2 connects to that one with a
 /// plain blocking `connect()` (`connect_to_address`), measured at 140 s with
-/// the variable set (on Ubuntu 26.04). Before
-/// naming one, lgp checks its LDAP port itself ([`ldap_port_accepts`]), and
-/// only the command's own time limit bounds the rest.
+/// the variable set (on Ubuntu 26.04). Before naming one, lgp checks its LDAP
+/// port itself ([`ldap_port_accepts`]), and only the command's own time limit
+/// bounds the rest.
 pub fn adcli(verb: &str, network_timeout_secs: u64) -> Cmd {
     Cmd::new("adcli").arg(verb).env("LDAPNETWORK_TIMEOUT", connect_timeout_secs(network_timeout_secs).to_string())
 }
@@ -56,9 +60,10 @@ const LDAP_PORT: u16 = 389;
 /// included: checked before adcli is given `--domain-controller=<dc>`, which
 /// adcli connects to without a bound of its own ([`adcli`]). A domain
 /// controller that answered `adcli info` (whose ping is LDAP over TCP, as
-/// measured on Ubuntu 26.04 with adcli 0.9.2) and then stopped answering fails here in seconds instead
-/// of holding adcli to its time limit. One that accepts the connection and
-/// then stalls passes; the caller's time limit is all that bounds it.
+/// measured on Ubuntu 26.04 with adcli 0.9.2) and then stopped answering
+/// fails here in seconds instead of holding adcli to its time limit. One that
+/// accepts the connection and then stalls passes; the caller's time limit is
+/// all that bounds it.
 #[cfg(not(test))]
 pub fn ldap_port_accepts(dc: &str, network_timeout_secs: u64) -> Result<()> {
     tcp_accepts(dc, LDAP_PORT, connect_timeout_secs(network_timeout_secs))

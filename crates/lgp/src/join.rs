@@ -1002,6 +1002,23 @@ fn not_deleted_warning(domain: &str, name: &str, error: &str) -> String {
     )
 }
 
+/// `lgp join example.test -U Administrator --password-stdin --no-install`,
+/// with `--dc` when `dc` is given: the join of dc_pin_tests and
+/// silent_dc_tests.
+#[cfg(test)]
+fn example_test_join_args(dc: Option<&str>) -> JoinArgs {
+    JoinArgs {
+        domain: "example.test".into(),
+        user: "Administrator".into(),
+        ou: None,
+        computer_name: None,
+        dc: dc.map(str::to_owned),
+        password_stdin: true,
+        no_install: true,
+        fully_qualified_names: false,
+    }
+}
+
 #[cfg(test)]
 mod dc_pin_tests;
 #[cfg(test)]
