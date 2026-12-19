@@ -532,9 +532,19 @@ fn a_service_installed_after_join_gets_the_lines() {
 #[test]
 fn readme_says_suse_and_arch_are_automatic() {
     let readme = include_str!("../../../../../docs/install.md");
-    let row = |start: &str| readme.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no row {start}"));
-    assert_eq!(row("| SUSE, openSUSE |"), "| SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |");
-    assert_eq!(row("| Arch and derivatives |"), "| Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |");
+    // The Join and PAM hook columns; "Tested as" names the lab runs (docs/LAB.md).
+    let cols = |start: &str| -> (String, String) {
+        let row = readme.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no row {start}"));
+        let c: Vec<&str> = row.trim_matches('|').split(" | ").map(str::trim).collect();
+        assert_eq!(c.len(), 4, "{row}");
+        (c[2].to_owned(), c[3].to_owned())
+    };
+    let (join, pam) = cols("| SUSE, openSUSE |");
+    assert_eq!(join, "automatic");
+    assert_eq!(pam, "automatic (`pam-config`, and lgp's lines in each logon service's file)");
+    let (join, pam) = cols("| Arch and derivatives |");
+    assert!(join.starts_with("automatic, after [adcli from the AUR]") && join.contains(crate::join::ARCH_ADCLI), "{join}");
+    assert_eq!(pam, "automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`)");
     // "each block after a comment line starting `# lgp:`"
     assert!(readme.contains("a comment\nline starting `# lgp:`"));
     assert!(HOOK_MARKER.starts_with("# lgp: ") && SSSD_MARKER.starts_with("# lgp: "));
