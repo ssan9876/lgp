@@ -1173,6 +1173,43 @@ mod tests {
         assert!(refusal(&strict.read("/tmp/mine", MAX_FILE).unwrap_err()).is_some(), "/tmp is an ordinary user's now");
     }
 
+    /// A file with more than one link in a sticky folder others can write to:
+    /// its other names are outside what lgp judged, so it is left as it is.
+    #[test]
+    fn files_with_other_links_in_shared_folders_are_left_alone() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        fs.mkdirs("/tmp", 0o755).unwrap();
+        std::fs::set_permissions(sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        fs.write("/srv/keep/data", b"keep", 0o640, None).unwrap();
+        std::fs::hard_link(sys.path("/srv/keep/data"), sys.path("/tmp/data")).unwrap();
+        let mode = || format!("{:o}", std::fs::metadata(sys.path("/srv/keep/data")).unwrap().permissions().mode() & 0o7777);
+
+        let tries = [
+            ("chmod", fs.chmod("/tmp/data", 0o666).err()),
+            ("read", fs.read("/tmp/data", MAX_FILE).err()),
+            ("write", fs.write("/tmp/data", b"changed", 0o666, None).err()),
+            ("unlink", fs.unlink("/tmp/data").err()),
+        ];
+        assert_eq!(mode(), "640", "the other name's mode is kept");
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/keep/data")).unwrap(), "keep");
+        for (op, e) in tries {
+            let e = e.unwrap_or_else(|| panic!("{op} of /tmp/data went ahead"));
+            assert!(refusal(&e).is_some_and(|r| r.contains("/tmp/data has other links")), "{op}: {e:#}");
+        }
+        let d = fs.delete_tree("/tmp", DeleteOptions { files: true, ..Default::default() }).unwrap();
+        assert!(d.removed == 0 && d.refused.len() == 1 && d.refused[0].contains("/tmp/data has other links"), "{d:?}");
+        assert_eq!(std::fs::metadata(sys.path("/tmp/data")).unwrap().nlink(), 2, "both names are still there");
+
+        // A file with one link that the trusted owner has is still lgp's to change.
+        fs.write("/tmp/mine", b"one", 0o644, None).unwrap();
+        fs.write("/tmp/mine", b"two", 0o600, None).unwrap();
+        fs.chmod("/tmp/mine", 0o640).unwrap();
+        let (content, meta) = fs.read("/tmp/mine", MAX_FILE).unwrap().unwrap();
+        assert_eq!((content.as_slice(), meta.mode), (&b"two"[..], 0o640));
+        assert!(fs.unlink("/tmp/mine").unwrap());
+    }
+
     #[test]
     fn reads_are_bounded() {
         let (_d, sys, _) = testing::sys();
