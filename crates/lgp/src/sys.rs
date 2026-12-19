@@ -96,13 +96,107 @@ pub trait Runner: Send + Sync {
 
 /// Runs real processes. Output is captured on threads so a chatty child
 /// cannot deadlock on a full pipe while we wait for it.
+///
+/// Each command runs in its own process group. A command that outlives its
+/// time limit is stopped with everything it started (the whole group), and
+/// once the command has ended its output is read for at most [`OUTPUT_GRACE`]
+/// more, so the runner returns even when a process it started (in or out of
+/// the group) still has the output open. Each of stdout and stderr keeps at
+/// most [`OUTPUT_CAP`] bytes; a command whose output went past that counts as
+/// failed, so a cut output is never read as a whole one.
 pub struct RealRunner;
+
+/// The most bytes kept of each of a command's stdout and stderr.
+pub const OUTPUT_CAP: usize = 16 << 20;
+
+/// How long the output is still read after the command has ended.
+pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// What a reader thread sends: bytes it kept, or that the output went past
+/// [`OUTPUT_CAP`]. It hangs up at the end of the output.
+enum Piece {
+    Data(Vec<u8>),
+    Cut,
+}
+
+/// Reads `r` to its end on a thread, sending at most [`OUTPUT_CAP`] bytes; the
+/// rest is read and dropped, so the writer never blocks on a full pipe.
+fn read_capped(mut r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Piece> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut kept = 0usize;
+        let mut cut = false;
+        loop {
+            let n = match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let keep = n.min(OUTPUT_CAP - kept);
+            if keep > 0 {
+                kept += keep;
+                if tx.send(Piece::Data(buf[..keep].to_vec())).is_err() {
+                    break;
+                }
+            }
+            if keep < n && !cut {
+                cut = true;
+                if tx.send(Piece::Cut).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// A stream's output as collected by [`collect`].
+#[derive(Default)]
+struct Collected {
+    bytes: Vec<u8>,
+    /// Went past [`OUTPUT_CAP`].
+    cut: bool,
+    /// The reader reached the end of the output before the deadline.
+    complete: bool,
+}
+
+/// Takes what the reader sent until it hangs up or `deadline` passes.
+fn collect(rx: &std::sync::mpsc::Receiver<Piece>, deadline: Instant) -> Collected {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let mut c = Collected::default();
+    loop {
+        let next = match rx.try_recv() {
+            Ok(p) => Ok(p),
+            Err(TryRecvError::Disconnected) => Err(true),
+            Err(TryRecvError::Empty) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(p) => Ok(p),
+                Err(RecvTimeoutError::Disconnected) => Err(true),
+                Err(RecvTimeoutError::Timeout) => Err(false),
+            },
+        };
+        let piece = match next {
+            Ok(p) => p,
+            Err(complete) => {
+                c.complete = complete;
+                return c;
+            }
+        };
+        match piece {
+            Piece::Data(b) => c.bytes.extend_from_slice(&b),
+            Piece::Cut => c.cut = true,
+        }
+    }
+}
 
 impl Runner for RealRunner {
     fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new(&cmd.program);
         c.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        c.process_group(0);
         if cmd.clean_env {
             c.env_clear().env("PATH", CLEAN_PATH).env("LANG", "C");
         }
@@ -115,39 +209,48 @@ impl Runner for RealRunner {
                 let _ = sin.write_all(&data);
             });
         }
-        let mut so = child.stdout.take().expect("piped");
-        let mut se = child.stderr.take().expect("piped");
-        let to = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = so.read_to_end(&mut b);
-            b
-        });
-        let te = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = se.read_to_end(&mut b);
-            b
-        });
+        let to = read_capped(child.stdout.take().expect("piped"));
+        let te = read_capped(child.stderr.take().expect("piped"));
         let start = Instant::now();
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break Some(st);
             }
             if cmd.timeout.is_some_and(|t| start.elapsed() > t) {
+                // The child is not reaped yet, so its pid still names its group.
+                let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+                if pgid > 0 {
+                    // SAFETY: killpg only sends a signal.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                }
+                // The child itself, should it have left its group.
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let stdout = String::from_utf8_lossy(&to.join().unwrap_or_default()).into_owned();
-        let mut stderr = String::from_utf8_lossy(&te.join().unwrap_or_default()).into_owned();
-        let code = match status {
+        let deadline = Instant::now() + OUTPUT_GRACE;
+        let out = collect(&to, deadline);
+        let err = collect(&te, deadline);
+        let stdout = String::from_utf8_lossy(&out.bytes).into_owned();
+        let mut stderr = String::from_utf8_lossy(&err.bytes).into_owned();
+        let mut code = match status {
             Some(st) => st.code().unwrap_or(-1),
             None => {
                 stderr.push_str(&format!("\n{} timed out after {:?}", cmd.program, cmd.timeout.unwrap_or_default()));
                 124
             }
         };
+        if !(out.complete && err.complete) {
+            stderr.push_str(&format!("\n{}: output cut off: still open {OUTPUT_GRACE:?} after the command ended", cmd.program));
+        }
+        if out.cut || err.cut {
+            stderr.push_str(&format!("\n{}: output cut at {} MiB", cmd.program, OUTPUT_CAP >> 20));
+            if code == 0 {
+                code = 1;
+            }
+        }
         Ok(CmdOut { code, stdout, stderr })
     }
 }
@@ -416,6 +519,112 @@ mod tests {
         assert!(format!("{:#}", write_atomic(&out, b"new", 0o644).unwrap_err()).contains("cannot replace"));
         assert_eq!(entries(d.path()), ["conf"]);
         assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
+    }
+
+    /// Runs `cmd` through [`RealRunner`] on a thread and fails the test if the
+    /// runner has not returned within `limit`, so a runner that waits too long
+    /// shows as a failure, not a stuck test. Returns the output and the time taken.
+    fn run_within(cmd: Cmd, limit: Duration) -> (CmdOut, Duration) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(RealRunner.run(&cmd));
+        });
+        match rx.recv_timeout(limit) {
+            Ok(out) => (out.expect("the command starts"), start.elapsed()),
+            Err(_) => panic!("the runner had not returned after {limit:?}"),
+        }
+    }
+
+    fn sh(script: &str) -> Cmd {
+        Cmd::new("sh").args(["-c", script])
+    }
+
+    /// Whether the process `pid` has ended (gone, or a zombie waiting to be reaped).
+    fn ended(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    fn wait_ended(pid: i32) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) {
+            if ended(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A command that outlives its time limit is stopped with everything it
+    /// started, and the runner returns soon after the limit even though a
+    /// process the command started had its output open.
+    #[test]
+    fn a_command_past_its_time_limit_is_stopped_with_what_it_started() {
+        let (out, took) = run_within(sh("sleep 60 & echo $!; sleep 60").timeout_secs(1), Duration::from_secs(15));
+        assert_eq!(out.code, 124, "{out:?}");
+        assert!(took < Duration::from_secs(8), "took {took:?}");
+        assert!(out.stderr.contains("timed out"), "{out:?}");
+        let pid: i32 = out.stdout.trim().parse().expect("the started process's pid");
+        assert!(wait_ended(pid), "process {pid} started by the command still runs");
+    }
+
+    /// A stopped process the command started, with its output open, does not
+    /// keep the runner past the limit either.
+    #[test]
+    fn a_stopped_command_past_its_time_limit_is_stopped() {
+        let (out, took) = run_within(sh("sleep 60 & echo $!; kill -STOP $!; kill -STOP $$").timeout_secs(1), Duration::from_secs(15));
+        assert_eq!(out.code, 124, "{out:?}");
+        assert!(took < Duration::from_secs(8), "took {took:?}");
+        let pid: i32 = out.stdout.trim().parse().expect("the started process's pid");
+        assert!(wait_ended(pid), "process {pid} started by the command still runs");
+    }
+
+    /// A command that ends in time keeps what it started in the background (a
+    /// logon script may start a program), and the runner returns once the
+    /// output grace has passed, with the output written so far and the exit code.
+    #[test]
+    fn a_command_that_ends_leaves_what_it_started_and_the_runner_returns() {
+        for cmd in [sh("sleep 60 & echo $!; echo started; exit 3"), sh("sleep 60 & echo $!; echo started; exit 3").timeout_secs(30)] {
+            let (out, took) = run_within(cmd, Duration::from_secs(15));
+            assert_eq!(out.code, 3, "{out:?}");
+            assert!(took < OUTPUT_GRACE + Duration::from_secs(4), "took {took:?}");
+            let mut lines = out.stdout.lines();
+            let pid: i32 = lines.next().and_then(|l| l.parse().ok()).expect("the started process's pid");
+            assert_eq!(lines.next(), Some("started"), "{out:?}");
+            assert!(out.stderr.contains("output cut off"), "{out:?}");
+            assert!(!ended(pid), "the command's background process was stopped");
+            // SAFETY: only sends a signal to the sleep this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Ordinary commands: output, exit code and stdin as before, no notes added.
+    #[test]
+    fn an_ordinary_command_gives_its_output_and_exit_code() {
+        let (out, _) = run_within(sh("echo out; echo err >&2; exit 3").timeout_secs(30), Duration::from_secs(15));
+        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (3, "out\n", "err\n"));
+        let (out, _) = run_within(Cmd::new("cat").stdin("from stdin\n"), Duration::from_secs(15));
+        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (0, "from stdin\n", ""));
+        let (out, _) = run_within(sh("kill -KILL $$"), Duration::from_secs(15));
+        assert_eq!(out.code, -1, "{out:?}");
+    }
+
+    /// Output past the cap is cut, the rest is read and dropped (the command
+    /// does not block on a full pipe), and a cut output does not count as a
+    /// success.
+    #[test]
+    fn output_past_the_cap_is_cut_and_the_command_fails() {
+        let script = format!("head -c {} /dev/zero; echo done >&2", OUTPUT_CAP + 300_000);
+        let (out, _) = run_within(sh(&script).timeout_secs(30), Duration::from_secs(20));
+        assert_eq!(out.stdout.len(), OUTPUT_CAP);
+        assert!(out.stderr.starts_with("done\n") && out.stderr.contains("output cut at 16 MiB"), "{}", out.stderr);
+        assert_eq!(out.code, 1);
+        let (out, _) = run_within(sh(&format!("head -c {OUTPUT_CAP} /dev/zero")).timeout_secs(30), Duration::from_secs(20));
+        assert_eq!((out.code, out.stdout.len(), out.stderr.as_str()), (0, OUTPUT_CAP, ""));
     }
 }
 

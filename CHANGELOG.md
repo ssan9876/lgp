@@ -113,6 +113,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
+  with everything it started, and lgp no longer waits for its output past the limit:
+  once a command has ended, its output is read for at most 2 seconds more (a program it
+  left running in the background keeps running). Each of a command's stdout and stderr
+  keeps at most 16 MiB; a command whose output went past that counts as failed.
 - **Putting files back after a failed policy write**: when a step fails, lgp puts back
   the files it was changing. It no longer restores set-uid, set-gid or sticky bits or
   group and other write permission, from those files or from the originals it saved, and
