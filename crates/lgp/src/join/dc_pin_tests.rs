@@ -4,6 +4,7 @@
 //! a refresh and `lgp leave` try it first and fall back to discovery when it
 //! does not answer, and a refresh warns once for each change ([`preferred`]).
 //! The change watch's tests are in daemon.rs.
+use super::example_test_join_args as join_args;
 use super::*;
 use crate::ad::preferred::{self, Asker};
 use crate::ad::{discover::preferred_info_secs, AdSource};
@@ -51,19 +52,6 @@ fn domain() -> (tempfile::TempDir, Sys, FakeRunner) {
 fn dcb_down(fake: &FakeRunner) {
     fake.respond(&preferred_info(DCB), 1, "");
     fake.respond(&ldap(DCB), 255, NO_SERVER);
-}
-
-fn join_args(dc: Option<&str>) -> JoinArgs {
-    JoinArgs {
-        domain: "example.test".into(),
-        user: "Administrator".into(),
-        ou: None,
-        computer_name: None,
-        dc: dc.map(str::to_owned),
-        password_stdin: true,
-        no_install: true,
-        fully_qualified_names: false,
-    }
 }
 
 /// Joined without `--dc`, then lgp.toml given `domain_controller = "dcb..."`,
@@ -449,7 +437,8 @@ fn a_join_dc_that_cannot_be_removed_is_said_at_most_once() {
 /// reviewer's probe: a read-only domain controller's "Referral"), through the
 /// one adcli finds, with one warning naming the preferred one among leave's
 /// warnings. Every attempt's limit comes out of the step's 120 seconds, as
-/// without a preferred domain controller (bug #40, issue #70, is not fixed here).
+/// without a preferred domain controller. A domain controller that drops
+/// packets (bug #40, issue #70) is in silent_dc_tests.rs.
 #[test]
 fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
     const DOWN: u8 = 1;
@@ -479,7 +468,10 @@ fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
         assert_eq!(adcli_infos(&fake), [preferred_info(DCB)], "no discovery of lgp's own: adcli finds one");
         assert!(worst_case_secs(&fake) <= DELETE_SECS, "case {case}: {} s", worst_case_secs(&fake));
         if case != 0 {
-            assert_eq!(worst_case_secs(&fake), DELETE_SECS, "case {case}: what the attempts may take together");
+            // The check of the preferred one's LDAP port (when it answered
+            // `adcli info`) takes its share too, but is no command.
+            let check = if case == REFERRAL { crate::ad::discover::connect_timeout_secs(T) } else { 0 };
+            assert_eq!(worst_case_secs(&fake) + check, DELETE_SECS, "case {case}: what the attempts may take together");
         }
         let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: ") && l.contains(DCB)).collect();
         assert_eq!(warned.len(), usize::from(case != 0), "case {case}: {text}");
@@ -529,8 +521,9 @@ fn leave_retries_a_delete_by_adclis_exit_code() {
         fake.respond(&delete_through(DCB), code, &error);
         clear(&fake);
         let mut out = Vec::new();
-        leave(&sys, &LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false }, &mut out).unwrap();
+        let left = leave(&sys, &LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false }, &mut out);
         let text = String::from_utf8(out).unwrap();
+        assert_eq!(left.is_ok(), runs == 2, "exit {code}: an account not deleted fails leave (issue #70): {text}");
         let deletes = fake.cmds_of("adcli delete-computer");
         assert_eq!(deletes.len(), runs, "exit {code}: {:?}", fake.commands());
         let retried = text.contains("deleting it through the domain controller adcli finds instead");
@@ -540,7 +533,12 @@ fn leave_retries_a_delete_by_adclis_exit_code() {
             assert!(!text.contains("could not delete the computer account"), "the retry deleted it: {text}");
             assert!(worst_case_secs(&fake) <= DELETE_SECS);
         } else {
-            assert!(text.contains("could not delete the computer account: adcli: couldn't connect to example.test domain: Couldn't authenticate"), "{text}");
+            assert!(
+                text.contains(
+                    "    warning: could not delete the computer account LGP-UBU24 (adcli: couldn't connect to example.test domain: Couldn't authenticate"
+                ),
+                "{text}"
+            );
         }
     }
 }

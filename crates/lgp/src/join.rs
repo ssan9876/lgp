@@ -11,7 +11,7 @@ use crate::engine::Engine;
 use crate::hosts::{self, HOSTS};
 use crate::pam_setup::{self, Before};
 use crate::state::{self, DesiredFile, State};
-use crate::sys::{Cmd, Sys};
+use crate::sys::{Cmd, CmdOut, Sys};
 use crate::units;
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
@@ -350,6 +350,12 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let info = discover::adcli_info(sys, &domain, args.dc.as_deref(), NETWORK_TIMEOUT_SECS)?;
     let dc = args.dc.clone().unwrap_or(info.domain_controller.clone());
     say!(out, "    domain controller {dc}, site {}", info.computer_site.as_deref().unwrap_or("(none)"));
+    // adcli connects to the domain controller it is named without a bound of
+    // its own: one that answered `adcli info` and then stopped answering would
+    // hold `adcli join` to its time limit. Checked before the password is asked.
+    if let Err(e) = discover::ldap_port_accepts(&dc, NETWORK_TIMEOUT_SECS) {
+        bail!("cannot join through {dc}: {e:#}\nJoin through another domain controller with --dc <domain controller>.");
+    }
 
     let hostname = sys.read_string_opt("/proc/sys/kernel/hostname")?.unwrap_or_default().trim().to_owned();
     let computer = args.computer_name.clone().map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| default_computer_name(&hostname));
@@ -366,8 +372,13 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     save_record(sys, &mut st, &js)?;
 
     step(out, &format!("Creating computer account {computer}$"));
-    let mut cmd = Cmd::new("adcli")
-        .args(["join", &format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
+    // Through the domain controller `adcli info` found (or `--dc`), whose LDAP
+    // port was checked above: LDAPNETWORK_TIMEOUT does not bound adcli's
+    // connection to a named domain controller, so a domain controller that
+    // accepts the connection and then answers nothing holds adcli to the
+    // 180 seconds.
+    let mut cmd = discover::adcli("join", NETWORK_TIMEOUT_SECS)
+        .args([&format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
         .args([format!("--login-user={user}"), "--stdin-password".into(), format!("--computer-name={computer}"), format!("--host-fqdn={fqdn}")])
         .args([
             format!("--os-name={}", if distro.name.is_empty() { "Linux".into() } else { distro.name.clone() }),
@@ -750,7 +761,13 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// Leaves the domain, printing its progress on `out`. With `-U`, the computer
 /// account is deleted through the preferred domain controller when it
 /// answers, else (or when it fails as [`delete_elsewhere`] allows) through the
-/// one adcli finds, within [`DELETE_SECS`].
+/// one adcli finds, within [`DELETE_SECS`]. The preferred one must answer
+/// `adcli info` and accept a connection on its LDAP port, and its attempt
+/// gets a third of the time left; adcli's discovery has a bounded connect
+/// time ([`discover::adcli`]). When it could not be deleted, the
+/// local leave still finishes (lgp.toml is not kept for a retry, which would
+/// make lgp think the computer is still joined), a warning says how to delete
+/// it by hand, and leave fails (exit 1).
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let cfg = Config::require(sys)?;
     readable_record(sys)?;
@@ -808,11 +825,13 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     drop(lock);
 
+    // The computer account `-U` asked to delete, when it could not be: the
+    // local leave still finishes, and leave then fails (exit 1).
+    let mut undeleted = None;
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(out, &format!("Deleting computer account {}", cfg.computer_account));
         let delete = |dc: Option<&str>, secs: u64| {
-            let mut cmd = Cmd::new("adcli").args([
-                "delete-computer",
+            let mut cmd = discover::adcli("delete-computer", cfg.network_timeout_secs).args([
                 &format!("--domain={}", cfg.domain),
                 &format!("--login-user={}", login_name(user)),
                 "--stdin-password",
@@ -820,16 +839,29 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             if let Some(dc) = dc {
                 cmd = cmd.arg(format!("--domain-controller={dc}"));
             }
-            sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(secs))
+            // adcli that cannot be started is a delete that failed like any
+            // other (never tried again: no code of delete_elsewhere): the
+            // local leave still finishes.
+            sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(secs)).unwrap_or_else(|e| CmdOut {
+                code: -1,
+                stdout: String::new(),
+                stderr: format!("{e:#}"),
+            })
         };
         // Every attempt's time comes out of DELETE_SECS, so that the step's
         // worst case stays what it was without a preferred domain controller.
         let mut left = DELETE_SECS;
         let mut through = None;
         if let Some(preferred) = cfg.domain_controller.as_deref() {
+            // Its `adcli info`, then its LDAP port: adcli's connection to a
+            // named domain controller has no bound of its own (discover::adcli).
             left -= discover::preferred_info_secs(cfg.network_timeout_secs);
-            match discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs) {
-                Ok(_) => through = Some(preferred),
+            let answers = discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs).and_then(|_| {
+                left -= discover::connect_timeout_secs(cfg.network_timeout_secs);
+                discover::ldap_port_accepts(preferred, cfg.network_timeout_secs)
+            });
+            match answers {
+                Ok(()) => through = Some(preferred),
                 Err(e) => warnings.push(discover::preferred_dc_warning(
                     preferred,
                     &discover::first_line(&e),
@@ -839,7 +871,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
         }
         let deleted = match through {
             Some(dc) => {
-                let first = delete(Some(dc), left / 2)?;
+                // A third of the time: one that accepts the connection and
+                // then answers nothing leaves the rest to the fallback.
+                let first = delete(Some(dc), left / 3);
                 if first.ok() || !delete_elsewhere(first.code) {
                     first
                 } else {
@@ -848,13 +882,14 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
                         "the preferred domain controller {dc} did not delete the computer account ({}); deleting it through the domain controller adcli finds instead",
                         why.lines().next().unwrap_or_default()
                     ));
-                    delete(None, left - left / 2)?
+                    delete(None, left - left / 3)
                 }
             }
-            None => delete(None, left)?,
+            None => delete(None, left),
         };
         if !deleted.ok() {
-            say!(out, "    could not delete the computer account: {}", deleted.error_text());
+            warnings.push(not_deleted_warning(&cfg.domain, cfg.computer_name(), &deleted.error_text()));
+            undeleted = Some(cfg.computer_name().to_owned());
         }
     }
 
@@ -939,14 +974,55 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     if retry {
         say!(out, "Left {} with policy still to revert: fix the warnings above, then run `lgp leave` again.", cfg.domain);
+    } else if undeleted.is_some() {
+        say!(
+            out,
+            "Left {} on this computer, but its computer account is still in the domain. {INSTALLED_BINARY} was kept so the computer can join again.",
+            cfg.domain
+        );
     } else {
         say!(out, "Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+    }
+    if let Some(name) = undeleted {
+        // lgp.toml is gone (unless policy is left to revert): another `lgp leave
+        // -U` cannot retry the delete, so the warning says how to do it by hand.
+        bail!("the computer account {name} was not deleted from {}: delete it by hand (see the warning above)", cfg.domain);
     }
     Ok(())
 }
 
+/// The warning when `lgp leave -U` could not delete the computer account
+/// `name` from `domain` (adcli's `error`, on one line), with how to delete it
+/// by hand: once leave has finished, lgp.toml is gone, so another `lgp leave
+/// -U` cannot.
+fn not_deleted_warning(domain: &str, name: &str, error: &str) -> String {
+    let why = error.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    format!(
+        "could not delete the computer account {name} ({why}); delete it by hand: `adcli delete-computer --domain={domain} {name}`, or `Remove-ADComputer {name}` on Windows"
+    )
+}
+
+/// `lgp join example.test -U Administrator --password-stdin --no-install`,
+/// with `--dc` when `dc` is given: the join of dc_pin_tests and
+/// silent_dc_tests.
+#[cfg(test)]
+fn example_test_join_args(dc: Option<&str>) -> JoinArgs {
+    JoinArgs {
+        domain: "example.test".into(),
+        user: "Administrator".into(),
+        ou: None,
+        computer_name: None,
+        dc: dc.map(str::to_owned),
+        password_stdin: true,
+        no_install: true,
+        fully_qualified_names: false,
+    }
+}
+
 #[cfg(test)]
 mod dc_pin_tests;
+#[cfg(test)]
+mod silent_dc_tests;
 
 #[cfg(test)]
 mod tests {
