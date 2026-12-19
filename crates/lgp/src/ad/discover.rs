@@ -33,7 +33,8 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
 const INFO_SECS: u64 = 30;
 
 /// `adcli info` for `domain`, given after `--` so that no name can be read as
-/// one of adcli's options; adcli must report that domain back.
+/// one of adcli's options, within [`INFO_SECS`]; adcli must report that
+/// domain back.
 pub fn adcli_info(sys: &Sys, domain: &str, dc: Option<&str>, network_timeout_secs: u64) -> Result<DomainInfo> {
     info_within(sys, domain, dc, network_timeout_secs, INFO_SECS)
 }

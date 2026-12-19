@@ -377,7 +377,9 @@ const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
 /// waiting: it has its own ticket cache ([`crate::ad::WATCH_CCACHE`]), reused
 /// while valid, and writes nothing a refresh reads. It reads from the domain
 /// controller and site of the last computer refresh (so that both read the
-/// same SOMs) unless one is configured, with the naming contexts it found,
+/// same SOMs) unless one is configured (a preferred one: asked first, the one
+/// discovery finds when it fails, as a refresh does, but said at debug only;
+/// [`crate::ad::preferred`]), with the naming contexts it found,
 /// found again after a failed poll, every hour, or when the configured domain
 /// controller changed. When the refresh's domain controller does not answer
 /// (stopped, unreachable), it reads from the one a new discovery finds, with
@@ -1467,8 +1469,8 @@ pub(crate) mod tests {
         assert!(warned.len() == 1 && warned[0].contains("reading from dc9.corp.example.com"), "{refreshed:?}");
     }
 
-    /// The reviewer's probes of fa50a99: with the preferred domain controller
-    /// failing, the watch's checks log no warning of it at each check (the
+    /// With the preferred domain controller failing, the watch's checks log
+    /// no warning of it at each check (the
     /// network out: only the watch's own count of failed checks warns, once),
     /// and a ticket retry in one check does not ask it twice.
     #[test]

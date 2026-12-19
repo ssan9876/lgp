@@ -155,14 +155,15 @@ fn require_root(cli: &Cli) -> Result<()> {
 }
 
 /// Computer policy refresh: domain if joined and reachable, cache otherwise,
-/// Local Group Policy only if not joined.
+/// Local Group Policy only if not joined. The domain controller: the one
+/// `lgp join --dc` left for this refresh, else the preferred one of lgp.toml,
+/// else discovery's, each falling back to the next ([`AdSource::connect_after`]).
 pub fn update_machine(sys: &Sys, force: bool) -> Result<Rsop> {
     let _lock = engine::lock(sys)?;
     let cfg = Config::load(sys)?;
     let engine = Engine::new(sys, cfg.as_ref());
     match &cfg {
         None => engine.refresh(None, &Principal::Machine, None, vec![]),
-        // The first refresh after `lgp join --dc` asks the join's domain controller first.
         Some(c) => match AdSource::connect_after(sys, c, force, ad::preferred::Asker::Refresh, true) {
             Ok(src) => engine.refresh(Some(&src), &Principal::Machine, None, vec![]),
             Err(e) => {
@@ -200,7 +201,7 @@ fn user_refresh(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, yield_to:
     let cfg = Config::require(sys)?;
     let mut engine = Engine::new(sys, Some(&cfg));
     let principal = Principal::User { name: user.name.clone(), ccache: logon.as_ref().and_then(|l| l.ccache.clone()) };
-    // A logon never waits for a preferred domain controller that fails.
+    // A logon does not ask a preferred domain controller whose failure is recorded.
     let asker = if logon.is_some() { ad::preferred::Asker::Logon } else { ad::preferred::Asker::Refresh };
     engine.logon = logon;
     engine.yield_to = yield_to;

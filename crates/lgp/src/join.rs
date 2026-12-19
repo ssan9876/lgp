@@ -313,6 +313,8 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 }
 
 /// Joins this computer to `args.domain`, printing its progress on `out`.
+/// `args.dc` serves the join and its first refresh only ([`crate::ad::join_dc`]);
+/// it is never written to lgp.toml.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
@@ -745,7 +747,10 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
     out
 }
 
-/// Leaves the domain, printing its progress on `out`.
+/// Leaves the domain, printing its progress on `out`. With `-U`, the computer
+/// account is deleted through the preferred domain controller when it
+/// answers, else (or when it fails as [`delete_elsewhere`] allows) through the
+/// one adcli finds, within [`DELETE_SECS`].
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let cfg = Config::require(sys)?;
     readable_record(sys)?;
@@ -817,12 +822,8 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             }
             sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(secs))
         };
-        // The preferred domain controller first, as a refresh, and adcli's own
-        // choice of a writable one when it does not answer or refers the
-        // delete elsewhere (a read-only domain controller), never after a
-        // credential or permission error ([`delete_elsewhere`]). Every
-        // attempt's time comes out of DELETE_SECS, so that the step's worst
-        // case stays it.
+        // Every attempt's time comes out of DELETE_SECS, so that the step's
+        // worst case stays what it was without a preferred domain controller.
         let mut left = DELETE_SECS;
         let mut through = None;
         if let Some(preferred) = cfg.domain_controller.as_deref() {

@@ -320,6 +320,17 @@ fn the_fallback_adds_at_most_one_attempt_on_the_preferred_domain_controller() {
     assert_eq!(worst_case_secs(&fake), without);
 }
 
+/// [`joined_preferring_dcb`], with the worst case of a logon's discovery
+/// without a preferred domain controller: the cost a logon is held to.
+fn preferring_dcb_with_logon_cost(sys: &Sys, fake: &FakeRunner) -> (Config, u64) {
+    let mut cfg = joined_preferring_dcb(sys);
+    cfg.domain_controller = None;
+    clear(fake);
+    AdSource::discover(sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
+    cfg.domain_controller = Some(DCB.into());
+    (cfg, worst_case_secs(fake))
+}
+
 /// Once a failure of the preferred domain controller is recorded, a logon
 /// (the PAM hook's user refresh) does not ask it again, also once the failure
 /// is an hour old: its discovery costs what it does without a preferred
@@ -327,13 +338,7 @@ fn the_fallback_adds_at_most_one_attempt_on_the_preferred_domain_controller() {
 #[test]
 fn a_logon_does_not_ask_a_preferred_domain_controller_whose_failure_is_recorded() {
     let (_d, sys, fake) = domain();
-    let mut cfg = joined_preferring_dcb(&sys);
-    cfg.domain_controller = None;
-    clear(&fake);
-    AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
-    let without = worst_case_secs(&fake);
-    cfg.domain_controller = Some(DCB.into());
-
+    let (cfg, without) = preferring_dcb_with_logon_cost(&sys, &fake);
     dcb_down(&fake);
     AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
     let jdoe = crate::cse::UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
@@ -361,13 +366,7 @@ fn a_logon_does_not_ask_a_preferred_domain_controller_whose_failure_is_recorded(
 #[test]
 fn the_first_logon_after_a_failure_asks_the_preferred_domain_controller_once() {
     let (_d, sys, fake) = domain();
-    let mut cfg = joined_preferring_dcb(&sys);
-    cfg.domain_controller = None;
-    clear(&fake);
-    AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
-    let without = worst_case_secs(&fake);
-    cfg.domain_controller = Some(DCB.into());
-
+    let (cfg, without) = preferring_dcb_with_logon_cost(&sys, &fake);
     dcb_down(&fake);
     assert!(!sys.exists(preferred::RECORD), "nothing recorded yet");
     let mut costs = Vec::new();

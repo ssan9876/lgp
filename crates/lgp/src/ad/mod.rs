@@ -351,7 +351,8 @@ impl<'a> AdSource<'a> {
     /// (docs/LAB.md "Several domain controllers", row M5c). It logs nothing
     /// of it: the caller says the [`Discovered::note`] at its own level. So a
     /// refresh takes at most one attempt on the preferred domain controller
-    /// longer than one without it, once an hour while it fails, and a logon none.
+    /// longer than one without it, once an hour while it fails, and a logon
+    /// none once the failure is recorded.
     pub fn discover(sys: &Sys, cfg: &Config, ccache: &str, asker: preferred::Asker) -> Result<Discovered> {
         let found = || -> Result<Connection> {
             let info = discover::adcli_info(sys, &cfg.domain, None, cfg.network_timeout_secs)?;
