@@ -116,6 +116,8 @@ A computer with a short host name (cloud images): see
 * [docs/admin-guide.md](docs/admin-guide.md) — join and leave, the HTML report, user
   policy, slow links, refreshing from Windows, Group Policy Preferences, Security
   Settings, AppArmor and SELinux mode, trusted root certificates
+* [docs/policies.md](docs/policies.md) — every Linux policy: its GPMC path, options and
+  defaults, and registry names
 * [docs/troubleshooting.md](docs/troubleshooting.md) — what to collect when something
   fails, and common problems
 * [docs/upgrading.md](docs/upgrading.md) — how upgrades work, and the upgrade notes of
@@ -136,7 +138,6 @@ code.
 
 ## Documentation
 
-* [docs/policies.md](docs/policies.md) — every Linux policy: its GPMC path, options and defaults, and registry names
 * [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — what 1.0 keeps stable, and the semver rules
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works, file layout, how to add a policy
 * [docs/LAB.md](docs/LAB.md) — build a test domain on Hyper-V

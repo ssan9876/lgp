@@ -1,7 +1,9 @@
 # Administrator's guide
 
 How lgp applies each kind of Group Policy on Linux, and what it changes. Installing:
-[install.md](install.md). Problems: [troubleshooting.md](troubleshooting.md).
+[install.md](install.md). Problems: [troubleshooting.md](troubleshooting.md). Every
+policy under Administrative Templates > Linux, with its options, defaults and registry
+names: [policies.md](policies.md).
 
 * [Join and leave](#join-and-leave)
 * [The HTML report](#the-html-report)
