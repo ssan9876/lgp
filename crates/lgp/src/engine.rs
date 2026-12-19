@@ -496,7 +496,9 @@ impl<'a> Engine<'a> {
     /// the domain is unreachable (`errors` then says why); cached GPOs are used,
     /// and the RSOP keeps the watch fingerprint of the last online read, and when.
     /// What the source took in its stride (a cached GPO copy applied because
-    /// SYSVOL did not answer) joins `errors`, so the RSOP shows it.
+    /// SYSVOL did not answer) joins `errors`, so the RSOP shows it. A saved
+    /// result a newer lgp wrote fails it before anything changes where this
+    /// refresh would build on it (see `saved_result`).
     pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
         let scope = match principal {
             Principal::Machine => Scope::Machine,
