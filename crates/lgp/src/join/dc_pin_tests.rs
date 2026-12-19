@@ -462,11 +462,7 @@ fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
             dcb_down(&fake);
         }
         if case == REFERRAL {
-            fake.respond(
-                &format!("adcli delete-computer --domain=example.test --login-user=Administrator --stdin-password --domain-controller={DCB}"),
-                1,
-                "adcli: couldn't delete computer account: Referral",
-            );
+            fake.respond(&delete_through(DCB), 4, "adcli: couldn't delete computer account: Referral");
         }
         clear(&fake);
         let mut out = Vec::new();
@@ -502,77 +498,64 @@ fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
     assert_eq!(worst_case_secs(&fake), DELETE_SECS);
 }
 
-/// A wrong password at the preferred domain controller is not tried again
-/// elsewhere: a second attempt would count toward the account's lockout,
-/// and fail the same. `adcli delete-computer` runs once, and leave says it
-/// could not delete the account.
-#[test]
-fn leave_does_not_retry_a_delete_refused_for_its_credentials() {
-    let (_d, sys, fake) = domain();
-    joined_preferring_dcb(&sys);
-    fake.respond(
-        &format!("adcli delete-computer --domain=example.test --login-user=Administrator --stdin-password --domain-controller={DCB}"),
-        1,
-        "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Preauthentication failed",
-    );
-    clear(&fake);
-    let mut out = Vec::new();
-    leave(&sys, &LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false }, &mut out).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert_eq!(fake.cmds_of("adcli delete-computer").len(), 1, "{:?}", fake.commands());
-    assert!(text.contains("could not delete the computer account: adcli: couldn't connect to example.test domain: Couldn't authenticate"), "{text}");
-    assert!(!text.contains("deleting it through the domain controller adcli finds instead"), "{text}");
+/// The delete through `dc`, as leave runs it.
+fn delete_through(dc: &str) -> String {
+    format!("adcli delete-computer --domain=example.test --login-user=Administrator --stdin-password --domain-controller={dc}")
 }
 
-/// Which failures of the preferred domain controller's delete are tried
-/// through the one adcli finds: the domain controller's (a referral, a busy
-/// or unavailable server, no answer, a timeout, an unreachable KDC, clock
-/// skew), read from the cause only (never adcli's "couldn't connect" prefix,
-/// nor an OU in the DN); never the credentials' or the permissions', nor a
-/// message lgp does not know. The real adcli strings of the round-3 review.
+/// The delete through the preferred domain controller fails with adcli's
+/// exit code and AD's own text (round-4 review, from adcli's source): a
+/// referral (an RODC's two-line RefErr, under an OU whose name says
+/// "Locked"), a busy server and lgp's timeout are tried again through the
+/// domain controller adcli finds, with one warning; a refused login (AD's
+/// `data 52e`, a failed kinit) is not: `adcli delete-computer` runs once, as
+/// a second attempt would count toward the account's lockout.
+#[test]
+fn leave_retries_a_delete_by_adclis_exit_code() {
+    const PREFIX: &str = "adcli: deleting LGP-UBU24 in example.test domain failed: Couldn't delete computer account: CN=LGP-UBU24,OU=Locked Down Workstations,DC=example,DC=test: ";
+    let cases: [(i32, String, usize); 5] = [
+        (4, format!("{PREFIX}0000202B: RefErr: DSID-0310082F, data 0, 1 access points\n\tref 1: 'example.test'\n"), 2),
+        (4, format!("{PREFIX}00000033: SvcErr: DSID-03100750, problem 5001 (BUSY), data 0\n"), 2),
+        (124, "\nadcli timed out after 50s".into(), 2),
+        (
+            6,
+            "adcli: couldn't connect to example.test domain: Couldn't authenticate to active directory: 80090308: LdapErr: DSID-0C09041C, comment: AcceptSecurityContext error, data 52e, v4563".into(),
+            1,
+        ),
+        (3, "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Preauthentication failed".into(), 1),
+    ];
+    for (code, error, runs) in cases {
+        let (_d, sys, fake) = domain();
+        joined_preferring_dcb(&sys);
+        fake.respond(&delete_through(DCB), code, &error);
+        clear(&fake);
+        let mut out = Vec::new();
+        leave(&sys, &LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false }, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let deletes = fake.cmds_of("adcli delete-computer");
+        assert_eq!(deletes.len(), runs, "exit {code}: {:?}", fake.commands());
+        let retried = text.contains("deleting it through the domain controller adcli finds instead");
+        assert_eq!(retried, runs == 2, "exit {code}: {text}");
+        if runs == 2 {
+            assert!(!deletes[1].args.iter().any(|a| a.starts_with("--domain-controller")), "{deletes:?}");
+            assert!(!text.contains("could not delete the computer account"), "the retry deleted it: {text}");
+            assert!(worst_case_secs(&fake) <= DELETE_SECS);
+        } else {
+            assert!(text.contains("could not delete the computer account: adcli: couldn't connect to example.test domain: Couldn't authenticate"), "{text}");
+        }
+    }
+}
+
+/// Which exit codes of the preferred domain controller's delete are tried
+/// through the one adcli finds: 4 (ADCLI_ERR_DIRECTORY), 5
+/// (ADCLI_ERR_CONFIG) and lgp's timeout (124); never 6 (credentials), 3 (a
+/// failed kinit), 2, a usage error or anything else.
 #[test]
 fn a_delete_is_retried_elsewhere_only_for_the_domain_controllers_failure() {
-    const CONNECT: &str = "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: ";
-    let delete = |dn_ou: &str, cause: &str| format!("adcli: couldn't delete computer account: CN=LGP-UBU24,OU={dn_ou},DC=example,DC=test: {cause}");
-    let retried = [
-        delete("Linux", "Referral"),
-        delete("Locked Down Workstations", "Referral"),
-        delete("Password Exempt", "Referral"),
-        delete("Expired Leases", "Referral"),
-        delete("Linux", "Server is busy"),
-        delete("Linux", "Server is unavailable"),
-        delete("Linux", "Timed out"),
-        format!("{CONNECT}Clock skew too great"),
-        format!("{CONNECT}Cannot resolve network address for KDC in requested realm"),
-        format!("{CONNECT}Cannot contact any KDC for realm 'EXAMPLE.TEST'"),
-        "adcli: couldn't connect to example.test domain: Couldn't connect to host: Can't contact LDAP server".into(),
-        "adcli: couldn't connect to example.test domain: Couldn't connect to host: Connection refused".into(),
-        "adcli: couldn't connect to example.test domain: Couldn't connect to host: No route to host".into(),
-        // The runner's note on its own last line, after whatever adcli printed.
-        " * Using domain name: example.test\nadcli timed out after 50s".into(),
-        // No password sent yet: adcli found the named domain controller unusable.
-        "adcli: couldn't connect to example.test domain: Couldn't find usable domain controller".into(),
-    ];
-    for error in &retried {
-        assert!(delete_elsewhere(error), "{error}");
+    for code in [4, 5, 124] {
+        assert!(delete_elsewhere(code), "{code}");
     }
-    let refused = [
-        "adcli: couldn't connect to example.test domain: Couldn't authenticate to active directory: SASL(-1): generic failure: Invalid credentials".into(),
-        format!("{CONNECT}Client 'Administrator@EXAMPLE.TEST' not found in Kerberos database"),
-        format!("{CONNECT}Preauthentication failed"),
-        format!("{CONNECT}Password incorrect"),
-        format!("{CONNECT}Password has expired"),
-        format!("{CONNECT}Client's credentials have been revoked"),
-        format!("{CONNECT}Client's entry in database has expired"),
-        format!("{CONNECT}Key has expired"),
-        delete("Linux", "Insufficient access"),
-        delete("Timeouts", "Insufficient access"),
-        delete("Linux", "Server is unwilling to perform"),
-        "adcli: impossible de supprimer le compte".into(),
-        "something else entirely".into(),
-        String::new(),
-    ];
-    for error in &refused {
-        assert!(!delete_elsewhere(error), "{error}");
+    for code in [-1, 0, 1, 2, 3, 6, 7, 64, 125, 255] {
+        assert!(!delete_elsewhere(code), "{code}");
     }
 }

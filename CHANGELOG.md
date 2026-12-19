@@ -137,10 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that falls back warns, saying why the failure cannot be recorded.
   `lgp leave -U` deletes through the preferred domain controller when it answers, and
   lets adcli find a writable one when the delete through it fails because of that
-  domain controller (a referral from a read-only one, a busy or unavailable server,
-  no answer, a timeout, an unreachable KDC, clock skew), within the step's 120
-  seconds; any other failure, a credential or permission error included, is not
-  tried again, so a wrong password counts once toward lockout. Preference Files read
+  domain controller (adcli's exit code 4, such as a read-only domain controller's
+  referral or a busy server; 5, no usable domain controller; or lgp's timeout),
+  within the step's 120 seconds; any other failure, a refused login or permission
+  error included, is not tried again, so a wrong password counts once toward
+  lockout. Preference Files read
   a path on the domain name from the domain controller the refresh reads from.
   Computers joined with `--dc` need no change.
 - **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed

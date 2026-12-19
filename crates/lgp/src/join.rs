@@ -200,37 +200,36 @@ const NETWORK_TIMEOUT_SECS: u64 = 20;
 /// preferred domain controller's `adcli info` included.
 const DELETE_SECS: u64 = 120;
 
-/// Whether a delete the preferred domain controller failed is asked again of
-/// the one adcli finds: only when that domain controller was the trouble (a
-/// referral, as a read-only one gives, a busy or unavailable server, no
-/// answer, a timeout, a KDC it cannot reach, its clock, or adcli finding it
-/// unusable before any password is sent). Anything else is not
-/// tried again, a message lgp does not know included: a credential or
-/// permission error fails the same anywhere, and another attempt with a wrong
-/// password counts toward the account's lockout.
+/// Whether a delete the preferred domain controller failed, with `code`
+/// (adcli's exit code), is asked again of the one adcli finds: only when that
+/// domain controller was the trouble, never after a credential or permission
+/// error (it fails the same anywhere, and another attempt with a wrong
+/// password counts toward the account's lockout), nor after a code lgp does
+/// not know. The code, not the message: AD sends its own text (`0000202B:
+/// RefErr: ...`, `SvcErr: ... 5001 (BUSY)`), which adcli prints as it is.
 ///
-/// Only the cause is read: the last line (adcli's error, or the runner's
-/// timeout note), after its last `": "`. adcli's prefix ("couldn't connect to
-/// <domain> domain", also before a refused login) and the computer's DN (an
-/// OU may be named "Locked" or "Password") are never matched.
-fn delete_elsewhere(error: &str) -> bool {
-    const RETRIED: [&str; 12] = [
-        "referral",
-        "server is busy",
-        "server is unavailable",
-        "can't contact ldap server",
-        "timed out",
-        "timeout",
-        "connection refused",
-        "no route to host",
-        "cannot contact any kdc",
-        "cannot resolve network address for kdc",
-        "clock skew too great",
-        "couldn't find usable domain controller",
-    ];
-    let line = error.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
-    let cause = line.rsplit_once(": ").map_or(line, |(_, cause)| cause).trim().to_ascii_lowercase();
-    RETRIED.iter().any(|r| cause.contains(r))
+/// `adcli delete-computer` exits with `-res` (computer.c,
+/// adcli_tool_computer_delete, 1033-1050; line numbers of adcli's upstream
+/// source as read for issue #69), which comes to:
+/// - 4, ADCLI_ERR_DIRECTORY, retried: no LDAP connection or rootDSE read at
+///   the domain controller (adconn.c connect_and_lookup_naming, 984-1012),
+///   before any password is sent; and any LDAP error of the account's lookup
+///   or delete but insufficient access (adenroll.c 1367-1373, 1280-1287: a
+///   referral, a busy or unavailable server), after the login succeeded. No
+///   credential failure returns it.
+/// - 5, ADCLI_ERR_CONFIG, retried: no usable domain controller (adconn.c
+///   1145-1147), before any password; no such account (adenroll.c 3244-3248),
+///   after the login.
+/// - 124, lgp's own timeout ([`crate::sys`]), retried.
+/// - 6, ADCLI_ERR_CREDENTIALS, never: no password (adconn.c 330-332), the
+///   SASL bind refused (adconn.c 1202-1204, AD's `data 52e` included),
+///   insufficient access to delete (adenroll.c 1275-1278).
+/// - 3, ADCLI_ERR_FAIL, never: every failed kinit (adconn.c 791-792 replace
+///   the 6 or 4 of handle_kinit_krb5_code, 352-389), a wrong, expired or
+///   revoked password as much as a KDC it cannot reach or clock skew.
+/// - 2, ADCLI_ERR_UNEXPECTED, and anything else: never.
+fn delete_elsewhere(code: i32) -> bool {
+    matches!(code, 4 | 5 | 124)
 }
 
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
@@ -840,7 +839,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
         let deleted = match through {
             Some(dc) => {
                 let first = delete(Some(dc), left / 2)?;
-                if first.ok() || !delete_elsewhere(&first.error_text()) {
+                if first.ok() || !delete_elsewhere(first.code) {
                     first
                 } else {
                     let why = first.error_text();
