@@ -29,18 +29,32 @@ Server 2016-2022 ([LAB.md, section 7](LAB.md#7-samba-functional-levels-docker-la
 
 | Distribution | Windows Server 2025 | Samba 4.19 |
 |---|---|---|
-| Ubuntu 24.04 | tested: sections 4 and 5, upgrades, several domain controllers | tested: every level above, and two DCs |
-| Rocky Linux 9 | tested: sections 4 and 5, upgrades | tested: every level above, and two DCs |
-| Debian 13 | tested (1) | untested |
-| Ubuntu 22.04 | tested: the core rows of the [distribution matrix](LAB.md#distribution-matrix); row 39 fails (bug #28) | untested |
+| Ubuntu 24.04 | tested: sections 4 and 5, upgrades, several domain controllers (M5b, M5c fail: [below](#known-failures)) | tested: every level above, and two DCs (T5 failed in the first run, passes on a re-run: [below](#known-failures)) |
+| Rocky Linux 9 | tested: sections 4 and 5, upgrades (U4a: [below](#known-failures)) | tested: every level above, and two DCs |
+| Debian 13 | (1) | untested |
+| Ubuntu 22.04 | tested: the core rows of the [distribution matrix](LAB.md#distribution-matrix) (row 39 fails: [below](#known-failures)) | untested |
 | Debian 12 | tested: the core rows of the distribution matrix | untested |
-| AlmaLinux 10 | tested: the core rows of the distribution matrix; row 17 fails (bug #36) | untested |
-| Fedora 45 | tested: the core rows of the distribution matrix; row 17 fails (bug #36) | untested |
+| AlmaLinux 10 | tested: the core rows of the distribution matrix (row 17 fails: [below](#known-failures)) | untested |
+| Fedora 45 | tested: the core rows of the distribution matrix (row 17 fails: [below](#known-failures)) | untested |
 | SUSE, openSUSE; Arch | untested (join and the PAM hook are automatic) | untested |
 | Others | untested (dependencies and the PAM hook by hand) | untested |
 
-1. Named in the README's alpha notice as tested against Windows Server 2025;
-   [LAB.md](LAB.md) keeps no per-row results for it.
+1. The README's alpha notice names Debian 13 as tested against Windows Server 2025, but
+   [LAB.md](LAB.md) has no per-row results for Debian 13: no recorded lab run backs it.
+
+### Known failures
+
+Every row the lab recorded as failing in a combination marked tested above. The bug
+numbers of LAB.md are lgp's own bug ledger, not GitHub issue numbers.
+
+| Where | Row | What fails | Issue |
+|---|---|---|---|
+| Windows Server 2025, Ubuntu 22.04 | [distribution matrix](LAB.md#distribution-matrix), row 39 | over ssh the GPO's `PATH` is lost: sshd's own pam_env reads `/etc/environment` after lgp's (LAB.md bug #28) | no GitHub issue yet |
+| Windows Server 2025, AlmaLinux 10 and Fedora 45 | [distribution matrix](LAB.md#distribution-matrix), row 17 | `dnf remove lgp` also removes sssd, adcli and the other packages lgp pulled in, so domain logins stop (LAB.md bug #36) | no GitHub issue yet |
+| Windows Server 2025, Rocky Linux 9 | [upgrades](LAB.md#upgrades), U4a | the same `dnf remove lgp` problem (LAB.md bug #36); the row's own checks passed | no GitHub issue yet |
+| Windows Server 2025, two DCs, Ubuntu 24.04 | [several domain controllers](LAB.md#several-domain-controllers), M5b | with the site's DC dropping packets, `lgp leave` takes 124 s and keeps the computer account (LAB.md bug #40) | [#70](https://github.com/ssan9876/lgp/issues/70) |
+| Windows Server 2025, two DCs, Ubuntu 24.04 | [several domain controllers](LAB.md#several-domain-controllers), M5c | after `lgp join --dc`, every refresh stays on that DC and goes offline when it stops (LAB.md bug #39) | [#69](https://github.com/ssan9876/lgp/issues/69) |
+| Samba 4.19, two DCs, Ubuntu 24.04 | [section 7](LAB.md#7-samba-functional-levels-docker-lab), T5 | failed in the original run (the refresh went offline while the site's DC was stopped); passes on a re-run on main (b358219): `adcli info` 4-10 s, the refresh online from the other DC | [#68](https://github.com/ssan9876/lgp/issues/68) (closed) |
 
 What each family needs, and how join sets up PAM there:
 [install.md, Supported distributions](install.md#supported-distributions). Packages are

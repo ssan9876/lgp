@@ -17,7 +17,10 @@ import unicodedata
 
 FENCE = re.compile(r"^ {0,3}(```|~~~)")
 HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
-INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+# Link text may wrap onto the next lines of its paragraph, never across a blank line.
+INLINE_LINK = re.compile(
+    r"!?\[(?:[^\[\]\n]|\n(?![ \t]*\n)|\[[^\[\]\n]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)"
+)
 REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 HTML_ID = re.compile(r"<a\s+(?:name|id)=\"([^\"]+)\"", re.I)
@@ -40,16 +43,20 @@ def scan(path):
     """The anchors a file defines, and its links as (line number, target)."""
     anchors, links, seen = set(), [], {}
     fence = None
+    prose = []  # the file's lines, code blocks, code spans and reference definitions blanked
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
             m = FENCE.match(line)
             if m:
                 if fence is None:
                     fence = m.group(1)
                 elif m.group(1) == fence:
                     fence = None
+                prose.append("")
                 continue
             if fence is not None:
+                prose.append("")
                 continue
             h = HEADING.match(line)
             if h:
@@ -62,8 +69,14 @@ def scan(path):
             d = REF_DEF.match(text)
             if d:
                 links.append((n, d.group(1)))
-                continue
-            links.extend((n, t) for t in INLINE_LINK.findall(text))
+                text = ""
+            prose.append(text)
+    # Inline links over the whole text, so that one whose text wraps is still found;
+    # its line number is the line of its target.
+    whole = "\n".join(prose)
+    for m in INLINE_LINK.finditer(whole):
+        links.append((whole.count("\n", 0, m.start(1)) + 1, m.group(1)))
+    links.sort()
     return anchors, links
 
 

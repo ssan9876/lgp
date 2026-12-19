@@ -15,8 +15,8 @@ cat /etc/os-release; lgp --version
 ```
 
 Add the GPO setup from GPMC (Settings report: right-click the GPO > Save Report).
-Check the files for anything private before attaching them; in this lab there is
-nothing secret except the passwords you chose, which lgp never logs.
+Check the files for anything private before attaching them (host names, user names,
+addresses); lgp never logs passwords.
 
 A security problem goes to [SECURITY.md](../SECURITY.md), not to a public issue.
 
