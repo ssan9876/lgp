@@ -118,18 +118,23 @@ overrides:
     recommends:
       - nftables
       - libpam-pwquality
+  # One .rpm for the RHEL family and SUSE, with rpm's rich dependencies (rpm 4.13
+  # and later: RHEL 8+, every supported SUSE): "(RHEL name or SUSE name)", and
+  # "(x if authselect)" for what only the RHEL family's authselect setup uses.
+  # zypper refused the plain RHEL names (no authselect, krb5-workstation or
+  # openldap-clients on openSUSE Leap 16 and Tumbleweed).
   rpm:
     depends:
       - adcli
       - sssd
       - sssd-ad
       - sssd-tools
-      - krb5-workstation
-      - openldap-clients
+      - (krb5-workstation or krb5-client)
+      - (openldap-clients or openldap2-client)
       - samba-client
-      - oddjob
-      - oddjob-mkhomedir
-      - authselect
+      - (oddjob if authselect)
+      - (oddjob-mkhomedir if authselect)
+      - (authselect or pam-config)
       - cifs-utils
 
 # The package never enables, starts or configures anything, SSSD included:

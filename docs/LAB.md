@@ -461,42 +461,59 @@ bug; n/a says why the row does not apply. lgp commits: Ubuntu 22.04 and Debian 1
 `8972141` (0.1.0-alpha.8); AlmaLinux 10 and Fedora 45 ran `4afce8f` up to row 44,
 `f3f29b6` for rows 50-58, 70 and 112-117, and `e858d00` for rows 87-94, 16 and 17.
 
-| Row | Ubuntu 22.04 | Debian 12 | AlmaLinux 10.3 | Fedora 45 |
-|---|---|---|---|---|
-| 4 Join, `lgp result` | PASS | PASS | PASS | PASS |
-| 4 `lgp doctor` | n/a: lgp has no `doctor` subcommand | n/a | n/a | n/a |
-| 1-4 sudo, MOTD, Enforced, Block Inheritance | PASS | PASS | PASS | PASS |
-| 5 Security filtering | PASS | PASS | PASS | PASS |
-| 6 WMI filter (`ID`) | PASS | PASS | PASS | PASS |
-| 7 Firewall | PASS | PASS | PASS | PASS |
-| 8 SSH groups | PASS | PASS | PASS (1) | PASS |
-| 9 Install packages, services | PASS (2) | PASS (3) | PASS | PASS (3) |
-| 10-11 Startup and logon scripts | PASS | PASS | PASS | PASS |
-| 12 Unlink | PASS | PASS | PASS | PASS |
-| 13-14 Offline, `--force` | PASS | PASS | PASS | PASS |
-| 15 Environment | PASS | PASS | PASS | PASS |
-| 18, 20 Local Users and Groups | PASS | PASS | PASS | PASS |
-| 29, 31, 33 Scheduled Tasks | PASS | PASS | PASS | PASS |
-| 39 Environment preferences | FAIL: bug #28 (4) | PASS | PASS | PASS |
-| 42-44 Files, Folders | PASS | PASS | PASS | PASS |
-| 50-55 Account Policies | PASS | PASS | PASS | PASS (5) |
-| 57-58 Restricted Groups | PASS | PASS | PASS | PASS |
-| 70 Background user refresh | PASS (6) | PASS (6) | PASS (6) | PASS (6) |
-| 87 Time servers (88 too) | PASS | PASS | PASS | PASS |
-| 91-93 Automatic updates | PASS | PASS | PASS | PASS (7) |
-| 94 System journal | PASS | PASS | PASS | PASS |
-| 112 SELinux mode | n/a: no SELinux (lgp warns, changes nothing) | n/a: as Ubuntu | PASS | PASS |
-| 113 AppArmor complain mode | PASS | PASS | n/a: no AppArmor (lgp warns, changes nothing) | n/a: as Alma |
-| 114-117 Trusted root certificates | PASS | PASS | PASS | PASS |
-| 24, 16 `lgp leave` | PASS (8) | PASS (8) | PASS (8) | PASS (8) |
-| 17 Package removal | PASS | PASS | FAIL: bug #36 (9) | FAIL: bug #36 (9) |
+openSUSE Leap 16.0 and Tumbleweed 20261216 ran on 2026-12-19 the same way (both with
+SELinux enforcing, chronyd and NetworkManager), with the automatic PAM hook and lgp
+installed from the `.rpm` built from the branch (`zypper install --allow-unsigned-rpm`):
+`2baae63` from the join to row 70, `ea95a0a` for rows 87-117, 24, 16 and 17. Rows 5-12
+ran with Block Inheritance still on at `OU=Servers` (the lab script's undo after row 4
+did not take: on this DC `Set-GPInheritance -IsBlocked No` left the OU's `gPOptions` at
+1; the Arch run set `gPOptions` itself): the GPOs of those rows are linked to
+`OU=Servers` itself, so only the Parent GPO and the Default Domain Policy were missing;
+row 13 ran again once it was off. Arch Linux (cloud image of 2026-12-15, brought up to
+date with `pacman -Syu` on 2026-12-19: systemd 262, systemd-resolved and
+systemd-timesyncd, no SELinux or AppArmor) ran on 2026-12-19 with the automatic PAM hook,
+one client, adcli built from the AUR and lgp from the release tarball (`lgp join`):
+`96696c1` from the join to row 58, `db33230` for rows 50-55 again and for rows 70-117,
+24 and 16. Fixes: CHANGELOG.md.
+
+| Row | Ubuntu 22.04 | Debian 12 | AlmaLinux 10.3 | Fedora 45 | openSUSE Leap 16.0 | openSUSE Tumbleweed | Arch Linux |
+|---|---|---|---|---|---|---|---|
+| 4 Join, `lgp result` | PASS | PASS | PASS | PASS | PASS (10) | PASS (10, 11) | FAIL, fixed; PASS (19) |
+| 4 `lgp doctor` | n/a: lgp has no `doctor` subcommand | n/a | n/a | n/a | n/a | n/a | n/a |
+| 1-4 sudo, MOTD, Enforced, Block Inheritance | PASS | PASS | PASS | PASS | PASS (12) | PASS (12) | PASS |
+| 5 Security filtering | PASS | PASS | PASS | PASS | PASS | PASS | PASS (20) |
+| 6 WMI filter (`ID`) | PASS | PASS | PASS | PASS | PASS | PASS | PASS (20) |
+| 7 Firewall | PASS | PASS | PASS | PASS | PASS | PASS | PASS (20) |
+| 8 SSH groups | PASS | PASS | PASS (1) | PASS | PASS (1) | PASS (1) | PASS (1) |
+| 9 Install packages, services | PASS (2) | PASS (3) | PASS | PASS (3) | PASS (3) | PASS (3) | PASS (3) |
+| 10-11 Startup and logon scripts | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 12 Unlink | PASS | PASS | PASS | PASS | PASS (12) | PASS (12) | PASS (3) |
+| 13-14 Offline, `--force` | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 15 Environment | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 18, 20 Local Users and Groups | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 29, 31, 33 Scheduled Tasks | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 39 Environment preferences | FAIL: bug #28 (4) | PASS | PASS | PASS | PASS | PASS | PASS (21) |
+| 42-44 Files, Folders | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 50-55 Account Policies | PASS | PASS | PASS | PASS (5) | PASS (13) | PASS (13, 5) | PASS (22, 5) |
+| 57-58 Restricted Groups | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 70 Background user refresh | PASS (6) | PASS (6) | PASS (6) | PASS (6) | PASS (6) | PASS (6) | PASS (6) |
+| 87 Time servers (88 too) | PASS | PASS | PASS | PASS | PASS (14) | PASS (14) | PASS |
+| 91-93 Automatic updates | PASS | PASS | PASS | PASS (7) | n/a: Debian and RHEL only (15) | n/a (15) | n/a (15) |
+| 94 System journal | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| 112 SELinux mode | n/a: no SELinux (lgp warns, changes nothing) | n/a: as Ubuntu | PASS | PASS | PASS | PASS | n/a: as Ubuntu |
+| 113 AppArmor complain mode | PASS | PASS | n/a: no AppArmor (lgp warns, changes nothing) | n/a: as Alma | n/a: as Alma | n/a: as Alma | n/a: AppArmor not enabled (lgp warns, changes nothing) |
+| 114-117 Trusted root certificates | PASS | PASS | PASS | PASS | PASS (16) | PASS (16) | PASS (16) |
+| 24, 16 `lgp leave` | PASS (8) | PASS (8) | PASS (8) | PASS (8) | PASS (8, 17) | PASS (8, 17) | PASS (8, 23) |
+| 17 Package removal | PASS | PASS | FAIL: bug #36 (9) | FAIL: bug #36 (9) | PASS (18) | PASS (18) | n/a: no package (23) |
 
 1. AlmaLinux's cloud-init user is not in `wheel` (its sudo comes from
    `/etc/sudoers.d/90-cloud-init-users`), so the row's own warning applies: add the local
    admin to `wheel` before restricting SSH to `sudo`/`wheel`, or it is locked out.
 2. Ubuntu 22.04 ships htop already; the rest of the row (cron disabled, put back) held.
 3. Debian 12's and Fedora 45's cloud images have no cron: install `cron` / `cronie`
-   first. On every client the second service name (`cron` or `crond`) warns that the
+   first (on Arch install `cronie` and enable it: the package leaves it disabled, and a
+   disabled unit shows nothing when the GPO disables it; enabled, it was disabled and
+   stopped, and enabled and running again after the unlink). On every client the second service name (`cron` or `crond`) warns that the
    unit does not exist, as expected.
 4. Over ssh on Ubuntu 22.04 the GPO's `PATH` is lost: Debian-family `/etc/pam.d/sshd`
    reads `/etc/environment` (pam_env) after `common-session`, and Ubuntu's sets `PATH`.
@@ -521,6 +538,81 @@ bug; n/a says why the row does not apply. lgp commits: Ubuntu 22.04 and Debian 1
 9. `dnf remove lgp` also removes sssd, adcli and the other packages the lgp package
    pulled in (dnf's `clean_requirements_on_remove`), so the domain user's ssh login
    fails; the warning, the local admin's login and the re-enable hint on reinstall held.
+10. zypper refused the `.rpm` before `3355516` ("nothing provides `authselect`"); its
+    dependencies now name the SUSE packages too. A build without a signature needs
+    `zypper install --allow-unsigned-rpm`. The cloud images' user is not in `wheel`, as on
+    Alma (1). Join put lgp's PAM lines in `/etc/pam.d` copies of `login`, `remote` and
+    `sshd`; before `bc18a2d` also of `ksu`, `run_init`, `vlock` and Tumbleweed's
+    `systemd-run0`, which are no logon.
+11. Tumbleweed's SELinux policy (20261211) does not let SSSD read the
+    `/etc/krb5.conf.d/crypto-policies` link, so the first join failed at `systemctl
+    restart sssd`. With the local module in [install.md](install.md#supported-distributions)
+    the join was run again and passed, but that retry had left out `/etc/nsswitch.conf`,
+    so no domain user was known (fixed in `6aa1015`). The rows ran after a leave and a new
+    join with the fixed build.
+12. openSUSE's own sudoers has `ALL ALL=(ALL) ALL` with `Defaults targetpw` (anyone may
+    run anything as root with root's password), so `sudo -l -U lgp-asmith` lists `(ALL)
+    ALL` before, during and after the GPO; lgp's rule is the `(ALL : ALL) ALL` line, gone
+    after the unlink. Before `79dcc93` the SSH and sudo rows failed: openSUSE has
+    `sshd_config` and `sudoers` only in `/usr/etc`, and lgp read `/etc`'s.
+13. Lockout (rows 51 and 52) and password history (row 54) are n/a: lgp sets up
+    pam_faillock and pam_pwhistory only with pam-auth-update or authselect, and `lgp
+    result` says "not applied" for them ([install.md](install.md) says so too). Password
+    quality (row 50), the ages (row 53) and the revert (row 55) held. There is no
+    `/etc/login.defs`: before `ef28ade` lgp reported the ages for new accounts applied and
+    wrote nothing; it now writes `/etc/login.defs.d/60-lgp.defs`.
+14. chronyd reads `/usr/etc/chrony.conf` there: before `750293c` lgp found no chrony and
+    set no servers. Now its servers go to `/etc/chrony.d/lgp.conf`, and a copy of
+    `/usr/etc/chrony.d/pool.conf` with the pool commented out, in `/etc/chrony.d`, turns
+    off openSUSE's pool. chrony took the DC as its source; Not Configured removed both
+    files and the openSUSE pool came back. The vendor files were not touched.
+15. lgp's Automatic Updates is for Debian, Ubuntu and the RHEL family: on SUSE and Arch it
+    reports Not applicable for Security, Off and Disabled and changes nothing.
+16. Before `2baae63` Trusted Root Certificates was Not applicable on SUSE and Arch. It now
+    writes `/etc/pki/trust/anchors/lgp-<sha1>.pem` and runs `update-ca-certificates` (on
+    Arch `/etc/ca-certificates/trust-source/anchors`, with `update-ca-trust extract`). The
+    AD enterprise root was the DC's own CA (`ssander-DC-01-CA`), already published: no lab
+    root was added to the domain's Certification Authorities, since another lab used the
+    domain at the same time. The rest (the GPO root, the leaf refused as not a CA, the
+    admin's `corp.pem` kept, Disabled and Not Configured) held as on the others.
+17. `/etc/pam.d` was the same as before the join. `/etc/motd` came back as the `x` that
+    row 13's first try wrote while no GPO managed it, which lgp then kept as the original.
+18. `zypper remove lgp` removes lgp only (zypper keeps what it pulled in), so domain logins
+    kept working; the warning and the re-enable hint on reinstall held.
+19. Arch has adcli only in the AUR, not in its repositories: `lgp join` stopped at
+    `pacman -S ... adcli` ("target not found"). From `74b0e1a` it installs only what is
+    missing, takes an adcli from the AUR, and without one stops before pacman with the
+    AUR's address (checked on the VM). With adcli built from the AUR (`makepkg -si`,
+    0.9.3.1.r1.g9c31bb0) the join from the tarball passed: it installed sssd only, put
+    lgp's PAM lines in `/etc/pam.d/system-login` and `system-auth`, and trusted the AD
+    enterprise root. As on Alma (1), the local admin was put in `wheel` before row 8.
+20. One Arch client, so each row's other case ran on the same one: security filtering
+    with the filter group empty ("Denied (Security)", the Parent MOTD), a WMI filter
+    `ID = 'debian'` ("Denied (WMI Filter) ... evaluated to false"), and row 7's ports
+    probed from the Proxmox host (22 and 443 open, 8080 blocked). Row 7 first failed with
+    nft's "cache initialization failed": `pacman -Syu` had replaced the running kernel's
+    modules (7.3.8 by 7.3.9), so nf_tables could not load; after a reboot it passed.
+    That is Arch's, not lgp's; rows 8 and 9 of that refresh exited 1 for it.
+21. systemd 262 gives services its own `PATH` (`/usr/local/sbin:/usr/local/bin:/usr/bin`):
+    neither `DefaultEnvironment=` nor `ManagerEnvironment=` changes it (checked with a
+    drop-in of its own). `systemd-run` saw `ACME_HOME`, which is what the row checks
+    there, but not `/opt/acme/bin`; ssh had both.
+22. Lockout (rows 51 and 52) and password history (row 54) are n/a, as on SUSE (13):
+    `lgp result` says "not applied". Arch's own `system-auth` runs pam_faillock with its
+    built-in `deny = 3`, so lt1 was locked after three wrong passwords and jdoe's failures
+    were recorded too (and OpenSSH's per-source penalties reset the fourth connection);
+    neither is lgp's. Password quality was "written, but not enforced": Arch has no
+    pam_pwquality (lt1 changed to a 10-character password, and rows 51-55 then failed
+    on lt1's changed password). Before `db33230` the hint said to install Debian's
+    `libpam-pwquality`; it now says to install `libpwquality` and add
+    `password requisite pam_pwquality.so retry=3` before `pam_unix.so` in `system-auth`.
+    Done so, rows 50-55 ran again with new local users: the 10-character password was
+    refused, the ages and the revert held, and both logins worked after the unlink.
+23. No package: lgp came from the tarball, so row 17 has nothing to remove; leave kept
+    `/usr/sbin/lgp` and said so ("was kept so the computer can join again"), and removed
+    the units it had written. `/etc/pam.d` differed from before the join only by
+    `sssd-shadowutils` (from the sssd package) and the pam_pwquality line of (22).
+    `/etc/motd` is gone, as before the join (no package owns it on Arch).
 
 ### Several domain controllers
 

@@ -134,6 +134,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   domain controller's referral), within the step's 120 seconds. Preference Files read
   a path on the domain name from the domain controller the refresh reads from.
   Computers joined with `--dc` need no change.
+- **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed
+  (nothing provides `authselect`; `krb5-workstation` and `openldap-clients` have other
+  names there). Its dependencies now name both families' packages with rpm's rich
+  dependencies (`(krb5-workstation or krb5-client)`, `(openldap-clients or
+  openldap2-client)`, `(authselect or pam-config)`, oddjob only with authselect), so
+  `zypper install ./lgp-<version>-1.x86_64.rpm` pulls in what `lgp join` installs on
+  SUSE, and dnf on Rocky 8 and 9, AlmaLinux 10 and Fedora 45 pulls in the same packages
+  as before.
+- **SSH Server and sudo policies on openSUSE Tumbleweed and Leap 16**: these ship
+  `sshd_config` and `sudoers` only in `/usr/etc`. The SSH Server policies failed
+  ("/etc/ssh/sshd_config does not include /etc/ssh/sshd_config.d/*.conf") and wrote
+  nothing, and sudo rules came with a false warning that sudo ignores them. lgp now reads
+  the file the program reads (`/etc`'s, else `/usr/etc`'s); the vendor files include
+  `/etc/ssh/sshd_config.d` and `/etc/sudoers.d`, so the policies apply.
+- **`lgp join` on Arch Linux stopped at `pacman -S ... adcli`** ("target not found"):
+  adcli is not in Arch's repositories, only in the AUR, and `pacman -S` refuses it even
+  when it is installed from there. Join now leaves out the packages already installed
+  (`pacman -Q`), takes an adcli from the AUR or built by hand, and without one stops
+  before pacman runs, naming https://aur.archlinux.org/packages/adcli.
+- **Time servers on openSUSE Tumbleweed and Leap 16**: chronyd reads
+  `/usr/etc/chrony.conf` there (there is no `/etc/chrony.conf`), so lgp found no chrony,
+  warned "neither chrony nor systemd-timesyncd is installed" and set no time servers.
+  lgp now finds the vendor file, writes its servers to `/etc/chrony.d/lgp.conf`, and,
+  when the distribution's servers are to go, writes a copy of
+  `/usr/etc/chrony.d/pool.conf` with its pool commented out as
+  `/etc/chrony.d/pool.conf`, which chrony reads instead; nothing below `/usr` is written,
+  and leave deletes both.
+- **Trusted Root Certificates on SUSE and Arch**: the policy was "Not applicable" there
+  ("no supported system trust store"), so neither GPO roots nor the AD enterprise roots
+  were trusted. lgp now writes `/etc/pki/trust/anchors/lgp-<sha1>.pem` and runs
+  `update-ca-certificates` on SUSE, and `/etc/ca-certificates/trust-source/anchors/lgp-<sha1>.pem`
+  with `update-ca-trust extract` on Arch.
+- **The password quality hint on Arch Linux**: when pam_pwquality is not in the PAM
+  password stack, `lgp result` said "install libpam-pwquality", Debian's package. Arch
+  has neither the module nor the line, so the hint now says to install `libpwquality` and
+  add `password requisite pam_pwquality.so retry=3` before `pam_unix.so` in
+  `/etc/pam.d/system-auth`; other distributions without it are told to add
+  `pam_pwquality.so` to the password stack.
+- **`ksu`, `run0`, `run_init` and `vlock` are no logon**: on openSUSE Leap 16 and
+  Tumbleweed their PAM files include `common-session`, so join added lgp's session
+  hook to them, and `ksu <domain user>` or `run0 -u <domain user>` would have applied
+  that user's policy and started their logon scripts (`su` and `sudo` do not). lgp's
+  hook now ignores them, as it ignores su and sudo, and join leaves their files alone.
+- **Password ages for new accounts on openSUSE Tumbleweed and Leap 16**: there is no
+  `/etc/login.defs` there (shadow-utils reads `/usr/etc/login.defs`, then
+  `/etc/login.defs.d`), and lgp reported *Maximum password age* as applied ("PASS_MAX_DAYS
+  42 for new accounts") while it wrote nothing. lgp now writes `PASS_MAX_DAYS` and
+  `PASS_MIN_DAYS` to `/etc/login.defs.d/60-lgp.defs` when there is no `/etc/login.defs`,
+  and deletes the file when no GPO sets them; `UID_MIN`, `UID_MAX` and `PASS_WARN_AGE`
+  are read from the vendor file. With neither file nor directory, the ages are reported
+  skipped. When the administrator makes or deletes `/etc/login.defs` while a GPO sets
+  the ages, they move to the file now in use: they leave the drop-in (left behind, they
+  would override `/etc/login.defs`), which is deleted when nothing else is in it (lines
+  the administrator added stay, with a warning when lgp had not recorded the file), and lgp records which file each saved line came
+  from, so a revert puts back the administrator's own `PASS_MAX_DAYS` instead of deleting it.
+- **A join run again after a failed one lost `sss` in `/etc/nsswitch.conf`**: the
+  failed attempt had added it, so the retry left the file out of what it writes and
+  put back the file from before the join (on Tumbleweed and Leap 16 it deleted the
+  file it had written): no domain user was known. The retry now keeps the file;
+  `lgp leave` still restores the one from before the first attempt.
 - **`lgp join` and `lgp leave` no longer stop part way when their output's reader goes
   away**: with `lgp join ... | head`, or `ssh host sudo lgp join ...` (no terminal) whose
   connection closed during a join, the next progress line panicked ("failed printing to

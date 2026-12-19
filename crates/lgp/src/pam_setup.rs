@@ -24,14 +24,12 @@ const DEBIAN_PROFILES: &[(&str, &str, &str)] =
 
 /// SUSE ships nsswitch.conf here (Tumbleweed, Leap 16); /etc/nsswitch.conf, when
 /// there is one, is used instead.
+#[cfg(test)]
 const VENDOR_NSSWITCH: &str = "/usr/etc/nsswitch.conf";
 
 /// nsswitch.conf as glibc reads it: /etc's, else SUSE's vendor file.
 pub fn nsswitch_text(sys: &Sys) -> Result<Option<String>> {
-    match sys.read_string_opt("/etc/nsswitch.conf")? {
-        Some(t) => Ok(Some(t)),
-        None => sys.read_string_opt(VENDOR_NSSWITCH),
-    }
+    Ok(sys.read_etc_or_vendor("/etc/nsswitch.conf")?.map(|(_, text)| text))
 }
 
 const AUTHSELECT_PROFILE_DIR: &str = "/etc/authselect/custom/lgp";
