@@ -525,31 +525,54 @@ fn leave_does_not_retry_a_delete_refused_for_its_credentials() {
 }
 
 /// Which failures of the preferred domain controller's delete are tried
-/// through the one adcli finds: the domain controller's (a referral, no
-/// answer, a timeout), never the credentials' or the permissions'.
+/// through the one adcli finds: the domain controller's (a referral, a busy
+/// or unavailable server, no answer, a timeout, an unreachable KDC, clock
+/// skew), read from the cause only (never adcli's "couldn't connect" prefix,
+/// nor an OU in the DN); never the credentials' or the permissions', nor a
+/// message lgp does not know. The real adcli strings of the round-3 review.
 #[test]
 fn a_delete_is_retried_elsewhere_only_for_the_domain_controllers_failure() {
-    for retried in [
-        "adcli: couldn't delete computer account: Referral",
-        "adcli: couldn't connect to example.test domain: Couldn't find usable domain controller",
-        "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Cannot contact any KDC for realm 'EXAMPLE.TEST'",
-        "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)",
-        "\nadcli timed out after 50s",
-        "Connection refused",
-        "No route to host",
-    ] {
-        assert!(delete_elsewhere(retried), "{retried}");
+    const CONNECT: &str = "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: ";
+    let delete = |dn_ou: &str, cause: &str| format!("adcli: couldn't delete computer account: CN=LGP-UBU24,OU={dn_ou},DC=example,DC=test: {cause}");
+    let retried = [
+        delete("Linux", "Referral"),
+        delete("Locked Down Workstations", "Referral"),
+        delete("Password Exempt", "Referral"),
+        delete("Expired Leases", "Referral"),
+        delete("Linux", "Server is busy"),
+        delete("Linux", "Server is unavailable"),
+        delete("Linux", "Timed out"),
+        format!("{CONNECT}Clock skew too great"),
+        format!("{CONNECT}Cannot resolve network address for KDC in requested realm"),
+        format!("{CONNECT}Cannot contact any KDC for realm 'EXAMPLE.TEST'"),
+        "adcli: couldn't connect to example.test domain: Couldn't connect to host: Can't contact LDAP server".into(),
+        "adcli: couldn't connect to example.test domain: Couldn't connect to host: Connection refused".into(),
+        "adcli: couldn't connect to example.test domain: Couldn't connect to host: No route to host".into(),
+        // The runner's note on its own last line, after whatever adcli printed.
+        " * Using domain name: example.test\nadcli timed out after 50s".into(),
+        // No password sent yet: adcli found the named domain controller unusable.
+        "adcli: couldn't connect to example.test domain: Couldn't find usable domain controller".into(),
+    ];
+    for error in &retried {
+        assert!(delete_elsewhere(error), "{error}");
     }
-    for refused in [
-        "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Preauthentication failed",
-        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Password incorrect",
-        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Password has expired",
-        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Client's credentials have been revoked",
-        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Client's entry in database has expired",
-        "adcli: couldn't delete computer account: CN=LGP-UBU24,OU=Linux,DC=example,DC=test: Insufficient access",
-        "something else entirely",
-        "",
-    ] {
-        assert!(!delete_elsewhere(refused), "{refused}");
+    let refused = [
+        "adcli: couldn't connect to example.test domain: Couldn't authenticate to active directory: SASL(-1): generic failure: Invalid credentials".into(),
+        format!("{CONNECT}Client 'Administrator@EXAMPLE.TEST' not found in Kerberos database"),
+        format!("{CONNECT}Preauthentication failed"),
+        format!("{CONNECT}Password incorrect"),
+        format!("{CONNECT}Password has expired"),
+        format!("{CONNECT}Client's credentials have been revoked"),
+        format!("{CONNECT}Client's entry in database has expired"),
+        format!("{CONNECT}Key has expired"),
+        delete("Linux", "Insufficient access"),
+        delete("Timeouts", "Insufficient access"),
+        delete("Linux", "Server is unwilling to perform"),
+        "adcli: impossible de supprimer le compte".into(),
+        "something else entirely".into(),
+        String::new(),
+    ];
+    for error in &refused {
+        assert!(!delete_elsewhere(error), "{error}");
     }
 }

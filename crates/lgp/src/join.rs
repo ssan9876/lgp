@@ -202,33 +202,35 @@ const DELETE_SECS: u64 = 120;
 
 /// Whether a delete the preferred domain controller failed is asked again of
 /// the one adcli finds: only when that domain controller was the trouble (a
-/// referral, as a read-only one gives, no answer, or a timeout). Never for a
-/// credential or permission error: another attempt with a wrong password
-/// counts toward the account's lockout, and fails the same anywhere.
+/// referral, as a read-only one gives, a busy or unavailable server, no
+/// answer, a timeout, a KDC it cannot reach, its clock, or adcli finding it
+/// unusable before any password is sent). Anything else is not
+/// tried again, a message lgp does not know included: a credential or
+/// permission error fails the same anywhere, and another attempt with a wrong
+/// password counts toward the account's lockout.
+///
+/// Only the cause is read: the last line (adcli's error, or the runner's
+/// timeout note), after its last `": "`. adcli's prefix ("couldn't connect to
+/// <domain> domain", also before a refused login) and the computer's DN (an
+/// OU may be named "Locked" or "Password") are never matched.
 fn delete_elsewhere(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    let refused = [
-        "preauthentication failed",
-        "password",
-        "credentials have been revoked",
-        "expired",
-        "locked",
-        "insufficient access",
-        "permission denied",
-        "access denied",
-    ];
-    let unreachable = [
+    const RETRIED: [&str; 12] = [
         "referral",
-        "can't contact",
-        "cannot contact",
-        "couldn't connect",
-        "couldn't find usable domain controller",
+        "server is busy",
+        "server is unavailable",
+        "can't contact ldap server",
         "timed out",
+        "timeout",
         "connection refused",
         "no route to host",
-        "network is unreachable",
+        "cannot contact any kdc",
+        "cannot resolve network address for kdc",
+        "clock skew too great",
+        "couldn't find usable domain controller",
     ];
-    !refused.iter().any(|s| error.contains(s)) && unreachable.iter().any(|s| error.contains(s))
+    let line = error.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    let cause = line.rsplit_once(": ").map_or(line, |(_, cause)| cause).trim().to_ascii_lowercase();
+    RETRIED.iter().any(|r| cause.contains(r))
 }
 
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
@@ -838,7 +840,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
         let deleted = match through {
             Some(dc) => {
                 let first = delete(Some(dc), left / 2)?;
-                if first.ok() || !delete_elsewhere(&format!("{}\n{}", first.stderr, first.stdout)) {
+                if first.ok() || !delete_elsewhere(&first.error_text()) {
                     first
                 } else {
                     let why = first.error_text();

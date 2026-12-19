@@ -64,11 +64,13 @@ again; the change watch logs it at debug only. When `/run/lgp` cannot be written
 nothing is remembered: every refresh asks the preferred domain controller again, and
 every one that falls back warns, saying that lgp cannot record the failure and why.
 `lgp leave -U` deletes the computer account through the preferred domain controller
-when it answers `adcli info`; when it does not, or the delete through it fails for
-want of an answer, a timeout or a referral (a read-only domain controller), adcli
+when it answers `adcli info`; when it does not, or the delete through it fails
+because of that domain controller (a referral from a read-only one, a busy or
+unavailable server, no answer, a timeout, a KDC it cannot reach, clock skew), adcli
 finds a writable one itself, and leave's warnings name the preferred domain
-controller and why. A delete refused for the credentials (a wrong or expired
-password, a locked account) or for permissions is not tried again: a second attempt
+controller and why. Any other failure is not tried again: one refused for the
+credentials (a wrong or expired password, a locked or unknown account) or for
+permissions, and one lgp does not recognise. A second attempt with a wrong password
 would count toward the account's lockout. The delete's attempts share the 120
 seconds the step had before.
 
