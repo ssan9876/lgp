@@ -189,8 +189,10 @@ scripts still run, as on Windows); it exits 1 only when it cannot run the phase.
 
 A reader that closes standard output early (`lgp result --json | head -1`) is no
 error: `lgp result`, `update`, `admx` and `policies` stop printing and exit with the
-command's own code, with nothing on standard error. `lgp join` and `lgp leave` print
-progress that is not covered yet.
+command's own code, with nothing on standard error. `lgp join` and `lgp leave` drop
+what they cannot print and run to the end, exiting with their own code; their log
+warnings still go to standard error. A closed standard error does not change the exit
+code either: the `lgp: <message>` line is dropped.
 
 ## 4. Machine-readable output
 

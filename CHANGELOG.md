@@ -169,6 +169,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   put back the file from before the join (on Tumbleweed and Leap 16 it deleted the
   file it had written): no domain user was known. The retry now keeps the file;
   `lgp leave` still restores the one from before the first attempt.
+- **`lgp join` and `lgp leave` no longer stop part way when their output's reader goes
+  away**: with `lgp join ... | head`, or `ssh host sudo lgp join ...` (no terminal) whose
+  connection closed during a join, the next progress line panicked ("failed printing to
+  stdout: Broken pipe", exit 101), which could leave a join or leave half done (packages
+  installed, keytab written, PAM or SSSD half configured). Both now drop the lines they
+  cannot print and run to the end with their own exit code. An interactive ssh session
+  that drops still sends SIGHUP, which ends lgp where it is: run a long join in `tmux`,
+  `screen` or `nohup`. A closed standard error no longer turns a command's exit code into
+  101 either: the `lgp: <message>` line is dropped and the command exits 1.
 - **A refresh that could not read the domain undid every domain GPO when the saved result
   was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
   no result. That covers a damaged one, and one a newer lgp wrote (a higher
@@ -292,8 +301,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refresh at once (the wait is logged with the older lgp's pid); a lock on it is ignored
   unless `/proc/locks` lists an older lgp running as root as its holder (a user who
   opened it before the upgrade, also one who then started a set-uid program, or a holder
-  the kernel does not list on two checks in a row), and it is made 0600. Not yet checked
-  in the lab: that the logon hook may take the new lock on Rocky with SELinux enforcing.
+  the kernel does not list on two checks in a row), and it is made 0600. Checked on Rocky 9
+  with SELinux enforcing: the logon hook (ssh, console, GDM) makes and takes the new lock
+  on a fresh boot before the daemon, and waits for an older lgp during an upgrade. That is
+  for a domain user under the default `semanage login` mapping (`unconfined_t`); users
+  mapped to `user_u` or `staff_u` are untested ([LAB.md, SELinux](docs/LAB.md#selinux-rocky-9)).
 - **Any local user could make a refresh run out of memory**: lgp read the files it
   manages whole, and the user's own environment file
   (`/etc/lgp/user-environment/<uid>.sh`, User Configuration > Preferences > Environment)

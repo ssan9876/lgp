@@ -14,7 +14,8 @@
 //! - The close hook claims it and runs the logoff scripts inside the session,
 //!   as on Windows.
 //! - Where the close hook cannot read lgp's files (RHEL with SELinux enforcing:
-//!   sshd runs the close hook in its own domain, `sshd_t`, which may not read
+//!   the login program runs the close hook in its own domain, `sshd_t` for ssh,
+//!   `local_login_t` at the console, `xdm_t` for GDM, which may not read
 //!   `/run/lgp` or `/var/lib/lgp`), it exits quietly. The lgp daemon watches the
 //!   recorded sessions, and once logind has ended one (its record is gone, or
 //!   it is closing) and the close hook has not claimed it within a few

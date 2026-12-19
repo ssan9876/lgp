@@ -358,7 +358,8 @@ Things worth watching closely because they are guesses until tested:
   logind's `/run/systemd/sessions/<id>` shows the closing session as `STATE=closing`;
   and whether GDM's session makes the mount visible in Files. On Rocky with SELinux
   (row 34): that the open hook (in the user's context) may write `/run/lgp/sessions`,
-  and that the daemon picks up the ended session. The `Drives.xml` fixture is hand-written to
+  and that the daemon picks up the ended session (both held on Rocky 9.9:
+  [SELinux](#selinux-rocky-9)). The `Drives.xml` fixture is hand-written to
   GPMC's format: save the real one from SYSVOL and compare (attribute names, `useLetter`).
 * **Scheduled Tasks** (rows 29-33): the `ScheduledTasks.xml` fixture
   (`crates/lgp/src/cse/gpp/scheduled_tasks/fixtures/`) is hand-written. Compare the
@@ -385,7 +386,8 @@ Things worth watching closely because they are guesses until tested:
   `session opened for user ... (login:session)` line in the journal and no "session N
   ended; running its logoff work" from the daemon while the user stays logged on. On systemd 259 that re-runs the environment generators and drops what
   they no longer print; check 252 (Rocky 9) and 255 (Ubuntu 24.04), and SELinux on
-  Rocky (the hook runs from pam_exec).
+  Rocky (the hook runs from pam_exec; held for ssh, console and GDM logons on systemd 252:
+  [SELinux](#selinux-rocky-9)).
 * **User environment variables** (row 41): that the systemd user generator in
   `/etc/systemd/user-environment-generators/` runs (check `systemctl --user
   show-environment` after a fresh login with no lingering user manager), and whether
@@ -851,6 +853,84 @@ another domain, SYSVOL behind AD, the watch's failover, all tested under
 [Several domain controllers](#several-domain-controllers)) and the signed apt and dnf
 repositories (#67, packaging only).
 
+### SELinux (Rocky 9)
+
+The refresh lock moved to `/run/lgp-refresh.lock` (the old `/run/lgp.lock` is still
+taken after it, and its holder's `/proc/<pid>/exe` and `status` read to tell an older lgp
+from anything else), and the user manager is reloaded through `setpriv` (`systemctl
+--user`, as the user). Both were checked on 2026-12-19 with SELinux enforcing, on a
+Proxmox cloud image of Rocky Linux 9.9 (kernel 5.14.0-741.37, selinux-policy-targeted
+38.1.86, systemd 252, OpenSSH 9.9p1, SSSD 2.9.9; 1.25 GB of RAM and no display for every
+check but M2, which ran with 2 GB and a display, `qm set --vga std`) joined to Windows
+Server 2025 (DC-01, `ssander.local`) in `OU=selinux,OU=lgp-test`. lgp was `633f4bb`,
+built as package `0.1.0-alpha.8.se` so that it sorts after alpha.8: `cargo build
+--release --locked --target x86_64-unknown-linux-musl`, then `packaging/build.sh
+0.1.0-alpha.8.se x86_64 target/x86_64-unknown-linux-musl/release/lgp <out dir>` (the
+`.rpm`, installed with `dnf`; U1 upgrades to it from alpha.8). Two user GPOs were linked to
+that OU: row 25's drive (`\\dc-01.ssander.local\lgp-se-home\%LogonUser%`, H:, *Remove
+this item...*) and row 34's logoff script with *User environment variables*
+`ACME_MODE` and `EDITOR`. The domain user logged on with a password over ssh, at the
+serial console (agetty, `login`), and through GDM's automatic logon. An audit rule
+(`-a always,exit -F arch=b64 -S execve -F exe=/usr/sbin/lgp -k lgpexec`) showed the
+SELinux domain of every lgp start. "No AVC" means `ausearch --input-logs -m
+avc,user_avc,selinux_err` over the step found no denial naming lgp, apart from the one
+in (3) (over ssh, without `--input-logs`, `ausearch` reads its standard input and finds
+nothing).
+
+| Check | Rocky 9.9, enforcing |
+|---|---|
+| L1: fresh boot with `lgp.service` disabled (no daemon, no lock file): first ssh password logon of the domain user | PASS: the hook made `/run/lgp-refresh.lock` and `/run/lgp.lock` (`-rw------- root`, `unconfined_u:object_r:var_run_t`), applied the user's policy (drive mapped, variables in the shell and the user manager); logon 2.9 s; no AVC (1) |
+| L2: the same after another fresh boot, with a console logon first | PASS: the same, logon 2.1 s (1) |
+| L3: then `systemctl enable --now lgp` | PASS: the daemon took the same locks, and ran the logoff work of the session that ended while it was not running ("session 5 ended; running its logoff work": the logoff script, the drive disconnected) |
+| Row 25 | PASS: `//dc-01.ssander.local/lgp-se-home/lgp-se-jdoe` at `/media/lgp-se-jdoe/Home Drive`, `vers=3.1.1,sec=krb5,cruid=<uid>`, `drwx------` of the user, `~/Home Drive` linked to it; the file written there is on the DC, owned by `SSANDER\lgp-se-jdoe`; "applied Drive map H:" |
+| Row 26 | PASS: still mounted after the second session's logout; unmounted 13 s after the last, by the daemon; no session record left, the link left dangling |
+| Row 27 | PASS (2): key logon: "not connected: lgp-se-jdoe has no Kerberos ticket"; the comma item "not a share lgp can connect: it contains a comma"; the *Connect as* password: the MS14-025 warning, H: connected with the user's ticket |
+| Row 28 | PASS: nothing mounted, `~/Home Drive` "removed" |
+| Row 34 | PASS: the logoff script ran once, 14 s after the logout ("session 19 ended; running its logoff work"), the share unmounted; one AVC, the hook's (3) |
+| U1: upgrade window: alpha.8's `lgp -v update` holding `/run/lgp.lock`, run as a transient service (`sudo systemd-run --unit lgp-old-hold -p Type=exec /usr/sbin/lgp -v update`: `unconfined_service_t`, as `lgp.service`) and stopped with `kill -STOP` once `/proc/locks` lists it as the holder of `/run/lgp.lock`'s inode; `dnf upgrade` to the branch's package | PASS: the holder's program read `/usr/sbin/lgp (deleted)`; the restarted service's `lgp update` held the new lock and waited; an ssh logon then waited 15 s and refreshed nothing (4) |
+| U2: the same with `lgp.service` stopped (the new lock free): an ssh logon; `lgp -v update` by hand | PASS: the hook took the new lock, saw the older lgp and waited (no refresh at once: the user's result kept its earlier time); the update by hand logged "waiting for lgp process 6664, an older lgp, to release /run/lgp.lock" |
+| U3: `/proc/<pid>/exe` and `status` of that holder read in `sshd_t` and `local_login_t` (copies of `readlink` and `grep` labelled `sshd_exec_t` / `login_exec_t`, run with `runcon`) | PASS: both read in both domains (`/usr/sbin/lgp (deleted)`, `Uid: 0`; exit codes for `local_login_t`, which may not write to the ssh session's pipe), no AVC for the reads (only `execmem` for the probe's own `grep -P`); the policy allows it (`allow login_pgm domain:file read`, `lnk_file read`, also for `xdm_t`) (5) |
+| U4: `kill -CONT` | PASS: the old refresh ended (unit result `success`), the service started, the pending logoff work ran |
+| M1: user manager reload at a console logon: the manager running from an ssh session, `ACME_MODE` changed in the GPO, then a console logon | PASS: the manager logged "Reloading." at the logon and `systemctl --user show-environment` had the new value; "Environment (user)" OK with no warning; no `systemd-stdio-bridge` session; no AVC at the logon |
+| M2: the same at a GDM logon: `gdm` and `gnome-shell` 40 installed (316 MB to download), GDM's automatic logon of the user (`gdm-autologin`, Wayland) (6) | PASS: the manager reloaded, `gnome-shell` had the new `ACME_MODE`, no warning, no AVC at the logon; at the logoff (gdm stopped) the hook's AVC (3) and the daemon's logoff work 15 s later |
+
+1. The logon hook does not run in the login program's domain. `/etc/pam.d/sshd`, `login` and
+   `gdm-autologin` call `pam_selinux.so open` before `session include password-auth` (or
+   `system-auth`), which holds lgp's `pam_exec` line, so lgp starts in the user's
+   context: `unconfined_u:unconfined_r:unconfined_t` for a domain user under the default
+   `semanage login` mapping (hence the files' `unconfined_u`). The logoff hook runs after
+   `pam_selinux.so close`, in `sshd_t`, `local_login_t` or `xdm_t`. The daemon makes the
+   locks as `system_u:object_r:var_run_t` when it starts first. A domain user mapped to a
+   confined SELinux user (`user_u`, `staff_u`) was not tested. The only other denials of
+   the lab were SSSD's own `adcli` (`sssd_t`), about a minute after each boot, also with
+   lgp disabled: `getattr` on debugfs, devpts, devtmpfs, hugetlbfs, pstore and tracefs,
+   `read` of `customizable_types`.
+2. Rocky's SSSD keeps the user's ticket in `KCM:` across sessions, so a key logon soon
+   after a password logon still has one: run `kdestroy -A` as the user first.
+3. At every logoff the hook in `sshd_t` (`local_login_t` at the console, `xdm_t` for GDM)
+   is denied `read` of its session record: `avc: denied { read } ... name="<session id>"
+   scontext=system_u:system_r:sshd_t ... tcontext=unconfined_u:object_r:var_run_t
+   tclass=file`, which setroubleshoot also reports ("SELinux is preventing /usr/sbin/lgp
+   from read access on the file 19"). The hook then exits and the daemon does the logoff
+   work, as row 34 and the [admin guide](admin-guide.md#logoff-under-selinux) say. It is
+   the only lgp denial of the lab, one per logoff.
+4. The lock wait is 15 s at logon; then the hook gives up ("another policy refresh is
+   still running"): the shell kept the variables of the previous refresh (their file
+   stays), the drive was not mapped for that session. This is the upgrade lab's U2a
+   behaviour, not SELinux's.
+5. lgp never takes the lock in those domains: run as `sshd_t` or `local_login_t` (lgp
+   labelled `sshd_exec_t` or `login_exec_t`, `runcon`), `lgp -v update` stopped at "cannot
+   open /run/lgp-refresh.lock: Permission denied" (`write` on `var_run_t` denied), and the
+   logoff hook stops earlier, at its session record (3).
+6. GDM's automatic logon was set in `/etc/gdm/custom.conf`: `AutomaticLoginEnable=True`
+   and `AutomaticLogin=lgp-se-jdoe` under `[daemon]`; the default target stayed
+   `multi-user.target` and `gdm` was started by hand (`systemctl start gdm`). SSSD's GPO
+   access control denies GDM's automatic logon of a domain user
+   (`pam_sss(gdm-autologin:account): Access denied ... 6`) until the line
+   `ad_gpo_map_interactive = +gdm-autologin` is in the `[domain/ssander.local]` section of
+   `/etc/sssd/sssd.conf` (set by hand for the lab, then `systemctl restart sssd`);
+   `gdm-password`, a logon at the login screen, is in SSSD's default list.
+
 ## 6. When something fails
 
 What to collect for a bug report, and common problems:
@@ -896,9 +976,10 @@ Rocky Linux 9.9 clients; each cell is both clients, `orchid run` ids in brackets
 | 15: environment variable and proxy | PASS | PASS | PASS | PASS |
 | 16: `leave -U Administrator` | PASS | PASS | PASS | PASS |
 
-**Two domain controllers** (`rows.sh --two-dc 2016`, run #428): dc02 joined as a
-DC in a site `Branch`, rocky01's address in `Branch`, ubu01's in the default site.
-Every row above passes again with both DCs up (both clients), and:
+**Two domain controllers** (`rows.sh --two-dc 2016`): dc02 joined as a DC in a site
+`Branch`, rocky01's address in `Branch`, ubu01's in the default site. First run #428
+(2026-12-16, lgp at 5923c11); re-run on main `b358219` on 2026-12-19, "0 failed".
+Every row above passes again with both DCs up (both clients), and, in the re-run:
 
 | Row | ubu01 (default site, dc01's) | rocky01 (site Branch, dc02's) |
 |---|---|---|
@@ -906,21 +987,42 @@ Every row above passes again with both DCs up (both clients), and:
 | T2: `lgp result` shows that site | PASS (reads from dc01) | PASS (reads from dc02) |
 | T3: a GPO linked to the site `Branch` | PASS (not applied) | PASS (applied) |
 | T4: a GPO made on dc01 reaches dc02 (directory by DRS, SYSVOL by rsync) | PASS | PASS |
-| T5: dc01 stopped, the resolver asks dc02's DNS first: refresh online from dc02 | **FAIL**: `adcli info` timed out after lgp's 30 s, the refresh ran offline; bug `dc-down-slow-dns` | PASS (1 s) |
-| T5b: dc01 stopped, the resolver asks the stopped dc01's DNS first | PASS, but 173 s | PASS, but 145 s |
+| T5: dc01 stopped, the resolver asks dc02's DNS first: refresh online from dc02 | PASS (15 s): `adcli info` 4.0-10.4 s, `lgp update` 6.8-7.8 s | PASS (2 s): `adcli info` 0.8 s, `lgp update` 1.2 s |
+| T5b: dc01 stopped, the resolver asks the stopped dc01's DNS first | PASS, but 126 s: `adcli info` 21.9 s, `lgp update` 117 s | PASS, but 141 s: `adcli info` 9.0-10.0 s, `lgp update` 131-132 s |
 
-T5 fails where the computer's own site has no DC left: `adcli info` took 15 to 35 s
-on ubu01 in these runs (about 1 s on rocky01, whose site DC is up), around lgp's
-30-second limit; most likely adcli waits for the site's stopped DC before it takes
-dc02. Why T5b passed on ubu01 although every lookup waits for the stopped DC first
-(hence two to three minutes) was not established: the timing sits on that limit. Behind Docker's own resolver (127.0.0.11), which asks the
-stopped DC first on every query, both clients ran offline: `rows.sh` points the
-clients' resolver at the DCs directly for T5 and T5b, as a host's resolver would be.
-T5 and T5b were measured before `13bffea` (section 5, *Several domain controllers*,
-row M3b), which bounds each of adcli's connections to a DC; whether it fixes T5 is not
-known until `rows.sh --two-dc` runs again: a stopped container's address may fail fast
-(no ARP answer) rather than wait for SYN retries, and a slow DNS lookup is not bounded
-by it.
+How T5 and T5b were measured: the time in brackets is `rows.sh`'s, one `lgp update` per
+row. A second script then built the same two-DC lab, stopped dc01 and timed, on each
+client, `LDAPNETWORK_TIMEOUT=5 adcli info corp.example.com` (the connect bound lgp
+itself gives adcli at the default network timeout) and `lgp update`: five runs each for
+T5, two for T5b. Every run exited 0, and every refresh was online, "(from
+dc02.corp.example.com)". With both DCs up, `adcli info` took 0.8 s on each client.
+
+T5 failed in the first run, before `13bffea` (section 5, *Several domain controllers*,
+row M3b), which bounds each of adcli's connections to a DC: on ubu01, whose site has no
+DC left, `adcli info` took 15 to 35 s, around lgp's 30-second limit, and the refresh
+ran offline (bug `dc-down-slow-dns`, [#68](https://github.com/ssan9876/lgp/issues/68),
+closed after the re-run). The re-run did **not** reproduce that 15-35 s case, so it is
+not shown fixed either. Why it did not recur is not known. Both runs stopped the same
+dc01 container; between them `13bffea` landed, which limits each of adcli's connections
+to a DC (5 s at lgp's default network timeout). That ubu01's `adcli info` took 10.4 s in
+four of five T5 runs, about two of those 5 s limits, suggests its connections to dc01
+now wait out that limit rather than run on. That a stopped container's address fails
+fast (no ARP answer) is a guess, not measured. `13bffea` limits connections, not DNS
+lookups, so a slow lookup is not limited by it.
+
+T5b's long updates (117 s on ubu01, 131 s on rocky01, against 7 s and 1.2 s in T5) are
+flagged, not explained by measurement: no step timed out, and the per-lookup cost was
+not timed. The likely cause is the resolver, not a timeout path in lgp: with the
+stopped dc01 first in `resolv.conf`, every name lookup of the refresh asks dc01 first
+and waits for it to fail before dc02 answers, so the cost grows with the number of
+lookups. Those update times need no task of their own while the refresh stays online.
+`adcli info` does: ubu01's took 21.9 s in T5b, close to lgp's 30 s limit. If dc01's
+packets were dropped instead (each lookup waiting out the resolver's 5 s timeout), it
+may pass the limit and the refresh go offline. Task `lab-t5-drop-dc` follows this up,
+a re-run with an iptables DROP on dc01. Behind Docker's own resolver
+(127.0.0.11), which asks the stopped DC first on every query, both clients ran offline
+in the first run: `rows.sh` points the clients' resolver at the DCs directly for T5 and
+T5b, as a host's resolver would be.
 
 What the Samba lab taught, beyond lgp:
 

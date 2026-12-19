@@ -3,6 +3,9 @@
 //! Joins Linux computers to Active Directory and applies Group Policy to them
 //! the way Windows does: same GPOs, same GPMC, same precedence rules.
 
+// println! and friends are refused outside tests (clippy.toml, disallowed-macros).
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
+
 mod ad;
 mod config;
 mod cse;
@@ -44,6 +47,14 @@ use sys::Sys;
 macro_rules! out {
     ($($arg:tt)*) => {
         writeln!(exit::Stdout, $($arg)*)?
+    };
+}
+
+/// `eprintln!` that drops a line standard error cannot take (its reader went
+/// away), so that the command still ends with its own exit code, not a panic's 101.
+macro_rules! to_stderr {
+    ($($arg:tt)*) => {
+        let _ = writeln!(std::io::stderr(), $($arg)*);
     };
 }
 
@@ -217,11 +228,11 @@ fn run(cli: Cli) -> Result<Exit> {
     match &cli.command {
         Command::Join(args) => {
             require_root(&cli)?;
-            join::join(&sys, args)?;
+            join::join(&sys, args, &mut exit::Stdout)?;
         }
         Command::Leave(args) => {
             require_root(&cli)?;
-            join::leave(&sys, args)?;
+            join::leave(&sys, args, &mut exit::Stdout)?;
         }
         Command::Update { force, user, .. } => {
             require_root(&cli)?;
@@ -239,7 +250,7 @@ fn run(cli: Cli) -> Result<Exit> {
         Command::Result { user, html: Some(out), all_users, .. } => {
             let c = rsop_html::collect(&sys, user.as_deref(), *all_users)?;
             for note in &c.unreadable {
-                eprintln!("lgp: warning: left out of the report: {note}");
+                to_stderr!("lgp: warning: left out of the report: {note}");
             }
             let report = rsop_html::render_html(&c, &rsop_html::HostInfo::read(&sys)?);
             if rsop_html::write_report(out, &report, &mut exit::Stdout)? {
@@ -352,7 +363,7 @@ fn main() {
     match run(cli) {
         Ok(exit) => exit.exit(),
         Err(e) => {
-            eprintln!("lgp: {e:#}");
+            to_stderr!("lgp: {e:#}");
             Exit::Failed.exit()
         }
     }
