@@ -19,7 +19,9 @@
 //! * **Folders other users can write to** (Computer Configuration): lgp works
 //!   only in folders root owns that no one else can write to. In a sticky one
 //!   that root owns (`/tmp`), it also changes entries root owns, which other
-//!   users cannot rename or delete. Anywhere else it only creates new files
+//!   users cannot rename or delete, except a file with more than one link
+//!   (its other names are outside the folder lgp checked); a file it opens
+//!   there is checked again on the open file. Anywhere else it only creates new files
 //!   and folders (`O_EXCL`, `O_NOFOLLOW`), and refuses the rest.
 //! * **Writes are atomic**: a temporary file in the same folder, created with
 //!   `O_EXCL|O_NOFOLLOW`, then renamed over the target.
@@ -163,6 +165,8 @@ pub struct Meta {
     /// Device and inode: which file or folder this is.
     pub dev: u64,
     pub ino: u64,
+    /// How many names (hard links) it has.
+    pub nlink: u64,
 }
 
 impl Meta {
@@ -266,7 +270,7 @@ fn check(r: libc::c_int) -> io::Result<()> {
     }
 }
 
-// dev_t and ino_t are u64 on the supported targets, not on every libc.
+// dev_t, ino_t and nlink_t are u64 on some supported targets, not on every libc.
 #[allow(clippy::unnecessary_cast)]
 fn meta_of(st: &libc::stat) -> Meta {
     let kind = match st.st_mode & libc::S_IFMT {
@@ -275,7 +279,16 @@ fn meta_of(st: &libc::stat) -> Meta {
         libc::S_IFLNK => Kind::Symlink,
         _ => Kind::Other,
     };
-    Meta { kind, mode: st.st_mode & 0o7777, uid: st.st_uid, gid: st.st_gid, size: st.st_size.max(0) as u64, dev: st.st_dev as u64, ino: st.st_ino as u64 }
+    Meta {
+        kind,
+        mode: st.st_mode & 0o7777,
+        uid: st.st_uid,
+        gid: st.st_gid,
+        size: st.st_size.max(0) as u64,
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        nlink: st.st_nlink as u64,
+    }
 }
 
 fn lstat_at(dir: &OwnedFd, name: &str) -> io::Result<Option<Meta>> {
@@ -355,13 +368,37 @@ impl Walk {
         }
     }
 
-    /// May an existing entry `m` (at `shown`) of a folder trusted `dir` be changed, replaced or deleted?
+    /// May an existing entry `m` (at `shown`) of a folder trusted `dir` be
+    /// read, changed, replaced or deleted? In a shared folder, an entry that
+    /// is not a folder must have one link: other names of it could be anywhere.
     fn may_change(&self, dir: Trust, m: &Meta, shown: &str) -> Result<()> {
         match dir {
             Trust::Trusted => Ok(()),
+            Trust::Shared if self.owned(m) && m.kind != Kind::Dir && m.nlink != 1 => {
+                refuse(format!("refused: {shown} has other links, in a folder other users can write to; lgp leaves it as it is"))
+            }
             Trust::Shared if self.owned(m) => Ok(()),
             _ => refuse(format!("refused: {shown} is in a folder other users can write to; lgp only creates new files there")),
         }
+    }
+
+    /// Opens the existing entry `name` of `dir` (`O_NOFOLLOW`, `O_NONBLOCK`)
+    /// that `judged` (its `lstat`) describes, and checks the open file again,
+    /// since the name could point elsewhere by then: it must be the same file,
+    /// and [`Walk::may_change`] must allow the open file. `None`: it is missing.
+    fn open_checked(&self, dir: &OwnedFd, trust: Trust, name: &str, judged: &Meta, shown: &str) -> Result<Option<(OwnedFd, Meta)>> {
+        let fd = match openat(dir.as_raw_fd(), name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("{shown} is a symbolic link"),
+            Err(e) => bail!("cannot open {shown}: {e}"),
+        };
+        let m = io_ctx(fstat(&fd), || format!("cannot stat {shown}"))?;
+        if (m.dev, m.ino) != (judged.dev, judged.ino) {
+            return refuse(format!("refused: {shown} was replaced by another file after lgp checked it"));
+        }
+        self.may_change(trust, &m, shown)?;
+        Ok(Some((fd, m)))
     }
 
     /// Opens `root` + the directory `path` without following any symbolic
@@ -484,13 +521,7 @@ impl Walk {
 fn read_at(w: &Walk, dir: &OwnedFd, trust: Trust, name: &str, shown: &str, max: u64) -> Result<Option<(Vec<u8>, Meta)>> {
     let Some(m) = io_ctx(lstat_at(dir, name), || format!("cannot stat {shown}"))? else { return Ok(None) };
     w.may_change(trust, &m, shown)?;
-    let fd = match openat(dir.as_raw_fd(), name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
-        Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => bail!("{shown} is a symbolic link"),
-        Err(e) => bail!("cannot read {shown}: {e}"),
-    };
-    let meta = io_ctx(fstat(&fd), || format!("cannot stat {shown}"))?;
+    let Some((fd, meta)) = w.open_checked(dir, trust, name, &m, shown)? else { return Ok(None) };
     if meta.kind != Kind::File {
         bail!("{shown} is not a regular file");
     }
@@ -681,7 +712,7 @@ impl<'a> Fs<'a> {
 
     pub fn meta(&self, path: &str) -> Result<Option<Meta>> {
         if path == "/" {
-            return Ok(Some(Meta { kind: Kind::Dir, mode: 0o755, uid: 0, gid: 0, size: 0, dev: 0, ino: 0 }));
+            return Ok(Some(Meta { kind: Kind::Dir, mode: 0o755, uid: 0, gid: 0, size: 0, dev: 0, ino: 0, nlink: 2 }));
         }
         let (parent, leaf) = owned_split(path)?;
         let shown = path.to_owned();
@@ -759,8 +790,8 @@ impl<'a> Fs<'a> {
             let (dir, trust) = w.open_dir(&parent, None, &mut Vec::new())?;
             let m = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?.with_context(|| format!("{shown} is not there"))?;
             w.may_change(trust, &m, &shown)?;
-            let fd = io_ctx(openat(dir.as_raw_fd(), &leaf, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0), || format!("cannot open {shown}"))?;
-            if !matches!(fstat(&fd)?.kind, Kind::File | Kind::Dir) {
+            let (fd, now) = w.open_checked(&dir, trust, &leaf, &m, &shown)?.with_context(|| format!("{shown} is not there"))?;
+            if !matches!(now.kind, Kind::File | Kind::Dir) {
                 bail!("{shown} is not a file or folder");
             }
             // SAFETY: valid fd.
@@ -1200,6 +1231,9 @@ mod tests {
         let d = fs.delete_tree("/tmp", DeleteOptions { files: true, ..Default::default() }).unwrap();
         assert!(d.removed == 0 && d.refused.len() == 1 && d.refused[0].contains("/tmp/data has other links"), "{d:?}");
         assert_eq!(std::fs::metadata(sys.path("/tmp/data")).unwrap().nlink(), 2, "both names are still there");
+        // In a folder no one else can write to, the links are the trusted owner's: unchanged.
+        fs.chmod("/srv/keep/data", 0o600).unwrap();
+        assert_eq!(mode(), "600");
 
         // A file with one link that the trusted owner has is still lgp's to change.
         fs.write("/tmp/mine", b"one", 0o644, None).unwrap();
@@ -1208,6 +1242,39 @@ mod tests {
         let (content, meta) = fs.read("/tmp/mine", MAX_FILE).unwrap().unwrap();
         assert_eq!((content.as_slice(), meta.mode), (&b"two"[..], 0o640));
         assert!(fs.unlink("/tmp/mine").unwrap());
+    }
+
+    /// What lgp opens is checked again on the open file: the name may point at
+    /// another file by then, or the file may have gained a link.
+    #[test]
+    fn the_open_file_is_checked_again() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        fs.mkdirs("/tmp", 0o755).unwrap();
+        std::fs::set_permissions(sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        fs.write("/tmp/a", b"a", 0o644, None).unwrap();
+        fs.write("/tmp/b", b"b", 0o644, None).unwrap();
+        let w = fs.walk();
+        let (dir, trust) = w.open_dir("/tmp", None, &mut Vec::new()).unwrap();
+        assert_eq!(trust, Trust::Shared);
+        let judged = lstat_at(&dir, "a").unwrap().unwrap();
+        assert_eq!(judged.nlink, 1);
+        assert!(w.open_checked(&dir, trust, "a", &judged, "/tmp/a").unwrap().is_some());
+
+        // Another file renamed over the name after the check.
+        std::fs::rename(sys.path("/tmp/b"), sys.path("/tmp/a")).unwrap();
+        let e = w.open_checked(&dir, trust, "a", &judged, "/tmp/a").unwrap_err();
+        assert!(refusal(&e).is_some_and(|r| r.contains("/tmp/a was replaced by another file")), "{e:#}");
+
+        // A second link made after the check.
+        let judged = lstat_at(&dir, "a").unwrap().unwrap();
+        std::fs::hard_link(sys.path("/tmp/a"), sys.path("/srv-b")).unwrap();
+        let e = w.open_checked(&dir, trust, "a", &judged, "/tmp/a").unwrap_err();
+        assert!(refusal(&e).is_some_and(|r| r.contains("/tmp/a has other links")), "{e:#}");
+
+        // Gone after the check.
+        std::fs::remove_file(sys.path("/tmp/a")).unwrap();
+        assert!(w.open_checked(&dir, trust, "a", &judged, "/tmp/a").unwrap().is_none());
     }
 
     #[test]
