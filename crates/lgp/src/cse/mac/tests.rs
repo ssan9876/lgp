@@ -854,6 +854,122 @@ fn ac1_after_a_restart_with_the_admins_line_the_running_mode_is_put_back() {
     assert_eq!(state(&h), MacState::default());
 }
 
+const ON_AGAIN: &str = "SELINUX=enforcing # on again";
+
+/// Permissive on an enforcing system, a restart (permissive, from lgp's line), perhaps a
+/// refresh at boot that changes nothing, then lgp's line edited by hand to [`ON_AGAIN`],
+/// its mark kept.
+fn restart_then_edited(refresh_at_boot: bool) -> Harness {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "0");
+    if refresh_at_boot {
+        let r = h.run(&MacMode);
+        assert!(r.changes.is_empty() && r.warnings.is_empty(), "{r:?}");
+    }
+    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{ON_AGAIN}\n"));
+    assert!(edited.contains(&format!("{SELINUX_MARK}SELINUX=enforcing\n{ON_AGAIN}\n")), "{edited:?}");
+    h.put(SELINUX_CONFIG, &edited);
+    h
+}
+
+/// REV-mac-regress-1 (issue #44): lgp's line edited by hand after the restart it booted
+/// permissive, the policy still Permissive: lgp puts its line back over the admin's, and
+/// the mode it records as before lgp is the admin's line's (enforcing), not the one lgp's
+/// line booted into. The unlink then runs `setenforce 1` with the admin's line.
+#[test]
+fn ac1_a_hand_edit_after_a_restart_then_unlink_runs_setenforce_1() {
+    for refresh_at_boot in [false, true] {
+        let mut h = restart_then_edited(refresh_at_boot);
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "{refresh_at_boot}: {r:?}");
+        assert_eq!(state(&h).selinux_mode.as_deref(), Some("enforcing"), "{refresh_at_boot}");
+        h.clear();
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "{refresh_at_boot}: {r:?}");
+        assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"], "{refresh_at_boot}");
+        assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1", "{refresh_at_boot}");
+        assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace("SELINUX=enforcing", ON_AGAIN), "{refresh_at_boot}");
+        assert_eq!(state(&h), MacState::default(), "{refresh_at_boot}");
+    }
+}
+
+/// REV-mac-regress-1 (issue #44): the same edit, then the policy switched to Enforcing:
+/// lgp drops its mark and runs `setenforce 1`, and the unlink in the same boot runs no
+/// `setenforce 0` against the admin's line, which says enforcing (issue #24).
+#[test]
+fn ac1_a_hand_edit_after_a_restart_then_enforcing_and_unlink_runs_no_setenforce_0() {
+    for refresh_at_boot in [false, true] {
+        let mut h = restart_then_edited(refresh_at_boot);
+        h.enable("SelinuxMode", &[("Mode", Val::Str("enforcing"))]);
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "{refresh_at_boot}: {r:?}");
+        assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"], "{refresh_at_boot}");
+        assert_eq!(state(&h).selinux_mode.as_deref(), Some("enforcing"), "{refresh_at_boot}");
+        h.clear();
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "{refresh_at_boot}: {r:?}");
+        assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"], "{refresh_at_boot}: the unlink ran setenforce");
+        assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1", "{refresh_at_boot}");
+        assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace("SELINUX=enforcing", ON_AGAIN), "{refresh_at_boot}");
+        assert_eq!(state(&h), MacState::default(), "{refresh_at_boot}");
+    }
+}
+
+/// REV-mac-regress-1: the record of lgp's line keeps the boot lgp wrote it in, through a
+/// refresh that changes nothing and a mark put back; a record that lost it, as an older
+/// lgp writes it back, still reads, and a record with it reads where the field is unknown.
+#[test]
+fn ac1_the_record_keeps_the_boot_lgp_wrote_its_line_in() {
+    const BOOT: &str = "11111111-1111-4111-8111-111111111111";
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    assert_eq!(state(&h).selinux.unwrap().boot.as_deref(), Some(BOOT));
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    h.run(&MacMode);
+    strip_mark(&h);
+    h.run(&MacMode);
+    let rec = state(&h).selinux.unwrap();
+    assert_eq!(rec.boot.as_deref(), Some(BOOT), "{rec:?}");
+
+    let json = serde_json::to_value(&rec).unwrap();
+    assert_eq!(json["boot"], BOOT);
+    #[derive(Deserialize)]
+    struct Older {
+        line: Option<String>,
+        written: String,
+    }
+    let older: Older = serde_json::from_value(json).unwrap();
+    assert_eq!((older.line, older.written.as_str()), (Some("SELINUX=enforcing".to_owned()), "SELINUX=permissive"));
+    let lost: SelinuxRecord = serde_json::from_str(r#"{"line":"SELINUX=enforcing","written":"SELINUX=permissive"}"#).unwrap();
+    assert_eq!(lost, SelinuxRecord { boot: None, ..rec });
+    assert!(!serde_json::to_string(&lost).unwrap().contains("boot"));
+}
+
+/// REV-mac-regress-1: a record of lgp's line without its boot (an earlier lgp's) is
+/// judged by the file as before: lgp's line in force after the restart, then Enforcing,
+/// still records the restored line's mode, and the unlink runs no `setenforce 0`.
+#[test]
+fn ac1_a_line_record_without_its_boot_is_judged_by_the_file() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    let mut st = state(&h);
+    assert!(st.selinux.as_mut().unwrap().boot.take().is_some());
+    h.state.cse_set(ID, &st);
+    reboot(&h, "22222222-2222-4222-8222-222222222222");
+    h.enable("SelinuxMode", &[("Mode", Val::Str("enforcing"))]);
+    h.run(&MacMode);
+    assert_eq!(state(&h).selinux_mode.as_deref(), Some("enforcing"));
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"]);
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
+}
+
 /// AC3/AC6: apparmor_parser missing when a profile leaves the list: lgp's symlink and
 /// record stay, with a warning, until a refresh can reload the profile.
 #[test]

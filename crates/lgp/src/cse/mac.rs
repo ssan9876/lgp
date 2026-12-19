@@ -72,6 +72,11 @@ pub struct SelinuxRecord {
     pub line: Option<String>,
     /// The line lgp wrote in its place.
     pub written: String,
+    /// The boot ([`BOOT_ID`]) lgp wrote `written` in, so a later boot is known to have
+    /// started from it ([`mode_before_lgp`]). None when unknown: a record from before lgp
+    /// kept it, or one taken again from lgp's mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
 }
 
 /// What tells one file from another at the same path: device and inode, and the change
@@ -224,16 +229,36 @@ fn drop_stale_mode(st: &mut MacState, boot: Option<&str>, running: Option<bool>,
 }
 
 /// The mode to record as SELinux's before lgp, at a change with no record from this boot.
-/// While lgp's own `SELINUX=` line is in force (`lgps_line`), the running mode may be
-/// the one that line booted into, lgp's doing rather than the admin's: taking it would
-/// make a later revert `setenforce` against the line it puts back. So it is the restored
-/// line's mode (`named`), which the next boot starts in anyway; else the running mode.
-fn mode_before_lgp(lgps_line: bool, named: Option<bool>, now: bool) -> Option<bool> {
-    if lgps_line {
+/// When this boot started from lgp's own `SELINUX=` line, the running mode may be the one
+/// that line booted into, lgp's doing rather than the admin's: taking it would make a
+/// later revert `setenforce` against the line it puts back. So it is the restored line's
+/// mode (`named`), which the next boot starts in anyway; else the running mode.
+/// Whether this boot started from lgp's line is judged by when lgp wrote it (`rec`, in
+/// an earlier boot than `boot`), not by the file now: a hand edit of lgp's line since this
+/// boot started does not change the mode it started in. Without both boot ids, it is
+/// whether lgp's line is in force now (`intact`).
+fn mode_before_lgp(rec: Option<&SelinuxRecord>, boot: Option<&str>, intact: bool, named: Option<bool>, now: bool) -> Option<bool> {
+    let booted_from_lgps_line = match (rec.and_then(|r| r.boot.as_deref()), boot) {
+        (Some(written), Some(boot)) => written != boot,
+        _ => intact,
+    };
+    if booted_from_lgps_line {
         named
     } else {
         Some(now)
     }
+}
+
+/// `rec`, the record of the line lgp is writing, with the boot it was written in: the
+/// recorded one's when lgp's line stays the same (a mark put back), else `boot` (None
+/// when lgp writes nothing, as it only takes its record again from its mark).
+fn stamp(mut rec: SelinuxRecord, old: Option<&SelinuxRecord>, boot: Option<&str>, file: bool) -> SelinuxRecord {
+    rec.boot = match old {
+        Some(old) if (&old.line, &old.written) == (&rec.line, &rec.written) => old.boot.clone(),
+        _ if file => boot.map(str::to_owned),
+        _ => None,
+    };
+    rec
 }
 
 fn forget_mode(st: &mut MacState) {
@@ -320,9 +345,9 @@ pub fn set_selinux_line(text: &str, enforcing: bool) -> (String, SelinuxRecord) 
     match selinux_line(text) {
         Some(r) => {
             let line = text[r.clone()].to_owned();
-            (format!("{}{}\n{written}{}", &text[..r.start], mark_line(Some(&line)), &text[r.end..]), SelinuxRecord { line: Some(line), written })
+            (format!("{}{}\n{written}{}", &text[..r.start], mark_line(Some(&line)), &text[r.end..]), SelinuxRecord { line: Some(line), written, boot: None })
         }
-        None => (format!("{}\n{written}\n{text}", mark_line(None)), SelinuxRecord { line: None, written }),
+        None => (format!("{}\n{written}\n{text}", mark_line(None)), SelinuxRecord { line: None, written, boot: None }),
     }
 }
 
@@ -489,7 +514,7 @@ fn selinux_apply(
     let ((pristine, changed), (named, now, w)) = (restored, modes);
     // A line edited by hand since lgp set it is the admin's: undoing lgp's edit then
     // drops only lgp's mark, so a changed file alone does not mean lgp's line is in force.
-    let lgps_line = !changed && pristine != text;
+    let intact = !changed && pristine != text;
     let (new_text, rec) = if named == Some(w) {
         (pristine, None)
     } else {
@@ -498,6 +523,7 @@ fn selinux_apply(
     };
     refuse_disabled(text, &new_text)?;
     let (file, run) = (new_text != text, now != w);
+    let rec = rec.map(|r| stamp(r, st.selinux.as_ref(), boot.as_deref(), file));
     if !file && !run {
         // As wanted already; the record follows the file (a mark whose record was lost).
         st.selinux = rec;
@@ -505,7 +531,7 @@ fn selinux_apply(
     }
     let before = st.clone();
     if st.selinux_mode.is_none() {
-        if let Some(m) = mode_before_lgp(lgps_line, named, now) {
+        if let Some(m) = mode_before_lgp(st.selinux.as_ref(), boot.as_deref(), intact, named, now) {
             st.selinux_mode = Some(mode_name(m).to_owned());
             st.selinux_boot = boot;
         }
