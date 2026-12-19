@@ -100,6 +100,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Changed user environment variables made lgp take its own helper for a logon**:
+  after writing a user's variable file, lgp reloaded the user's systemd manager with
+  `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM
+  service `login`. lgp's session hook took that for a logon of the user: it waited 15 s
+  for the refresh lock (so every logon and background user refresh that changed the
+  file took 15 s longer), started the user's logon scripts again, and when the bridge
+  ended the daemon ran the user's logoff work while they were still logged on. lgp now
+  runs `systemctl --user` with the user's ids through `setpriv`, which opens no PAM
+  session. Found in the multi-day soak (docs/LAB.md, "Soak") on Ubuntu 24.04 and Rocky 9.
+- **The service's journal on RHEL-family systems was mostly SASL debug lines**: the
+  `adcli` and `ldapsearch` that lgp runs at every refresh and change-watch check log
+  each GSSAPI step ("GSSAPI client step 1") at debug priority through cyrus-sasl,
+  about 420 of the 433 lines an hour in `journalctl -u lgp` on Rocky 9. `lgp.service`
+  now stores info and above (`LogLevelMax=info`); lgp's own lines, debug output
+  included, are stored at info as before.
+- **The change watch's warning blamed a refused ticket when kinit had failed**: with the
+  clock off and no ticket to reuse, every check's kinit failed with "Clock skew too great
+  while getting initial credentials", and the warning for checks that keep failing said
+  "the domain controller refused the watch's ticket", though no ticket was ever got. It
+  now says "the watch could not get a ticket: the clock differs from the domain
+  controller's" (or only that no ticket was got, for another kinit error), and names a
+  refused ticket only when the last check had one; with several domain controllers, the
+  last check's cause is named. Retries are unchanged.
 - **A GPO copied while SYSVOL replication was behind is downloaded again** (several
   domain controllers): when the domain controller's `gpt.ini` had another version than
   its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but

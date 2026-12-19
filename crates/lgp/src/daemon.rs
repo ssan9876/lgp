@@ -377,13 +377,15 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
     let reused = std::cell::Cell::new(false);
     let read = |new_ticket: bool| -> Result<Polled> {
         let cfg = crate::config::Config::require(sys)?;
-        let ccache = if new_ticket {
-            crate::ad::new_watch_ccache(sys, &cfg)?
+        let ticket = if new_ticket {
+            crate::ad::new_watch_ccache(sys, &cfg)
         } else {
-            let (ccache, was_reused) = crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN)?;
-            reused.set(was_reused);
-            ccache
+            crate::ad::watch_ccache(sys, &cfg, WATCH_TGT_MIN).map(|(ccache, was_reused)| {
+                reused.set(was_reused);
+                ccache
+            })
         };
+        let ccache = ticket.map_err(|e| anyhow::Error::new(NoTicket(e)))?;
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
         let discover = || -> Result<Found> {
             Ok(Found {
@@ -459,11 +461,40 @@ fn no_answer(error: &str) -> bool {
     ["Can't contact LDAP server", "timed out", "Connection refused", "No route to host"].iter().any(|s| error.contains(s))
 }
 
+/// A check of the change watch that failed before it had a ticket: kinit
+/// failed (or the refused ticket's cache could not be removed), so no ticket
+/// was refused, whatever kinit's error says. Shown as the error it holds.
+#[derive(Debug)]
+struct NoTicket(anyhow::Error);
+
+impl std::fmt::Display for NoTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for NoTicket {}
+
+/// The cause the warning of a change watch that keeps failing names for its
+/// last failed check: for one that got no ticket ([`NoTicket`]) that kinit
+/// failed, with the clock when its error is a clock one (kinit's "Clock skew
+/// too great" is the clock, but no ticket was refused); otherwise
+/// [`kerberos_retry_cause`].
+fn failure_cause(e: &anyhow::Error) -> Option<String> {
+    let cause = kerberos_retry_cause(&format!("{e:#}"));
+    if e.downcast_ref::<NoTicket>().is_none() {
+        return cause.map(str::to_owned);
+    }
+    let clock = cause.is_some_and(|c| c.contains("the clock"));
+    Some(format!("the watch could not get a ticket{}", if clock { ": the clock differs from the domain controller's" } else { "" }))
+}
+
 /// What a new ticket can cure in a failed check of the change watch, for its
 /// log: `None` when the error is not a Kerberos one of those (the network,
 /// LDAP, the domain controller away). With [`no_answer`], the only places that
 /// read the error text; [`poll_domain`] retries on it only after a read with a
-/// reused ticket.
+/// reused ticket, and [`failure_cause`] words it as a refused ticket only when
+/// the check had one.
 pub fn kerberos_retry_cause(error: &str) -> Option<&'static str> {
     // MIT Kerberos messages (krb5 error tables), as ldapsearch prints them.
     const CAUSES: [(&str, &str); 6] = [
@@ -504,7 +535,7 @@ pub fn watch_tick(
             if !w.said_failing && w.failed_checks >= failed_checks_to_warn(minutes) {
                 w.said_failing = true;
                 let error = format!("{e:#}");
-                let cause = kerberos_retry_cause(&error).map(|c| format!("{c}; ")).unwrap_or_default();
+                let cause = failure_cause(&e).map(|c| format!("{c}; ")).unwrap_or_default();
                 log::warn!(
                     "change watch: the last {} checks could not read the domain, so changes in Group Policy are not seen until the next regular refresh ({cause}{error})",
                     w.failed_checks
@@ -1668,15 +1699,21 @@ pub(crate) mod tests {
     const SKEW: &str = "ldap_sasl_interactive_bind: Local error (-2)\n\tadditional info: SASL(-1): generic failure: GSSAPI Error: \
                         Unspecified GSS failure.  Minor code may provide more information (Clock skew too great)";
     const NO_SERVER: &str = "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)";
+    /// What kinit prints when the clock is off by more than the KDC allows.
+    const KINIT_SKEW: &str = "kinit: Clock skew too great while getting initial credentials";
 
-    /// BUG-13: the one reading of a failed check's error: Kerberos errors a new
-    /// ticket can cure, and nothing else (kinit's own hint about the clock is
-    /// not one). Whether a check retries depends on where it failed too:
-    /// [`kinit_failing_is_not_retried`].
+    /// BUG-13: the one reading of a failed check's error text: Kerberos errors
+    /// a new ticket can cure, and nothing else (the hint lgp adds to a failed
+    /// kinit, "the clock differs ... by more than 5 minutes", is not one). kinit's
+    /// own clock error matches too, so the text alone cannot tell a failed
+    /// kinit from a refused ticket: whether a check retries depends on where it
+    /// failed ([`kinit_failing_is_not_retried`]), and so does the warning's
+    /// wording ([`a_watch_whose_kinit_keeps_failing_says_no_ticket_was_got`]).
     #[test]
     fn a_new_ticket_cures_only_kerberos_ticket_errors() {
         let cause = kerberos_retry_cause;
         assert!(cause(SKEW).is_some_and(|c| c.contains("clock")), "{:?}", cause(SKEW));
+        assert!(cause(KINIT_SKEW).is_some_and(|c| c.contains("clock")), "kinit's own clock error matches");
         for e in [
             "GSSAPI Error: Unspecified GSS failure.  Minor code may provide more information (Ticket not yet valid)",
             "GSSAPI Error: ... (Ticket expired)",
@@ -1734,7 +1771,7 @@ pub(crate) mod tests {
         let (_d, sys, fake) = testing::sys();
         let computer = polled_domain(&sys, &fake, "");
         fake.respond("klist -s", 1, "");
-        fake.respond("kinit", 1, "kinit: Clock skew too great while getting initial credentials");
+        fake.respond("kinit", 1, KINIT_SKEW);
         let shared = Mutex::new(Watched::default());
         let tick = || logged(|| watch_tick(&sys, &shared, &mut |users| poll_domain(&sys, &shared, users), &mut |_| {}, &mut || {}));
         let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
@@ -1749,6 +1786,93 @@ pub(crate) mod tests {
         tick();
         assert_eq!((ran("kinit"), ran(&computer)), (1, 1), "{:?}", fake.commands());
         assert_eq!(watched(&shared).failed_checks, 2);
+    }
+
+    /// The warning's wording for each kind of failed check: one that got no
+    /// ticket says so, with the clock when kinit names it, never a refused
+    /// ticket; one whose ticket the domain refused says that.
+    #[test]
+    fn the_warning_tells_a_failed_kinit_from_a_refused_ticket() {
+        let kinit = |text: &str| anyhow::Error::new(NoTicket(anyhow::anyhow!("cannot authenticate as LINUX01$ with /etc/krb5.keytab: {text}")));
+        let no_ticket_clock = "the watch could not get a ticket: the clock differs from the domain controller's";
+        assert_eq!(failure_cause(&kinit(KINIT_SKEW)).as_deref(), Some(no_ticket_clock));
+        assert_eq!(failure_cause(&kinit("kinit: Cannot contact any KDC for realm 'CORP.EXAMPLE.COM'")).as_deref(), Some("the watch could not get a ticket"));
+        assert_eq!(failure_cause(&anyhow::anyhow!("LDAP search of  on dc1 failed: {SKEW}")).as_deref(), kerberos_retry_cause(SKEW));
+        assert!(kerberos_retry_cause(SKEW).is_some_and(|c| c.starts_with("the domain controller refused the watch's ticket")));
+        assert_eq!(failure_cause(&anyhow::anyhow!("{NO_SERVER}")), None);
+        // Shown as the error it holds, so the log reads as before.
+        assert_eq!(format!("{:#}", kinit(KINIT_SKEW)), format!("cannot authenticate as LINUX01$ with /etc/krb5.keytab: {KINIT_SKEW}"));
+    }
+
+    /// One tick of the change watch on the domain ([`poll_domain`]), logged.
+    fn domain_tick(sys: &Sys, shared: &Mutex<Watched>) -> Vec<(log::Level, String)> {
+        logged(|| watch_tick(sys, shared, &mut |users| poll_domain(sys, shared, users), &mut |_| {}, &mut || {}))
+    }
+
+    /// REV-watch-followups-1: kinit failing on the clock at every check (no
+    /// ticket to reuse): the warning says no ticket was got and why, and does
+    /// not blame the domain controller for refusing one.
+    #[test]
+    fn a_watch_whose_kinit_keeps_failing_says_no_ticket_was_got() {
+        let (_d, sys, fake) = testing::sys();
+        polled_domain(&sys, &fake, "");
+        fake.respond("klist -s", 1, "");
+        fake.respond("kinit", 1, KINIT_SKEW);
+        let shared = Mutex::new(Watched::default());
+        let lines: Vec<_> = (0..3).flat_map(|_| domain_tick(&sys, &shared)).collect();
+        let warned = at(&lines, log::Level::Warn);
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(
+            warned[0].contains("(the watch could not get a ticket: the clock differs from the domain controller's; cannot authenticate")
+                && warned[0].contains(KINIT_SKEW)
+                && !warned[0].contains("refused"),
+            "{warned:?}"
+        );
+    }
+
+    /// REV-watch-followups-1, with failover: dc1 (the refresh's) does not
+    /// answer and dc9, which a discovery finds, refuses the ticket. The warning
+    /// names the cause of the last failed check, whatever the earlier ones were:
+    /// kinit failing, then a ticket refused at dc9; or a reused ticket refused
+    /// at dc9, then (the same check's new ticket, or a later check's) kinit failing.
+    #[test]
+    fn the_warning_names_the_last_checks_cause_across_domain_controllers() {
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "");
+        let at_dc9 = computer.replace("ldap://dc1.", "ldap://dc9.");
+        fake.respond(&computer, 255, NO_SERVER);
+        fake.respond(&at_dc9, 254, SKEW);
+        let ran = |p: &str| fake.commands().iter().filter(|c| c.starts_with(p)).count();
+        let refused = "(the domain controller refused the watch's ticket: the clock differs from the domain controller's; ";
+        let no_ticket = "(the watch could not get a ticket: the clock differs from the domain controller's; cannot authenticate";
+
+        // kinit fails twice, then gets a ticket that dc9 refuses (a new one: not retried).
+        let shared = Mutex::new(Watched::default());
+        fake.respond("klist -s", 1, "");
+        fake.respond("kinit", 1, KINIT_SKEW);
+        for _ in 0..2 {
+            assert!(at(&domain_tick(&sys, &shared), log::Level::Warn).is_empty());
+        }
+        fake.respond("kinit", 0, "");
+        fake.log.lock().unwrap().clear();
+        let lines = domain_tick(&sys, &shared);
+        assert_eq!((ran("kinit"), ran(&computer), ran(&at_dc9)), (1, 1, 1), "failed over to dc9: {:?}", fake.commands());
+        let warned = at(&lines, log::Level::Warn);
+        assert!(warned.len() == 1 && warned[0].contains(refused) && warned[0].contains("LDAP search"), "{lines:?}");
+
+        // A reused ticket refused at dc9 twice (each check's new ticket too),
+        // then a check whose reused ticket dc9 refuses and whose kinit fails.
+        let shared = Mutex::new(Watched::default());
+        fake.respond("klist -s", 0, "");
+        for _ in 0..2 {
+            assert!(at(&domain_tick(&sys, &shared), log::Level::Warn).is_empty());
+        }
+        fake.respond("kinit", 1, KINIT_SKEW);
+        fake.log.lock().unwrap().clear();
+        let lines = domain_tick(&sys, &shared);
+        assert_eq!((ran("kinit"), ran(&at_dc9)), (1, 1), "reused, refused at dc9, then kinit: {:?}", fake.commands());
+        let warned = at(&lines, log::Level::Warn);
+        assert!(warned.len() == 1 && warned[0].contains(no_ticket) && !warned[0].contains("refused"), "{lines:?}");
     }
 
     /// BUG-13: an error a new ticket cannot cure (the network) keeps the
