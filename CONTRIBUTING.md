@@ -16,7 +16,14 @@ cargo clippy --all-targets -- -D warnings         # lint
 
 Every pull request must pass the same checks CI runs: `cargo fmt --all --check`,
 `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` on stable
-and on the minimum supported Rust version (`rust-version` in `Cargo.toml`).
+and on the minimum supported Rust version (`rust-version` in `Cargo.toml`), and
+`python3 scripts/check-links.py README.md docs CONTRIBUTING.md SECURITY.md`, which checks
+every relative link and anchor of the documentation.
+
+The README is the overview; the user guides are in `docs/`:
+[install.md](docs/install.md), [admin-guide.md](docs/admin-guide.md),
+[troubleshooting.md](docs/troubleshooting.md), [upgrading.md](docs/upgrading.md) and
+[support.md](docs/support.md). Document a new setting in the guide of its area.
 
 New behavior needs tests. Most logic lives in `crates/lgp-core` (no I/O) and in the
 client-side extensions under `crates/lgp/src/cse`, which have a test harness that needs

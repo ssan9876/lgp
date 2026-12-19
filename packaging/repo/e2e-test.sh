@@ -19,8 +19,8 @@
 #    and (dnf) an unsigned package in signed metadata. The keys live and die in this
 #    container: no private key reaches the host or target/.
 # 2. Serves target/repo-e2e/site over HTTP (busybox httpd) on a private network.
-# 3. Debian 12 and AlmaLinux 10 clients configured exactly as README "Installing from
-#    the package repositories" says (its lgp.sources and lgp.repo blocks, pointed at
+# 3. Debian 12 and AlmaLinux 10 clients configured exactly as docs/install.md "Installing
+#    from the package repositories" says (its lgp.sources and lgp.repo blocks, pointed at
 #    the local server): every bad copy is refused and installs nothing, then lgp
 #    installs from stable, upgrades from testing, and the older version is still
 #    offered.
@@ -153,12 +153,13 @@ builder() {
     chown -R "$HOST_UID" /work 2>/dev/null || true
 }
 
-# A README block: from the line matching $1 to the next line matching $2, once.
+# A block of the install guide: from the line matching $1 to the next line matching
+# $2, once.
 readme_block() {
     local block
-    block=$(sed -n "/$1/,/$2/p" /src/README.md)
-    [ -n "$block" ] || fail "README has no block from /$1/ to /$2/"
-    [ "$(grep -c "$1" <<<"$block")" -eq 1 ] || fail "README has more than one block from /$1/"
+    block=$(sed -n "/$1/,/$2/p" /src/docs/install.md)
+    [ -n "$block" ] || fail "docs/install.md has no block from /$1/ to /$2/"
+    [ "$(grep -c "$1" <<<"$block")" -eq 1 ] || fail "docs/install.md has more than one block from /$1/"
     echo "$block"
 }
 
@@ -169,15 +170,15 @@ debian_client() {
     sources=$(readme_block '^Types: deb$' '^Signed-By: ')
     echo "$sources"
     keyring=$(sed -n 's/^Signed-By: //p' <<<"$sources")
-    keyurl=$(sed -n "s|^sudo curl -fsSLo $keyring \($PAGES/[^ ]*\)$|\1|p" /src/README.md)
-    [ "$keyurl" = "$PAGES/lgp-archive-keyring.gpg" ] || fail "README's curl line for $keyring: $keyurl"
-    # The README's key is the good one, wherever the packages come from.
+    keyurl=$(sed -n "s|^sudo curl -fsSLo $keyring \($PAGES/[^ ]*\)$|\1|p" /src/docs/install.md)
+    [ "$keyurl" = "$PAGES/lgp-archive-keyring.gpg" ] || fail "docs/install.md's curl line for $keyring: $keyurl"
+    # The install guide's key is the good one, wherever the packages come from.
     curl -fsSLo "$keyring" "${keyurl/$PAGES/$BASE/good}"
 
     use() {
         sed -e "s|^URIs: $PAGES/|URIs: $BASE/$1/|" -e "s|^Suites: stable$|Suites: $2|" <<<"$sources" \
             >/etc/apt/sources.list.d/lgp.sources
-        grep -q "^URIs: $BASE/$1/deb$" /etc/apt/sources.list.d/lgp.sources || fail "README's URIs: line"
+        grep -q "^URIs: $BASE/$1/deb$" /etc/apt/sources.list.d/lgp.sources || fail "docs/install.md's URIs: line"
         rm -f /var/lib/apt/lists/repo*
     }
     # Only lgp's source, so that an error can only be about it.
@@ -238,10 +239,10 @@ alma_client() {
     repo=$(readme_block '^\[lgp\]$' '^gpgkey=')
     echo "$repo"
     for want in gpgcheck=1 repo_gpgcheck=1 "baseurl=$PAGES/rpm/stable" "gpgkey=$PAGES/RPM-GPG-KEY-lgp"; do
-        grep -qx "$want" <<<"$repo" || fail "README's lgp.repo lacks $want"
+        grep -qx "$want" <<<"$repo" || fail "docs/install.md's lgp.repo lacks $want"
     done
     use() {
-        # The README's key is the good one, wherever the packages come from.
+        # The install guide's key is the good one, wherever the packages come from.
         sed -e "s|^baseurl=$PAGES/rpm/stable$|baseurl=$BASE/$1/rpm/$2|" -e "s|^gpgkey=$PAGES/|gpgkey=$BASE/good/|" \
             <<<"$repo" >/etc/yum.repos.d/lgp.repo
         rm -rf /var/cache/dnf/lgp-*

@@ -1,12 +1,13 @@
 //! Signed releases (task harden-signing). The release workflow attests every
-//! asset and signs SHA256SUMS keylessly; README "Verifying a release" tells a
-//! user how to check both. These tests keep the two in step, and keep the
+//! asset and signs SHA256SUMS keylessly; docs/install.md "Verifying a release"
+//! tells a user how to check both (the README's section until task
+//! docs-split). These tests keep the two in step, and keep the
 //! permission to mint an OIDC token on the one job that signs.
 //!
 //! AC1: every published file is attested, and a failed check (in the sign job,
 //! or the publish job's own signature, hash and file-list check) stops the
 //! release before anything is uploaded. AC2: SHA256SUMS is signed, and the
-//! README's verification commands are the ones the workflow runs on itself
+//! install guide's verification commands are the ones the workflow runs on itself
 //! before publishing, and docs/COMPATIBILITY.md freezes the same identity and
 //! file names. AC3: no other job (in any workflow) has id-token, except the
 //! Pages deploy job.
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const RELEASE: &str = include_str!("../../../.github/workflows/release.yml");
-const README: &str = include_str!("../../../README.md");
+const INSTALL: &str = include_str!("../../../docs/install.md");
 const COMPAT: &str = include_str!("../../../docs/COMPATIBILITY.md");
 const WORKFLOW_PATH: &str = ".github/workflows/release.yml";
 const BUNDLE: &str = "SHA256SUMS.sigstore.json";
@@ -325,15 +326,15 @@ fn harden_signing_ac2_readme_cosign_command_is_the_one_the_workflow_runs() {
     let run = verify_step();
     let regexp = between(&run, "--certificate-identity-regexp \"", "\"");
     let issuer = between(&run, "--certificate-oidc-issuer ", "\n");
-    let readme = README.find("\n### Verifying a release\n").map(|at| &README[at..]).expect("README has \"### Verifying a release\"");
-    let section = &readme[..readme[1..].find("\n## ").map_or(readme.len(), |e| e + 1)];
+    let doc = INSTALL.find("\n### Verifying a release\n").map(|at| &INSTALL[at..]).expect("docs/install.md has \"### Verifying a release\"");
+    let section = &doc[..doc[1..].find("\n## ").map_or(doc.len(), |e| e + 1)];
     for want in [
         format!("cosign verify-blob SHA256SUMS --bundle {BUNDLE} \\"),
         format!("--certificate-identity-regexp '{regexp}' \\"),
         format!("--certificate-oidc-issuer {issuer}"),
         "sha256sum --ignore-missing -c SHA256SUMS".to_owned(),
     ] {
-        assert!(section.contains(&want), "README \"Verifying a release\" lacks {want:?}");
+        assert!(section.contains(&want), "docs/install.md \"Verifying a release\" lacks {want:?}");
     }
     assert_eq!(issuer, "https://token.actions.githubusercontent.com");
 
@@ -343,7 +344,7 @@ fn harden_signing_ac2_readme_cosign_command_is_the_one_the_workflow_runs() {
     let literal = regexp.strip_prefix('^').expect("the regexp is anchored").replace("\\.", ".");
     assert_eq!(literal, identity, "the regexp is {regexp:?}");
     assert_eq!(regexp.matches('.').count(), regexp.matches("\\.").count(), "an unescaped . in {regexp:?}");
-    assert!(section.contains(&format!("--certificate-identity {identity}")), "README's exact-identity example");
+    assert!(section.contains(&format!("--certificate-identity {identity}")), "docs/install.md's exact-identity example");
     assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(WORKFLOW_PATH).is_file());
 
     // docs/COMPATIBILITY.md section 8 freezes the same identity, issuer and bundle name.
@@ -366,9 +367,9 @@ fn harden_signing_ac1_readme_gh_command_is_the_one_the_workflow_runs() {
     );
     assert!(run.contains("for f in *.tar.gz *.deb *.rpm SHA256SUMS; do"), "the sign job verifies every attested file");
     assert!(
-        README.contains(&format!("--repo {} \\\n  --signer-workflow {signer} \\\n  --source-ref refs/tags/v0.1.0-alpha.9\n", repo())),
-        "README's gh attestation verify command"
+        INSTALL.contains(&format!("--repo {} \\\n  --signer-workflow {signer} \\\n  --source-ref refs/tags/v0.1.0-alpha.9\n", repo())),
+        "docs/install.md's gh attestation verify command"
     );
     // The minimum gh: --source-ref (2.68.0) and the exact --signer-workflow match (2.102.0, GHSA-wjmr-j3rp-mh2g).
-    assert!(README.contains("Use gh 2.102.0 or later"), "README names no minimum gh version");
+    assert!(INSTALL.contains("Use gh 2.102.0 or later"), "docs/install.md names no minimum gh version");
 }
