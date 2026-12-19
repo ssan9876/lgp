@@ -795,10 +795,7 @@ pub(crate) mod tests {
         sys.write_file("/var/lib/lgp/rsop/machine.json", newer.as_bytes(), 0o644).unwrap();
         sys.write_file("/var/lib/lgp/rsop/user-broken.json", b"{", 0o644).unwrap();
         let notice = newer_results_notice(&sys).unwrap();
-        assert!(
-            notice.starts_with("results saved by a newer lgp: /var/lib/lgp/rsop/machine.json, /var/lib/lgp/rsop/user-jdoe.json. Until"),
-            "{notice}"
-        );
+        assert!(notice.starts_with("results saved by a newer lgp: /var/lib/lgp/rsop/machine.json, /var/lib/lgp/rsop/user-jdoe.json. Until"), "{notice}");
         assert!(!notice.contains("user-broken"), "{notice}");
     }
 
