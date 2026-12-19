@@ -910,19 +910,24 @@ row M3b), which bounds each of adcli's connections to a DC: on ubu01, whose site
 DC left, `adcli info` took 15 to 35 s, around lgp's 30-second limit, and the refresh
 ran offline (bug `dc-down-slow-dns`, [#68](https://github.com/ssan9876/lgp/issues/68),
 closed after the re-run). The re-run did **not** reproduce that 15-35 s case, so it is
-not shown fixed either: in this lab the stopped dc01 container's address fails fast (no
-ARP answer), so the slow-DNS case of the report, lookups that wait on a DC that answers
-nothing, does not arise. A DC whose address does not fail fast (dropped packets, a
-router in between) can still make DNS lookups slow, and `13bffea` bounds connections,
-not lookups.
+not shown fixed either. Why it did not recur is not known. Both runs stopped the same
+dc01 container; between them `13bffea` landed, which limits each of adcli's connections
+to a DC (5 s at lgp's default network timeout). That ubu01's `adcli info` took 10.4 s in
+four of five T5 runs, about two of those 5 s limits, suggests its connections to dc01
+now wait out that limit rather than run on. That a stopped container's address fails
+fast (no ARP answer) is a guess, not measured. `13bffea` limits connections, not DNS
+lookups, so a slow lookup is not limited by it.
 
 T5b's long updates (117 s on ubu01, 131 s on rocky01, against 7 s and 1.2 s in T5) are
 flagged, not explained by measurement: no step timed out, and the per-lookup cost was
 not timed. The likely cause is the resolver, not a timeout path in lgp: with the
 stopped dc01 first in `resolv.conf`, every name lookup of the refresh asks dc01 first
 and waits for it to fail before dc02 answers, so the cost grows with the number of
-lookups. It needs no task of its own while the refresh stays online, but the margin is
-small: ubu01's `adcli info` took 21.9 s of lgp's 30. Behind Docker's own resolver
+lookups. Those update times need no task of their own while the refresh stays online.
+`adcli info` does: ubu01's took 21.9 s in T5b, close to lgp's 30 s limit. If dc01's
+packets were dropped instead (each lookup waiting out the resolver's 5 s timeout), it
+may pass the limit and the refresh go offline. Task `lab-t5-drop-dc` follows this up,
+a re-run with an iptables DROP on dc01. Behind Docker's own resolver
 (127.0.0.11), which asks the stopped DC first on every query, both clients ran offline
 in the first run: `rows.sh` points the clients' resolver at the DCs directly for T5 and
 T5b, as a host's resolver would be.
