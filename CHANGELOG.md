@@ -113,6 +113,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
+  with the processes in its group, and lgp no longer waits for its output past the
+  limit: once a command has ended, its output is read for at most 2 seconds more (a
+  program it left running in the background keeps running). Each of a command's stdout
+  and stderr keeps at most 16 MiB; a command whose output went past that counts as
+  failed. Ctrl-C (SIGINT) and SIGTERM that lgp gets while a command runs are passed on
+  to the command, so it stops with lgp rather than carrying on alone.
 - **`lgp join --dc` no longer holds every refresh to that domain controller**
   ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
   `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller
