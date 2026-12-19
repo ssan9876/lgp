@@ -106,6 +106,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
+  `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
+  but the next refresh found the files already in place and did not reload, and nor did
+  `lgp leave`, so sshd kept running the old settings while the files and `lgp result`
+  said the new ones applied. lgp now records the failed reload and tries it again at
+  every refresh and at `lgp leave` until it succeeds, as it does for journald, the time
+  service and automatic updates (`lgp leave` names it while it is owed). With neither
+  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts.
+  Each retry first checks the configuration with `sshd -t`, since `sshd_config` may have
+  been edited since lgp wrote its drop-in: a configuration `sshd -t` rejects is never
+  loaded, and the reload stays owed until it passes.
 - **`lgp result --user <name> --html` contradicted itself when the computer's saved
   result was corrupt**: the report listed `machine.json` under Errors and also said, in
   the computer's place, "No policy has been applied yet". The computer section now says
