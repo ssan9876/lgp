@@ -98,6 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp result --user <name> --html` contradicted itself when the computer's saved
+  result was corrupt**: the report listed `machine.json` under Errors and also said, in
+  the computer's place, "No policy has been applied yet". The computer section now says
+  the saved result could not be read, shows the error and links to Errors. With no
+  computer result saved, the note is unchanged; the plain-text `lgp result --user` output
+  is unchanged too.
 - **Changed user environment variables made lgp take its own helper for a logon**:
   after writing a user's variable file, lgp reloaded the user's systemd manager with
   `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM

@@ -46,9 +46,22 @@ impl HostInfo {
     }
 }
 
+/// What the report has of the computer's result, decided once in [`collect`].
+#[derive(Debug, PartialEq)]
+pub enum Computer {
+    /// It is the first of [`Collected::rsops`].
+    Present,
+    /// None is saved (only with `--user`, which does not require it).
+    Missing,
+    /// It is saved but could not be read (only with `--user`): the error, which
+    /// [`Collected::unreadable`] also lists.
+    Unreadable(String),
+}
+
 #[derive(Debug)]
 pub struct Collected {
-    /// The computer's RSOP first (missing with `--user` when none is saved), then the users'.
+    pub computer: Computer,
+    /// The computer's RSOP first when [`Computer::Present`], then the users'.
     pub rsops: Vec<Rsop>,
     /// The saved results the report could not read, each naming its file.
     pub unreadable: Vec<String>,
@@ -56,17 +69,23 @@ pub struct Collected {
 
 /// The computer's RSOP first, then `user`'s, or with `all_users` every saved
 /// user RSOP by name. Only the result `lgp result` itself requires
-/// ([`rsop::load_required`]) fails the report; with `user`, a missing computer
-/// result is left out (the report says so in its place) and an unreadable one
-/// goes to [`Collected::unreadable`], as does a user result `all_users` cannot
-/// read: the report is wanted most when something is broken.
+/// ([`rsop::load_required`]) fails the report; with `user`, a missing or
+/// unreadable computer result is left out and [`Collected::computer`] says
+/// which (the report says so in its place). An unreadable one also goes to
+/// [`Collected::unreadable`], as does a user result `all_users` cannot read:
+/// the report is wanted most when something is broken.
 pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collected> {
     let required = rsop::load_required(sys, user)?;
-    let mut out = Collected { rsops: Vec::new(), unreadable: Vec::new() };
+    let mut out = Collected { computer: Computer::Present, rsops: Vec::new(), unreadable: Vec::new() };
     if user.is_some() {
         match rsop::load(sys, &rsop::key_for(&Principal::Machine)) {
-            Ok(computer) => out.rsops.extend(computer),
-            Err(e) => out.unreadable.push(format!("{e:#}")),
+            Ok(Some(computer)) => out.rsops.push(computer),
+            Ok(None) => out.computer = Computer::Missing,
+            Err(e) => {
+                let e = format!("{e:#}");
+                out.unreadable.push(e.clone());
+                out.computer = Computer::Unreadable(e);
+            }
         }
     }
     out.rsops.push(required);
@@ -116,11 +135,17 @@ pub fn esc(s: &str) -> String {
     o
 }
 
-/// `rsops` as [`Collected::rsops`]: when the first is not the computer's, none
-/// is saved, and a note takes the computer section's place so the report does
-/// not read as if this computer had no policy at all.
-pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> String {
-    let no_computer = rsops.first().is_none_or(|r| r.scope != Scope::Machine);
+/// The note in the computer section's place when its saved result could not be read.
+const UNREADABLE_COMPUTER: &str = "This computer's saved result could not be read, so it is not in this report.";
+
+/// The report on what [`collect`] found. When the computer's result is not
+/// [`Computer::Present`], a note takes its section's place, so the report does
+/// not read as if this computer had no policy at all: a missing result says
+/// none is saved, an unreadable one says it could not be read and points at
+/// its entry under Errors.
+pub fn render_html(c: &Collected, host: &HostInfo) -> String {
+    let Collected { computer, rsops, unreadable } = c;
+    let no_computer = *computer != Computer::Present;
     let mut o = String::new();
     o.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
@@ -145,18 +170,26 @@ pub fn render_html(rsops: &[Rsop], unreadable: &[String], host: &HostInfo) -> St
         o.push_str("</ul></nav>\n");
     }
     if !unreadable.is_empty() {
-        o.push_str("<h2>Errors</h2>\n<p class=\"hint\">These saved results could not be read and are not in this report.</p>\n");
+        o.push_str("<h2 id=\"errors\">Errors</h2>\n<p class=\"hint\">These saved results could not be read and are not in this report.</p>\n");
         error_list(&mut o, unreadable);
     }
     o.push_str("</header>\n<main>\n");
     if no_computer {
         let _ = writeln!(
             o,
-            "<section class=\"rsop\" id=\"no-computer\">\n<h2><span class=\"scope\">{}</span> {}</h2>\n<p class=\"note\">{}</p>\n</section>",
+            "<section class=\"rsop\" id=\"no-computer\">\n<h2><span class=\"scope\">{}</span> {}</h2>",
             rsop::scope_label(Scope::Machine),
-            esc(&host.computer),
-            esc(rsop::NOTHING_APPLIED)
+            esc(&host.computer)
         );
+        match computer {
+            Computer::Unreadable(e) => {
+                let _ = writeln!(o, "<p class=\"note\">{UNREADABLE_COMPUTER} See <a href=\"#errors\">Errors</a>:</p>\n<p class=\"pre\">{}</p>", esc(e));
+            }
+            _ => {
+                let _ = writeln!(o, "<p class=\"note\">{}</p>", esc(rsop::NOTHING_APPLIED));
+            }
+        }
+        o.push_str("</section>\n");
     }
     for (i, r) in rsops.iter().enumerate() {
         section(&mut o, i, r);
@@ -423,6 +456,11 @@ mod tests {
         .unwrap()
     }
 
+    /// What [`collect`] returns when the computer's result is saved: it comes first.
+    fn present(rsops: Vec<Rsop>) -> Collected {
+        Collected { computer: Computer::Present, rsops, unreadable: vec![] }
+    }
+
     fn cse(name: &str, status: CseStatus) -> CseResult {
         CseResult { id: name.to_lowercase(), name: name.into(), status, changes: vec![], warnings: vec![], detail: None, items: vec![] }
     }
@@ -486,7 +524,7 @@ mod tests {
 
     #[test]
     fn report_holds_every_block_and_nothing_external() {
-        let html = render_html(&[fixture()], &[], &host());
+        let html = render_html(&present(vec![fixture()]), &host());
         for want in [
             "<!DOCTYPE html>",
             "linux01.corp.example.com",
@@ -534,7 +572,7 @@ mod tests {
     fn offline_and_empty_results_say_so() {
         let mut r = bare("machine", "local");
         r.online = false;
-        let html = render_html(&[r], &[], &host());
+        let html = render_html(&present(vec![r]), &host());
         assert!(html.contains("<span class=\"offline\">Offline</span>"));
         assert!(html.contains("OFFLINE: local policy only"));
         assert!(html.contains("<dt>Domain controller</dt><dd>(none)</dd>"));
@@ -573,7 +611,7 @@ mod tests {
         user.applied = vec![AppliedGpo { guid: "{4}".into(), name: h("user-gpo"), som: "OU=Staff".into(), enforced: false, version: 1 }];
         let host = HostInfo { computer: h("computer"), version: h("version"), generated: h("generated") };
 
-        let html = render_html(&[r, user], &[h("unreadable")], &host);
+        let html = render_html(&Collected { computer: Computer::Present, rsops: vec![r, user], unreadable: vec![h("unreadable")] }, &host);
         assert!(!html.contains("<script"), "raw markup leaked:\n{html}");
         assert!(!html.contains(r#"&""#) && !html.contains("&'"));
         for field in [
@@ -615,7 +653,7 @@ mod tests {
 
     #[test]
     fn states_version_time_and_marks_errors_and_warnings_with_class_and_word() {
-        let html = render_html(&[fixture()], &[], &host());
+        let html = render_html(&present(vec![fixture()]), &host());
         assert!(html.contains("<meta name=\"generator\" content=\"lgp 9.8.7-test\">"));
         assert!(html.contains("<dt>lgp version</dt><dd>9.8.7-test</dd>"));
         assert!(html.contains("<dt>Report generated</dt><dd>2026-12-10 09:30:00 +01:00</dd>"));
@@ -630,7 +668,7 @@ mod tests {
 
     #[test]
     fn sections_follow_the_rsops_with_a_contents_list() {
-        let html = render_html(&[fixture(), bare("user", "jdoe")], &[], &host());
+        let html = render_html(&present(vec![fixture(), bare("user", "jdoe")]), &host());
         assert!(html.contains("<li><a href=\"#rsop-0\">COMPUTER LINUX01$</a></li>"));
         assert!(html.contains("<li><a href=\"#rsop-1\">USER jdoe</a></li>"));
         let computer = html.find("<section class=\"rsop\" id=\"rsop-0\">").unwrap();
@@ -767,7 +805,8 @@ mod tests {
         let mut r = fixture();
         r.link = Some(crate::link::LinkInfo { kbps: Some(400), slow: true, threshold_kbps: 500, device: Some("wlan0".into()) });
         r.native.change_watch_minutes = Some(1);
-        let (html, text) = (render_html(std::slice::from_ref(&r), &[], &host()), rsop::render(&r, false));
+        let text = rsop::render(&r, false);
+        let html = render_html(&present(vec![r]), &host());
         assert!(html.contains("<dt>Link to DC</dt><dd>400 kbps via wlan0 (SLOW: 400 kbps &lt; 500 kbps)</dd>"), "{html}");
         assert!(text.contains("  Link to DC:          400 kbps via wlan0 (SLOW: 400 kbps < 500 kbps)\n"), "{text}");
         assert!(html.contains("<dt>Change watch</dt><dd>every minute</dd>") && text.contains("  Change watch:        every minute\n"));
@@ -775,11 +814,11 @@ mod tests {
         let mut offline = bare("machine", "local");
         offline.online = false;
         offline.native.change_watch_disabled = true;
-        let html = render_html(&[offline], &[], &host());
+        let html = render_html(&present(vec![offline]), &host());
         assert!(html.contains("<dt>Link to DC</dt><dd>unknown (offline)</dd>") && html.contains("<dt>Change watch</dt><dd>off</dd>"), "{html}");
 
         // Never measured (saved before lgp measured links), and a user's result: neither line.
-        let html = render_html(&[bare("machine", "LINUX01$"), bare("user", "jdoe")], &[], &host());
+        let html = render_html(&present(vec![bare("machine", "LINUX01$"), bare("user", "jdoe")]), &host());
         assert!(!html.contains("Link to DC"), "{html}");
         assert_eq!(html.matches("<dt>Change watch</dt><dd>every 5 minutes</dd>").count(), 1, "{html}");
     }
@@ -802,6 +841,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         rsop::save(&sys, "user-jdoe", &bare("user", "jdoe")).unwrap();
         let c = collect(&sys, Some("jdoe"), false).unwrap();
+        assert_eq!(c.computer, Computer::Missing);
         assert_eq!(c.rsops.iter().map(|r| r.principal.as_str()).collect::<Vec<_>>(), ["jdoe"]);
         assert!(c.unreadable.is_empty());
         // --all-users is about the computer, so it still needs the computer's result.
@@ -812,17 +852,52 @@ mod tests {
         let c = collect(&sys, Some("jdoe"), false).unwrap();
         assert_eq!(c.rsops.len(), 1);
         assert!(c.unreadable.len() == 1 && c.unreadable[0].contains(&machine), "{:?}", c.unreadable);
+        assert_eq!(c.computer, Computer::Unreadable(c.unreadable[0].clone()));
     }
 
+    /// The computer section of a `--user` report, from the saved files through
+    /// [`collect`] to [`render_html`]: missing, unreadable and present.
     #[test]
-    fn a_missing_computer_result_is_noted_in_its_place() {
-        let html = render_html(&[bare("user", "jdoe")], &[], &host());
-        let note = html.find("<section class=\"rsop\" id=\"no-computer\">").expect("the note's section");
-        let want = format!("<span class=\"scope\">COMPUTER</span> linux01.corp.example.com</h2>\n<p class=\"note\">{}</p>", esc(rsop::NOTHING_APPLIED));
-        assert!(html[note..].contains(&want), "{html}");
+    fn a_user_report_says_why_the_computer_result_is_not_in_it() {
+        let (_d, sys, _fake) = testing::sys();
+        rsop::save(&sys, "user-jdoe", &bare("user", "jdoe")).unwrap();
+        let report = || render_html(&collect(&sys, Some("jdoe"), false).unwrap(), &host());
+        let heading = "<section class=\"rsop\" id=\"no-computer\">\n<h2><span class=\"scope\">COMPUTER</span> linux01.corp.example.com</h2>\n";
+        let nothing_applied = format!("<p class=\"note\">{}</p>", esc(rsop::NOTHING_APPLIED));
+
+        // Missing: none saved, and the note says so.
+        let html = report();
+        let note = html.find(heading).expect("the note's section");
+        assert!(html[note..].starts_with(&format!("{heading}{nothing_applied}\n</section>\n")), "{html}");
         assert!(note < html.find("<section class=\"rsop\" id=\"rsop-0\">").unwrap());
         assert!(html.contains("<li><a href=\"#no-computer\">COMPUTER linux01.corp.example.com</a></li>"), "{html}");
-        assert!(!render_html(&[fixture()], &[], &host()).contains("no-computer"));
+        assert!(!html.contains("<h2 id=\"errors\">") && !html.contains(UNREADABLE_COMPUTER), "{html}");
+
+        // Unreadable: listed under Errors, and the section says it could not be read and points there.
+        let machine = format!("{}/rsop/machine.json", crate::config::STATE_DIR);
+        sys.write_file(&machine, b"{", 0o644).unwrap();
+        let html = report();
+        let errors = html.find("<h2 id=\"errors\">Errors</h2>").expect("the Errors list");
+        let list = &html[errors..errors + html[errors..].find("</ul>").unwrap()];
+        assert!(list.contains("<li><span class=\"status status-error\">Error</span> <span class=\"pre\">corrupt ") && list.contains(&esc(&machine)), "{html}");
+        let note = html.find(heading).expect("the note's section");
+        assert!(errors < note && note < html.find("<section class=\"rsop\" id=\"rsop-0\">").unwrap());
+        let section = &html[note..note + html[note..].find("</section>").unwrap()];
+        assert!(
+            section.contains(&format!("<p class=\"note\">{UNREADABLE_COMPUTER} See <a href=\"#errors\">Errors</a>:</p>\n<p class=\"pre\">corrupt ")),
+            "{section}"
+        );
+        assert!(section.contains(&esc(&machine)), "{section}");
+        assert!(!html.contains(&nothing_applied), "the report says both that the result is unreadable and that none was applied:\n{html}");
+        assert!(html.contains("<li><a href=\"#no-computer\">COMPUTER linux01.corp.example.com</a></li>"), "{html}");
+
+        // Present: its own section, and no note.
+        rsop::save(&sys, "machine", &fixture()).unwrap();
+        let html = report();
+        assert!(html.contains("<section class=\"rsop\" id=\"rsop-0\">\n<h2><span class=\"scope\">COMPUTER</span> LINUX01$</h2>"), "{html}");
+        assert!(html.contains("<section class=\"rsop\" id=\"rsop-1\">\n<h2><span class=\"scope\">USER</span> jdoe</h2>"), "{html}");
+        assert!(!html.contains("no-computer") && !html.contains(&nothing_applied) && !html.contains(UNREADABLE_COMPUTER), "{html}");
+        assert!(!render_html(&present(vec![fixture()]), &host()).contains("no-computer"));
     }
 
     #[test]
@@ -850,8 +925,9 @@ mod tests {
         assert_eq!(c.unreadable.len(), 1);
         assert!(c.unreadable[0].contains(&broken) && c.unreadable[0].contains("EOF while parsing"), "{:?}", c.unreadable);
 
-        let html = render_html(&c.rsops, &c.unreadable, &host());
-        let note = html.find("<h2>Errors</h2>").expect("the note");
+        assert_eq!(c.computer, Computer::Present);
+        let html = render_html(&c, &host());
+        let note = html.find("<h2 id=\"errors\">Errors</h2>").expect("the note");
         assert!(html[note..].contains(&format!("<span class=\"pre\">{}</span>", esc(&c.unreadable[0]))), "{html}");
         assert!(note < html.find("<main>").unwrap(), "the note is in the header");
         assert!(html.contains("<span class=\"scope\">USER</span> jdoe"));

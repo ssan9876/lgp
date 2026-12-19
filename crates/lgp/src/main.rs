@@ -241,7 +241,7 @@ fn run(cli: Cli) -> Result<Exit> {
             for note in &c.unreadable {
                 eprintln!("lgp: warning: left out of the report: {note}");
             }
-            let report = rsop_html::render_html(&c.rsops, &c.unreadable, &rsop_html::HostInfo::read(&sys)?);
+            let report = rsop_html::render_html(&c, &rsop_html::HostInfo::read(&sys)?);
             if rsop_html::write_report(out, &report, &mut exit::Stdout)? {
                 out!("Wrote {}", out.display());
             }
