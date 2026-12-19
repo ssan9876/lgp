@@ -369,7 +369,7 @@ fn unrecorded_dropin(ctx: &mut CseCtx) -> Result<()> {
     }
     if text != original && !sets_nothing(&text) {
         ctx.warnings.push(format!(
-            "{LOGIN_DEFS_DROPIN} has settings lgp did not write: lgp took its password ages out (they are set in {LOGIN_DEFS} now) and kept the rest"
+            "{LOGIN_DEFS_DROPIN} has settings lgp did not write: lgp took its password ages out, since {LOGIN_DEFS} is the file in use for them, and kept the rest"
         ));
     }
     write_defs(ctx, LOGIN_DEFS_DROPIN, &original, &text)
