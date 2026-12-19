@@ -1,8 +1,9 @@
-//! rsop-newer-refresh: a result a newer lgp saved (a downgrade) is not taken for
-//! none where that would change the system. Offline, the GPOs a refresh applies
-//! again are the ones the last result lists: read as none, the extensions would
-//! undo them. A user refresh builds on the computer's result. Online, the result
-//! is a cache the refresh replaces (docs/COMPATIBILITY.md, "Caches").
+//! rsop-newer-refresh: a result this lgp cannot read (a newer lgp saved it, after
+//! a downgrade, or it is damaged) is not taken for none where that would change
+//! the system. Offline, the GPOs a refresh applies again are the ones the last
+//! result lists: read as none, the extensions would undo them. A user refresh
+//! builds on the computer's result. Online, the result is a cache the refresh
+//! replaces (docs/COMPATIBILITY.md, "Caches").
 
 use super::tests::{add_gpo, motd};
 use super::*;
@@ -77,6 +78,10 @@ fn a_newer_result_stops_an_offline_refresh_before_anything_changes() {
         assert!(is_newer(&e), "{what}: {e:#}");
         let text = format!("{e:#}");
         assert!(text.contains("nothing was changed") && text.contains(MACHINE) && text.contains("upgrade lgp"), "{what}: {text}");
+        // Why the domain could not be read is in the error, not only in the
+        // result it does not save (review of 50f89d1).
+        assert!(text.contains("the domain cannot be read (cannot reach corp.example.com"), "{what}: {text}");
+        assert!(source.is_none() || text.contains("domain controller unreachable"), "{what}: {text}");
         assert_eq!(bytes(&sys, "/etc/motd").as_ref(), Some(&applied), "{what}: an extension ran");
         assert_eq!(bytes(&sys, STATE_FILE), state, "{what}: the state was saved");
         assert_eq!(bytes(&sys, MACHINE).as_ref(), Some(&newer), "{what}: the newer result was replaced");
@@ -117,7 +122,14 @@ fn a_user_refresh_stops_on_a_newer_result() {
     let cfg = joined();
     let engine = Engine::new(&sys, Some(&cfg));
     let e = engine.refresh(Some(&src), &jdoe, Some(&user), vec![]).expect_err("the computer's result is newer");
-    assert!(is_newer(&e) && format!("{e:#}").contains("the computer's last result"), "{e:#}");
+    // It names the computer refresh: `lgp update --user` would stop the same way.
+    assert!(is_newer(&e) && format!("{e:#}").contains("the computer's last result") && format!("{e:#}").contains("`sudo lgp update`"), "{e:#}");
+    assert_eq!(bytes(&sys, JDOE), None, "a user result was saved");
+    assert_eq!(bytes(&sys, STATE_FILE), state, "the state was saved");
+    // A damaged one too: read as none, the user would lose loopback processing.
+    sys.write_file(MACHINE, b"{", 0o644).unwrap();
+    let e = engine.refresh(Some(&src), &jdoe, Some(&user), vec![]).expect_err("the computer's result is damaged");
+    assert!(format!("{e:#}").contains(&format!("`sudo lgp update`) replaces it: corrupt {MACHINE}")), "{e:#}");
     assert_eq!(bytes(&sys, JDOE), None, "a user result was saved");
     assert_eq!(bytes(&sys, STATE_FILE), state, "the state was saved");
 
@@ -154,13 +166,35 @@ fn a_computer_not_joined_replaces_a_newer_result() {
     assert!(rsop::load(&sys, "machine").unwrap().is_some());
 }
 
-/// A damaged result keeps its contract (a cache: treated as absent, written
-/// again), on a joined computer offline too; only the newer one stops a refresh.
+/// A damaged result reverted every domain GPO offline, as a newer one did (review
+/// of 50f89d1: an online refresh applied a message of the day, machine.json was
+/// overwritten with `{`, and a joined offline refresh returned Ok with no GPO and
+/// removed /etc/motd). Offline it now stops, naming the file, and changes
+/// nothing; online it is still a cache the refresh replaces.
 #[test]
-fn a_damaged_result_does_not_stop_an_offline_refresh() {
+fn a_damaged_result_stops_an_offline_refresh_and_an_online_one_replaces_it() {
     let (_d, sys, _fake) = testing::sys();
-    let cfg = joined();
+    let mut src = domain(&sys);
+    Engine::new(&sys, None).refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+    let applied = bytes(&sys, "/etc/motd").expect("the GPO's message of the day");
     sys.write_file(MACHINE, b"{", 0o644).unwrap();
-    let r = Engine::new(&sys, Some(&cfg)).refresh(None, &Principal::Machine, None, vec![]).unwrap();
+    let state = bytes(&sys, STATE_FILE);
+
+    let cfg = joined();
+    let engine = Engine::new(&sys, Some(&cfg));
+    src.fail = true;
+    for (what, source) in [("no source", None), ("the domain read failed", Some(&src as &dyn PolicySource))] {
+        let e = engine.refresh(source, &Principal::Machine, None, vec![]).expect_err(what);
+        let text = format!("{e:#}");
+        assert!(text.contains(&format!("with the domain reachable replaces it: corrupt {MACHINE}")), "{what}: {text}");
+        assert_eq!(bytes(&sys, "/etc/motd").as_ref(), Some(&applied), "{what}: an extension ran");
+        assert_eq!(bytes(&sys, STATE_FILE), state, "{what}: the state was saved");
+        assert_eq!(bytes(&sys, MACHINE).as_deref(), Some(&b"{"[..]), "{what}: the result was replaced");
+    }
+
+    src.fail = false;
+    let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+    assert_eq!(r.applied.len(), 1, "{:?}", r.applied);
+    assert_eq!(bytes(&sys, "/etc/motd"), Some(applied));
     assert_eq!(rsop::load(&sys, "machine").unwrap().unwrap().time, r.time);
 }

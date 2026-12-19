@@ -315,15 +315,18 @@ names it.
 damaged one as absent and the next refresh writes it again (until then `lgp result`
 reports a damaged result file, and `lgp scripts` a damaged manifest).
 
-A result file a newer lgp wrote (a higher `schema_version`, after a downgrade) is not
-taken for an absent one where that would change the system. A refresh that reads the
-domain replaces it, like any cache. On a joined computer, a refresh that cannot read the
-domain stops before it changes anything, as it would otherwise reapply none of the cached
-GPOs that result lists and so revert them. A user refresh stops, online too, while the
-computer's result is such a file, because it reads loopback processing, the slow link
-settings and the computer's identity from it. The error names the file: upgrade lgp, or
-refresh with the domain reachable. On a computer not joined to a domain, a refresh
-replaces it.
+A result file is the exception to "treated as absent" where absent would change the
+system. This covers a result that is damaged, and one a newer lgp wrote (a higher
+`schema_version`, after a downgrade). Online, a refresh still replaces it like any
+cache. On a joined computer, a refresh that cannot read the domain stops before it
+changes anything. The cached GPOs it would apply again are the ones that result lists,
+so a refresh that took the result for absent would revert them all. A user refresh also
+stops, online too, while the computer's result is such a file, because it reads loopback
+processing, the slow link settings and the computer's identity from it. The error gives
+why the domain could not be read and names the file. A refresh with the domain reachable
+replaces the file, and for the computer's result that is `sudo lgp update`; for a newer
+one, upgrading lgp works too. On a computer not joined to a domain, a refresh replaces
+such a file.
 
 ### Cache and runtime
 

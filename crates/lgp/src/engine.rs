@@ -497,7 +497,7 @@ impl<'a> Engine<'a> {
     /// and the RSOP keeps the watch fingerprint of the last online read, and when.
     /// What the source took in its stride (a cached GPO copy applied because
     /// SYSVOL did not answer) joins `errors`, so the RSOP shows it. A saved
-    /// result a newer lgp wrote fails it before anything changes where this
+    /// result this lgp cannot read fails it before anything changes where this
     /// refresh would build on it (see `saved_result`).
     pub fn refresh(&self, source: Option<&dyn PolicySource>, principal: &Principal, user: Option<&UserInfo>, errors: Vec<String>) -> Result<Rsop> {
         let scope = match principal {
@@ -511,36 +511,39 @@ impl<'a> Engine<'a> {
         // without the computer's settings and target no computer.
         let machine = match scope {
             Scope::Machine => None,
-            Scope::User => self.saved_result("machine").map_err(|n| {
-                anyhow::Error::new(n).context(
-                    "the computer's last result, which a user refresh builds on (loopback processing, slow link settings, \
-                     the computer for item-level targeting), cannot be read; nothing was changed",
-                )
-            })?,
+            Scope::User => self.saved_result("machine").context(
+                "the computer's last result, which a user refresh builds on (loopback processing, slow link settings, \
+                 the computer for item-level targeting), cannot be read; nothing was changed. A computer refresh with \
+                 the domain reachable (`sudo lgp update`) replaces it",
+            )?,
         };
         let mut errors = errors;
+        let online = source.and_then(|src| match self.gather_online(src, principal, scope, machine.as_ref().and_then(|m| m.native.loopback_mode)) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                log::error!("cannot read policy from the domain: {e:#}");
+                errors.push(format!("{e:#}"));
+                None
+            }
+        });
         // Offline, the GPOs to apply again are the ones the last result lists:
         // one this lgp cannot read is not taken for none, which would undo them.
-        let cached = |errors: &mut Vec<String>| match &previous {
-            Ok(p) => Ok(self.gather_cached(p.as_ref(), errors)),
-            Err(n) => Err(anyhow::Error::new(n.clone()).context(
-                "the domain cannot be read, and the GPOs to apply again from the cache are listed in a result this lgp \
-                 cannot read; nothing was changed",
-            )),
+        // Online it is replaced (a cache).
+        let previous = match previous {
+            Ok(p) => p,
+            Err(e) if online.is_none() => {
+                let why = if errors.is_empty() { String::new() } else { format!(" ({})", errors.join("; ")) };
+                return Err(e.context(format!(
+                    "the domain cannot be read{why}, and the GPOs to apply again from the cache are listed in a result \
+                     this lgp cannot read; nothing was changed. A refresh with the domain reachable replaces it"
+                )));
+            }
+            Err(_) => None,
         };
-        let gathered = match source {
-            Some(src) => match self.gather_online(src, principal, scope, machine.as_ref().and_then(|m| m.native.loopback_mode)) {
-                Ok(g) => g,
-                Err(e) => {
-                    log::error!("cannot read policy from the domain: {e:#}");
-                    errors.push(format!("{e:#}"));
-                    cached(&mut errors)?
-                }
-            },
-            None => cached(&mut errors)?,
+        let gathered = match online {
+            Some(g) => g,
+            None => self.gather_cached(previous.as_ref(), &mut errors),
         };
-        // Read online: a result a newer lgp saved is replaced (a cache).
-        let previous = previous.ok().flatten();
         if let Some(src) = source {
             errors.extend(src.take_warnings());
         }
@@ -793,18 +796,15 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// The result saved under `key`, for a refresh to build on. A missing or
-    /// damaged one is none: the result files are a cache (docs/COMPATIBILITY.md,
-    /// "Caches"). One a newer lgp saved is a [`rsop::NewerResult`] on a joined
-    /// computer; on one not joined (`lgp leave` removed the results, and there
-    /// is no domain to have cached GPOs from) it is none too, and replaced.
-    fn saved_result(&self, key: &str) -> std::result::Result<Option<Rsop>, rsop::NewerResult> {
+    /// The result saved under `key`, for a refresh to build on: `None` when there
+    /// is none. One this lgp cannot read (damaged, or a [`rsop::NewerResult`]) is
+    /// an error on a joined computer, which the caller decides on; on one not
+    /// joined (`lgp leave` removed the results, and there is no domain to have
+    /// cached GPOs from) it is none, and replaced.
+    fn saved_result(&self, key: &str) -> Result<Option<Rsop>> {
         match rsop::load(self.sys, key) {
-            Ok(r) => Ok(r),
-            Err(e) => match e.downcast::<rsop::NewerResult>() {
-                Ok(n) if self.cfg.is_some() => Err(n),
-                _ => Ok(None),
-            },
+            Err(_) if self.cfg.is_none() => Ok(None),
+            r => r,
         }
     }
 

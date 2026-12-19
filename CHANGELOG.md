@@ -98,17 +98,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **After a downgrade, a refresh that could not read the domain undid the newer lgp's
-  policy**: a refresh took a saved result in `/var/lib/lgp/rsop/` that a newer lgp wrote
-  (a higher `schema_version`) for no result. Offline, that left it no cached GPOs to apply
+- **A refresh that could not read the domain undid every domain GPO when the saved result
+  was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
+  no result. That covers a damaged one, and one a newer lgp wrote (a higher
+  `schema_version`, after a downgrade). Offline, that left it no cached GPOs to apply
   again, so the extensions reverted everything those GPOs had set. On a joined computer,
-  such a refresh now stops before any extension runs, changes nothing and names the file:
-  upgrade lgp, or refresh with the domain reachable, which replaces the result as before. A
-  user refresh, which builds on the computer's result (loopback processing, slow link
-  settings, the computer for item-level targeting), stops on a newer computer result,
-  online too, until a computer refresh replaces it. The daemon names such results once at
-  start. A damaged result is still treated as absent, and a computer not joined to a
-  domain still replaces a newer one. See
+  such a refresh now stops before any extension runs and changes nothing. The error gives
+  why the domain could not be read and names the file. A refresh with the domain
+  reachable replaces the file, as before; for a newer one, upgrading lgp works too. A user
+  refresh builds on the computer's result (loopback processing, slow link settings, the
+  computer for item-level targeting). It now stops on an unreadable computer result,
+  online too, and names `sudo lgp update`, which replaces it. The daemon names newer
+  results once at start. Online, and on a computer not joined to a domain, an unreadable
+  result is still treated as absent and replaced. See
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#5-files-and-paths), "Caches".
 - **`lgp result --user <name> --html` contradicted itself when the computer's saved
   result was corrupt**: the report listed `machine.json` under Errors and also said, in
