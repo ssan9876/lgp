@@ -145,6 +145,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were trusted. lgp now writes `/etc/pki/trust/anchors/lgp-<sha1>.pem` and runs
   `update-ca-certificates` on SUSE, and `/etc/ca-certificates/trust-source/anchors/lgp-<sha1>.pem`
   with `update-ca-trust extract` on Arch.
+- **The password quality hint on Arch Linux**: when pam_pwquality is not in the PAM
+  password stack, `lgp result` said "install libpam-pwquality", Debian's package. Arch
+  has neither the module nor the line, so the hint now says to install `libpwquality` and
+  add `password requisite pam_pwquality.so retry=3` before `pam_unix.so` in
+  `/etc/pam.d/system-auth`; other distributions without it are told to add
+  `pam_pwquality.so` to the password stack.
 - **`ksu`, `run0`, `run_init` and `vlock` are no logon**: on openSUSE Leap 16 and
   Tumbleweed their PAM files include `common-session`, so join added lgp's session
   hook to them, and `ksu <domain user>` or `run0 -u <domain user>` would have applied

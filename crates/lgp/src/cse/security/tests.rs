@@ -91,6 +91,26 @@ fn password_quality_without_pam_pwquality_is_written_but_not_enforced() {
 }
 
 #[test]
+fn arch_is_told_how_to_add_pam_pwquality() {
+    // Arch's system-auth has no pam_pwquality, and libpwquality is not installed:
+    // Debian's package name would send the administrator the wrong way.
+    let mut h = Harness::new();
+    h.distro = Distro::from_os_release("ID=arch\nNAME=\"Arch Linux\"");
+    h.put("/etc/pam.d/system-auth", "password [success=1 default=ignore] pam_localuser.so\npassword required pam_unix.so try_first_pass nullok shadow\n");
+    h.put("/etc/pam.d/passwd", "password\tinclude\t\tsystem-auth\n");
+    gpo(&mut h, "Domain", &template("MinimumPasswordLength = 14\n"));
+    let r = h.run(&SecuritySettings);
+    let d = item(&r, "Minimum password length").detail.clone().unwrap();
+    assert!(d.contains("written, but not enforced") && d.contains("install libpwquality and add `password requisite pam_pwquality.so"), "{d}");
+    assert!(!r.warnings.iter().any(|w| w.contains("libpam-pwquality")), "{:?}", r.warnings);
+    // Added as the hint says: enforced.
+    h.put("/etc/pam.d/system-auth", "password   requisite pam_pwquality.so retry=3\npassword   required  pam_unix.so try_first_pass nullok shadow\n");
+    let r = h.run(&SecuritySettings);
+    assert_eq!(item(&r, "Minimum password length").detail.as_deref(), Some("14: pwquality minlen = 14"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
 fn the_linux_password_quality_policy_wins_over_the_template() {
     let mut h = Harness::new();
     gpo(&mut h, "Domain", &template("MinimumPasswordLength = 8\nPasswordComplexity = 1\n"));

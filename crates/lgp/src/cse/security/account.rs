@@ -142,11 +142,21 @@ pub fn pwquality_enforced(sys: &Sys) -> bool {
         .any(|f| sys.read_string_opt(f).ok().flatten().is_some_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("pam_pwquality.so"))))
 }
 
+/// What puts pam_pwquality in the password stack: Debian's package does it
+/// through pam-auth-update; Arch has neither the module (libpwquality) nor the line.
+fn pwquality_fix(family: Family) -> &'static str {
+    match family {
+        Family::Debian => "install libpam-pwquality",
+        Family::Arch => "install libpwquality and add `password requisite pam_pwquality.so retry=3` before pam_unix.so in /etc/pam.d/system-auth",
+        _ => "add pam_pwquality.so to the PAM password stack",
+    }
+}
+
 fn pwquality_notes(ctx: &mut CseCtx, p: &Policy, notes: &mut Notes) {
     let template = ctx.settings.policy("PasswordQuality");
     let over = |what: String| format!("overridden by the Linux policy \"Password quality for local accounts\" ({what}), which wins");
     let unenforced = if (p.min_length.is_some() || p.complexity) && !template.enabled() && !pwquality_enforced(ctx.sys) {
-        let why = "written, but not enforced: pam_pwquality is not in the PAM password stack (install libpam-pwquality)";
+        let why = format!("written, but not enforced: pam_pwquality is not in the PAM password stack ({})", pwquality_fix(ctx.distro.family));
         ctx.warnings.push(format!("Password Policy: {why}"));
         format!("; {why}")
     } else {
