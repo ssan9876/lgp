@@ -120,12 +120,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--dc` is now for the join only, as `Add-Computer -Server` on Windows, and refreshes
   find a domain controller by DNS and site. A `domain_controller` already in `lgp.toml`
   (an earlier join's, or set by hand) is now a preferred domain controller, not a pin:
-  a refresh, the change watch and `lgp leave -U` try it first, and when it does not
-  answer within `network_timeout_secs` they use the one discovery finds and log one
-  warning naming both. That costs a refresh at most one attempt on it: when it answers
-  nothing, the network timeout (20 seconds by default). Preference Files read a path on the
-  domain name from the domain controller the refresh reads from. Computers joined with
-  `--dc` need no change.
+  a refresh, the change watch and `lgp leave -U` try it first, and use the one
+  discovery finds when it does not answer `adcli info` within `network_timeout_secs`
+  or its LDAP read fails. The refresh that finds it failing takes at most that one
+  attempt longer (20 seconds by default when it answers nothing; 50 when only its LDAP
+  fails, which waits for the LDAP limit, `network_timeout_secs` plus 10 seconds). The
+  failure is then remembered in `/run/lgp/preferred-dc.json` for an hour, so later
+  refreshes and the change watch do not ask it again, and a logon never waits for it
+  while it is recorded as failing. A refresh warns once when it starts failing, naming
+  both, and once when it answers again; the change watch logs it at debug only.
+  `lgp leave -U` deletes through the preferred domain controller when it answers, and
+  lets adcli find a writable one when it does not or refuses the delete (a read-only
+  domain controller's referral), within the step's 120 seconds. Preference Files read
+  a path on the domain name from the domain controller the refresh reads from.
+  Computers joined with `--dc` need no change.
 - **`lgp join` and `lgp leave` no longer stop part way when their output's reader goes
   away**: with `lgp join ... | head`, or `ssh host sudo lgp join ...` (no terminal) whose
   connection closed during a join, the next progress line panicked ("failed printing to

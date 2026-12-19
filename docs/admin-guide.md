@@ -39,13 +39,24 @@ offline and says so, and a later refresh finds the account.
 
 To prefer a domain controller, set `domain_controller = "<DC>"` in
 `/etc/lgp/lgp.toml` (earlier releases wrote it for `--dc`). It is a preference, not
-a pin: a refresh, the change watch and `lgp leave -U` try it first, and when it does
-not answer within `network_timeout_secs` (20 seconds by default) they use the domain
-controller discovery finds and log one warning naming both, for example `the
-preferred domain controller dcb.corp.example.com (domain_controller in
-/etc/lgp/lgp.toml) did not answer (...); reading from dca.corp.example.com, which
-discovery found, instead`. A refresh whose preferred domain controller does not
-answer takes at most that one attempt longer.
+a pin: a refresh, the change watch and `lgp leave -U` try it first, and use the
+domain controller discovery finds when it fails: when it does not answer `adcli info`
+within `network_timeout_secs` (20 seconds by default), or answers it but its LDAP
+read of the rootDSE fails, which can take up to `network_timeout_secs` plus 10
+seconds more. So the refresh that finds it failing takes at most that one attempt
+longer: 20 seconds by default when it answers nothing, 50 when only its LDAP fails.
+lgp then remembers the failure in `/run/lgp/preferred-dc.json` (gone at reboot): for
+an hour no refresh or change watch check asks it again, and a user's refresh at
+logon never asks it while it is recorded as failing, so a logon never waits for it.
+A refresh warns once when it starts failing, naming both, for example `the preferred
+domain controller dcb.corp.example.com (domain_controller in /etc/lgp/lgp.toml) did
+not answer (...); reading from dca.corp.example.com, which discovery found, instead,
+and asking dcb.corp.example.com again after 60 minutes`, and once when it answers
+again; the change watch logs it at debug only. `lgp leave -U` deletes the computer
+account through the preferred domain controller when it answers `adcli info`; when
+it does not, or refuses the delete (a read-only domain controller), adcli finds a
+writable one itself, and leave's warnings name the preferred domain controller and
+why. The delete's attempts share the 120 seconds the step had before.
 
 ## The HTML report
 

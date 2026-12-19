@@ -54,13 +54,16 @@ pub fn preferred_info(sys: &Sys, domain: &str, dc: &str, network_timeout_secs: u
     info_within(sys, domain, Some(dc), network_timeout_secs, preferred_info_secs(network_timeout_secs))
 }
 
-/// The one warning when the preferred domain controller `dc` failed with
-/// `error` (its first line: the DNS hint of [`adcli_info`] is about discovery),
-/// and what was done `instead`.
-pub fn preferred_dc_warning(dc: &str, error: &anyhow::Error, instead: &str) -> String {
-    let error = format!("{error:#}");
-    let first = error.lines().next().unwrap_or_default();
-    format!("the preferred domain controller {dc} (domain_controller in {}) did not answer ({first}); {instead}", crate::config::CONFIG_PATH)
+/// The first line of `error`: the DNS hint of [`adcli_info`] is about
+/// discovery, not about one domain controller.
+pub fn first_line(error: &anyhow::Error) -> String {
+    format!("{error:#}").lines().next().unwrap_or_default().to_owned()
+}
+
+/// The warning when the preferred domain controller `dc` failed with `error`
+/// (see [`first_line`]), and what was done `instead`.
+pub fn preferred_dc_warning(dc: &str, error: &str, instead: &str) -> String {
+    format!("the preferred domain controller {dc} (domain_controller in {}) did not answer ({error}); {instead}", crate::config::CONFIG_PATH)
 }
 
 fn info_within(sys: &Sys, domain: &str, dc: Option<&str>, network_timeout_secs: u64, limit_secs: u64) -> Result<DomainInfo> {
@@ -156,7 +159,8 @@ mod tests {
         let ran = fake.cmds_of("adcli info");
         assert_eq!(ran[0].display(), "adcli info --domain-controller=dc2.corp.example.com -- corp.example.com");
         assert_eq!(ran[0].timeout, Some(std::time::Duration::from_secs(20)));
-        let warning = preferred_dc_warning("dc2.corp.example.com", &anyhow::anyhow!("cannot find a domain controller: x\nCheck DNS"), "reading from dc1");
+        let warning =
+            preferred_dc_warning("dc2.corp.example.com", &first_line(&anyhow::anyhow!("cannot find a domain controller: x\nCheck DNS")), "reading from dc1");
         assert_eq!(
             warning,
             "the preferred domain controller dc2.corp.example.com (domain_controller in /etc/lgp/lgp.toml) did not answer \

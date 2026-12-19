@@ -264,7 +264,7 @@ are messages for people: their wording is not stable.
 
 | Path | What | Code |
 |---|---|---|
-| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. `domain_controller` is a preferred domain controller, not a pin: a refresh, the change watch and `lgp leave -U` try it first, and when it does not answer within `network_timeout_secs` they use the one discovery finds and log a warning naming it. `lgp join` does not write it (earlier releases wrote it for `--dc`; such a value now works as a preference). | `config.rs` |
+| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. `domain_controller` is a preferred domain controller, not a pin: a refresh, the change watch and `lgp leave -U` try it first, and use the one discovery finds when it does not answer `adcli info` within `network_timeout_secs` or its LDAP read fails (up to `network_timeout_secs` plus 10 seconds). A failure is remembered for an hour in `/run/lgp/preferred-dc.json` (not asked meanwhile, never by a logon while it fails); a refresh warns once when it starts failing and once when it answers again. `lgp join` does not write it (earlier releases wrote it for `--dc`; such a value now works as a preference). | `config.rs` |
 | `/etc/lgp/local/Machine/Registry.pol`, `/etc/lgp/local/User/Registry.pol` | Local Group Policy: applied before every GPO, and alone when the computer is not joined. Kept by `lgp leave`. | `config.rs` (`LOCAL_POLICY_DIR`), `engine.rs` |
 | `/etc/lgp/environment` | The Environment policy's variables, read by `pam_env` | `cse/environment.rs` |
 | `/etc/lgp/user-environment/<uid>.sh` | A user's variables (Environment preferences) | `cse/gpp/environment.rs` |
@@ -337,7 +337,7 @@ such a file.
 | `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
-| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |
+| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`, `preferred-dc.json` (the preferred domain controller's last failure): runtime state, gone at reboot |
 
 The cache may be deleted at any time: the next refresh downloads again. The layout of
 `/var/cache/lgp` and `/run/lgp` is not stable.

@@ -162,7 +162,7 @@ pub fn update_machine(sys: &Sys, force: bool) -> Result<Rsop> {
     let engine = Engine::new(sys, cfg.as_ref());
     match &cfg {
         None => engine.refresh(None, &Principal::Machine, None, vec![]),
-        Some(c) => match AdSource::connect(sys, c, force) {
+        Some(c) => match AdSource::connect(sys, c, force, ad::preferred::Asker::Refresh) {
             Ok(src) => engine.refresh(Some(&src), &Principal::Machine, None, vec![]),
             Err(e) => {
                 log::error!("{e:#}");
@@ -199,9 +199,11 @@ fn user_refresh(sys: &Sys, user: &UserInfo, logon: Option<cse::Logon>, yield_to:
     let cfg = Config::require(sys)?;
     let mut engine = Engine::new(sys, Some(&cfg));
     let principal = Principal::User { name: user.name.clone(), ccache: logon.as_ref().and_then(|l| l.ccache.clone()) };
+    // A logon never waits for a preferred domain controller that fails.
+    let asker = if logon.is_some() { ad::preferred::Asker::Logon } else { ad::preferred::Asker::Refresh };
     engine.logon = logon;
     engine.yield_to = yield_to;
-    match AdSource::connect(sys, &cfg, false) {
+    match AdSource::connect(sys, &cfg, false, asker) {
         Ok(src) => engine.refresh(Some(&src), &principal, Some(user), vec![]),
         Err(e) => engine.refresh(None, &principal, Some(user), vec![format!("{e:#}")]),
     }

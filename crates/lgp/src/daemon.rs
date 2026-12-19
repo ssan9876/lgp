@@ -409,12 +409,13 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
         let ccache = ticket.map_err(|e| anyhow::Error::new(NoTicket(e)))?;
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
         let discover = || -> Result<Found> {
-            Ok(Found {
-                conn: crate::ad::AdSource::discover(sys, &cfg, &ccache)?,
-                at: Instant::now(),
-                configured_dc: cfg.domain_controller.clone(),
-                refresh_dc_down: None,
-            })
+            let found = crate::ad::AdSource::discover(sys, &cfg, &ccache, crate::ad::preferred::Asker::Watch)?;
+            // A refresh says it (and once): the watch's failures stay at debug
+            // until its own count of failed checks says otherwise.
+            if let Some(note) = &found.note {
+                log::debug!("change watch: {note}");
+            }
+            Ok(Found { conn: found.conn, at: Instant::now(), configured_dc: cfg.domain_controller.clone(), refresh_dc_down: None })
         };
         // `fresh`: found by this poll, so a second discovery would find the same.
         let (found, fresh) = match cached {
@@ -1425,8 +1426,8 @@ pub(crate) mod tests {
 
     /// Issue #69 (docs/LAB.md row M5c): the configured domain controller is a
     /// preference. When it does not answer, the watch reads from the one
-    /// discovery finds, with the refresh's site, and logs one warning naming
-    /// both, once for the connection it keeps, not at each poll.
+    /// discovery finds, with the refresh's site, and says so at debug only (a
+    /// refresh warns); and does not ask it again while the failure is recorded.
     #[test]
     fn the_poll_falls_back_from_a_configured_domain_controller_that_does_not_answer() {
         let (_d, sys, fake) = testing::sys();
@@ -1444,8 +1445,57 @@ pub(crate) mod tests {
         let reads: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("ldapsearch")).collect();
         assert!(reads.iter().all(|c| c.contains("ldap://dc9.")), "{reads:?}");
         assert!(reads.iter().any(|c| c.contains("-b CN=HQ,CN=Sites,CN=Configuration")), "the refresh's site: {reads:?}");
-        let warned: Vec<String> = at(&lines, log::Level::Warn).into_iter().filter(|w| w.contains("dc1.corp.example.com")).collect();
-        assert!(warned.len() == 1 && warned[0].contains("reading from dc9.corp.example.com"), "{lines:?}");
+        assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
+        let said: Vec<String> =
+            at(&lines, log::Level::Debug).into_iter().filter(|w| w.contains("dc1.corp.example.com") && w.contains("reading from dc9")).collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+
+        // A new connection (an hour on): dc1 is not asked again, and nothing is
+        // warned (until a refresh says it, the watch repeats it at debug).
+        watched(&shared).connection = None;
+        fake.log.lock().unwrap().clear();
+        let lines = logged(|| assert!(poll_domain(&sys, &shared, &none).is_ok()));
+        assert!(!fake.ran("adcli info --domain-controller"), "{:?}", fake.commands());
+        assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
+
+        // The refresh that then runs warns, once.
+        let refreshed = logged(|| {
+            let _ = crate::update_machine(&sys, false);
+            let _ = crate::update_machine(&sys, false);
+        });
+        let warned: Vec<String> = at(&refreshed, log::Level::Warn).into_iter().filter(|w| w.contains("dc1.corp.example.com")).collect();
+        assert!(warned.len() == 1 && warned[0].contains("reading from dc9.corp.example.com"), "{refreshed:?}");
+    }
+
+    /// The reviewer's probes of fa50a99: with the preferred domain controller
+    /// failing, the watch's checks log no warning of it at each check (the
+    /// network out: only the watch's own count of failed checks warns, once),
+    /// and a ticket retry in one check does not ask it twice.
+    #[test]
+    fn a_failing_preferred_domain_controller_is_not_warned_of_at_each_check() {
+        let (_d, sys, fake) = testing::sys();
+        polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+        fake.respond("adcli info", 1, "");
+        let shared = Mutex::new(Watched::default());
+        let lines: Vec<_> = (0..5).flat_map(|_| domain_tick(&sys, &shared)).collect();
+        let warned = at(&lines, log::Level::Warn);
+        assert!(warned.len() == 1 && warned[0].contains("checks could not read the domain"), "{warned:?}");
+        let asked = fake.commands().into_iter().filter(|c| c.starts_with("adcli info --domain-controller=dc1")).count();
+        assert_eq!(asked, 1, "asked once, then recorded as failing: {:?}", fake.commands());
+
+        let (_d, sys, fake) = testing::sys();
+        let computer = polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+        sys.write_file(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE), b"stale", 0o600).unwrap();
+        fake.respond("adcli info --domain-controller=dc1.corp.example.com", 1, "");
+        let at9 = computer.replace("ldap://dc1.", "ldap://dc9.");
+        fake.respond(&at9, 254, SKEW);
+        let (f, s) = (fake.clone(), at9.clone());
+        fake.on_run("kinit", move || f.respond(&s, 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n")));
+        let shared = Mutex::new(Watched::default());
+        let lines = domain_tick(&sys, &shared);
+        assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
+        let asked = fake.commands().into_iter().filter(|c| c.starts_with("adcli info --domain-controller")).count();
+        assert_eq!(asked, 1, "{:?}", fake.commands());
     }
 
     /// The poll takes no refresh lock: a logon (or any refresh) can take it at

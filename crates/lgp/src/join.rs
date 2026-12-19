@@ -719,22 +719,51 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
 
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(out, &format!("Deleting computer account {}", cfg.computer_account));
-        let mut cmd =
-            Cmd::new("adcli").args(["delete-computer", &format!("--domain={}", cfg.domain), &format!("--login-user={}", login_name(user)), "--stdin-password"]);
-        let mut limit = DELETE_SECS;
-        // The preferred domain controller first, as a refresh; adcli's own
-        // discovery when it does not answer. Its time comes out of adcli's, so
-        // that the step's worst case stays DELETE_SECS.
+        let delete = |dc: Option<&str>, secs: u64| {
+            let mut cmd = Cmd::new("adcli").args([
+                "delete-computer",
+                &format!("--domain={}", cfg.domain),
+                &format!("--login-user={}", login_name(user)),
+                "--stdin-password",
+            ]);
+            if let Some(dc) = dc {
+                cmd = cmd.arg(format!("--domain-controller={dc}"));
+            }
+            sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(secs))
+        };
+        // The preferred domain controller first, as a refresh, and adcli's own
+        // choice of a writable one when it does not answer or refuses the
+        // delete (a read-only domain controller's referral). Every attempt's
+        // time comes out of DELETE_SECS, so that the step's worst case stays it.
+        let mut left = DELETE_SECS;
+        let mut through = None;
         if let Some(preferred) = cfg.domain_controller.as_deref() {
-            limit -= discover::preferred_info_secs(cfg.network_timeout_secs);
+            left -= discover::preferred_info_secs(cfg.network_timeout_secs);
             match discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs) {
-                Ok(_) => cmd = cmd.arg(format!("--domain-controller={preferred}")),
-                Err(e) => {
-                    say!(out, "    warning: {}", discover::preferred_dc_warning(preferred, &e, "deleting through the domain controller adcli finds instead"));
-                }
+                Ok(_) => through = Some(preferred),
+                Err(e) => warnings.push(discover::preferred_dc_warning(
+                    preferred,
+                    &discover::first_line(&e),
+                    "deleting the computer account through the domain controller adcli finds instead",
+                )),
             }
         }
-        let deleted = sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(limit))?;
+        let deleted = match through {
+            Some(dc) => {
+                let first = delete(Some(dc), left / 2)?;
+                if first.ok() {
+                    first
+                } else {
+                    let why = first.error_text();
+                    warnings.push(format!(
+                        "the preferred domain controller {dc} did not delete the computer account ({}); deleting it through the domain controller adcli finds instead",
+                        why.lines().next().unwrap_or_default()
+                    ));
+                    delete(None, left - left / 2)?
+                }
+            }
+            None => delete(None, left)?,
+        };
         if !deleted.ok() {
             say!(out, "    could not delete the computer account: {}", deleted.error_text());
         }

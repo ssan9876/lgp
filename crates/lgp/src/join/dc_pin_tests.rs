@@ -2,8 +2,10 @@
 //! M5c): `lgp join --dc` is for the join only, and `domain_controller` in
 //! lgp.toml (an older join's, or an admin's) is a preferred domain controller:
 //! a refresh and `lgp leave` try it first and fall back to discovery when it
-//! does not answer, with one warning. The change watch's test is in daemon.rs.
+//! does not answer, and a refresh warns once for each change ([`preferred`]).
+//! The change watch's tests are in daemon.rs.
 use super::*;
+use crate::ad::preferred::{self, Asker};
 use crate::ad::{discover::preferred_info_secs, AdSource};
 use crate::sys::testing::{self, install, FakeRunner};
 
@@ -111,82 +113,115 @@ fn join_dc_joins_through_it_and_writes_no_preferred_domain_controller() {
     assert_eq!(cfg.domain_controller, None);
 
     clear(&fake);
-    let conn = AdSource::discover(&sys, &cfg, "FILE:/nonexistent").unwrap();
-    assert_eq!(conn.dc, DCA);
+    let found = AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
+    assert_eq!((found.conn.dc.as_str(), found.note), (DCA, None));
     assert_eq!(adcli_infos(&fake), ["adcli info -- example.test"]);
+}
+
+/// The record of the preferred domain controller's failure, made as old as
+/// [`preferred::RECHECK_SECS`]: due to be asked again.
+fn an_hour_later(sys: &Sys) {
+    let mut record: serde_json::Value = serde_json::from_slice(&sys.read_opt(preferred::RECORD).unwrap().unwrap()).unwrap();
+    record["at"] = (record["at"].as_u64().unwrap() - preferred::RECHECK_SECS).into();
+    sys.write_file(preferred::RECORD, record.to_string().as_bytes(), 0o644).unwrap();
+}
+
+/// Computer refreshes, as `lgp update` runs them: (domain controller, the
+/// warnings naming dcb, the `adcli info` naming dcb run).
+fn refreshes(sys: &Sys, fake: &FakeRunner, n: usize) -> (Vec<Option<String>>, Vec<String>, usize) {
+    clear(fake);
+    let mut dcs = Vec::new();
+    let lines = crate::daemon::tests::logged(|| {
+        for _ in 0..n {
+            let rsop = crate::update_machine(sys, false).unwrap();
+            assert!(rsop.online, "{:?}", rsop.errors);
+            dcs.push(rsop.dc);
+        }
+    });
+    (dcs, warnings_naming(&lines, DCB), fake.cmds_of(&preferred_info(DCB)).len())
 }
 
 /// The reproduction of #69, on a computer an older lgp joined with `--dc
 /// dcb`: while dcb answers, a refresh reads from it; when it stops, the
-/// refresh reads from dca, which discovery finds, online, and logs one warning
-/// naming both.
+/// refresh reads from dca, which discovery finds, online. The first refresh
+/// asks dcb and warns once, naming both; the next ones neither ask it nor
+/// warn, until an hour has passed; then one asks it again, and says nothing
+/// while it still fails. When it answers again, one warning says so.
 #[test]
 fn a_refresh_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
     let (_d, sys, fake) = domain();
-    let cfg = joined_preferring_dcb(&sys);
-
-    clear(&fake);
-    let mut found = None;
-    let lines = crate::daemon::tests::logged(|| found = Some(AdSource::discover(&sys, &cfg, "FILE:/nonexistent")));
-    assert_eq!(found.take().unwrap().unwrap().dc, DCB, "the preferred domain controller answers");
-    assert_eq!(adcli_infos(&fake), [preferred_info(DCB)], "no discovery");
-    assert!(lines.iter().all(|(l, _)| *l != log::Level::Warn), "{lines:?}");
+    joined_preferring_dcb(&sys);
+    let (dcs, warned, asked) = refreshes(&sys, &fake, 2);
+    assert_eq!((dcs, warned.len(), asked), (vec![Some(DCB.to_owned()); 2], 0, 2), "the preferred domain controller answers");
+    assert!(!fake.ran("adcli info -- "), "no discovery: {:?}", fake.commands());
 
     dcb_down(&fake);
-    clear(&fake);
-    let lines = crate::daemon::tests::logged(|| found = Some(AdSource::discover(&sys, &cfg, "FILE:/nonexistent")));
-    let found = found.unwrap().map(|c| c.dc).map_err(|e| format!("{e:#}"));
-    assert_eq!(found.as_deref(), Ok(DCA), "adcli info runs: {:?}", adcli_infos(&fake));
-    assert_eq!(adcli_infos(&fake), [preferred_info(DCB), "adcli info -- example.test".to_owned()]);
+    let (dcs, warned, asked) = refreshes(&sys, &fake, 3);
+    assert_eq!(dcs, vec![Some(DCA.to_owned()); 3]);
+    assert_eq!(asked, 1, "dcb asked by the first refresh only");
+    assert!(
+        warned.len() == 1 && warned[0].contains("did not answer") && warned[0].contains(&format!("reading from {DCA}, which discovery found")),
+        "{warned:?}"
+    );
     assert!(!fake.ran(&ldap(DCB)), "dcb not asked again after adcli: {:?}", fake.commands());
-    let warned = warnings_naming(&lines, DCB);
-    assert!(warned.len() == 1 && warned[0].contains("preferred domain controller") && warned[0].contains(&format!("reading from {DCA}")), "{lines:?}");
 
-    // The whole computer refresh, as `lgp update` runs it: online, from dca.
-    let mut rsop = None;
-    let lines = crate::daemon::tests::logged(|| rsop = Some(crate::update_machine(&sys, false).unwrap()));
-    let rsop = rsop.unwrap();
-    assert!(rsop.online && rsop.dc.as_deref() == Some(DCA), "refresh online={} dc={:?} errors={:?}", rsop.online, rsop.dc, rsop.errors);
-    assert_eq!(warnings_naming(&lines, DCB).len(), 1, "{lines:?}");
+    an_hour_later(&sys);
+    let (dcs, warned, asked) = refreshes(&sys, &fake, 2);
+    assert_eq!((dcs, warned.len(), asked), (vec![Some(DCA.to_owned()); 2], 0, 1), "asked again, the same failure: not said again");
+
+    // dcb answers again: found at the next hour, said once.
+    fake.respond(&preferred_info(DCB), 0, "[domain]\ndomain-name = example.test\ndomain-controller = dcb.example.test\n");
+    fake.respond(&ldap(DCB), 0, "dn: \ndefaultNamingContext: DC=example,DC=test\nconfigurationNamingContext: CN=Configuration,DC=example,DC=test\n");
+    let computer = format!("{} -b DC=example,DC=test -s sub (&(objectCategory=computer)(sAMAccountName=LGP-UBU24$))", ldap(DCB));
+    fake.respond(&computer, 0, "dn: CN=LGP-UBU24,OU=Linux,DC=example,DC=test\nobjectSid:: AQUAAAAAAAUVAAAAAQAAAAIAAAADAAAAUQQAAA==\nprimaryGroupID: 515\n");
+    an_hour_later(&sys);
+    let (dcs, warned, asked) = refreshes(&sys, &fake, 2);
+    assert_eq!((dcs, asked), (vec![Some(DCB.to_owned()); 2], 2));
+    assert!(warned.len() == 1 && warned[0].contains("answers again"), "{warned:?}");
+    assert!(!sys.exists(preferred::RECORD), "forgotten once said");
 }
 
 /// The preferred domain controller's `adcli info` answers, but its LDAP does
-/// not: the refresh falls back too.
+/// not: the refresh falls back too. Neither it nor discovery answering: the
+/// error names both, and the failure is still said once by the refresh that
+/// finds another domain controller.
 #[test]
 fn a_preferred_domain_controller_whose_ldap_fails_falls_back_too() {
     let (_d, sys, fake) = domain();
     let cfg = joined_preferring_dcb(&sys);
     fake.respond(&ldap(DCB), 255, NO_SERVER);
-    clear(&fake);
-    let mut found = None;
-    let lines = crate::daemon::tests::logged(|| found = Some(AdSource::discover(&sys, &cfg, "FILE:/nonexistent")));
-    assert_eq!(found.unwrap().unwrap().dc, DCA);
-    let warned = warnings_naming(&lines, DCB);
-    assert!(warned.len() == 1 && warned[0].contains("Can't contact LDAP server"), "{lines:?}");
+    let found = AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
+    assert_eq!(found.conn.dc, DCA);
+    let note = found.note.expect("a failure to say").to_string();
+    assert!(note.contains("Can't contact LDAP server") && note.contains(DCB), "{note}");
 
-    // Neither answers: the refresh fails with discovery's error, after one warning.
+    sys.remove_file(preferred::RECORD).unwrap();
     fake.respond(&ldap(DCA), 255, NO_SERVER);
-    let mut found = None;
-    let lines = crate::daemon::tests::logged(|| found = Some(AdSource::discover(&sys, &cfg, "FILE:/nonexistent")));
-    let err = format!("{:#}", found.unwrap().unwrap_err());
+    let err = format!("{:#}", AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap_err());
+    assert!(err.contains(&format!("the preferred domain controller {DCB} did not answer, and discovery found no other")), "{err}");
     assert!(err.contains(&format!("the rootDSE on {DCA} failed")), "{err}");
-    let warned = warnings_naming(&lines, DCB);
-    assert!(warned.len() == 1 && warned[0].contains("discovery found none either"), "{lines:?}");
+    fake.respond(&ldap(DCA), 0, "dn: \ndefaultNamingContext: DC=example,DC=test\nconfigurationNamingContext: CN=Configuration,DC=example,DC=test\n");
+    let found = AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
+    assert!(found.note.is_some_and(|n| matches!(n, preferred::Note::Down { .. })), "said by the next refresh");
 }
 
 /// The fallback's cost is bounded: a refresh whose preferred domain
 /// controller answers nothing (row M5c) takes at most the preferred
 /// `adcli info`'s limit (the network timeout) longer than one without a
 /// preferred domain controller, and one whose LDAP fails too at most one rootDSE
-/// read more; neither doubles it at the default timeout. Measured as the sum
-/// of the limits of the network commands each runs (the fake answers at once).
+/// read more; neither doubles it at the default timeout. While the failure
+/// is recorded, a refresh costs what one without a preferred domain controller
+/// does. Measured as the sum of the limits of the network commands each runs
+/// (the fake answers at once).
 #[test]
 fn the_fallback_adds_at_most_one_attempt_on_the_preferred_domain_controller() {
     let (_d, sys, fake) = domain();
     let mut cfg = joined_preferring_dcb(&sys);
+    // Each from no record: the worst case is the first refresh's.
     let discover = |cfg: &Config| {
+        sys.remove_file(preferred::RECORD).unwrap();
         clear(&fake);
-        AdSource::discover(&sys, cfg, "FILE:/nonexistent").unwrap();
+        AdSource::discover(&sys, cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
         worst_case_secs(&fake)
     };
     let answering = discover(&cfg);
@@ -206,34 +241,93 @@ fn the_fallback_adds_at_most_one_attempt_on_the_preferred_domain_controller() {
     let ldap_fails = discover(&cfg);
     assert_eq!(ldap_fails, without + preferred_info_secs(T) + (T + 10));
     assert!(silent < 2 * without && ldap_fails < 2 * without, "{silent} s, {ldap_fails} s, without: {without} s");
+
+    // The failure recorded: the next refreshes in the hour cost no more than without.
+    clear(&fake);
+    AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
+    assert_eq!(worst_case_secs(&fake), without);
+}
+
+/// A logon (the PAM hook's user refresh) never waits for a preferred domain
+/// controller that failed, also once the failure is an hour old: its
+/// discovery costs what it does without a preferred domain controller.
+#[test]
+fn a_logon_never_waits_for_a_failing_preferred_domain_controller() {
+    let (_d, sys, fake) = domain();
+    let mut cfg = joined_preferring_dcb(&sys);
+    cfg.domain_controller = None;
+    clear(&fake);
+    AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
+    let without = worst_case_secs(&fake);
+    cfg.domain_controller = Some(DCB.into());
+
+    dcb_down(&fake);
+    AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
+    let jdoe = crate::cse::UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+    for stale in [false, true] {
+        if stale {
+            an_hour_later(&sys);
+        }
+        clear(&fake);
+        let found = AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
+        assert_eq!(found.conn.dc, DCA);
+        assert_eq!(worst_case_secs(&fake), without, "stale: {stale}");
+        assert!(!fake.ran(&preferred_info(DCB)), "stale: {stale}: {:?}", fake.commands());
+
+        // The PAM hook's refresh.
+        clear(&fake);
+        let _ = crate::update_user(&sys, &jdoe, Some(crate::cse::Logon { ccache: None, session: None }), 15);
+        assert_eq!(adcli_infos(&fake), ["adcli info -- example.test"], "stale: {stale}");
+    }
 }
 
 /// `lgp leave -U` deletes the computer account through the preferred domain
-/// controller while it answers; when it does not, through the one adcli
-/// finds, with one warning naming it. The step's limit stays what it was
+/// controller while it answers; when it does not, or refuses the delete (the
+/// reviewer's probe: a read-only domain controller's "Referral"), through the
+/// one adcli finds, with one warning naming the preferred one among leave's
+/// warnings. Every attempt's limit comes out of the step's 120 seconds, as
 /// without a preferred domain controller (bug #40, issue #70, is not fixed here).
 #[test]
 fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
-    for down in [false, true] {
+    const DOWN: u8 = 1;
+    const REFERRAL: u8 = 2;
+    for case in [0, DOWN, REFERRAL] {
         let (_d, sys, fake) = domain();
         joined_preferring_dcb(&sys);
-        if down {
+        if case == DOWN {
             dcb_down(&fake);
+        }
+        if case == REFERRAL {
+            fake.respond(
+                &format!("adcli delete-computer --domain=example.test --login-user=Administrator --stdin-password --domain-controller={DCB}"),
+                1,
+                "adcli: couldn't delete computer account: Referral",
+            );
         }
         clear(&fake);
         let mut out = Vec::new();
         let args = LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false };
         leave(&sys, &args, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        let deletes = fake.cmds_of("adcli delete-computer");
-        assert_eq!(deletes.len(), 1, "{:?}", fake.commands());
-        let named = deletes[0].args.contains(&format!("--domain-controller={DCB}"));
-        assert_eq!(named, !down, "{:?}", deletes[0].args);
-        assert_eq!(deletes[0].args.last().map(String::as_str), Some("LGP-UBU24"));
+        let named: Vec<bool> = fake.cmds_of("adcli delete-computer").iter().map(|d| d.args.contains(&format!("--domain-controller={DCB}"))).collect();
+        let expected = match case {
+            DOWN => vec![false],
+            REFERRAL => vec![true, false],
+            _ => vec![true],
+        };
+        assert_eq!(named, expected, "case {case}: {:?}", fake.commands());
+        assert!(fake.cmds_of("adcli delete-computer").iter().all(|d| d.args.last().map(String::as_str) == Some("LGP-UBU24")));
         assert_eq!(adcli_infos(&fake), [preferred_info(DCB)], "no discovery of lgp's own: adcli finds one");
-        assert_eq!(worst_case_secs(&fake), DELETE_SECS, "the preferred domain controller's time comes out of adcli's");
-        let warned: Vec<&str> = text.lines().filter(|l| l.contains("warning:") && l.contains(DCB)).collect();
-        assert_eq!(warned.len(), usize::from(down), "{text}");
+        assert!(worst_case_secs(&fake) <= DELETE_SECS, "case {case}: {} s", worst_case_secs(&fake));
+        if case != 0 {
+            assert_eq!(worst_case_secs(&fake), DELETE_SECS, "case {case}: what the attempts may take together");
+        }
+        let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: ") && l.contains(DCB)).collect();
+        assert_eq!(warned.len(), usize::from(case != 0), "case {case}: {text}");
+        if case == REFERRAL {
+            assert!(warned[0].contains("did not delete the computer account (adcli: couldn't delete computer account: Referral)"), "{text}");
+            assert!(!text.contains("could not delete the computer account"), "the retry deleted it: {text}");
+        }
     }
     // Without a preferred domain controller, as before.
     let (_d, sys, fake) = domain();
