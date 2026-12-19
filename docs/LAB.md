@@ -380,8 +380,10 @@ Things worth watching closely because they are guesses until tested:
   belong to the user; while one runs, `kill -STOP <lgp pid>` as the user fails; a
   computer-scope item into `/tmp/<user's link>` or a home folder is refused.
 * **The user manager refresh** (row 49): after writing a user's variable file lgp runs
-  `systemctl --user -M <uid>@ daemon-reload` (after `unset-environment` for variables
-  that went). On systemd 259 that re-runs the environment generators and drops what
+  `systemctl --user daemon-reload` as the user through `setpriv` (after
+  `unset-environment` for variables that went), which opens no PAM session: no
+  `session opened for user ... (login:session)` line in the journal and no "session N
+  ended; running its logoff work" from the daemon while the user stays logged on. On systemd 259 that re-runs the environment generators and drops what
   they no longer print; check 252 (Rocky 9) and 255 (Ubuntu 24.04), and SELinux on
   Rocky (the hook runs from pam_exec).
 * **User environment variables** (row 41): that the systemd user generator in
@@ -649,6 +651,113 @@ before and after it.
    `minimal` (`restore_authselect` in `crates/lgp/src/pam_setup.rs`), so `/etc/pam.d/system-auth`
    and its siblings and `/etc/nsswitch.conf` become authselect's links, with a local-only
    stack.
+
+### Soak
+
+The daemon ran for 72 hours on two clients, from 2026-12-16 10:38 to 2026-12-19 10:38
+UTC. The DC was Windows Server 2025 (DC-01, domain `ssander.local`), the only DC. The
+clients were Proxmox cloud images with 1 GB of RAM each: Ubuntu 24.04.5 and Rocky
+Linux 9.9 (SELinux enforcing). Both were joined to `OU=Servers,OU=lgp-test` and ran
+lgp `58c63f3`, built as a `.soak` package by `packaging/build.sh`. Their GPOs were the
+sixteen machine GPOs from [Upgrades](#upgrades) and a user GPO, "lgp-test User",
+linked to the users' OU. That GPO set `ACME_MODE` and `EDITOR` for `lgp-jdoe`.
+`lgp-jdoe` stayed logged on throughout over an ssh password logon to localhost, whose
+service restarted it after each logoff event. The daemon ran with default settings: the
+machine refresh at 90 minutes plus up to 30, the change watch every 5 minutes, and the
+user refresh.
+
+Each client took a sample every 10 minutes and wrote it to a CSV on the client. A sample
+recorded the daemon's RSS, fds, threads, CPU time, pid and restarts, and its child
+processes (any older than 10 minutes, and zombies). It also recorded other `lgp`
+processes, the size of `/var/lib/lgp`, the journal's lines and warnings, `lgp result`
+for the machine and the user, each ticket cache's end time, the applied edit number,
+SSSD's RSS and free memory. The events ran from a timer on each client. The GPO edits
+ran from the host. Each edit set `SOAK_EDIT=<n>` in "lgp-test Env" (machine) and
+`ACME_MODE=user-<n>` in "lgp-test User". The client checked every 2 minutes for when
+`/etc/lgp/environment` and the user's environment file had the edit.
+
+| Hour | Event | Ubuntu 24.04 | Rocky 9 |
+|---|---|---|---|
+| 0-69 | 19 GPO edits, about every 4 hours (two at hours 2 and 3) | every edit applied, machine and user, with no manual action (1) | the same (1) |
+| 6 | Clock 10 minutes forward, back after 30 minutes, time daemon left running | timesyncd set the clock back at once (2) | chronyd slewed 600 s to 451 s, then back |
+| 7 | Clock 10 minutes forward with the time daemon stopped, back after 21 minutes; edit 4 during the skew, edit 5 after the step back | edit 4 applied in 3.2 minutes (machine) and 2.5 (user), edit 5 in 3.3 and 5.3; no warning | 5.0 and 4.2, 6.3 and 6.3; no warning |
+| 10 | Machine ticket expiry (10 h) | lgp took new tickets as they ran out: the machine cache changed 103 times in 72 hours and the watch's cache 9 times, with no failed refresh outside the network loss | 98 and 11 times |
+| 10, 22, 46 | `lgp-jdoe`'s ticket (10 h, from the logon) expires | not renewed (SSSD's default); the user refresh and the edits after it went on, because user policy is read with the computer's credentials | the same |
+| 12 and 36 | `lgp-jdoe` logoff, logon about 15 minutes later | logoff work at logoff, the user's policy at logon (3) | the same |
+| 20-22 | Network loss: nftables on the client drops all traffic to the DC for 2 hours; edit 8 at hour 21 | see (4) | see (4) |
+| 60 | DC-01 rebooted (`Restart-Computer`, 22:35:55): WinRM closed at 22:36:22, NTDS, KDC, DNS and Netlogon up at 22:37:04 | nothing logged: the 70 s outage fell between two watch checks; edit 17 (22:42) applied in 5.0 and 4.3 minutes, 0 errors | the same, 5.0 and 7.0 minutes |
+
+| Pass criterion | Ubuntu 24.04 | Rocky 9 |
+|---|---|---|
+| RSS flat (least-squares slope over hours 2-72) | PASS: 4.0-5.8 MiB, -0.4 MiB per 24 h (5) | PASS: 3.5-8.0 MiB, -0.1 MiB per 24 h (5) |
+| fds and threads flat | PASS: 3 and 4 in all but 4 samples, which caught a refresh (7 and 6) | PASS: 3 and 4 in all but 1 (8 and 7) |
+| No zombie or leftover processes | PASS: one daemon pid, 0 restarts; no child older than 10 minutes, no zombie; no other `lgp` process older than 8 s | PASS: the same; no other `lgp` process |
+| Every edit applied in the expected interval: up to 10 minutes. That is the watch's 5 minutes, its 2 minutes of jitter, the refresh, and the client's 2-minute check | PASS: machine 2.0-6.7 minutes, user 2.0-8.7 (edits 2-19, apart from 4 and 8; see (1)) | PASS: machine 1.4-7.2, user 3.4-7.2 |
+| Every outage recovered from without manual action | PASS: network loss, clock steps, DC reboot, logoffs | PASS |
+| No error lines once the condition ended | PASS: the last error or non-standing warning was at 07:24 on day 2, during the network loss (6) | PASS: 07:29 on day 2 (6) |
+
+The numbers come from 445 (Ubuntu) and 442 (Rocky) samples. The daemon's CPU time
+grew by 9.6 and 8.6 s a day. SSSD's RSS stayed between 100 and 166 MB. `/var/lib/lgp`
+stayed between 50 and 57 KB.
+
+1. Edit 1, made one minute after the start, reached the user only at the regular user
+   refresh, 92 and 103 minutes later. The watch's first check after a logon takes the
+   user's baseline, so an edit before that check waits for the refresh: this is row 99.
+   Edit 4's times take off the 10 minutes the client's clock was ahead. Edit 8 was made
+   during the network loss; it applied 2 to 6 minutes after the loss ended.
+2. `date -s` on Ubuntu is undone by systemd-timesyncd within a second (it steps when
+   the offset is over 0.4 s). Stop the time daemon to hold a skew.
+3. On `58c63f3` a logon took 16-19 s. After a refresh that changed the user's
+   environment, the logon scripts also ran a second time: see the first fix below.
+4. After 3 failed checks (12 minutes) the watch warned once that changes are not seen
+   until the next refresh. The regular refresh during the loss (07:23 Ubuntu, 07:29
+   Rocky) went offline on the cached GPOs, as row 13 expects. Its errors were kinit's
+   timeout ("cannot find KDC" on Rocky), Files' two network items and Time Servers'
+   DC lookup. `lgp result` showed `online: no` until the loss ended. Within a minute
+   of `net_up` the watch said "reading the domain again after 23 failed checks" (24 on
+   Rocky), and the refresh it started applied edit 8 with 0 errors.
+5. RSS held level between two steps down. Ubuntu fell from 5.8 to 4.0 MiB at hour 17
+   and stayed near 4.7. At hour 65 Rocky fell from 7.8 to 3.5 MiB and was back at
+   7.3 MiB at hour 66. The kernel had reclaimed pages: available memory was at its
+   lowest at hours 17 and 18 (472 MiB on Ubuntu, 415 MiB on Rocky), and Rocky had 4 MiB
+   of swap in use at hour 65. The steps make both slopes negative.
+6. Four warnings stand at every refresh on both clients, as the lab expects: Restricted
+   Groups overriding the membership, the `cron`/`crond` unit that does not exist, the
+   `wheel`/`sudo` group unknown to NSS, and SELinux on Ubuntu or AppArmor on Rocky not
+   present. The first refresh after the join also failed Files' two items once
+   (`NT_STATUS_UNSUCCESSFUL`); the next one worked.
+
+Two bugs found by the soak, fixed on this branch after it:
+
+- **The user manager's refresh opened a logon session.** When a refresh changed a
+  logged-on user's environment, lgp ran `systemctl --user -M <uid>@ daemon-reload`.
+  systemd serves that through a `systemd-stdio-bridge` unit with `PAMName=login`, so the
+  call opened a real PAM session, and lgp's own PAM hook saw it as a logon. The hook
+  waited 15 s for the refresh's lock, ran the logon scripts again, and when the bridge
+  exited the daemon ran logoff work for a user who was still logged on. The journal
+  showed this on both clients after every change to the user's environment.
+  `af4835b` reaches the manager with `setpriv` (the user's uid and gid, a clean
+  environment, `XDG_RUNTIME_DIR` and the session bus), which opens no session. It was
+  checked on a third VM per distribution against the soak clients. The result had no
+  bridge session and no logoff work, the manager had the new `ACME_MODE`, there were no
+  AVC denials on Rocky, and logon took about 2 s.
+- **Rocky's journal was nearly all SASL debug lines.** `journalctl -u lgp` grew by
+  about 448 lines an hour on Rocky against 9 on Ubuntu. Nearly all were cyrus-sasl's
+  "GSSAPI client step" lines (priority 7) from the `adcli` and `ldapsearch` that every
+  refresh and watch check runs. `3626cb5` sets `LogLevelMax=info` in `lgp.service`.
+  lgp's own lines, debug ones too (`-v`, `-vv`, `RUST_LOG=debug`), reach the journal
+  through stderr at info, so they still show.
+  It was checked on the soak's Rocky client after the soak, with a drop-in that set the
+  same line. In the hour before, the journal had 455 lines, 448 of them GSSAPI steps.
+  In the 27 minutes after, it had 1 line: the daemon's own info line, across 5 watch
+  checks.
+
+The soak ran `58c63f3`. Later changes it did not exercise: the two fixes above (checked
+as described), and what came from main with them, merged at `e8c7856`. That covers
+several domain controllers (#64: DC discovery with a connect timeout, GPOs linked from
+another domain, SYSVOL behind AD, the watch's failover, all tested under
+[Several domain controllers](#several-domain-controllers)) and the signed apt and dnf
+repositories (#67, packaging only).
 
 ## 6. When something fails
 

@@ -429,7 +429,8 @@ warning naming it. The file, `/etc/lgp/user-environment/<uid>.sh`, is what login
 through `/etc/profile.d/lgp-user-environment.sh` and the user's systemd manager
 (graphical sessions, user services) through a user environment generator, when it
 starts; at the first logon the manager is already running, so lgp has it re-run its
-generators (`systemctl --user -M <uid>@ daemon-reload`, best effort). They override
+generators (`systemctl --user daemon-reload` with the user's ids through `setpriv`, which
+opens no logon session; best effort). They override
 system variables; a user `PATH` is appended to the system `PATH`, as on Windows, each
 element only when `PATH` does not have it yet. Non-login sessions (`ssh host command`) do not see user
 variables. The file is owned by the user, mode 0600, and names them: the hooks read it

@@ -566,7 +566,7 @@ pub fn write_user_file(ctx: &mut CseCtx, user: &UserInfo, policy: &[(String, Str
     let names: Vec<String> = if desired.is_empty() { Vec::new() } else { vars.iter().map(|(k, _)| k.clone()).collect() };
     if written.as_ref().is_ok_and(|changed| *changed) && user.uid != 0 {
         let removed: Vec<String> = before.into_iter().filter(|k| k != "PATH" && !names.contains(k)).collect();
-        refresh_manager(ctx, user.uid, &removed);
+        refresh_manager(ctx, user, &removed);
     }
     if written.is_ok() {
         if names.is_empty() {
@@ -585,12 +585,36 @@ pub fn write_user_file(ctx: &mut CseCtx, user: &UserInfo, policy: &[(String, Str
 /// lab checks 252 and 255), so graphical sessions and user services see the
 /// change now. Variables that are gone are unset first, in case a manager keeps
 /// what an earlier run of the generator printed.
-fn refresh_manager(ctx: &mut CseCtx, uid: u32, removed: &[String]) {
-    if !ctx.sys.exists(format!("/run/user/{uid}/systemd")) || !ctx.sys.have("systemctl") {
+///
+/// `systemctl` runs with the user's ids through setpriv, which opens no PAM
+/// session, on the manager's own socket in `/run/user/<uid>`. Not `systemctl
+/// --user -M <uid>@`: systemd reaches the manager that way through a
+/// `systemd-stdio-bridge` started with PAM service `login`, a logon that lgp's
+/// session hook took for the user's: it waited for the refresh lock this
+/// refresh holds (15 s more for every logon and background user refresh that
+/// changed the file), started the logon scripts again, and the daemon ran the
+/// logoff work when the bridge ended (soak lab, docs/LAB.md "Soak").
+fn refresh_manager(ctx: &mut CseCtx, user: &UserInfo, removed: &[String]) {
+    let uid = user.uid;
+    let runtime = format!("/run/user/{uid}");
+    if !ctx.sys.exists(format!("{runtime}/systemd")) || !ctx.sys.have("systemctl") {
         return;
     }
-    let machine = format!("{uid}@");
-    let systemctl = || Cmd::new("systemctl").args(["--user", "-M", machine.as_str()]).timeout_secs(30);
+    if !ctx.sys.have("setpriv") {
+        ctx.warnings.push(
+            "the user's systemd manager (graphical session, user services) gets the new variables at the next logon: setpriv (util-linux) is not installed"
+                .into(),
+        );
+        return;
+    }
+    let systemctl = || {
+        Cmd::new("setpriv")
+            .args([format!("--reuid={uid}"), format!("--regid={}", user.gid), "--clear-groups".into(), "systemctl".into(), "--user".into()])
+            .clean_env()
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"))
+            .timeout_secs(30)
+    };
     let mut result = Ok(());
     if !removed.is_empty() {
         result = ctx.sys.exec_ok(systemctl().arg("unset-environment").args(removed.iter().map(String::as_str))).map(|_| ());
@@ -765,6 +789,7 @@ mod tests {
     fn user_policy_wins_over_user_preferences() {
         let mut h = Harness::new();
         install(&h.sys, "systemctl");
+        install(&h.sys, "setpriv");
         std::fs::create_dir_all(h.sys.path("/run/user/1500/systemd")).unwrap();
         let u = jdoe();
         h.enable("UserEnvironmentVariables", &[("Variables", Val::Pairs(&[("EDITOR", "nano"), ("ACME_MODE", "policy $x"), ("1BAD", "x")]))]);
@@ -790,7 +815,7 @@ mod tests {
         let [_, policy] = run_user(&mut h, &u);
         assert!(policy.warnings.is_empty(), "{:?}", policy.warnings);
         assert_eq!(user_vars(&h), ["export EDITOR='vim'", "export PAGER='less'"]);
-        assert!(h.fake.ran("systemctl --user -M 1500@ unset-environment ACME_MODE"), "{:?}", h.fake.commands());
+        assert!(h.fake.ran("setpriv --reuid=1500 --regid=1500 --clear-groups systemctl --user unset-environment ACME_MODE"), "{:?}", h.fake.commands());
 
         // Both go: no file, no hooks, nothing left in the state.
         h.gpo_dirs.clear();
@@ -805,6 +830,7 @@ mod tests {
     fn a_file_written_by_the_preferences_cse_is_taken_over() {
         let mut h = Harness::new();
         install(&h.sys, "systemctl");
+        install(&h.sys, "setpriv");
         std::fs::create_dir_all(h.sys.path("/run/user/1500/systemd")).unwrap();
         let u = jdoe();
         h.put("/etc/lgp/user-environment/1500.sh", "# lgp-user: jdoe\n_lgp_vars='EDITOR PAGER'\nexport EDITOR='vim'\nexport PAGER='less'\n");
@@ -816,7 +842,7 @@ mod tests {
         assert_eq!(h.state.files["/etc/lgp/user-environment/1500.sh"].owner, "environment-user");
         // The names the old file listed (no state for them after the upgrade):
         // the one that is gone is taken out of the user's manager.
-        assert!(h.fake.ran("systemctl --user -M 1500@ unset-environment PAGER"), "{:?}", h.fake.commands());
+        assert!(h.fake.ran("setpriv --reuid=1500 --regid=1500 --clear-groups systemctl --user unset-environment PAGER"), "{:?}", h.fake.commands());
     }
 
     /// A uid that belonged to another name (a renamed account, a reused uid):
@@ -1116,8 +1142,10 @@ mod tests {
     fn the_running_user_manager_is_refreshed() {
         let mut h = Harness::new();
         install(&h.sys, "systemctl");
+        install(&h.sys, "setpriv");
         let u = jdoe();
-        let reloads = |h: &Harness| h.fake.commands().iter().filter(|c| *c == "systemctl --user -M 1500@ daemon-reload").count();
+        let reloads =
+            |h: &Harness| h.fake.commands().iter().filter(|c| *c == "setpriv --reuid=1500 --regid=1500 --clear-groups systemctl --user daemon-reload").count();
         let items = |editor: bool| {
             let mut v = vec![var("2", "LGP_DOLLAR", "a$HOME b", "U", RP, r#"user="1" partial="0""#)];
             if editor {
@@ -1141,13 +1169,47 @@ mod tests {
         run_user(&mut h, &u);
         let cmds = h.fake.commands();
         let n = cmds.len();
-        assert_eq!(cmds[n - 2..], ["systemctl --user -M 1500@ unset-environment EDITOR".to_string(), "systemctl --user -M 1500@ daemon-reload".into()]);
+        assert_eq!(
+            cmds[n - 2..],
+            [
+                "setpriv --reuid=1500 --regid=1500 --clear-groups systemctl --user unset-environment EDITOR".to_string(),
+                "setpriv --reuid=1500 --regid=1500 --clear-groups systemctl --user daemon-reload".into()
+            ]
+        );
         // Best effort: a failure is a warning, not an error.
-        h.fake.respond("systemctl --user", 1, "");
+        h.fake.respond("setpriv --reuid=1500", 1, "");
         gpo(&mut h, "G", "User", FILE, &items(true));
         let [_, r] = run_user(&mut h, &u);
         assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
         assert!(r.warnings.iter().any(|w| w.contains("next logon")), "{:?}", r.warnings);
+    }
+
+    /// The soak lab's bug (see `refresh_manager`): `-M <uid>@` opens a PAM `login` session.
+    #[test]
+    fn the_user_manager_is_reached_without_a_pam_logon() {
+        let mut h = Harness::new();
+        install(&h.sys, "systemctl");
+        install(&h.sys, "setpriv");
+        std::fs::create_dir_all(h.sys.path("/run/user/1500/systemd")).unwrap();
+        let u = UserInfo { gid: 513, ..jdoe() };
+        gpo(&mut h, "G", "User", FILE, &vars_xml(&[var("1", "EDITOR", "vim", "U", RP, r#"user="1" partial="0""#)]));
+        run_user(&mut h, &u);
+        assert!(!h.fake.commands().iter().any(|c| c.contains(" -M ") || c.contains("--machine")), "{:?}", h.fake.commands());
+        let cmds = h.fake.cmds_of("setpriv --reuid=1500 --regid=513 --clear-groups systemctl --user daemon-reload");
+        assert_eq!(cmds.len(), 1, "{:?}", h.fake.commands());
+        let c = &cmds[0];
+        assert!(c.clean_env, "the daemon's environment is not passed on");
+        let env = |k: &str| c.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(env("XDG_RUNTIME_DIR"), Some("/run/user/1500"));
+        assert_eq!(env("DBUS_SESSION_BUS_ADDRESS"), Some("unix:path=/run/user/1500/bus"));
+
+        // No setpriv: the manager is left alone (nothing that opens a session is tried), with a warning.
+        std::fs::remove_file(h.sys.path("/usr/bin/setpriv")).unwrap();
+        gpo(&mut h, "G", "User", FILE, &vars_xml(&[var("1", "EDITOR", "nano", "U", RP, r#"user="1" partial="0""#)]));
+        let before = h.fake.commands().len();
+        let [_, r] = run_user(&mut h, &u);
+        assert!(!h.fake.commands()[before..].iter().any(|c| c.contains("systemctl")), "{:?}", h.fake.commands());
+        assert!(r.warnings.iter().any(|w| w.contains("setpriv")), "{:?}", r.warnings);
     }
 
     #[test]
