@@ -163,7 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PASS_MIN_DAYS` to `/etc/login.defs.d/60-lgp.defs` when there is no `/etc/login.defs`,
   and deletes the file when no GPO sets them; `UID_MIN`, `UID_MAX` and `PASS_WARN_AGE`
   are read from the vendor file. With neither file nor directory, the ages are reported
-  skipped.
+  skipped. When the administrator makes or deletes `/etc/login.defs` while a GPO sets
+  the ages, they move to the file now in use: the drop-in is deleted (left behind, it
+  would override `/etc/login.defs`), and lgp records which file each saved line came
+  from, so a revert puts back the administrator's own `PASS_MAX_DAYS` instead of deleting it.
 - **A join run again after a failed one lost `sss` in `/etc/nsswitch.conf`**: the
   failed attempt had added it, so the retry left the file out of what it writes and
   put back the file from before the join (on Tumbleweed and Leap 16 it deleted the

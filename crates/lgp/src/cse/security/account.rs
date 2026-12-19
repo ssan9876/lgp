@@ -32,6 +32,7 @@ use crate::sys::{Cmd, Sys};
 use crate::units;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
 pub const LOGIN_DEFS: &str = "/etc/login.defs";
@@ -113,6 +114,7 @@ pub fn apply(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes)
     note(notes, "PasswordHistorySize", ItemOutcome::Applied, "0: no history".into());
     note(notes, "LockoutBadCount", ItemOutcome::Applied, "0: accounts are never locked out".into());
     pwquality_notes(ctx, p, notes);
+    migrate_login_defs(ctx.sys, st);
     let min_kept = min_age_kept(ctx, p, st);
     let defs = defs_file(ctx.sys);
     if let Err(e) = login_defs(ctx, p, st, notes, min_kept, defs) {
@@ -227,7 +229,7 @@ pub fn set_defs_line(text: &str, key: &str, line: Option<&str>) -> String {
 /// leaves the field empty whatever `PASS_MIN_DAYS` says. Asked (`chage --help`) only
 /// when a minimum is set or lgp has one to put back; true when it cannot tell.
 fn min_age_kept(ctx: &CseCtx, p: &Policy, st: &SecState) -> bool {
-    let needed = p.min_age.is_some() || st.login_defs.contains_key("PASS_MIN_DAYS") || st.aging.values().any(|a| a.min.is_some());
+    let needed = p.min_age.is_some() || st.defs.values().any(|keys| keys.contains_key("PASS_MIN_DAYS")) || st.aging.values().any(|a| a.min.is_some());
     if !needed || !ctx.sys.have("chage") {
         return true;
     }
@@ -263,14 +265,44 @@ pub fn login_defs_text(sys: &Sys) -> String {
     text
 }
 
+/// The first line of lgp's drop-in: what tells it from a file of the administrator's.
+const DROPIN_HEADER: &str = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n";
+
+/// Gives keys saved without their file (`SecState::login_defs`) the file they were set
+/// in: lgp's drop-in when it is there (only lgp writes it), else `/etc/login.defs`.
+pub fn migrate_login_defs(sys: &Sys, st: &mut SecState) {
+    if st.login_defs.is_empty() {
+        return;
+    }
+    let file = if sys.exists(LOGIN_DEFS_DROPIN) { LOGIN_DEFS_DROPIN } else { LOGIN_DEFS };
+    let keys = std::mem::take(&mut st.login_defs);
+    let saved = st.defs.entry(file.to_owned()).or_default();
+    for (key, before) in keys {
+        saved.entry(key).or_insert(before);
+    }
+}
+
 /// `PASS_MAX_DAYS` and `PASS_MIN_DAYS` in `file` ([`defs_file`]), edited in place;
-/// the line each had before is kept in the state and put back when the setting goes,
-/// and lgp's drop-in is deleted when it sets nothing. `PASS_MIN_DAYS` only where the
+/// the line each had before is kept in the state, per file, and put back when the
+/// setting goes. A file lgp set keys in that is no longer the one shadow-utils reads
+/// for them (the administrator made or deleted `/etc/login.defs`) gets its own lines
+/// back, and lgp's drop-in goes whenever it is not the file in use, or sets nothing:
+/// left behind, it would override `/etc/login.defs`. `PASS_MIN_DAYS` only where the
 /// system keeps a minimum age (`min_kept`).
 fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool, file: Option<&str>) -> Result<()> {
+    let stale: Vec<String> = st.defs.keys().filter(|f| Some(f.as_str()) != file).cloned().collect();
+    for f in stale {
+        if let Some(saved) = st.defs.get(&f) {
+            restore_defs(ctx, &f, saved)?;
+        }
+        st.defs.remove(&f);
+    }
+    if file != Some(LOGIN_DEFS_DROPIN) && ctx.sys.read_string_opt(LOGIN_DEFS_DROPIN)?.is_some_and(|t| t.starts_with(DROPIN_HEADER)) {
+        ctx.sys.remove_file(LOGIN_DEFS_DROPIN)?;
+        ctx.changes.push(format!("removed {LOGIN_DEFS_DROPIN}"));
+    }
     let wanted = [("PASS_MAX_DAYS", p.max_age), ("PASS_MIN_DAYS", p.min_age.filter(|_| min_kept))];
     let Some(file) = file else {
-        st.login_defs.clear();
         for (key, v) in wanted {
             if v.is_some() {
                 let setting = if key == "PASS_MAX_DAYS" { "MaximumPasswordAge" } else { "MinimumPasswordAge" };
@@ -279,12 +311,12 @@ fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes
         }
         return Ok(());
     };
-    let dropin = file == LOGIN_DEFS_DROPIN;
     let original = ctx.sys.read_string_opt(file)?.unwrap_or_default();
     let mut text = original.clone();
-    if dropin && text.is_empty() {
-        text = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n".into();
+    if file == LOGIN_DEFS_DROPIN && text.is_empty() {
+        text = DROPIN_HEADER.into();
     }
+    let saved = st.defs.entry(file.to_owned()).or_default();
     for (key, v) in wanted {
         match v {
             Some(v) => {
@@ -293,18 +325,38 @@ fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes
                     continue;
                 }
                 let before = current.map(|(i, _)| text.lines().nth(i).unwrap_or_default().to_owned());
-                st.login_defs.entry(key.to_owned()).or_insert(before);
+                saved.entry(key.to_owned()).or_insert(before);
                 text = set_defs_line(&text, key, Some(&format!("{key}\t{v}")));
             }
             None => {
-                if let Some(before) = st.login_defs.remove(key) {
+                if let Some(before) = saved.remove(key) {
                     text = set_defs_line(&text, key, before.as_deref());
                 }
             }
         }
     }
+    if saved.is_empty() {
+        st.defs.remove(file);
+    }
+    write_defs(ctx, file, &original, &text)
+}
+
+/// Puts back the lines lgp set in `file`, one that is no longer in use. A file that
+/// is gone stays gone: the administrator deleted it.
+fn restore_defs(ctx: &mut CseCtx, file: &str, saved: &BTreeMap<String, Option<String>>) -> Result<()> {
+    let Some(original) = ctx.sys.read_string_opt(file)? else { return Ok(()) };
+    let mut text = original.clone();
+    for (key, before) in saved {
+        text = set_defs_line(&text, key, before.as_deref());
+    }
+    write_defs(ctx, file, &original, &text)
+}
+
+/// Writes `text` to `file` when it differs from `original`; lgp's drop-in is deleted
+/// instead when it sets nothing.
+fn write_defs(ctx: &mut CseCtx, file: &str, original: &str, text: &str) -> Result<()> {
     let sets_nothing = text.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
-    if dropin && sets_nothing {
+    if file == LOGIN_DEFS_DROPIN && sets_nothing {
         if !original.is_empty() {
             ctx.sys.remove_file(file)?;
             ctx.changes.push(format!("removed {file}"));

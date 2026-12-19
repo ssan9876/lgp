@@ -39,7 +39,13 @@ pub const INF_PATH: &str = "Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf";
 pub struct SecState {
     /// GUIDs of the GPOs whose template was read at the last refresh.
     pub gpos: Vec<String>,
-    /// `/etc/login.defs` keys lgp set, with the line each had before (None: there was none).
+    /// The login.defs keys lgp set, per file (`/etc/login.defs` or lgp's drop-in), with
+    /// the line each had in that file before (None: there was none).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub defs: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// The same keys without their file, as state.json may still hold them: moved to
+    /// `defs` before use ([`account::migrate_login_defs`]), so a revert reaches them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub login_defs: BTreeMap<String, Option<String>>,
     /// Local accounts whose password ages lgp changed, with the values before.
     pub aging: BTreeMap<String, account::Aging>,

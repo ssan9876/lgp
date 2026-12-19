@@ -222,6 +222,81 @@ fn opensuse_gets_a_login_defs_drop_in() {
     assert_eq!(max.detail.as_deref(), Some("neither /etc/login.defs nor /etc/login.defs.d exists"));
 }
 
+/// openSUSE where the administrator copies /usr/etc/login.defs to /etc (or deletes
+/// that copy) while a GPO sets the ages: lgp's drop-in must not stay behind, read
+/// after /etc/login.defs, and a revert must give each file its own lines back.
+#[test]
+fn a_login_defs_layout_change_moves_the_ages_and_reverts_each_file() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let admin_copy = "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n";
+    let mut h = Harness::new();
+    h.put("/usr/etc/login.defs", admin_copy);
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().ends_with("\nPASS_MAX_DAYS\t42\n"));
+
+    // Drop-in to /etc/login.defs: the drop-in goes, /etc/login.defs gets 42, and its 99999 is kept.
+    h.put(LOGIN_DEFS, admin_copy);
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None, "{:?}", r.changes);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None, "a second refresh does not bring it back");
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), admin_copy, "the administrator's line is back");
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert!(!h.state.cse.contains_key(ID));
+
+    // And back: /etc/login.defs deleted while a GPO sets 42. It is not made again.
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    std::fs::remove_file(h.sys.path(LOGIN_DEFS)).unwrap();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS), None);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().ends_with("\nPASS_MAX_DAYS\t42\n"));
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert_eq!(h.file(LOGIN_DEFS), None);
+    assert!(!h.state.cse.contains_key(ID));
+    assert_eq!(h.file("/usr/etc/login.defs").unwrap(), admin_copy);
+}
+
+/// State saved before lgp recorded the file of each key (`login_defs` alone) still
+/// reverts: to lgp's drop-in when it is there, else to /etc/login.defs.
+#[test]
+fn login_defs_state_without_its_file_still_reverts() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let admin_copy = "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n";
+    let old = |keys: serde_json::Value| serde_json::json!({ "gpos": [], "login_defs": keys, "aging": {}, "authselect_features": [] });
+
+    // The drop-in written by a build that saved no file, then the administrator's /etc/login.defs.
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    h.put(LOGIN_DEFS_DROPIN, "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\nPASS_MAX_DAYS\t42\n");
+    h.state.cse_set(ID, &old(serde_json::json!({ "PASS_MAX_DAYS": null })));
+    h.put(LOGIN_DEFS, admin_copy);
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), admin_copy);
+    assert!(!h.state.cse.contains_key(ID));
+
+    // A release's state: /etc/login.defs only.
+    let mut h = Harness::new();
+    h.put(LOGIN_DEFS, LOGIN_DEFS_TEXT.replace("PASS_MAX_DAYS\t99999", "PASS_MAX_DAYS\t60").as_str());
+    h.state.cse_set(ID, &old(serde_json::json!({ "PASS_MAX_DAYS": "PASS_MAX_DAYS\t99999" })));
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), LOGIN_DEFS_TEXT);
+    assert!(!h.state.cse.contains_key(ID));
+}
+
 fn today() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86400
 }
