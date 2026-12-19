@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GitHub Pages (`https://ssan9876.github.io/lgp`), channel `stable` for releases and
   `testing` for releases and pre-releases, for x86_64 and aarch64, so `apt upgrade` and
   `dnf upgrade` keep lgp current. apt checks the signed `InRelease`; dnf checks the
-  signed `repomd.xml` and each package's signature. Setup in README, "Installing from the
-  package repositories"; they go live once the repository key is set up
+  signed `repomd.xml` and each package's signature. Setup in [docs/install.md, "Installing from
+  the package repositories"](docs/install.md#installing-from-the-package-repositories); they go live once the repository key is set up
   ([docs/maintainers.md](docs/maintainers.md)).
 - **`schema_version` in `lgp result --json`**: the JSON now starts with
   `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Sigstore build provenance, checked with `gh attestation verify` (gh 2.102.0 or later,
   with `--signer-workflow` and the release's tag in `--source-ref`), and `SHA256SUMS` is
   signed keylessly with cosign (`SHA256SUMS.sigstore.json`, checked with `cosign
-  verify-blob`); see README, "Verifying a release". No signing key exists to leak: the
+  verify-blob`); see [docs/install.md, "Verifying a release"](docs/install.md#verifying-a-release). No signing key exists to leak: the
   signature binds the file to the release workflow running for a tag in this
   repository. The release workflow runs those checks before publishing, and the publish
   job checks the signature, every hash and that it uploads only the files
@@ -70,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The README is split into guides**: [docs/install.md](docs/install.md) (requirements,
+  supported distributions, packages, the package repositories, verifying a release,
+  building), [docs/admin-guide.md](docs/admin-guide.md) (every policy area, moved as it
+  was), [docs/troubleshooting.md](docs/troubleshooting.md),
+  [docs/upgrading.md](docs/upgrading.md) (with the upgrade notes of each release) and
+  [docs/support.md](docs/support.md) (the tested domain controllers and distributions).
+  CI checks every relative link and anchor of the README and `docs/`
+  (`scripts/check-links.py`).
 - **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
   names are frozen; no policy id, element, registry key, value name or enum value was
   renamed, so GPOs edited with an alpha release keep working unchanged.
@@ -109,6 +117,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Each retry first checks the configuration with `sshd -t`, since `sshd_config` may have
   been edited since lgp wrote its drop-in: a configuration `sshd -t` rejects is never
   loaded, and the reload stays owed until it passes.
+- **`lgp result --user <name> --html` contradicted itself when the computer's saved
+  result was corrupt**: the report listed `machine.json` under Errors and also said, in
+  the computer's place, "No policy has been applied yet". The computer section now says
+  the saved result could not be read, shows the error and links to Errors. With no
+  computer result saved, the note is unchanged; the plain-text `lgp result --user` output
+  is unchanged too.
 - **SELinux mode after a restart and a hand edit of lgp's line** (#44): with SELinux mode
   set to Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart
   (which starts SELinux permissive, from lgp's line), then an edit by hand of lgp's line

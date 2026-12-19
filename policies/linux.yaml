@@ -621,7 +621,7 @@ policies:
       - { type: boolean, id: Lock, label: "Lock these settings so users cannot change them", default: true }
 
   # ---------------------------------------------------------------- Desktop (GNOME), per user
-  # User Configuration: a dconf database per user, below the computer's (see README).
+  # User Configuration: a dconf database per user, below the computer's (see docs/admin-guide.md, User policy).
   - id: UserGnomeWallpaper
     category: Linux_Desktop
     class: User

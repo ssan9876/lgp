@@ -1,6 +1,6 @@
 # Maintaining lgp's releases and package repositories
 
-For the people who cut releases. Users install as README "Installing" says.
+For the people who cut releases. Users install as [install.md](install.md) says.
 
 ## The release workflow
 
@@ -10,7 +10,7 @@ runs `.github/workflows/release.yml`:
 1. **build**, **packages**: the static binaries, tarballs, `.deb` and `.rpm` for x86_64 and
    aarch64.
 2. **sign**: build provenance for every file and a keyless Sigstore signature of
-   `SHA256SUMS`, checked as README "Verifying a release" tells users to (ADR #59).
+   `SHA256SUMS`, checked as [install.md, "Verifying a release"](install.md#verifying-a-release) tells users to (ADR #59).
 3. **release**: publishes the GitHub release.
 4. **repo-key**, **pages**, **pages-deploy**: rebuild the signed apt and dnf repositories
    and deploy them to GitHub Pages. Without the repository key's secrets, repo-key ends
@@ -68,9 +68,9 @@ older state; when several releases queue up, the pending one is replaced by the 
 which includes it.
 
 `packaging/repo/e2e-test.sh` tests all of this with throwaway keys in containers: Debian 12
-and AlmaLinux 10 install from a local copy, configured as the README says, and refuse an
+and AlmaLinux 10 install from a local copy, configured as install.md says, and refuse an
 unsigned copy, a changed one, one signed by another key and a changed package. Run it after
-changing anything in `packaging/repo/` or the README's setup lines:
+changing anything in `packaging/repo/` or the setup lines in install.md:
 
 ```bash
 cargo build --release --locked --target x86_64-unknown-linux-musl
@@ -80,8 +80,9 @@ packaging/repo/e2e-test.sh target/x86_64-unknown-linux-musl/release/lgp
 ## The repository key
 
 Fingerprint: not created yet. *(Replace this line with the fingerprint, as
-`gpg --fingerprint` prints it, when the key is made: README "Installing from the package
-repositories" sends users here to check it.)*
+`gpg --fingerprint` prints it, when the key is made: [install.md, "Installing from the package
+repositories"](install.md#installing-from-the-package-repositories) sends users here to
+check it.)*
 
 Only the owner handles the private key. It lives in two places: the secrets of the
 `lgp-repo-signing` environment and an offline backup.
@@ -137,7 +138,7 @@ In this order:
    - `LGP_REPO_GPG_PRIVATE_KEY`: the whole content of `lgp-repo-private.asc`
    - `LGP_REPO_GPG_PASSPHRASE`: its passphrase
 
-Then put the fingerprint in this file (above) and take out of the README the sentence
+Then put the fingerprint in this file (above) and take out of install.md the sentence
 saying the repositories appear with the first release after the key is set up, once they
 have.
 
@@ -149,7 +150,7 @@ latest Release run that has the pages jobs (Actions > Release) and re-run its
 **repo-key** job, which re-runs the jobs after it too (GitHub allows a re-run for 30 days).
 After 30 days, push a new pre-release tag. There is deliberately no manual
 (`workflow_dispatch`) run: it would run for a branch, and the key is only for `v*` tags.
-Then install on a test computer as the README says, with `Suites: testing` or
+Then install on a test computer as install.md says, with `Suites: testing` or
 `rpm/testing`.
 
 ### Renewing
@@ -163,7 +164,7 @@ gpg --armor --export-secret-keys <FINGERPRINT> > lgp-repo-private.asc
 
 The next release publishes the renewed public key. Users keep the copy they downloaded,
 and apt refuses a signature from an expired key, so say in the release notes that they
-must fetch it again: the README's `curl` line for apt, `sudo rpm --import
+must fetch it again: the `curl` line in install.md for apt, `sudo rpm --import
 https://ssan9876.github.io/lgp/RPM-GPG-KEY-lgp` for dnf.
 
 ### Replacing it
