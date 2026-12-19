@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 
 const OWNER: &str = "join";
 
@@ -92,8 +92,17 @@ struct JoinState {
     hosts: Option<hosts::HostsEdit>,
 }
 
-fn step(msg: &str) {
-    println!("==> {msg}");
+/// A line of join's or leave's progress on `out`. A write that fails (the reader
+/// went away: `lgp join ... | head`, a closed ssh session) is dropped: output
+/// never stops a join or leave part way, where `println!` panicked (exit 101).
+macro_rules! say {
+    ($out:expr, $($arg:tt)*) => {
+        let _ = writeln!($out, $($arg)*);
+    };
+}
+
+fn step(out: &mut dyn Write, msg: &str) {
+    say!(out, "==> {msg}");
 }
 
 pub fn required_packages(family: Family) -> Vec<&'static str> {
@@ -237,7 +246,8 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
     }
 }
 
-pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
+/// Joins this computer to `args.domain`, printing its progress on `out`.
+pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
     }
@@ -245,18 +255,19 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let distro = Distro::detect(sys);
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
-    println!("Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
+    say!(out, "Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
     let before = before_first_attempt(sys, distro.family)?;
 
     if !args.no_install {
         let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
         if pkgs.is_empty() {
-            println!(
+            say!(
+                out,
                 "    unknown distribution {:?}: install adcli, sssd (with the AD provider), MIT Kerberos clients, ldapsearch and smbclient yourself",
                 distro.id
             );
         } else {
-            step(&format!("Installing {}", pkgs.join(" ")));
+            step(out, &format!("Installing {}", pkgs.join(" ")));
             distro.install_packages(sys, &pkgs)?;
         }
     }
@@ -265,10 +276,10 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
         bail!("required programs are missing: {}", missing.join(", "));
     }
 
-    step("Finding a domain controller");
+    step(out, "Finding a domain controller");
     let info = discover::adcli_info(sys, &domain, args.dc.as_deref(), NETWORK_TIMEOUT_SECS)?;
     let dc = args.dc.clone().unwrap_or(info.domain_controller.clone());
-    println!("    domain controller {dc}, site {}", info.computer_site.as_deref().unwrap_or("(none)"));
+    say!(out, "    domain controller {dc}, site {}", info.computer_site.as_deref().unwrap_or("(none)"));
 
     let hostname = sys.read_string_opt("/proc/sys/kernel/hostname")?.unwrap_or_default().trim().to_owned();
     let computer = args.computer_name.clone().map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| default_computer_name(&hostname));
@@ -284,7 +295,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let mut js = record_before_join(sys, &st, before)?;
     save_record(sys, &mut st, &js)?;
 
-    step(&format!("Creating computer account {computer}$"));
+    step(out, &format!("Creating computer account {computer}$"));
     let mut cmd = Cmd::new("adcli")
         .args(["join", &format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
         .args([format!("--login-user={user}"), "--stdin-password".into(), format!("--computer-name={computer}"), format!("--host-fqdn={fqdn}")])
@@ -298,12 +309,12 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     if let Some(ou) = &args.ou {
         cmd = cmd.arg(format!("--domain-ou={ou}"));
     }
-    let out = sys.exec(cmd)?;
-    if !out.ok() {
-        bail!("adcli could not join the domain: {}", out.error_text());
+    let adcli = sys.exec(cmd)?;
+    if !adcli.ok() {
+        bail!("adcli could not join the domain: {}", adcli.error_text());
     }
 
-    step("Configuring Kerberos, SSSD and lgp");
+    step(out, "Configuring Kerberos, SSSD and lgp");
     let desired =
         join_files(sys, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
     let mut changes = Vec::new();
@@ -312,7 +323,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     // makes the next attempt back up join's own files as the originals.
     save_record(sys, &mut st, &js)?;
     let earlier = js.hosts.clone();
-    let written = resolve_to_fqdn(sys, &hostname, &fqdn, |edit| {
+    let written = resolve_to_fqdn(sys, &hostname, &fqdn, out, |edit| {
         js.hosts = Some(edit.clone());
         save_record(sys, &mut st, &js)
     });
@@ -320,7 +331,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     // record holds the computer's own line), or it needed no edit.
     js.hosts = written.or(earlier);
 
-    install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?)?;
+    install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?, out)?;
 
     // The pam_env line reads this file; without it pam_env logs an error at every session.
     if !sys.exists(PAM_ENV_FILE) {
@@ -353,31 +364,32 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     })?;
     js.pam_files = stack.edited;
     for c in &stack.changes {
-        println!("    PAM: {c}");
+        say!(out, "    PAM: {c}");
     }
     for w in &stack.warnings {
-        println!("    warning: {w}");
+        say!(out, "    warning: {w}");
     }
     save_record(sys, &mut st, &js)?;
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
     }
 
-    step("Applying Group Policy");
+    step(out, "Applying Group Policy");
     sys.exec_ok(Cmd::new("systemctl").arg("daemon-reload"))?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "lgp.service", "lgp-scripts.service"]))?;
     // Starting the service runs the first refresh (ExecStartPre=lgp update).
     let started = sys.exec(Cmd::new("systemctl").args(["start", "lgp.service"]).timeout_secs(1800))?;
     if !started.ok() {
-        println!("    lgp.service did not start: {}", started.error_text());
+        say!(out, "    lgp.service did not start: {}", started.error_text());
     }
     if let Ok(Some(r)) = crate::rsop::load(sys, "machine") {
-        println!("\n{}", crate::rsop::render(&r, false));
+        say!(out, "\n{}", crate::rsop::render(&r, false));
     }
-    println!("Joined {domain} as {computer}$.");
-    println!("Next: copy the Linux ADMX templates to the Central Store (see `lgp admx --help`) and link GPOs to this computer's OU.");
+    say!(out, "Joined {domain} as {computer}$.");
+    say!(out, "Next: copy the Linux ADMX templates to the Central Store (see `lgp admx --help`) and link GPOs to this computer's OU.");
     if js.pam == "manual" {
-        println!(
+        say!(
+            out,
             "\nThis distribution needs manual PAM setup. Add pam_sss (auth, account, password, session), pam_mkhomedir \
              (session) and these lines to the session stack:\n    {}\n    {}",
             units::PAM_ENV_LINE,
@@ -427,7 +439,13 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
 /// ssh with Kerberos would be refused. The line is written only once `record`
 /// has kept the edit, so a join that fails afterwards still leaves leave the
 /// line to put back; an edit that cannot be recorded is not made.
-fn resolve_to_fqdn(sys: &Sys, hostname: &str, fqdn: &str, record: impl FnOnce(&hosts::HostsEdit) -> Result<()>) -> Option<hosts::HostsEdit> {
+fn resolve_to_fqdn(
+    sys: &Sys,
+    hostname: &str,
+    fqdn: &str,
+    out: &mut dyn Write,
+    record: impl FnOnce(&hosts::HostsEdit) -> Result<()>,
+) -> Option<hosts::HostsEdit> {
     if hostname.is_empty() || hostname.contains('.') {
         return None;
     }
@@ -441,12 +459,12 @@ fn resolve_to_fqdn(sys: &Sys, hostname: &str, fqdn: &str, record: impl FnOnce(&h
     });
     match written {
         Ok(Some(edit)) => {
-            println!("    {HOSTS}: {hostname} now resolves to {fqdn} (for Kerberos ssh): `{}` was `{}`", edit.written, edit.original);
+            say!(out, "    {HOSTS}: {hostname} now resolves to {fqdn} (for Kerberos ssh): `{}` was `{}`", edit.written, edit.original);
             Some(edit)
         }
         Ok(None) => None,
         Err(e) => {
-            println!("    warning: {HOSTS} not changed ({e:#}): ssh with Kerberos needs {hostname} to resolve to {fqdn}");
+            say!(out, "    warning: {HOSTS} not changed ({e:#}): ssh with Kerberos needs {hostname} to resolve to {fqdn}");
             None
         }
     }
@@ -460,7 +478,7 @@ fn packaged(sys: &Sys) -> bool {
 /// Puts the running binary where the units expect it (tarball installs). A
 /// package install already has it there: nothing is copied, and a binary run
 /// from elsewhere does not replace the package's file.
-fn install_binary(sys: &Sys, exe: &std::path::Path) -> Result<()> {
+fn install_binary(sys: &Sys, exe: &std::path::Path, out: &mut dyn Write) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let target = sys.path(INSTALLED_BINARY);
     // Same inode, not same path: /usr/sbin may be a link to /usr/bin.
@@ -469,7 +487,7 @@ fn install_binary(sys: &Sys, exe: &std::path::Path) -> Result<()> {
         return Ok(());
     }
     if packaged(sys) {
-        println!("    the service runs {INSTALLED_BINARY} from the lgp package, not {}", exe.display());
+        say!(out, "    the service runs {INSTALLED_BINARY} from the lgp package, not {}", exe.display());
     } else if !sys.dry_run {
         // A new file renamed into place: a copy over the binary a running daemon
         // executes fails (ETXTBSY), and one cut short leaves a broken binary.
@@ -634,7 +652,8 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
     out
 }
 
-pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
+/// Leaves the domain, printing its progress on `out`.
+pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let cfg = Config::require(sys)?;
     readable_record(sys)?;
     let password = match &args.user {
@@ -653,7 +672,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let _ = sys.exec(Cmd::new("systemctl").args(["stop", "lgp.service"]));
     let mut unreadable = BTreeSet::new();
     if !args.keep_policy {
-        step("Reverting Group Policy settings");
+        step(out, "Reverting Group Policy settings");
         // Leaving the domain leaves no domain-defined task running and no share
         // mounted, also those of preference items without removePolicy.
         let mut lines = leave_preferences(sys, drives);
@@ -673,10 +692,10 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
             unreadable.extend(unread);
         }
         for line in lines.drain(..) {
-            println!("    {line}");
+            say!(out, "    {line}");
         }
         for line in revert_report(results) {
-            println!("    {line}");
+            say!(out, "    {line}");
         }
     }
     let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
@@ -684,7 +703,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
     let mut warnings = Vec::new();
-    step("Removing SSSD and the lgp hook from PAM");
+    step(out, "Removing SSSD and the lgp hook from PAM");
     // Leave must get to the end even when a step fails: report it instead.
     if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &js.pam_files, &mut warnings) {
         warnings.push(format!("PAM was not restored: {e:#}"));
@@ -692,8 +711,8 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     drop(lock);
 
     if let (Some(user), Some(pw)) = (&args.user, password) {
-        step(&format!("Deleting computer account {}", cfg.computer_account));
-        let out = sys.exec(
+        step(out, &format!("Deleting computer account {}", cfg.computer_account));
+        let deleted = sys.exec(
             Cmd::new("adcli")
                 .args([
                     "delete-computer",
@@ -706,15 +725,15 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
                 .stdin(format!("{pw}\n"))
                 .timeout_secs(120),
         )?;
-        if !out.ok() {
-            println!("    could not delete the computer account: {}", out.error_text());
+        if !deleted.ok() {
+            say!(out, "    could not delete the computer account: {}", deleted.error_text());
         }
     }
 
-    step("Stopping SSSD and clearing its caches");
+    step(out, "Stopping SSSD and clearing its caches");
     clear_sssd(sys, &cfg.domain, !js.sssd_was_enabled, &mut warnings);
 
-    step("Restoring Kerberos, SSSD and NSS configuration");
+    step(out, "Restoring Kerberos, SSSD and NSS configuration");
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &[], &mut changes, None)?;
     if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings) {
@@ -722,7 +741,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
     }
     if let Some(edit) = js.hosts.take() {
         match hosts::put_back(sys, &edit) {
-            Ok(true) => println!("    {HOSTS}: put back `{}`", edit.original),
+            Ok(true) => {
+                say!(out, "    {HOSTS}: put back `{}`", edit.original);
+            }
             Ok(false) => warnings.push(format!("{HOSTS}: the line lgp join wrote (`{}`) was changed since, so it was left as it is", edit.written)),
             Err(e) => {
                 warnings.push(format!("{HOSTS} was not restored: {e:#}"));
@@ -782,12 +803,12 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
         let _ = std::fs::remove_dir(sys.path(STATE_DIR));
     }
     for w in &warnings {
-        println!("    warning: {w}");
+        say!(out, "    warning: {w}");
     }
     if retry {
-        println!("Left {} with policy still to revert: fix the warnings above, then run `lgp leave` again.", cfg.domain);
+        say!(out, "Left {} with policy still to revert: fix the warnings above, then run `lgp leave` again.", cfg.domain);
     } else {
-        println!("Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+        say!(out, "Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
     }
     Ok(())
 }
@@ -930,7 +951,7 @@ mod tests {
         sys.write_file("/proc/self/mountinfo", b"40 22 0:50 / /media/jdoe/H rw - cifs //fs01/home/jdoe rw\n", 0o644).unwrap();
         let info = sys.path("/proc/self/mountinfo");
         fake.on_run("umount", move || std::fs::write(&info, "").unwrap());
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(!sys.exists("/etc/systemd/system/lgp-task-backup-0123abcd.timer") && !sys.exists("/etc/systemd/system/lgp-task-backup-0123abcd.service"));
         assert!(fake.ran(&format!("umount {}/media/jdoe/H", sys.path("/").display().to_string().trim_end_matches('/'))), "{:?}", fake.commands());
         assert!(!sys.exists("/run/lgp/drives/jdoe.json"));
@@ -966,7 +987,7 @@ mod tests {
         st.save(&sys).unwrap();
         assert_eq!(users_with_state(&st), BTreeSet::from(["jdoe".to_owned()]));
 
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         for f in [
             "/etc/lgp/dconf/lgp-user-1500.d/90-lgp",
             "/etc/lgp/dconf/lgp-user-1500.d/locks/90-lgp",
@@ -1005,7 +1026,7 @@ mod tests {
         fake.on_run("systemctl disable --now lgp.service", move || {
             *s.lock().unwrap() = Some((std::fs::read_to_string(&conf).unwrap(), user_file.exists()));
         });
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(*seen.lock().unwrap(), Some(("# the distribution's\n".to_owned(), false)), "both reverted before PAM is restored");
         assert!(!sys.exists(STATE_DIR), "leave left records behind");
     }
@@ -1035,7 +1056,7 @@ mod tests {
             let (seen, file, locked) = (seen.clone(), file.clone(), locked.clone());
             fake.on_run(cmd, move || seen.lock().unwrap().push((what, file.exists(), locked())));
         }
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         // (command, policy still in place, lock held)
         assert_eq!(*seen.lock().unwrap(), [("stop", true, true), ("disable", false, true)]);
         // Retried: a child another test forks may hold a copy of the descriptor until it execs.
@@ -1121,7 +1142,7 @@ mod tests {
         let newer = String::from_utf8(current).unwrap().replacen("\"format\": 1", "\"format\": 2", 1);
         sys.write_file(state::STATE_FILE, newer.as_bytes(), 0o600).unwrap();
         for args in [&REVERT, &KEEP_POLICY] {
-            let e = format!("{:#}", leave(&sys, args).unwrap_err());
+            let e = format!("{:#}", leave(&sys, args, &mut std::io::sink()).unwrap_err());
             assert!(e.contains("format 2") && e.contains("up to 1"), "{e}");
             assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), newer.as_bytes());
         }
@@ -1130,7 +1151,7 @@ mod tests {
 
         // Not joined (a state kept by `leave --keep-policy`): join stops too.
         sys.remove_file(crate::config::CONFIG_PATH).unwrap();
-        let e = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        let e = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
         assert!(e.contains("format 2"), "{e}");
         assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), newer.as_bytes());
         assert!(!sys.exists(PENDING_BEFORE));
@@ -1141,7 +1162,7 @@ mod tests {
         st.cse.insert(OWNER.into(), serde_json::json!({"pam": ["a", "newer", "shape"]}));
         st.save(&sys).unwrap();
         let saved = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
-        let e = format!("{:#}", leave(&sys, &REVERT).unwrap_err());
+        let e = format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err());
         assert!(e.contains("\"join\""), "{e}");
         assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), saved);
         assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
@@ -1160,7 +1181,7 @@ mod tests {
         let drives = r#"{"user":"jdoe","uid":1500,"mounts":{"/media/jdoe/H":{"device":"//fs01/home/jdoe","session":"3"}}}"#;
         sys.write_file("/run/lgp/drives/jdoe.json", drives.as_bytes(), 0o600).unwrap();
         let saved = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
-        let e = format!("{:#}", leave(&sys, &REVERT).unwrap_err());
+        let e = format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err());
         assert!(e.contains("\"gpp-drives:adoe\""), "{e}");
         assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
         assert!(sys.exists("/run/lgp/drives/jdoe.json"));
@@ -1179,7 +1200,7 @@ mod tests {
         assert!(!state::holds_records(&unread));
         st.cse.insert("journald".into(), unread.clone());
         st.save(&sys).unwrap();
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(sys.exists(state::STATE_FILE), "leave deleted the state with a record it could not read");
         assert!(sys.exists(crate::config::CONFIG_PATH));
         assert_eq!(State::load(&sys).unwrap().cse["journald"], unread);
@@ -1214,10 +1235,10 @@ mod tests {
     fn join_makes_a_short_host_name_resolve_to_the_fqdn() {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24.corp.example.com", JOINED_FQDN, |_| Ok(())), None);
-        assert_eq!(resolve_to_fqdn(&sys, "", JOINED_FQDN, |_| Ok(())), None);
+        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24.corp.example.com", JOINED_FQDN, &mut std::io::sink(), |_| Ok(())), None);
+        assert_eq!(resolve_to_fqdn(&sys, "", JOINED_FQDN, &mut std::io::sink(), |_| Ok(())), None);
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
-        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(())).unwrap();
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |_| Ok(())).unwrap();
         assert_eq!(edit.original, "127.0.1.1 lgp-ubu24 lgp-ubu24");
         assert_eq!(
             std::fs::read_to_string(sys.path(HOSTS)).unwrap(),
@@ -1238,7 +1259,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
         let mut seen = None;
-        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |e| {
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |e| {
             seen = Some((e.clone(), std::fs::read_to_string(sys.path(HOSTS)).unwrap()));
             Ok(())
         });
@@ -1246,7 +1267,7 @@ mod tests {
 
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| bail!("no space left on device")), None);
+        assert_eq!(resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |_| bail!("no space left on device")), None);
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
     }
 
@@ -1270,19 +1291,19 @@ mod tests {
         for args in [&REVERT, &KEEP_POLICY] {
             let (_d, sys, _fake) = testing::sys();
             sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-            let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(()));
+            let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |_| Ok(()));
             joined(&sys, &JoinState { pam: "manual".into(), hosts: edit, ..Default::default() });
-            leave(&sys, args).unwrap();
+            leave(&sys, args, &mut std::io::sink()).unwrap();
             assert_eq!(std::fs::read(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS.as_bytes());
         }
         // cloud-init wrote the file again, with a line of its own.
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
-        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(()));
+        let edit = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |_| Ok(()));
         let theirs = "127.0.1.1 lgp-ubu24.other.example lgp-ubu24\n";
         sys.write_file(HOSTS, theirs.as_bytes(), 0o644).unwrap();
         joined(&sys, &JoinState { pam: "manual".into(), hosts: edit, ..Default::default() });
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), theirs);
         assert!(Config::load(&sys).unwrap().is_none(), "leave finished");
     }
@@ -1312,6 +1333,61 @@ mod tests {
         }
     }
 
+    /// Standard output whose reader has gone away: every write fails as on a
+    /// closed pipe. Counts the writes tried.
+    struct ReaderGone(usize);
+
+    impl Write for ReaderGone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// join-leave-epipe: `lgp join ... | head`, or an ssh session that closed, must
+    /// not stop a join or leave part way. With every write failing, both keep
+    /// printing, run to their last step and succeed.
+    #[test]
+    fn join_and_leave_run_to_the_end_when_stdout_is_gone() {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        let mut gone = ReaderGone(0);
+        join(&sys, &join_args(), &mut gone).unwrap();
+        assert!(gone.0 > 5, "join stopped printing after {} writes", gone.0);
+        assert!(fake.ran("systemctl start lgp.service"), "join stopped before its last step: {:?}", fake.commands());
+        assert!(Config::load(&sys).unwrap().is_some(), "join did not save lgp.toml");
+
+        let mut gone = ReaderGone(0);
+        leave(&sys, &REVERT, &mut gone).unwrap();
+        assert!(gone.0 >= 5, "leave stopped printing after {} writes", gone.0);
+        // SSSD was enabled before join (the fake's `systemctl is-enabled`): leave's last command restarts it.
+        assert_eq!(fake.commands().last().map(String::as_str), Some("systemctl restart sssd"), "leave stopped before its last step");
+        assert!(Config::load(&sys).unwrap().is_none(), "leave kept lgp.toml");
+    }
+
+    /// Join's and leave's progress goes to the writer they are given (main passes
+    /// `exit::Stdout`), not to the process's standard output.
+    #[test]
+    fn join_and_leave_print_their_progress_on_the_writer_given() {
+        let (_d, sys, _fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        let mut out = Vec::new();
+        join(&sys, &join_args(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Joining ") && text.contains("\n==> Finding a domain controller\n"), "{text}");
+        assert!(text.contains("\nJoined corp.example.com as LGP-UBU24$.\n"), "{text}");
+
+        let mut out = Vec::new();
+        leave(&sys, &REVERT, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("==> Reverting Group Policy settings\n"), "{text}");
+        assert!(text.ends_with("Left corp.example.com. /usr/sbin/lgp was kept so the computer can join again.\n"), "{text}");
+    }
+
     /// Join fails after it has written its files and /etc/hosts (/usr/sbin/lgp is
     /// a directory, so the binary cannot be installed); the admin removes the
     /// directory and joins again, then leaves. Returns /etc/hosts as the failed
@@ -1319,12 +1395,12 @@ mod tests {
     fn failed_join_then_retry_then_leave(sys: &Sys) -> String {
         let args = join_args();
         std::fs::create_dir_all(sys.path(INSTALLED_BINARY)).unwrap();
-        let err = format!("{:#}", join(sys, &args).unwrap_err());
+        let err = format!("{:#}", join(sys, &args, &mut std::io::sink()).unwrap_err());
         assert!(err.contains("cannot install /usr/sbin/lgp") && err.contains("Is a directory"), "{err}");
         let hosts_after_failure = std::fs::read_to_string(sys.path(HOSTS)).unwrap();
         std::fs::remove_dir(sys.path(INSTALLED_BINARY)).unwrap();
-        join(sys, &args).unwrap();
-        leave(sys, &REVERT).unwrap();
+        join(sys, &args, &mut std::io::sink()).unwrap();
+        leave(sys, &REVERT, &mut std::io::sink()).unwrap();
         hosts_after_failure
     }
 
@@ -1361,7 +1437,7 @@ mod tests {
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { hosts: Some(stale), ..Default::default() });
         st.save(&sys).unwrap();
-        join(&sys, &join_args()).unwrap();
+        join(&sys, &join_args(), &mut std::io::sink()).unwrap();
         let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert_eq!(js.hosts.map(|e| e.original).as_deref(), Some("127.0.1.1 lgp-ubu24 lgp-ubu24"));
     }
@@ -1385,14 +1461,14 @@ mod tests {
         std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
         join_changes_keytab_and_sssd(&sys, &fake);
         fake.respond("systemctl restart sssd", 1, "");
-        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        let err = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
         assert!(err.contains("systemctl restart sssd"), "{err}");
         assert!(sys.exists("/etc/krb5.keytab") && fake.ran("systemctl enable sssd"), "the failed attempt got past both");
         fake.respond("systemctl restart sssd", 0, "");
-        join(&sys, &join_args()).unwrap();
+        join(&sys, &join_args(), &mut std::io::sink()).unwrap();
         let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert_eq!((js.keytab_existed, js.sssd_was_enabled), (false, false));
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
         assert!(fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
     }
@@ -1406,17 +1482,17 @@ mod tests {
         std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
         join_changes_keytab_and_sssd(&sys, &fake);
         std::fs::create_dir_all(sys.path("/etc/krb5.conf")).unwrap();
-        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        let err = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
         assert!(err.contains("/etc/krb5.conf is not a regular file"), "{err}");
         assert!(sys.exists("/etc/krb5.keytab"), "adcli wrote the keytab");
         let st = State::load(&sys).unwrap();
         assert!(st.cse.contains_key(OWNER), "the failed attempt left no record: {:?}", st.cse);
         assert!(!st.cse_get::<JoinState>(OWNER).unwrap().keytab_existed);
         std::fs::remove_dir(sys.path("/etc/krb5.conf")).unwrap();
-        join(&sys, &join_args()).unwrap();
+        join(&sys, &join_args(), &mut std::io::sink()).unwrap();
         let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
         assert!(!js.keytab_existed, "the retry took the failed attempt's keytab for the computer's own");
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the computer account's key");
     }
 
@@ -1466,7 +1542,7 @@ mod tests {
     fn arch_join_refresh_and_leave_edit_pam_through_the_record() {
         let (_d, sys, _fake) = joinable_arch();
         let stock = pam_d(&sys);
-        join(&sys, &join_args()).unwrap();
+        join(&sys, &join_args(), &mut std::io::sink()).unwrap();
         assert_eq!(pam_files(&sys), ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"]);
         let joined = pam_d(&sys);
         assert_ne!(joined, stock);
@@ -1496,7 +1572,7 @@ mod tests {
             assert!(start.join().unwrap().is_empty());
         });
 
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(pam_d(&sys), stock, "byte for byte");
     }
 
@@ -1509,12 +1585,12 @@ mod tests {
         let stock = pam_d(&sys);
         // write_atomic's temporary file: a directory there makes system-auth's write fail.
         std::fs::create_dir_all(sys.path("/etc/pam.d/.system-auth.lgp-tmp")).unwrap();
-        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        let err = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
         assert!(err.contains(".system-auth.lgp-tmp"), "{err}");
         assert_eq!(pam_files(&sys), ["/etc/pam.d/system-login", "/etc/pam.d/system-auth"], "recorded before the first write");
         assert!(std::fs::read_to_string(sys.path("/etc/pam.d/system-login")).unwrap().contains("/usr/sbin/lgp pam"));
         std::fs::remove_dir(sys.path("/etc/pam.d/.system-auth.lgp-tmp")).unwrap();
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(pam_d(&sys), stock);
     }
 
@@ -1526,13 +1602,13 @@ mod tests {
         let (_d, sys, fake) = joinable_arch();
         let stock = pam_d(&sys);
         fake.respond("systemctl restart sssd", 1, "");
-        assert!(join(&sys, &join_args()).is_err());
+        assert!(join(&sys, &join_args(), &mut std::io::sink()).is_err());
         assert_eq!(pam_d(&sys), stock);
         assert!(Config::load(&sys).unwrap().is_none());
         fake.respond("systemctl restart sssd", 0, "");
-        join(&sys, &join_args()).unwrap();
+        join(&sys, &join_args(), &mut std::io::sink()).unwrap();
         assert_ne!(pam_d(&sys), stock);
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(pam_d(&sys), stock);
     }
 
@@ -1555,16 +1631,16 @@ mod tests {
         let stock = pam_d(&sys);
 
         fake.respond("pam-config", 1, "common-session is no symlink to common-session-pc");
-        let err = format!("{:#}", join(&sys, &join_args()).unwrap_err());
+        let err = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
         assert!(err.contains("pam-config could not add SSSD to PAM"), "{err}");
         assert_eq!(pam_d(&sys), stock);
 
         fake.respond("pam-config", 0, "");
-        join(&sys, &join_args()).unwrap();
+        join(&sys, &join_args(), &mut std::io::sink()).unwrap();
         assert!(fake.ran("pam-config -a --sss --mkhomedir"));
         assert_eq!(pam_files(&sys), ["/etc/pam.d/login", "/etc/pam.d/remote", "/etc/pam.d/sshd"]);
         assert!(std::fs::read_to_string(sys.path("/etc/pam.d/sshd")).unwrap().contains("/usr/sbin/lgp pam"));
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(fake.ran("pam-config -d --sss --mkhomedir"), "{:?}", fake.commands());
         assert_eq!(pam_d(&sys), stock, "the copies are gone");
     }
@@ -1589,10 +1665,11 @@ mod tests {
         joined_with_policy_state(&sys);
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
         let mut st = State::load(&sys).unwrap();
-        st.cse_set(OWNER, &JoinState { pam: "manual".into(), hosts: resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, |_| Ok(())), ..Default::default() });
+        let hosts = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |_| Ok(()));
+        st.cse_set(OWNER, &JoinState { pam: "manual".into(), hosts, ..Default::default() });
         st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
         st.save(&sys).unwrap();
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(Config::load(&sys).unwrap().is_some(), "leave must run again");
         assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
         let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
@@ -1604,7 +1681,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
         sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(Config::load(&sys).unwrap().is_none());
         assert!(sys.exists("/etc/lgp/local/Machine/Registry.pol"));
     }
@@ -1618,7 +1695,7 @@ mod tests {
         stray(&mut st);
         st.save(&sys).unwrap();
 
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         // Everything needed to try again is still there.
         let st = State::load(&sys).unwrap();
         assert!(sys.exists(state::STATE_FILE), "state.json was deleted");
@@ -1631,7 +1708,7 @@ mod tests {
         let mut st = State::load(&sys).unwrap();
         fixed(&mut st);
         st.save(&sys).unwrap();
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(Config::load(&sys).unwrap().is_none());
         assert!(!sys.exists(STATE_DIR), "{STATE_DIR} survived the second leave");
     }
@@ -1702,7 +1779,7 @@ mod tests {
         st.save(&sys).unwrap();
 
         fake.respond("update-ca-certificates", 1, "cannot write /etc/ssl/certs/ca-certificates.crt");
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(!sys.exists(&anchor));
         assert!(sys.exists(state::STATE_FILE), "state.json was deleted while the bundle may still trust the root");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
@@ -1713,7 +1790,7 @@ mod tests {
         // record, the state and lgp.toml, and names the command again.
         let runs = || fake.commands().iter().filter(|c| c.as_str() == "update-ca-certificates").count();
         let before = runs();
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(runs(), before + 1, "the second leave retries the update tool");
         assert!(sys.exists(state::STATE_FILE), "state.json was deleted on the second leave");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted on the second leave");
@@ -1723,7 +1800,7 @@ mod tests {
         assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
 
         fake.respond("update-ca-certificates", 0, "");
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(Config::load(&sys).unwrap().is_none());
         assert!(!sys.exists(STATE_DIR));
     }
@@ -1761,17 +1838,17 @@ mod tests {
         };
 
         fake.respond(failing, 1, "Failed to restart");
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(!sys.exists(file));
         assert_eq!(runs(), 1, "{owner}: {:?}", fake.commands());
         kept("first");
 
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(runs(), 2, "{owner}: the second leave did not retry `{failing}`");
         kept("second");
 
         fake.respond(failing, 0, "");
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(runs(), 3, "{owner}: the last leave did not retry `{failing}`");
         assert!(Config::load(&sys).unwrap().is_none());
         assert!(!sys.exists(STATE_DIR), "{owner}: {STATE_DIR} survived the leave that finished");
@@ -1820,7 +1897,7 @@ mod tests {
                 fake.respond(&try_restart, code, &said);
                 fake.respond(&format!("systemctl show -p LoadState --value {unit}"), 0, &format!("{load}\n"));
 
-                leave(&sys, &REVERT).unwrap();
+                leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
                 assert!(fake.ran(&try_restart), "{owner}, {case}: {:?}", fake.commands());
                 assert!(Config::load(&sys).unwrap().is_none(), "{owner}, {case}: leave did not finish");
                 assert!(!sys.exists(STATE_DIR), "{owner}, {case}: {STATE_DIR} survived");
@@ -1844,7 +1921,7 @@ mod tests {
         fake.respond("systemctl daemon-reload", 1, "Failed to reload daemon: Transport endpoint is not connected");
         fake.respond("systemctl enable --now dnf-automatic.timer", 1, "Failed to enable unit: Transport endpoint is not connected");
 
-        leave(&sys, &REVERT).unwrap();
+        leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", fake.commands());
         assert!(sys.exists(state::STATE_FILE) && Config::load(&sys).unwrap().is_some(), "leave dropped what it must retry");
         let st = State::load(&sys).unwrap();
@@ -1859,7 +1936,7 @@ mod tests {
     fn leave_keep_policy_keeps_the_state() {
         let (_d, sys, _fake) = testing::sys();
         joined_with_policy_state(&sys);
-        leave(&sys, &KEEP_POLICY).unwrap();
+        leave(&sys, &KEEP_POLICY, &mut std::io::sink()).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "original\n");
         let st = State::load(&sys).unwrap();
         assert_eq!(st.owned_by("user-scripts:jdoe").len(), 1, "a later leave needs the state to revert");
@@ -1872,7 +1949,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         joined(&sys, &JoinState { pam: "manual".into(), ..Default::default() });
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644).unwrap();
-        leave(&sys, &KEEP_POLICY).unwrap();
+        leave(&sys, &KEEP_POLICY, &mut std::io::sink()).unwrap();
         assert!(!sys.exists(PAM_ENV_FILE));
     }
 
@@ -1905,12 +1982,12 @@ mod tests {
         std::fs::create_dir_all(download.parent().unwrap()).unwrap();
         std::fs::write(&download, "tarball lgp").unwrap();
         std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
-        install_binary(&sys, &download).unwrap();
+        install_binary(&sys, &download, &mut std::io::sink()).unwrap();
         assert_eq!(installed(), "tarball lgp");
         // Running the installed binary through another path (/sbin -> /usr/sbin, or
         // /usr/sbin -> bin): a copy onto itself would truncate it.
         std::os::unix::fs::symlink(sys.path("/usr/sbin"), sys.path("/sbin")).unwrap();
-        install_binary(&sys, &sys.path("/sbin/lgp")).unwrap();
+        install_binary(&sys, &sys.path("/sbin/lgp"), &mut std::io::sink()).unwrap();
         assert_eq!(installed(), "tarball lgp");
         // harden-root-writes AC3: the binary the daemon runs is replaced, not
         // truncated in place (which fails with ETXTBSY while it runs).
@@ -1920,7 +1997,7 @@ mod tests {
         // Another test's fork may briefly hold the copy's write descriptor: exec then fails with ETXTBSY.
         let spawn = || std::process::Command::new(sys.path(INSTALLED_BINARY)).args(["-c", "sleep 30; true"]).spawn();
         let mut running = (0..50).find_map(|_| spawn().map_err(|_| std::thread::sleep(std::time::Duration::from_millis(20))).ok()).expect("sleep runs");
-        let replaced = install_binary(&sys, &download);
+        let replaced = install_binary(&sys, &download, &mut std::io::sink());
         let _ = running.kill();
         let _ = running.wait();
         replaced.unwrap();
@@ -1928,7 +2005,7 @@ mod tests {
         assert_eq!(std::fs::metadata(sys.path(INSTALLED_BINARY)).unwrap().permissions().mode() & 0o777, 0o755);
         // A package install keeps the package's binary, whichever lgp runs join.
         install_package(&sys);
-        install_binary(&sys, &download).unwrap();
+        install_binary(&sys, &download, &mut std::io::sink()).unwrap();
         assert_eq!(installed(), "packaged lgp");
     }
 
@@ -1946,7 +2023,7 @@ mod tests {
             st.save(&sys).unwrap();
             assert_eq!(sys.exists("/etc/systemd/system/lgp.service"), !package);
 
-            leave(&sys, args).unwrap();
+            leave(&sys, args, &mut std::io::sink()).unwrap();
             assert!(!sys.exists("/etc/systemd/system/lgp.service") && !sys.exists("/etc/systemd/system/lgp-scripts.service"));
             assert!(!sys.exists("/etc/sssd/sssd.conf"));
             assert_eq!(sys.exists("/usr/lib/systemd/system/lgp.service"), package, "leave never removes package files");
@@ -1964,7 +2041,7 @@ mod tests {
         std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd sss\ngroup: files systemd sss\nnetgroup: nis sss\nhosts: files dns\n").unwrap();
         let before = Before { nsswitch_sss: vec!["netgroup".into()], pam_profiles: vec!["mkhomedir".into()] };
         joined(&sys, &JoinState { pam: "debian".into(), before: Some(before), ..Default::default() });
-        leave(&sys, &KEEP_POLICY).unwrap();
+        leave(&sys, &KEEP_POLICY, &mut std::io::sink()).unwrap();
 
         let cmds = fake.commands();
         let pos = |c: &str| cmds.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c} not run: {cmds:?}"));
@@ -1985,7 +2062,7 @@ mod tests {
     fn leave_keeps_other_sssd_domains_when_sssd_was_in_use() {
         let (_d, sys, fake) = testing::sys();
         joined(&sys, &JoinState { pam: "manual".into(), sssd_was_enabled: true, ..Default::default() });
-        leave(&sys, &KEEP_POLICY).unwrap();
+        leave(&sys, &KEEP_POLICY, &mut std::io::sink()).unwrap();
         assert!(!sys.exists("/var/lib/sss/mc/passwd") && !sys.exists("/var/lib/sss/db/cache_corp.example.com.ldb"));
         assert!(sys.exists("/var/lib/sss/db/cache_other.test.ldb"));
         assert!(fake.ran("systemctl restart sssd"));
@@ -1998,7 +2075,7 @@ mod tests {
         std::fs::create_dir_all(sys.path("/etc/authselect/custom/lgp")).unwrap();
         fake.respond("authselect list", 0, "- minimal\t Local users only for minimal installations\n- sssd\t Enable SSSD\n- custom/lgp\t Enable SSSD\n");
         joined(&sys, &JoinState { pam: "authselect:".into(), before: Some(Before::default()), ..Default::default() });
-        leave(&sys, &KEEP_POLICY).unwrap();
+        leave(&sys, &KEEP_POLICY, &mut std::io::sink()).unwrap();
         assert!(fake.ran("authselect select minimal --force"), "{:?}", fake.commands());
         assert!(!sys.exists("/etc/authselect/custom/lgp"));
     }

@@ -108,3 +108,22 @@ fn ac1_a_closed_stdout_is_a_quiet_exit_with_the_commands_code() {
         assert!(!stderr.contains("panicked") && !stderr.contains("Broken pipe"), "lgp {args:?}: {stderr}");
     }
 }
+
+/// The same for standard error: a command whose message cannot be written
+/// still exits with its own code, where `eprintln!` panicked and exited 101.
+#[test]
+fn ac1_a_closed_stderr_is_a_quiet_exit_with_the_commands_code() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path().to_str().unwrap();
+    for args in [&["--root", r, "result"][..], &["--root", r, "result", "--user", "jdoe", "--json"]] {
+        let status = Command::new(env!("CARGO_BIN_EXE_lgp"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(closed_pipe()))
+            .env_remove("RUST_LOG")
+            .status()
+            .expect("run lgp");
+        assert_eq!(status.code(), Some(1), "lgp {args:?}");
+    }
+}

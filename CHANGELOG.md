@@ -106,6 +106,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp join` and `lgp leave` no longer stop part way when their output's reader goes
+  away**: with `lgp join ... | head`, or an ssh session that closed during a join, the
+  next progress line panicked ("failed printing to stdout: Broken pipe", exit 101), which
+  could leave a join or leave half done (packages installed, keytab written, PAM or SSSD
+  half configured). Both now drop the lines they cannot print and run to the end with
+  their own exit code. A closed standard error no longer turns a command's exit code into
+  101 either: the `lgp: <message>` line is dropped and the command exits 1.
 - **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
   `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
   but the next refresh found the files already in place and did not reload, and nor did

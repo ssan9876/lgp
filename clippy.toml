@@ -1,0 +1,9 @@
+# print macros panic (exit 101) when the reader of standard output or standard error has
+# gone away (`lgp join ... | head`, a closed ssh session), possibly part way through a
+# command. lgp's test builds allow them (crates/lgp/src/main.rs, `cfg_attr(test, ...)`).
+disallowed-macros = [
+    { path = "std::println", reason = "panics when stdout's reader is gone: write to exit::Stdout (main.rs `out!`) or a writer passed in" },
+    { path = "std::print", reason = "panics when stdout's reader is gone: write to exit::Stdout (main.rs `out!`) or a writer passed in" },
+    { path = "std::eprintln", reason = "panics when stderr's reader is gone: use main.rs `to_stderr!` or log" },
+    { path = "std::eprint", reason = "panics when stderr's reader is gone: use main.rs `to_stderr!` or log" },
+]
