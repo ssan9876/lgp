@@ -51,7 +51,7 @@ pub struct JoinArgs {
     /// Computer account name (default: the host name, upper case, 15 characters max)
     #[arg(long)]
     pub computer_name: Option<String>,
-    /// Use this domain controller instead of discovering one
+    /// Join through this domain controller instead of discovering one (the join and its first refresh: later refreshes discover one)
     #[arg(long)]
     pub dc: Option<String>,
     /// Read the password from standard input (for automation)
@@ -196,6 +196,42 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
 /// The `network_timeout_secs` join writes to lgp.toml, and uses itself.
 const NETWORK_TIMEOUT_SECS: u64 = 20;
 
+/// How long `lgp leave -U` gives to deleting the computer account, the
+/// preferred domain controller's `adcli info` included.
+const DELETE_SECS: u64 = 120;
+
+/// Whether a delete the preferred domain controller failed, with `code`
+/// (adcli's exit code), is asked again of the one adcli finds: only when that
+/// domain controller was the trouble, never after a credential or permission
+/// error (it fails the same anywhere, and another attempt with a wrong
+/// password counts toward the account's lockout), nor after a code lgp does
+/// not know. The code, not the message: AD sends its own text (`0000202B:
+/// RefErr: ...`, `SvcErr: ... 5001 (BUSY)`), which adcli prints as it is.
+///
+/// `adcli delete-computer` exits with `-res` (computer.c,
+/// adcli_tool_computer_delete, 1033-1050; line numbers of adcli's upstream
+/// source as read for issue #69), which comes to:
+/// - 4, ADCLI_ERR_DIRECTORY, retried: no LDAP connection or rootDSE read at
+///   the domain controller (adconn.c connect_and_lookup_naming, 984-1012),
+///   before any password is sent; and any LDAP error of the account's lookup
+///   or delete but insufficient access (adenroll.c 1367-1373, 1280-1287: a
+///   referral, a busy or unavailable server), after the login succeeded. No
+///   credential failure returns it.
+/// - 5, ADCLI_ERR_CONFIG, retried: no usable domain controller (adconn.c
+///   1145-1147), before any password; no such account (adenroll.c 3244-3248),
+///   after the login.
+/// - 124, lgp's own timeout ([`crate::sys`]), retried.
+/// - 6, ADCLI_ERR_CREDENTIALS, never: no password (adconn.c 330-332), the
+///   SASL bind refused (adconn.c 1202-1204, AD's `data 52e` included),
+///   insufficient access to delete (adenroll.c 1275-1278).
+/// - 3, ADCLI_ERR_FAIL, never: every failed kinit (adconn.c 791-792 replace
+///   the 6 or 4 of handle_kinit_krb5_code, 352-389), a wrong, expired or
+///   revoked password as much as a KDC it cannot reach or clock skew.
+/// - 2, ADCLI_ERR_UNEXPECTED, and anything else: never.
+fn delete_elsewhere(code: i32) -> bool {
+    matches!(code, 4 | 5 | 124)
+}
+
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
 /// would look up as a user named `DOMAIN\user`; `user@domain` and `user` pass
 /// through unchanged.
@@ -277,6 +313,8 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 }
 
 /// Joins this computer to `args.domain`, printing its progress on `out`.
+/// `args.dc` serves the join and its first refresh only ([`crate::ad::join_dc`]);
+/// it is never written to lgp.toml.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
@@ -383,7 +421,10 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         realm: realm.clone(),
         computer_account: format!("{computer}$"),
         keytab: "/etc/krb5.keytab".into(),
-        domain_controller: args.dc.clone(),
+        // `--dc` is for the join (and its first refresh, below), as
+        // `Add-Computer -Server` on Windows: in lgp.toml it would be every
+        // refresh's first choice for good.
+        domain_controller: None,
         site: None,
         sssd_domain: None,
         network_timeout_secs: NETWORK_TIMEOUT_SECS,
@@ -409,6 +450,16 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     save_record(sys, &mut st, &js)?;
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
+    }
+
+    // The first refresh (another process, below) reads from the domain
+    // controller the account was just created on: the others may not have it yet.
+    let handed = match &args.dc {
+        Some(dc) => crate::ad::join_dc::write(sys, &domain, dc, crate::ad::preferred::now()),
+        None => sys.remove_file(crate::ad::join_dc::JOIN_DC),
+    };
+    if let Err(e) = handed {
+        say!(out, "    warning: the first refresh will find a domain controller itself: {e:#}");
     }
 
     step(out, "Applying Group Policy");
@@ -696,7 +747,10 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
     out
 }
 
-/// Leaves the domain, printing its progress on `out`.
+/// Leaves the domain, printing its progress on `out`. With `-U`, the computer
+/// account is deleted through the preferred domain controller when it
+/// answers, else (or when it fails as [`delete_elsewhere`] allows) through the
+/// one adcli finds, within [`DELETE_SECS`].
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let cfg = Config::require(sys)?;
     readable_record(sys)?;
@@ -756,19 +810,49 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
 
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(out, &format!("Deleting computer account {}", cfg.computer_account));
-        let deleted = sys.exec(
-            Cmd::new("adcli")
-                .args([
-                    "delete-computer",
-                    &format!("--domain={}", cfg.domain),
-                    &format!("--login-user={}", login_name(user)),
-                    "--stdin-password",
-                    "--",
-                    cfg.computer_name(),
-                ])
-                .stdin(format!("{pw}\n"))
-                .timeout_secs(120),
-        )?;
+        let delete = |dc: Option<&str>, secs: u64| {
+            let mut cmd = Cmd::new("adcli").args([
+                "delete-computer",
+                &format!("--domain={}", cfg.domain),
+                &format!("--login-user={}", login_name(user)),
+                "--stdin-password",
+            ]);
+            if let Some(dc) = dc {
+                cmd = cmd.arg(format!("--domain-controller={dc}"));
+            }
+            sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(secs))
+        };
+        // Every attempt's time comes out of DELETE_SECS, so that the step's
+        // worst case stays what it was without a preferred domain controller.
+        let mut left = DELETE_SECS;
+        let mut through = None;
+        if let Some(preferred) = cfg.domain_controller.as_deref() {
+            left -= discover::preferred_info_secs(cfg.network_timeout_secs);
+            match discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs) {
+                Ok(_) => through = Some(preferred),
+                Err(e) => warnings.push(discover::preferred_dc_warning(
+                    preferred,
+                    &discover::first_line(&e),
+                    "deleting the computer account through the domain controller adcli finds instead",
+                )),
+            }
+        }
+        let deleted = match through {
+            Some(dc) => {
+                let first = delete(Some(dc), left / 2)?;
+                if first.ok() || !delete_elsewhere(first.code) {
+                    first
+                } else {
+                    let why = first.error_text();
+                    warnings.push(format!(
+                        "the preferred domain controller {dc} did not delete the computer account ({}); deleting it through the domain controller adcli finds instead",
+                        why.lines().next().unwrap_or_default()
+                    ));
+                    delete(None, left - left / 2)?
+                }
+            }
+            None => delete(None, left)?,
+        };
         if !deleted.ok() {
             say!(out, "    could not delete the computer account: {}", deleted.error_text());
         }
@@ -825,6 +909,10 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     if !js.keytab_existed {
         sys.remove_file("/etc/krb5.keytab")?;
     }
+    // A join's hand-off its first refresh did not take (the service never started).
+    if let Err(e) = sys.remove_file(crate::ad::join_dc::JOIN_DC) {
+        warnings.push(format!("{e:#}"));
+    }
     let _ = sys.exec(Cmd::new("systemctl").arg("daemon-reload"));
     if js.sssd_was_enabled {
         let _ = sys.exec(Cmd::new("systemctl").args(["restart", "sssd"]));
@@ -856,6 +944,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod dc_pin_tests;
 
 #[cfg(test)]
 mod tests {

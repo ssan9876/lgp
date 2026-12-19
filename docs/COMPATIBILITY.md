@@ -144,7 +144,7 @@ Defined with clap in `crates/lgp/src/main.rs` (`Cli`, `Command`) and
 | Command | Arguments and flags |
 |---|---|
 | `lgp` (global, before or after the subcommand) | `-v`/`--verbose` (repeatable: `-v` info, `-vv` debug), `--root <ROOT>` (a directory; hidden, for tests; not stable), `-h`/`--help`, `-V`/`--version` |
-| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>`, `--password-stdin`, `--no-install`, `--fully-qualified-names` |
+| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>` (the join and its first refresh, handed over in `/run/lgp/join-dc`, as Windows' `Add-Computer -Server`: not written to `lgp.toml`, so later refreshes discover a domain controller), `--password-stdin`, `--no-install`, `--fully-qualified-names` |
 | `lgp leave` | `-U`/`--user <USER>`, `--password-stdin`, `--keep-policy` |
 | `lgp update` | `--force`, `--user <USER>`, `--dry-run` |
 | `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user` or `--json`) |
@@ -264,7 +264,7 @@ are messages for people: their wording is not stable.
 
 | Path | What | Code |
 |---|---|---|
-| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. | `config.rs` |
+| `/etc/lgp/lgp.toml` | Written by `lgp join`. Keys: `domain`, `realm`, `computer_account`, `keytab` (default `/etc/krb5.keytab`), `domain_controller` (optional), `site` (optional), `sssd_domain` (optional), `network_timeout_secs` (default 20). An admin may edit `domain_controller`, `site` and `network_timeout_secs`. `domain_controller` is a preferred domain controller, not a pin: a refresh, the change watch and `lgp leave -U` try it first, and use the one discovery finds when it does not answer `adcli info` within `network_timeout_secs` or its LDAP read fails (up to `network_timeout_secs` plus 10 seconds). A failure is remembered for an hour in `/run/lgp/preferred-dc.json` (not asked meanwhile; once a failure is recorded, a logon does not ask it again, though the first logon before any record does); a refresh warns once when it starts failing and once when it answers again, and every time it falls back when `/run/lgp` cannot be written. `lgp leave -U` tries the delete without it only when adcli exits 4 (a directory error: a referral, a busy or unavailable server, no LDAP answer) or 5 (no usable domain controller), or lgp's timeout ends it; never after adcli's 6 (credentials or access refused), 3 (a failed Kerberos login) or any other code. `lgp join` does not write it (earlier releases wrote it for `--dc`; such a value now works as a preference). | `config.rs` |
 | `/etc/lgp/local/Machine/Registry.pol`, `/etc/lgp/local/User/Registry.pol` | Local Group Policy: applied before every GPO, and alone when the computer is not joined. Kept by `lgp leave`. | `config.rs` (`LOCAL_POLICY_DIR`), `engine.rs` |
 | `/etc/lgp/environment` | The Environment policy's variables, read by `pam_env` | `cse/environment.rs` |
 | `/etc/lgp/user-environment/<uid>.sh` | A user's variables (Environment preferences) | `cse/gpp/environment.rs` |
@@ -337,7 +337,7 @@ such a file.
 | `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
-| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`: runtime state, gone at reboot |
+| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`, `preferred-dc.json` (the preferred domain controller's last failure), `join-dc` (0600: the domain controller `lgp join --dc` used, taken and removed by the first computer refresh; ignored and removed when older than 10 minutes or about another domain; removed by `lgp leave`): runtime state, gone at reboot |
 
 The cache may be deleted at any time: the next refresh downloads again. The layout of
 `/var/cache/lgp` and `/run/lgp` is not stable.
