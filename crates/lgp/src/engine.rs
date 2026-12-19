@@ -110,8 +110,11 @@ pub fn logon_pending(sys: &Sys) -> bool {
 /// The refresh lock. `flock` needs only an open file, so the lock must be one
 /// no other user can open: made 0600, root's, and never unlinked or replaced,
 /// so every lgp locks the same file. Directly in `/run`, which only root can
-/// write to, like the old lock: under SELinux the logon hook runs in sshd's
-/// domain, which may not use `/run/lgp`.
+/// write to, like the old lock. Under SELinux (Rocky 9 lab, docs/LAB.md
+/// "SELinux") the logon hook runs after `pam_selinux open`, in the user's
+/// domain, and makes and takes it; the logoff hook runs in the login
+/// program's domain (`sshd_t`, `local_login_t`, `xdm_t`), which may not open
+/// it, and never takes it: it stops at its session record ([`crate::sessions`]).
 pub const LOCK: &str = "/run/lgp-refresh.lock";
 /// The lock of lgp 0.1.0-alpha.8 and earlier, made 0644, so any user could
 /// hold it and stop every refresh. Still taken after [`LOCK`], so an older lgp
