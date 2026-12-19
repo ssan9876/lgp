@@ -92,8 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Store; a script that matched the category text `Linux > Local Account Security` in the
   JSON should match `Linux > Security`.
 - **`/var/lib/lgp/state.json` and `/var/lib/lgp/join-before.json` carry a format
-  number** (`"format": 1`). A file without one (every alpha) is read as before and written
-  as format 1 at the next refresh. A file of a newer format than the running lgp knows (a
+  number** (`"format": 1`; `join-before.json` is at 2). A file without one (every alpha) is read as before and written
+  at the current format at the next save. A file of a newer format than the running lgp knows (a
   downgrade after an upgrade) is refused: `lgp update`, `lgp leave`, `lgp join` and the
   daemon's refreshes stop before they change anything, with an error naming both formats,
   and leave the file as it is (the daemon logs at start that a newer lgp wrote it, and to
@@ -113,6 +113,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` on Debian and Ubuntu kept SSSD running when `lgp join` had installed it**
+  ([#82](https://github.com/ssan9876/lgp/issues/82)): join checked whether SSSD was
+  enabled, and whether `/etc/krb5.keytab` existed, after it installed the packages, and
+  sssd-common enables `sssd.service` when it is installed. A computer that never had SSSD
+  was recorded as having it enabled, so leave restarted SSSD instead of disabling it and
+  kept every other domain's cache. Join now checks both before it installs anything,
+  next to PAM and NSS, and keeps them in `/var/lib/lgp/join-before.json` (now format 2)
+  for a retry after a failed attempt. A format 1 file, left by a failed attempt of an
+  earlier build, gets them as that build checked them (from its join record, or from
+  the system now). RHEL-family packages do not enable SSSD; nothing changes there.
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
   docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with

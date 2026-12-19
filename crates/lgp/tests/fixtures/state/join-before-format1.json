@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "nsswitch_sss": [
+    "netgroup"
+  ],
+  "pam_profiles": [
+    "unix",
+    "mkhomedir"
+  ]
+}
