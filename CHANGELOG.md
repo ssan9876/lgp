@@ -126,9 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   That variable does not bound adcli's connection to a domain controller lgp names
   with `--domain-controller` (adcli 0.9.2 on Ubuntu 26.04 connects to it without a
   timeout: 140 s measured), so lgp first checks that the named one accepts a
-  connection on its LDAP port (389) within the same few seconds: `lgp leave -U` skips a preferred domain
-  controller that fails the check, and `lgp join` stops before it asks for the password
-  and says to name another with `--dc`. The delete through the preferred domain
+  connection on its LDAP port (389) within the same few seconds: `lgp leave -U` skips
+  a preferred domain controller that fails the check, and `lgp join` stops before it
+  asks for the password and says to name another with `--dc`. The delete through the preferred domain
   controller now gets a third of the time left (31 of the 120 seconds by default, after
   20 for its `adcli info` and 5 for the check), so one that accepts the connection and
   then answers nothing leaves the rest to adcli's search; the step's worst case stays
@@ -141,6 +141,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and exited 0 (and a delete adcli could not start stopped leave halfway). A script
   that runs `lgp leave -U` can now tell by the exit code that the account is still in
   AD ([COMPATIBILITY.md, Exit codes](docs/COMPATIBILITY.md#exit-codes)).
+- **Files and Folders preferences in folders other users can write to** (`/tmp`): lgp no
+  longer reads or changes the mode of an existing file with more than one link there: a
+  Replace item, or an Update item that would change its mode, reports it as refused, and
+  removing an item that changed its mode leaves that mode, with a warning, and undoes
+  the rest. A Delete item, or removing an item that created or replaced the file (lgp's
+  backup goes back as a new file), acts on that name only; its other names stay as they
+  are. A file lgp opens there is checked again once open, and refused if it is no longer
+  the file that was checked.
+- **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
+  with the processes in its group, and lgp no longer waits for its output past the
+  limit: once a command has ended, its output is read for at most 2 seconds more (a
+  program it left running in the background keeps running). Each of a command's stdout
+  and stderr keeps at most 16 MiB; a command whose output went past that counts as
+  failed. Ctrl-C (SIGINT) and SIGTERM that lgp gets while a command runs are passed on
+  to the command, so it stops with lgp rather than carrying on alone.
 - **`lgp join --dc` no longer holds every refresh to that domain controller**
   ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
   `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller
