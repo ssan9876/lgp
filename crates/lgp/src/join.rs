@@ -351,10 +351,10 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let dc = args.dc.clone().unwrap_or(info.domain_controller.clone());
     say!(out, "    domain controller {dc}, site {}", info.computer_site.as_deref().unwrap_or("(none)"));
     // adcli connects to the domain controller it is named without a bound of
-    // its own: one that answered `adcli info` (UDP) but drops TCP would hold
-    // `adcli join` to its time limit. Checked before the password is asked.
+    // its own: one that answered `adcli info` and then stopped answering would
+    // hold `adcli join` to its time limit. Checked before the password is asked.
     if let Err(e) = discover::ldap_port_accepts(&dc, NETWORK_TIMEOUT_SECS) {
-        bail!("the domain controller {dc} answered adcli info, but not on LDAP: {e:#}\nJoin through another one with --dc <domain controller>.");
+        bail!("the domain controller {dc} stopped answering after adcli info: {e:#}\nJoin through another one with --dc <domain controller>.");
     }
 
     let hostname = sys.read_string_opt("/proc/sys/kernel/hostname")?.unwrap_or_default().trim().to_owned();

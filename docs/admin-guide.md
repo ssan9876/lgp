@@ -76,8 +76,9 @@ answer) and any code lgp does not know. A second attempt with a wrong password
 would count toward the account's lockout. The delete's attempts share the 120
 seconds the step had before.
 
-When adcli searches for a domain controller itself (`adcli info`, and `adcli join` and
-`adcli delete-computer` without a domain controller named), lgp has it wait at most a
+When adcli searches for a domain controller itself (`adcli info`, and `adcli
+delete-computer` without a domain controller named; lgp always names one to `adcli
+join`), lgp has it wait at most a
 quarter of `network_timeout_secs` (2 to 10 seconds; 5 by default) for each one, so one
 that drops packets (off behind a router, a firewall's `DROP`) costs those seconds
 before adcli tries the next, not the kernel's two minutes of connection retries. With

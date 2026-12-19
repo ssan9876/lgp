@@ -115,8 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
-  docs/LAB.md row M5b): `adcli delete-computer` and `adcli join` searched for a domain
-  controller with no connect timeout, so adcli waited out the kernel's connection
+  docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with
+  no connect timeout (`adcli join`, which lgp always gives a domain controller, gets
+  the same setting), so adcli waited out the kernel's connection
   retries (about two minutes) on one that answers nothing before it tried another, and
   lgp's 120-second limit ended the delete first. adcli's search now waits at most a
   quarter of `network_timeout_secs` (2 to 10 seconds, 5 by default) for each domain

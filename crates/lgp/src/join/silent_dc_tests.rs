@@ -8,15 +8,18 @@
 //! (exit 1) with a warning that says how to delete the account by hand when
 //! it could not.
 //!
-//! [`SilentDcs`] models the lab with adcli 0.9.2 as the strict review
-//! measured it: a client in site Branch, whose domain controller DCB adcli's
-//! discovery asks first, and DCA in site Hub. In discovery, a domain
+//! [`SilentDcs`] models the lab with adcli 0.9.2 on Ubuntu as the strict
+//! review measured it: a client in site Branch, whose domain controller DCB
+//! adcli's discovery asks first, and DCA in site Hub. adcli's ping is LDAP
+//! over TCP 389 (Ubuntu's libldap has no CLDAP). In discovery, a domain
 //! controller that drops packets costs the connect timeout adcli was given
-//! (`LDAPNETWORK_TIMEOUT`), else the kernel's SYN retries; and when none
-//! answers, adcli runs to lgp's time limit. A domain controller named with
-//! `--domain-controller` gets a plain blocking `connect()`, which no variable
-//! bounds: the SYN retries, or lgp's limit. The model adds up the seconds, as
-//! the lab's clock did.
+//! (`LDAPNETWORK_TIMEOUT`, 5 s measured), else the kernel's SYN retries; one
+//! that accepts and then stalls does not hold the others up (adcli pings 0.4
+//! s apart without waiting on any one); when none answers, adcli runs to
+//! lgp's time limit. A domain controller named with `--domain-controller`
+//! that drops packets or stalls holds adcli until lgp's limit kills it (the
+//! SYN retries for one that drops, 140 s measured with the variable set).
+//! The model adds up the seconds, as the lab's clock did.
 use super::*;
 use crate::ad::discover::{connect_timeout_secs, port_check};
 use crate::sys::testing::{self, install, FakeRunner};
@@ -31,6 +34,9 @@ const T: u64 = NETWORK_TIMEOUT_SECS;
 /// How long Linux tries to connect to an address that drops every packet
 /// (`tcp_syn_retries` 6: 1 + 2 + 4 + 8 + 16 + 32 + 64 seconds).
 const SYN_RETRIES_SECS: u64 = 127;
+/// How long `adcli info` waits for a domain controller that accepts and
+/// then stalls (adcli's 15 s discovery wait; 14.5 s measured).
+const STALL_WAIT_SECS: u64 = 15;
 
 /// What a domain controller does with the client's packets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,10 +45,8 @@ enum Dc {
     Up,
     /// Drops every packet (`iptables -j DROP`, off behind a router).
     Silent,
-    /// Answers CLDAP over UDP (`adcli info`), drops TCP.
-    DropsTcp,
-    /// Answers CLDAP and accepts TCP connections, then answers nothing on
-    /// them (a hung LDAP service).
+    /// Accepts TCP connections, then answers nothing on them (a hung LDAP
+    /// service).
     Stalls,
 }
 
@@ -52,6 +56,9 @@ enum Dc {
 struct SilentDcs {
     fake: FakeRunner,
     dcs: Arc<Mutex<BTreeMap<&'static str, Dc>>>,
+    /// What a domain controller becomes once it has answered an `adcli
+    /// info` (it stopped right after).
+    after_info: Arc<Mutex<BTreeMap<&'static str, Dc>>>,
     /// The seconds adcli has taken.
     clock: Arc<Mutex<u64>>,
     deleted: Arc<Mutex<bool>>,
@@ -64,14 +71,29 @@ impl SilentDcs {
         self.dcs.lock().unwrap().insert(dc, state);
     }
 
+    /// `dc` answers `adcli info`, then becomes `then`.
+    fn after_info(&self, dc: &'static str, then: Dc) {
+        self.after_info.lock().unwrap().insert(dc, then);
+    }
+
     fn state(&self, dc: &str) -> Dc {
         self.dcs.lock().unwrap().get(dc).copied().unwrap_or_default()
     }
 
-    /// lgp's own check of a domain controller's LDAP port, in this thread.
+    /// `dc` answered an `adcli info`.
+    fn answered_info(&self, dc: &str) {
+        let then = self.after_info.lock().unwrap().remove_entry(dc);
+        if let Some((dc, then)) = then {
+            self.set(dc, then);
+        }
+    }
+
+    /// lgp's own check of a domain controller's LDAP port, in this thread:
+    /// one that drops packets fails it; one that stalls accepts the
+    /// connection, so it passes.
     fn check_ports(&self) -> port_check::Guard {
         let dcs = self.clone();
-        port_check::set(move |dc| matches!(dcs.state(dc), Dc::Silent | Dc::DropsTcp))
+        port_check::set(move |dc| dcs.state(dc) == Dc::Silent)
     }
 
     fn secs(&self) -> u64 {
@@ -89,31 +111,15 @@ impl SilentDcs {
         let limit = cmd.timeout.expect("adcli without a limit").as_secs();
         let named = cmd.args.iter().find_map(|a| a.strip_prefix("--domain-controller="));
         let (mut spent, mut answered) = (0, None);
-        if verb == "info" {
-            // CLDAP: a domain controller that drops it costs the connect timeout.
+        if verb == "info" || named.is_none() {
+            // adcli's ping (LDAP over TCP 389), the site's domain controller
+            // first: one that drops it costs the connect timeout; one that
+            // stalls holds up no other.
+            let mut stalled = false;
             for dc in named.map_or_else(|| vec![DCB, DCA], |dc| vec![dc]) {
-                if self.state(dc) == Dc::Silent {
-                    spent += connect;
-                } else {
-                    spent += 1;
-                    answered = Some(dc);
-                    break;
-                }
-            }
-        } else if let Some(dc) = named {
-            // adcli's blocking connect() to the domain controller named.
-            (spent, answered) = match self.state(dc) {
-                Dc::Up => (1, Some(dc)),
-                Dc::Silent | Dc::DropsTcp => (SYN_RETRIES_SECS, None),
-                Dc::Stalls => (NEVER, None),
-            };
-        } else {
-            // Discovery, the site's domain controller first.
-            for dc in [DCB, DCA] {
                 match self.state(dc) {
                     Dc::Silent => spent += connect,
-                    Dc::DropsTcp => spent += 1 + connect,
-                    Dc::Stalls => break,
+                    Dc::Stalls => stalled = true,
                     Dc::Up => {
                         spent += 1;
                         answered = Some(dc);
@@ -122,8 +128,24 @@ impl SilentDcs {
                 }
             }
             if answered.is_none() {
-                spent = NEVER;
+                spent = match verb {
+                    "info" if stalled => spent.max(STALL_WAIT_SECS),
+                    "info" => spent,
+                    _ => NEVER,
+                };
             }
+            if verb == "info" {
+                if let Some(dc) = answered {
+                    self.answered_info(dc);
+                }
+            }
+        } else if let Some(dc) = named {
+            // adcli's blocking connect() to the domain controller named.
+            (spent, answered) = match self.state(dc) {
+                Dc::Up => (1, Some(dc)),
+                Dc::Silent => (SYN_RETRIES_SECS, None),
+                Dc::Stalls => (NEVER, None),
+            };
         }
         let mut clock = self.clock.lock().unwrap();
         if spent > limit {
@@ -290,55 +312,66 @@ fn fake_deletes(dcs: &SilentDcs) -> Vec<Cmd> {
 }
 
 /// The preferred domain controller drops every packet (no `adcli info`
-/// answer), or answers `adcli info` but drops TCP (lgp's port check fails):
+/// answer), or answers `adcli info` and then stops (lgp's port check fails):
 /// either way leave deletes through DCA in seconds, by discovery, with one
 /// warning naming DCB, and never names DCB to adcli. Without the port check
-/// the second case took 62 s (the strict review), the delete through DCB
-/// waiting at adcli's blocking connect.
+/// the second case would wait for the delete through DCB at adcli's blocking
+/// connect until lgp's limit: an estimate of 62 s with the earlier halves of
+/// the time (1 + 50 + 11 s), 31 s of it now.
 #[test]
 fn leave_with_a_silent_preferred_dc_deletes_through_another_quickly() {
     let c = connect_timeout_secs(T);
-    // (DCB, lgp's port checks, seconds: DCB's adcli info, then discovery)
-    for (state, checked, secs) in [(Dc::Silent, vec![], c + (c + 1)), (Dc::DropsTcp, vec![DCB.to_owned()], 1 + (1 + c + 1))] {
+    // (DCB answers adcli info, then stops; lgp's port checks; seconds: DCB's
+    // adcli info, then discovery)
+    for (stops_after_info, checked, secs) in [(false, vec![], c + (c + 1)), (true, vec![DCB.to_owned()], 1 + (c + 1))] {
         let (_d, sys, dcs) = joined();
         prefer(&sys, DCB);
-        dcs.set(DCB, state);
+        if stops_after_info {
+            dcs.after_info(DCB, Dc::Silent);
+        } else {
+            dcs.set(DCB, Dc::Silent);
+        }
         port_check::take();
         let (result, text) = leave_u(&sys);
-        assert!(result.is_ok(), "{state:?}: {result:?}: {text}");
-        assert!(*dcs.deleted.lock().unwrap(), "{state:?}: {text}");
-        assert_eq!(port_check::take(), checked, "{state:?}");
+        let case = if stops_after_info { "stops after adcli info" } else { "silent" };
+        assert!(result.is_ok(), "{case}: {result:?}: {text}");
+        assert!(*dcs.deleted.lock().unwrap(), "{case}: {text}");
+        assert_eq!(port_check::take(), checked, "{case}");
         let ran = fake_deletes(&dcs);
-        assert_eq!(ran.len(), 1, "{state:?}: {:?}", dcs.fake.commands());
-        assert!(!ran[0].args.iter().any(|a| a.starts_with("--domain-controller")), "{state:?}: by discovery");
-        assert_eq!(dcs.secs(), secs, "{state:?}");
+        assert_eq!(ran.len(), 1, "{case}: {:?}", dcs.fake.commands());
+        assert!(!ran[0].args.iter().any(|a| a.starts_with("--domain-controller")), "{case}: by discovery");
+        assert_eq!(dcs.secs(), secs, "{case}");
         let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: ")).collect();
-        assert!(warned.len() == 1 && warned[0].contains(DCB), "{state:?}: {text}");
-        if state == Dc::DropsTcp {
+        assert!(warned.len() == 1 && warned[0].contains(DCB), "{case}: {text}");
+        if stops_after_info {
             assert!(warned[0].contains(&format!("{DCB} did not accept a connection on port 389")), "{}", warned[0]);
         }
-        assert!(!text.contains("could not delete"), "{state:?}: {text}");
+        assert!(!text.contains("could not delete"), "{case}: {text}");
         assert_eq!(assert_bounded(&dcs.fake), verbs(&["delete-computer", "info", "join"]));
     }
 }
 
-/// A preferred domain controller that passes the port check, then answers
-/// nothing on the connection: its delete gets a third of the time left
-/// ([`FIRST`]), and the attempt by discovery the rest. Here DCB is also the
-/// one discovery finds, so neither deletes: leave warns and fails within
-/// the step's 120 seconds.
+/// A preferred domain controller that answers `adcli info`, passes the port
+/// check (it accepts the connection), then answers nothing on it: its delete
+/// gets a third of the time left ([`FIRST`]) before adcli's discovery, which
+/// a stalling DCB does not hold up, deletes the account through DCA.
 #[test]
 fn a_preferred_dc_that_stalls_gets_a_third_of_the_time() {
     let (_d, sys, dcs) = joined();
     prefer(&sys, DCB);
-    dcs.set(DCB, Dc::Stalls);
+    dcs.after_info(DCB, Dc::Stalls);
+    port_check::take();
     let (result, text) = leave_u(&sys);
-    assert!(result.is_err(), "{text}");
-    let limits: Vec<u64> = fake_deletes(&dcs).iter().map(|d| d.timeout.unwrap().as_secs()).collect();
+    assert!(result.is_ok(), "{result:?}: {text}");
+    assert!(*dcs.deleted.lock().unwrap(), "{text}");
+    assert_eq!(port_check::take(), [DCB], "it passed the check");
+    let deletes = fake_deletes(&dcs);
+    let limits: Vec<u64> = deletes.iter().map(|d| d.timeout.unwrap().as_secs()).collect();
     assert_eq!(limits, [FIRST, LEFT - FIRST]);
-    assert_eq!(dcs.secs(), 1 + LEFT, "adcli info, then both attempts to their limits");
+    assert!(!deletes[1].args.iter().any(|a| a.starts_with("--domain-controller")), "the second by discovery");
+    assert_eq!(dcs.secs(), 1 + FIRST + 1, "adcli info, the first attempt to its limit, then DCA");
     assert!(text.contains(&format!("the preferred domain controller {DCB} did not delete the computer account (adcli timed out after {FIRST}s)")), "{text}");
-    assert!(text.contains(&format!("could not delete the computer account LGP-UBU24 (adcli timed out after {}s)", LEFT - FIRST)), "{text}");
+    assert!(!text.contains("could not delete"), "{text}");
 }
 
 /// No domain controller answers: adcli's discovery runs to lgp's limit
@@ -410,14 +443,15 @@ fn leave_finishes_when_adcli_cannot_be_started() {
 
 /// `lgp join` checks the LDAP port of the domain controller it names to
 /// adcli, before it asks for the password: one that answered `adcli info`
-/// but drops TCP fails the join in seconds, without `adcli join` (which
-/// would wait at its blocking connect), saying to name another with `--dc`.
+/// and then stopped answering fails the join in seconds, without `adcli
+/// join` (which would wait at its blocking connect), saying to name another
+/// with `--dc`.
 #[test]
-fn join_refuses_a_dc_that_answers_info_but_drops_tcp() {
+fn join_refuses_a_dc_that_stops_answering_after_info() {
     let (_d, sys, dcs) = domain();
-    dcs.set(DCB, Dc::DropsTcp);
+    dcs.after_info(DCB, Dc::Silent);
     let err = format!("{:#}", join(&sys, &join_args(None), &mut std::io::sink()).unwrap_err());
-    assert!(err.contains(&format!("the domain controller {DCB} answered adcli info, but not on LDAP: {DCB} did not accept a connection on port 389")), "{err}");
+    assert!(err.contains(&format!("the domain controller {DCB} stopped answering after adcli info: {DCB} did not accept a connection on port 389")), "{err}");
     assert!(err.contains("--dc"), "{err}");
     assert!(!dcs.fake.ran("adcli join"), "{:?}", dcs.fake.commands());
     assert_eq!(dcs.secs(), 1);
@@ -473,7 +507,9 @@ fn names_adcli(lit: &str) -> bool {
 /// The lines of `code` (comment lines aside) that build an adcli command:
 /// `Cmd::new` of a literal naming adcli (a path included, its argument on
 /// the next line included), a `Cmd { program: ... }` literal naming it, or a
-/// `const` or `static` naming it (which `Cmd::new(NAME)` could use).
+/// `const` or `static` naming it (which `Cmd::new(NAME)` could use). It does
+/// not catch a wrapper that takes the program as an argument, a raw string
+/// (`r"adcli"`) or a name built at run time.
 fn adcli_builders(code: &str) -> Vec<usize> {
     let code: String = code.lines().map(|l| if l.trim_start().starts_with("//") { "" } else { l }).collect::<Vec<_>>().join("\n");
     let line_of = |at: usize| code[..at].matches('\n').count() + 1;

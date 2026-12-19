@@ -53,14 +53,16 @@ const LDAP_PORT: u16 = 389;
 /// within [`connect_timeout_secs`] of `network_timeout_secs`, the name lookup
 /// included: checked before adcli is given `--domain-controller=<dc>`, which
 /// adcli connects to without a bound of its own ([`adcli`]). A domain
-/// controller that answers `adcli info` (CLDAP, over UDP) but drops TCP fails
-/// here in seconds instead of holding adcli to its time limit.
+/// controller that answered `adcli info` (whose ping is LDAP, over TCP with
+/// Ubuntu's libldap) and then stopped answering fails here in seconds instead
+/// of holding adcli to its time limit. One that accepts the connection and
+/// then stalls passes; the caller's time limit is all that bounds it.
 #[cfg(not(test))]
 pub fn ldap_port_accepts(dc: &str, network_timeout_secs: u64) -> Result<()> {
     tcp_accepts(dc, LDAP_PORT, connect_timeout_secs(network_timeout_secs))
 }
 
-/// [`ldap_port_accepts`] in tests: what [`port_check::answers`] says, so that
+/// [`ldap_port_accepts`] in tests: what [`port_check`] says, so that
 /// no test connects to anything.
 #[cfg(test)]
 pub fn ldap_port_accepts(dc: &str, network_timeout_secs: u64) -> Result<()> {
@@ -74,7 +76,6 @@ fn port_refused(host: &str, port: u16, why: &str) -> anyhow::Error {
 
 /// A TCP connection to `host`:`port` within `secs` in all, the name lookup
 /// (on a thread of its own, which may outlive the wait) included.
-#[cfg_attr(test, allow(dead_code))]
 fn tcp_accepts(host: &str, port: u16, secs: u64) -> Result<()> {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::{Duration, Instant};
