@@ -37,7 +37,7 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
 /// before it tries another one, past the command's own limit (docs/LAB.md
 /// "Several domain controllers", rows M3b and M5b).
 pub fn adcli(verb: &str, network_timeout_secs: u64) -> Cmd {
-    Cmd::new("adcli").arg(verb).env("LDAPNETWORK_TIMEOUT",connect_timeout_secs(network_timeout_secs).to_string())
+    Cmd::new("adcli").arg(verb).env("LDAPNETWORK_TIMEOUT", connect_timeout_secs(network_timeout_secs).to_string())
 }
 
 /// How long `adcli info` may take: time for three domain controllers that
