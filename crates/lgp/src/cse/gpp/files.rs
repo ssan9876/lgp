@@ -29,7 +29,7 @@
 //! owner) and restores a mode it changed. In User Configuration every file
 //! operation runs as the user.
 
-use super::fsops::{has_wildcard, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
+use super::fsops::{has_wildcard, other_links, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
 use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::config::Config;
@@ -245,8 +245,13 @@ pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Re
             }
         } else if let Some(mode) = w.mode {
             if fs.meta(&w.path)?.is_some_and(|m| m.kind == Kind::File) {
-                fs.chmod(&w.path, mode)?;
-                ctx.changes.push(format!("set the mode of {} back to {mode:o}", w.path));
+                match fs.chmod(&w.path, mode) {
+                    Ok(()) => ctx.changes.push(format!("set the mode of {} back to {mode:o}", w.path)),
+                    // Refused at every refresh while the link is there: the mode
+                    // stays, and the undo goes on with the rest so the record clears.
+                    Err(e) if other_links(&e) => ctx.warnings.push(format!("{e}; its mode is not set back to {mode:o}")),
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
@@ -944,8 +949,9 @@ mod tests {
     }
 
     /// A file lgp created in a sticky folder others can write to, which then
-    /// gained a second link elsewhere: removing the item deletes lgp's name
-    /// only, and the other name keeps its content and mode.
+    /// gained a second link elsewhere: Replace is refused meanwhile, and
+    /// removing the item deletes lgp's name only; the other name keeps its
+    /// content and mode.
     #[test]
     fn removal_completes_when_the_file_gained_another_link() {
         let mut h = Harness::new();
@@ -953,11 +959,17 @@ mod tests {
         std::fs::create_dir_all(h.sys.path("/tmp")).unwrap();
         std::fs::set_permissions(h.sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
         std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
-        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/tmp/app.conf", "U", RP, "")]));
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/tmp/app.conf", "R", RP, "")]));
         let r = h.run(&Files);
         assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
         std::fs::hard_link(h.sys.path("/tmp/app.conf"), h.sys.path("/srv/other")).unwrap();
         let before = mode(&h, "/srv/other");
+
+        // While the link is there, Replace is refused (it reads the file first).
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("/tmp/app.conf has other links")), "{:?}", r.items);
+        assert_eq!(h.file("/srv/other").as_deref(), Some("from gpo"));
 
         h.gpo_dirs.clear();
         let r = h.run(&Files);
@@ -969,6 +981,55 @@ mod tests {
         // Done: nothing left to retry at the next refresh.
         let r = h.run(&Files);
         assert!(r.items.is_empty(), "{:?}", r.items);
+        assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+    }
+
+    /// An Update item made an existing file read-only in a sticky folder others
+    /// can write to, and the file then gained another link: removing the item
+    /// leaves that file's mode (with a warning) and still undoes the rest.
+    #[test]
+    fn removal_leaves_a_mode_it_cannot_set_back_and_undoes_the_rest() {
+        let mut h = Harness::new();
+        serve(&h, &[("a.conf", "A"), ("b.conf", "B")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        std::fs::create_dir_all(h.sys.path("/tmp")).unwrap();
+        std::fs::set_permissions(h.sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        h.put("/tmp/b.conf", "local b");
+        std::fs::set_permissions(h.sys.path("/tmp/b.conf"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        gpo(
+            &mut h,
+            "G",
+            "Machine",
+            FILE,
+            &files_xml(&[format!(
+                r#"<File clsid="{{50BE44C8-567A-4ed1-B1D0-9234FE1F38AF}}" name="conf" image="2" uid="{{1}}" {RP}><Properties action="U" fromPath="\\fs01\share\conf\*.conf" targetPath="/tmp" readOnly="1" archive="0" hidden="0" suppress="0"/></File>"#
+            )]),
+        );
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(h.file("/tmp/a.conf").as_deref(), Some("A"), "created");
+        assert_eq!((h.file("/tmp/b.conf").as_deref(), mode(&h, "/tmp/b.conf")), (Some("local b"), 0o444), "only made read-only");
+        std::fs::hard_link(h.sys.path("/tmp/b.conf"), h.sys.path("/srv/other")).unwrap();
+        std::fs::set_permissions(h.sys.path("/srv/other"), std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        // While the link is there, Update would make it read-only again: refused.
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("/tmp/b.conf has other links")), "{:?}", r.items);
+        assert_eq!(mode(&h, "/srv/other"), 0o640);
+
+        // Newest first: b.conf's mode is refused (a warning), then a.conf is removed.
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert!(r.warnings.iter().any(|w| w.contains("/tmp/b.conf has other links") && w.contains("not set back to 644")), "{:?}", r.warnings);
+        assert!(h.file("/tmp/a.conf").is_none(), "the rest is undone");
+        assert_eq!(mode(&h, "/srv/other"), 0o640, "the other name's mode is left");
+        assert_eq!(h.file("/srv/other").as_deref(), Some("local b"));
+        // Cleared: nothing is skipped or retried at the next refresh.
+        let r = h.run(&Files);
+        assert!(r.items.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.items, r.warnings);
         assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
     }
 

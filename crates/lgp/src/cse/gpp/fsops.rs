@@ -116,23 +116,33 @@ pub fn refused(path: &str, delete: bool) -> Option<String> {
 /// A path rule or a folder-trust rule refused the operation: the item is
 /// skipped with this warning (not failed).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal(pub String);
+pub struct Refusal {
+    pub why: String,
+    /// Refused by `Walk::may_touch_file` only: the file has other links,
+    /// in a folder others can write to. An undo can leave such a file as it is.
+    pub other_links: bool,
+}
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
 impl std::error::Error for Refusal {}
 
 fn refuse<T>(why: String) -> Result<T> {
-    Err(anyhow::Error::new(Refusal(why)))
+    Err(anyhow::Error::new(Refusal { why, other_links: false }))
 }
 
 /// Whether `e` is (or wraps) a [`Refusal`].
 pub fn refusal(e: &anyhow::Error) -> Option<String> {
-    e.downcast_ref::<Refusal>().map(|r| r.0.clone())
+    e.downcast_ref::<Refusal>().map(|r| r.why.clone())
+}
+
+/// Whether `e` is (or wraps) a [`Refusal`] of a file with other links.
+pub fn other_links(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refusal>().is_some_and(|r| r.other_links)
 }
 
 /// A handler result where a refusal from the file operations becomes a
@@ -387,7 +397,8 @@ impl Walk {
     fn may_touch_file(&self, dir: Trust, m: &Meta, shown: &str) -> Result<()> {
         self.may_change(dir, m, shown)?;
         if dir == Trust::Shared && m.kind != Kind::Dir && m.nlink != 1 {
-            return refuse(format!("refused: {shown} has other links, in a folder other users can write to; lgp leaves its content and mode as they are"));
+            let why = format!("refused: {shown} has other links, in a folder other users can write to; lgp leaves its content and mode as they are");
+            return Err(anyhow::Error::new(Refusal { why, other_links: true }));
         }
         Ok(())
     }
