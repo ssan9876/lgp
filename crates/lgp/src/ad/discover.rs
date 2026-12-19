@@ -28,16 +28,129 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
     (network_timeout_secs / 4).clamp(2, 10)
 }
 
-/// `adcli <verb>`, with the bounded connect time every adcli command that
-/// talks to a domain controller needs: `LDAPNETWORK_TIMEOUT` at
-/// [`connect_timeout_secs`] of `network_timeout_secs`. `adcli info`, `adcli
-/// join` and `adcli delete-computer` are all built here, and a test fails on
-/// a `Cmd::new("adcli")` anywhere else. Without it a domain controller that
-/// drops packets holds adcli for the kernel's SYN retries, about two minutes,
-/// before it tries another one, past the command's own limit (docs/LAB.md
-/// "Several domain controllers", rows M3b and M5b).
+/// `adcli <verb>` with `LDAPNETWORK_TIMEOUT` at [`connect_timeout_secs`] of
+/// `network_timeout_secs`. `adcli info`, `adcli join` and `adcli
+/// delete-computer` are all built here, and a test fails on an adcli command
+/// built anywhere else.
+///
+/// What it bounds is adcli's discovery (no `--domain-controller`): a domain
+/// controller that drops packets costs it the connect timeout before it tries
+/// the next, not the kernel's SYN retries, about two minutes (docs/LAB.md
+/// "Several domain controllers", rows M3b and M5b). It does not bound a
+/// connection to a domain controller named with `--domain-controller`:
+/// adcli 0.9.2 connects to that one with a plain blocking `connect()`
+/// (`connect_to_address`), measured at 140 s with the variable set. Before
+/// naming one, lgp checks its LDAP port itself ([`ldap_port_accepts`]), and
+/// only the command's own time limit bounds the rest.
 pub fn adcli(verb: &str, network_timeout_secs: u64) -> Cmd {
     Cmd::new("adcli").arg(verb).env("LDAPNETWORK_TIMEOUT", connect_timeout_secs(network_timeout_secs).to_string())
+}
+
+/// The LDAP port, which adcli connects to.
+const LDAP_PORT: u16 = 389;
+
+/// Whether domain controller `dc` accepts a TCP connection on its LDAP port
+/// within [`connect_timeout_secs`] of `network_timeout_secs`, the name lookup
+/// included: checked before adcli is given `--domain-controller=<dc>`, which
+/// adcli connects to without a bound of its own ([`adcli`]). A domain
+/// controller that answers `adcli info` (CLDAP, over UDP) but drops TCP fails
+/// here in seconds instead of holding adcli to its time limit.
+#[cfg(not(test))]
+pub fn ldap_port_accepts(dc: &str, network_timeout_secs: u64) -> Result<()> {
+    tcp_accepts(dc, LDAP_PORT, connect_timeout_secs(network_timeout_secs))
+}
+
+/// [`ldap_port_accepts`] in tests: what [`port_check::answers`] says, so that
+/// no test connects to anything.
+#[cfg(test)]
+pub fn ldap_port_accepts(dc: &str, network_timeout_secs: u64) -> Result<()> {
+    port_check::answer(dc, connect_timeout_secs(network_timeout_secs))
+}
+
+/// The error of [`ldap_port_accepts`].
+fn port_refused(host: &str, port: u16, why: &str) -> anyhow::Error {
+    anyhow::anyhow!("{host} did not accept a connection on port {port} ({why})")
+}
+
+/// A TCP connection to `host`:`port` within `secs` in all, the name lookup
+/// (on a thread of its own, which may outlive the wait) included.
+#[cfg_attr(test, allow(dead_code))]
+fn tcp_accepts(host: &str, port: u16, secs: u64) -> Result<()> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send((name.as_str(), port).to_socket_addrs().map(Iterator::collect::<Vec<_>>));
+    });
+    let addrs = match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(e)) => return Err(port_refused(host, port, &format!("cannot resolve it: {e}"))),
+        Err(_) => return Err(port_refused(host, port, &format!("its name did not resolve within {secs} s"))),
+    };
+    let mut last = String::from("its name resolved to no address");
+    for addr in addrs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, left) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    if Instant::now() >= deadline {
+        last = format!("no answer within {secs} s; {last}");
+    }
+    Err(port_refused(host, port, &last))
+}
+
+/// What [`ldap_port_accepts`] answers in tests: a domain controller set as
+/// dropping TCP by this thread's test fails; any other is reachable. Each
+/// check is recorded.
+#[cfg(test)]
+pub mod port_check {
+    use std::cell::RefCell;
+
+    type Drops = Box<dyn Fn(&str) -> bool>;
+
+    thread_local! {
+        static DROPS: RefCell<Option<Drops>> = const { RefCell::new(None) };
+        static CHECKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Until the guard is dropped, in this thread, `drops(dc)` says whether
+    /// `dc` drops TCP (a test may run on a thread another one used).
+    #[must_use]
+    pub fn set(drops: impl Fn(&str) -> bool + 'static) -> Guard {
+        DROPS.with(|d| *d.borrow_mut() = Some(Box::new(drops)));
+        take();
+        Guard
+    }
+
+    pub struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DROPS.with(|d| *d.borrow_mut() = None);
+            take();
+        }
+    }
+
+    /// The domain controllers checked in this thread since the last call, in order.
+    pub fn take() -> Vec<String> {
+        CHECKED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    pub(super) fn answer(dc: &str, secs: u64) -> anyhow::Result<()> {
+        CHECKED.with(|c| c.borrow_mut().push(dc.to_owned()));
+        let dropped = DROPS.with(|d| d.borrow().as_ref().is_some_and(|f| f(dc)));
+        if dropped {
+            return Err(super::port_refused(dc, super::LDAP_PORT, &format!("no answer within {secs} s")));
+        }
+        Ok(())
+    }
 }
 
 /// How long `adcli info` may take: time for three domain controllers that
@@ -158,6 +271,23 @@ mod tests {
             assert!(ran[0].env.iter().any(|(k, v)| k == "LDAPNETWORK_TIMEOUT" && v == connect), "{:?}", ran[0].env);
             assert!(ran[0].timeout.is_some_and(|t| t.as_secs() >= 3 * 10), "time for three domain controllers");
         }
+    }
+
+    /// lgp's own check of a port, on this computer's loopback: a listening
+    /// port accepts; a closed one, and a name that does not resolve, fail
+    /// within the limit and say why.
+    #[test]
+    fn the_port_check_connects_within_its_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        assert!(tcp_accepts("127.0.0.1", open, 2).is_ok());
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let started = std::time::Instant::now();
+        let err = format!("{:#}", tcp_accepts("127.0.0.1", closed, 2).unwrap_err());
+        assert!(err.starts_with(&format!("127.0.0.1 did not accept a connection on port {closed} (127.0.0.1:{closed}: ")), "{err}");
+        let err = format!("{:#}", tcp_accepts("no-such-host.invalid", 389, 2).unwrap_err());
+        assert!(err.starts_with("no-such-host.invalid did not accept a connection on port 389 ("), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     /// The preferred domain controller is one domain controller: it must

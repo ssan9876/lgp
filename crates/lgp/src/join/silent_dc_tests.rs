@@ -1,20 +1,27 @@
 //! Issue #70 (Orchid bug 40, docs/LAB.md "Several domain controllers", row
 //! M5b): with the site's domain controller dropping packets, `lgp leave -U`
 //! took 124 s and kept the computer account, and said so in a plain line
-//! before it exited 0. Every adcli command that talks to a domain controller
-//! now has a bounded connect time ([`discover::adcli`]), and leave fails
+//! before it exited 0. adcli's discovery now has a bounded connect time
+//! ([`discover::adcli`]); before lgp names a domain controller to adcli it
+//! checks its LDAP port ([`discover::ldap_port_accepts`]); the preferred
+//! domain controller's delete gets a third of the time; and leave fails
 //! (exit 1) with a warning that says how to delete the account by hand when
 //! it could not.
 //!
-//! [`SilentDcs`] models the lab: a client in site Branch, whose domain
-//! controller DCB adcli asks first, and DCA in site Hub. A domain controller
-//! that drops packets costs adcli the connect timeout it was given, else the
-//! kernel's SYN retries; the model adds up those seconds, as the lab's clock
-//! did.
+//! [`SilentDcs`] models the lab with adcli 0.9.2 as the strict review
+//! measured it: a client in site Branch, whose domain controller DCB adcli's
+//! discovery asks first, and DCA in site Hub. In discovery, a domain
+//! controller that drops packets costs the connect timeout adcli was given
+//! (`LDAPNETWORK_TIMEOUT`), else the kernel's SYN retries; and when none
+//! answers, adcli runs to lgp's time limit. A domain controller named with
+//! `--domain-controller` gets a plain blocking `connect()`, which no variable
+//! bounds: the SYN retries, or lgp's limit. The model adds up the seconds, as
+//! the lab's clock did.
 use super::*;
-use crate::ad::discover::connect_timeout_secs;
+use crate::ad::discover::{connect_timeout_secs, port_check};
 use crate::sys::testing::{self, install, FakeRunner};
-use crate::sys::{CmdOut, Runner};
+use crate::sys::Runner;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const DCA: &str = "dca.example.test";
@@ -25,21 +32,46 @@ const T: u64 = NETWORK_TIMEOUT_SECS;
 /// (`tcp_syn_retries` 6: 1 + 2 + 4 + 8 + 16 + 32 + 64 seconds).
 const SYN_RETRIES_SECS: u64 = 127;
 
+/// What a domain controller does with the client's packets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Dc {
+    #[default]
+    Up,
+    /// Drops every packet (`iptables -j DROP`, off behind a router).
+    Silent,
+    /// Answers CLDAP over UDP (`adcli info`), drops TCP.
+    DropsTcp,
+    /// Answers CLDAP and accepts TCP connections, then answers nothing on
+    /// them (a hung LDAP service).
+    Stalls,
+}
+
 /// The domain example.test as adcli sees it from site Branch. Other commands
 /// go to the [`FakeRunner`], which logs every command, adcli's too.
 #[derive(Clone, Default)]
 struct SilentDcs {
     fake: FakeRunner,
-    /// (domain controller, adcli verb or `*`) that drop packets.
-    silent: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
+    dcs: Arc<Mutex<BTreeMap<&'static str, Dc>>>,
     /// The seconds adcli has taken.
     clock: Arc<Mutex<u64>>,
     deleted: Arc<Mutex<bool>>,
+    /// `adcli delete-computer` cannot be started.
+    delete_missing: Arc<Mutex<bool>>,
 }
 
 impl SilentDcs {
-    fn drop_packets(&self, dc: &'static str, verb: &'static str) {
-        self.silent.lock().unwrap().push((dc, verb));
+    fn set(&self, dc: &'static str, state: Dc) {
+        self.dcs.lock().unwrap().insert(dc, state);
+    }
+
+    fn state(&self, dc: &str) -> Dc {
+        self.dcs.lock().unwrap().get(dc).copied().unwrap_or_default()
+    }
+
+    /// lgp's own check of a domain controller's LDAP port, in this thread.
+    fn check_ports(&self) -> port_check::Guard {
+        let dcs = self.clone();
+        port_check::set(move |dc| matches!(dcs.state(dc), Dc::Silent | Dc::DropsTcp))
     }
 
     fn secs(&self) -> u64 {
@@ -51,21 +83,46 @@ impl SilentDcs {
     }
 
     fn adcli(&self, cmd: &Cmd) -> CmdOut {
+        const NEVER: u64 = u64::MAX;
         let verb = cmd.args[0].as_str();
         let connect = cmd.env.iter().find(|(k, _)| k == "LDAPNETWORK_TIMEOUT").map_or(SYN_RETRIES_SECS, |(_, v)| v.parse().unwrap());
         let limit = cmd.timeout.expect("adcli without a limit").as_secs();
         let named = cmd.args.iter().find_map(|a| a.strip_prefix("--domain-controller="));
-        // Discovery asks the site's domain controller first.
-        let order = named.map_or_else(|| vec![DCB, DCA], |dc| vec![dc]);
-        let silent = self.silent.lock().unwrap().clone();
         let (mut spent, mut answered) = (0, None);
-        for dc in order {
-            if silent.iter().any(|&(s, v)| s == dc && (v == "*" || v == verb)) {
-                spent += connect;
-            } else {
-                spent += 1;
-                answered = Some(dc);
-                break;
+        if verb == "info" {
+            // CLDAP: a domain controller that drops it costs the connect timeout.
+            for dc in named.map_or_else(|| vec![DCB, DCA], |dc| vec![dc]) {
+                if self.state(dc) == Dc::Silent {
+                    spent += connect;
+                } else {
+                    spent += 1;
+                    answered = Some(dc);
+                    break;
+                }
+            }
+        } else if let Some(dc) = named {
+            // adcli's blocking connect() to the domain controller named.
+            (spent, answered) = match self.state(dc) {
+                Dc::Up => (1, Some(dc)),
+                Dc::Silent | Dc::DropsTcp => (SYN_RETRIES_SECS, None),
+                Dc::Stalls => (NEVER, None),
+            };
+        } else {
+            // Discovery, the site's domain controller first.
+            for dc in [DCB, DCA] {
+                match self.state(dc) {
+                    Dc::Silent => spent += connect,
+                    Dc::DropsTcp => spent += 1 + connect,
+                    Dc::Stalls => break,
+                    Dc::Up => {
+                        spent += 1;
+                        answered = Some(dc);
+                        break;
+                    }
+                }
+            }
+            if answered.is_none() {
+                spent = NEVER;
             }
         }
         let mut clock = self.clock.lock().unwrap();
@@ -76,8 +133,8 @@ impl SilentDcs {
         *clock += spent;
         let failed = |code, stderr: &str| CmdOut { code, stdout: String::new(), stderr: stderr.into() };
         match (answered, verb) {
-            (None, _) if named.is_some() => failed(4, "adcli: couldn't connect to example.test domain: Couldn't connect to the domain controller"),
-            (None, _) => failed(5, "adcli: couldn't connect to example.test domain: Couldn't find usable domain controller"),
+            (None, "info") => failed(5, "adcli: couldn't connect to example.test domain: Couldn't find usable domain controller"),
+            (None, _) => failed(4, "adcli: couldn't connect to example.test domain: Couldn't connect to the domain controller: Connection timed out"),
             (Some(dc), "info") => CmdOut {
                 code: 0,
                 stdout: format!(
@@ -97,25 +154,35 @@ impl SilentDcs {
 impl Runner for SilentDcs {
     fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
         let logged = self.fake.run(cmd)?;
-        Ok(if cmd.program == "adcli" { self.adcli(cmd) } else { logged })
+        if cmd.program == "adcli" && cmd.args[0] == "delete-computer" && *self.delete_missing.lock().unwrap() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"));
+        }
+        // A rule of the fake's own for this command (a test's) wins over the model.
+        let ruled = self.fake.rules.lock().unwrap().iter().any(|(p, _)| cmd.display().starts_with(p.as_str()));
+        Ok(if cmd.program == "adcli" && !ruled { self.adcli(cmd) } else { logged })
     }
 }
 
-/// lgp-ubu24, with the tools join needs, in example.test.
-fn domain() -> (tempfile::TempDir, Sys, SilentDcs) {
+/// lgp-ubu24, with the tools join needs, in example.test; lgp's check of a
+/// domain controller's LDAP port follows the model.
+fn domain() -> (Keep, Sys, SilentDcs) {
     let dir = tempfile::tempdir().unwrap();
     let dcs = SilentDcs::default();
+    let ports = dcs.check_ports();
     let sys = Sys::new(dir.path().to_path_buf(), false, Box::new(dcs.clone()));
     sys.write_file("/proc/sys/kernel/hostname", b"lgp-ubu24\n", 0o644).unwrap();
     for program in ["adcli", "kinit", "ldapsearch", "smbclient", "sssd"] {
         install(&sys, program);
     }
     std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
-    (dir, sys, dcs)
+    ((dir, ports), sys, dcs)
 }
 
+/// What a test keeps until it ends: the fake root, and the model's port check.
+type Keep = (tempfile::TempDir, port_check::Guard);
+
 /// [`domain`], joined (through DCB, while it answered).
-fn joined() -> (tempfile::TempDir, Sys, SilentDcs) {
+fn joined() -> (Keep, Sys, SilentDcs) {
     let (dir, sys, dcs) = domain();
     join(&sys, &join_args(None), &mut std::io::sink()).unwrap();
     dcs.reset_clock();
@@ -164,18 +231,41 @@ fn assert_bounded(fake: &FakeRunner) -> BTreeSet<String> {
     verbs
 }
 
-/// The model gives what the lab measured: a delete whose connect is not
-/// bounded waits out the SYN retries on DCB and is killed at its limit.
+/// lgp's budget for the delete, with a preferred domain controller that
+/// answered `adcli info` and passed the port check: the rest of
+/// `DELETE_SECS`, a third of it for the preferred one.
+const LEFT: u64 = DELETE_SECS - T - 5;
+const FIRST: u64 = LEFT / 3;
+
+/// The model gives what was measured: adcli's discovery waits out the SYN
+/// retries on DCB without the bound (row M5b: killed at lgp's limit) and
+/// moves on after the connect timeout with it; a connection to a named
+/// domain controller that drops packets is not bounded by it (the strict
+/// review: 140 s with `LDAPNETWORK_TIMEOUT=5`).
 #[test]
-fn the_model_reproduces_row_m5b_without_the_bound() {
+fn the_model_reproduces_what_adcli_does() {
+    assert_eq!((LEFT, FIRST), (95, 31));
     let dcs = SilentDcs::default();
-    dcs.drop_packets(DCB, "*");
-    let unbounded = Cmd::new("adcli").args(["delete-computer", "--domain=example.test", "--", "LGP-UBU24"]).timeout_secs(120);
-    let out = dcs.adcli(&unbounded);
-    assert_eq!((out.code, dcs.secs(), *dcs.deleted.lock().unwrap()), (124, 120, false));
-    dcs.reset_clock();
-    let bounded = discover::adcli("delete-computer", T).args(["--domain=example.test", "--", "LGP-UBU24"]).timeout_secs(120);
-    assert_eq!((dcs.adcli(&bounded).code, dcs.secs(), *dcs.deleted.lock().unwrap()), (0, connect_timeout_secs(T) + 1, true));
+    dcs.set(DCB, Dc::Silent);
+    let delete = |named: Option<&str>| {
+        let mut cmd = Cmd::new("adcli").args(["delete-computer", "--domain=example.test"]);
+        if let Some(dc) = named {
+            cmd = cmd.arg(format!("--domain-controller={dc}"));
+        }
+        cmd.args(["--", "LGP-UBU24"]).timeout_secs(120)
+    };
+    let bounded = |mut cmd: Cmd| {
+        cmd.env.push(("LDAPNETWORK_TIMEOUT".into(), connect_timeout_secs(T).to_string()));
+        cmd
+    };
+    let ran = |cmd: Cmd| {
+        dcs.reset_clock();
+        (dcs.adcli(&cmd).code, dcs.secs())
+    };
+    assert_eq!(ran(delete(None)), (124, 120), "row M5b as measured");
+    assert_eq!(ran(bounded(delete(None))), (0, connect_timeout_secs(T) + 1), "discovery moves on");
+    assert_eq!(ran(bounded(delete(Some(DCB)))), (124, 120), "a named one: the blocking connect");
+    assert!(*dcs.deleted.lock().unwrap());
 }
 
 /// Row M5b: the site's DC drops packets, no preferred domain controller (as
@@ -183,7 +273,8 @@ fn the_model_reproduces_row_m5b_without_the_bound() {
 #[test]
 fn leave_deletes_through_another_dc_when_the_site_dc_drops_packets() {
     let (_d, sys, dcs) = joined();
-    dcs.drop_packets(DCB, "*");
+    dcs.set(DCB, Dc::Silent);
+    port_check::take();
     let (result, text) = leave_u(&sys);
     assert!(result.is_ok(), "{result:?}: {text}");
     assert!(*dcs.deleted.lock().unwrap(), "{text}");
@@ -191,61 +282,93 @@ fn leave_deletes_through_another_dc_when_the_site_dc_drops_packets() {
     assert!(!text.contains("could not delete") && !text.contains(DCB), "{text}");
     assert!(text.ends_with(&format!("Left example.test. {INSTALLED_BINARY} was kept so the computer can join again.\n")), "{text}");
     assert_eq!(fake_deletes(&dcs).len(), 1);
+    assert!(port_check::take().is_empty(), "no domain controller named: nothing to check");
 }
 
 fn fake_deletes(dcs: &SilentDcs) -> Vec<Cmd> {
     dcs.fake.cmds_of("adcli delete-computer")
 }
 
-/// The preferred domain controller drops packets: when it does not answer
-/// `adcli info`, and when it answers that but drops the delete (it stopped
-/// in between), the second attempt deletes the account through DCA quickly,
-/// with one warning naming DCB.
+/// The preferred domain controller drops every packet (no `adcli info`
+/// answer), or answers `adcli info` but drops TCP (lgp's port check fails):
+/// either way leave deletes through DCA in seconds, by discovery, with one
+/// warning naming DCB, and never names DCB to adcli. Without the port check
+/// the second case took 62 s (the strict review), the delete through DCB
+/// waiting at adcli's blocking connect.
 #[test]
 fn leave_with_a_silent_preferred_dc_deletes_through_another_quickly() {
-    let connect = connect_timeout_secs(T);
-    for (verb, deletes, secs) in [("*", 1, connect + (connect + 1)), ("delete-computer", 2, 1 + connect + (connect + 1))] {
+    let c = connect_timeout_secs(T);
+    // (DCB, lgp's port checks, seconds: DCB's adcli info, then discovery)
+    for (state, checked, secs) in [(Dc::Silent, vec![], c + (c + 1)), (Dc::DropsTcp, vec![DCB.to_owned()], 1 + (1 + c + 1))] {
         let (_d, sys, dcs) = joined();
         prefer(&sys, DCB);
-        dcs.drop_packets(DCB, verb);
+        dcs.set(DCB, state);
+        port_check::take();
         let (result, text) = leave_u(&sys);
-        assert!(result.is_ok(), "{verb}: {result:?}: {text}");
-        assert!(*dcs.deleted.lock().unwrap(), "{verb}: {text}");
+        assert!(result.is_ok(), "{state:?}: {result:?}: {text}");
+        assert!(*dcs.deleted.lock().unwrap(), "{state:?}: {text}");
+        assert_eq!(port_check::take(), checked, "{state:?}");
         let ran = fake_deletes(&dcs);
-        assert_eq!(ran.len(), deletes, "{verb}: {:?}", dcs.fake.commands());
-        assert!(!ran.last().unwrap().args.iter().any(|a| a.starts_with("--domain-controller")), "the second through the one adcli finds");
-        assert_eq!(dcs.secs(), secs, "{verb}");
+        assert_eq!(ran.len(), 1, "{state:?}: {:?}", dcs.fake.commands());
+        assert!(!ran[0].args.iter().any(|a| a.starts_with("--domain-controller")), "{state:?}: by discovery");
+        assert_eq!(dcs.secs(), secs, "{state:?}");
         let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: ")).collect();
-        assert!(warned.len() == 1 && warned[0].contains(DCB), "{verb}: {text}");
-        assert!(!text.contains("could not delete"), "{verb}: {text}");
+        assert!(warned.len() == 1 && warned[0].contains(DCB), "{state:?}: {text}");
+        if state == Dc::DropsTcp {
+            assert!(warned[0].contains(&format!("{DCB} did not accept a connection on port 389")), "{}", warned[0]);
+        }
+        assert!(!text.contains("could not delete"), "{state:?}: {text}");
         assert_eq!(assert_bounded(&dcs.fake), verbs(&["delete-computer", "info", "join"]));
     }
 }
 
-/// No domain controller answers: the local leave still finishes (lgp.toml
-/// and the state are gone, not kept for a retry), a warning says how to
-/// delete the account by hand, and leave fails, which `main` exits 1 with
-/// (docs/COMPATIBILITY.md, "Exit codes"). Within the step's 120 seconds.
+/// A preferred domain controller that passes the port check, then answers
+/// nothing on the connection: its delete gets a third of the time left
+/// ([`FIRST`]), and the attempt by discovery the rest. Here DCB is also the
+/// one discovery finds, so neither deletes: leave warns and fails within
+/// the step's 120 seconds.
+#[test]
+fn a_preferred_dc_that_stalls_gets_a_third_of_the_time() {
+    let (_d, sys, dcs) = joined();
+    prefer(&sys, DCB);
+    dcs.set(DCB, Dc::Stalls);
+    let (result, text) = leave_u(&sys);
+    assert!(result.is_err(), "{text}");
+    let limits: Vec<u64> = fake_deletes(&dcs).iter().map(|d| d.timeout.unwrap().as_secs()).collect();
+    assert_eq!(limits, [FIRST, LEFT - FIRST]);
+    assert_eq!(dcs.secs(), 1 + LEFT, "adcli info, then both attempts to their limits");
+    assert!(text.contains(&format!("the preferred domain controller {DCB} did not delete the computer account (adcli timed out after {FIRST}s)")), "{text}");
+    assert!(text.contains(&format!("could not delete the computer account LGP-UBU24 (adcli timed out after {}s)", LEFT - FIRST)), "{text}");
+}
+
+/// No domain controller answers: adcli's discovery runs to lgp's limit
+/// (124). The local leave still finishes (lgp.toml and the state are gone,
+/// not kept for a retry), a warning says how to delete the account by hand,
+/// and leave fails, which `main` exits 1 with (docs/COMPATIBILITY.md, "Exit
+/// codes"). Within the step's 120 seconds.
 #[test]
 fn leave_where_no_dc_answers_warns_and_fails() {
-    for preferred in [None, Some(DCB)] {
+    let c = connect_timeout_secs(T);
+    // (preferred domain controller, the discovery's limit, seconds in all)
+    for (preferred, limit, secs) in [(None, DELETE_SECS, DELETE_SECS), (Some(DCB), DELETE_SECS - T, c + DELETE_SECS - T)] {
         let (_d, sys, dcs) = joined();
         if let Some(dc) = preferred {
             prefer(&sys, dc);
         }
-        dcs.drop_packets(DCA, "*");
-        dcs.drop_packets(DCB, "*");
+        dcs.set(DCA, Dc::Silent);
+        dcs.set(DCB, Dc::Silent);
         let (result, text) = leave_u(&sys);
         let err = format!("{:#}", result.expect_err(&text));
         assert_eq!(err, "the computer account LGP-UBU24 was not deleted from example.test: delete it by hand (see the warning above)");
         let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: could not delete the computer account LGP-UBU24 (")).collect();
         assert_eq!(warned.len(), 1, "{preferred:?}: {text}");
         assert!(
-            warned[0].ends_with("; delete it by hand: `adcli delete-computer --domain=example.test LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows"),
+            warned[0].ends_with(&format!(
+                "(adcli timed out after {limit}s); delete it by hand: `adcli delete-computer --domain=example.test LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows"
+            )),
             "{}",
             warned[0]
         );
-        assert!(warned[0].contains("Couldn't find usable domain controller"), "adcli's reason: {}", warned[0]);
         assert!(
             text.ends_with(&format!(
                 "Left example.test on this computer, but its computer account is still in the domain. {INSTALLED_BINARY} was kept so the computer can join again.\n"
@@ -254,38 +377,154 @@ fn leave_where_no_dc_answers_warns_and_fails() {
         );
         assert!(!sys.exists(crate::config::CONFIG_PATH), "lgp.toml is not kept for a retry");
         assert!(State::load(&sys).unwrap().cse.is_empty(), "the join record is gone");
-        assert!(dcs.secs() <= DELETE_SECS, "{preferred:?}: {} s", dcs.secs());
+        assert_eq!(dcs.secs(), secs, "{preferred:?}");
+        assert!(dcs.secs() <= DELETE_SECS);
         assert!(!*dcs.deleted.lock().unwrap());
         assert_bounded(&dcs.fake);
     }
 }
 
+/// adcli cannot be started for the delete: a failed delete like any other,
+/// not tried again; the local leave finishes, with the warning, and leave
+/// fails. Before, `?` ended leave there, with SSSD, Kerberos and lgp.toml as
+/// they were.
+#[test]
+fn leave_finishes_when_adcli_cannot_be_started() {
+    for preferred in [None, Some(DCB)] {
+        let (_d, sys, dcs) = joined();
+        if let Some(dc) = preferred {
+            prefer(&sys, dc);
+        }
+        *dcs.delete_missing.lock().unwrap() = true;
+        let (result, text) = leave_u(&sys);
+        assert!(result.is_err(), "{text}");
+        assert_eq!(fake_deletes(&dcs).len(), 1, "{preferred:?}: not tried again");
+        assert!(
+            text.contains("    warning: could not delete the computer account LGP-UBU24 (cannot run adcli: No such file or directory); delete it by hand"),
+            "{text}"
+        );
+        assert!(text.contains("Restoring Kerberos, SSSD and NSS configuration"), "{text}");
+        assert!(!sys.exists(crate::config::CONFIG_PATH));
+    }
+}
+
+/// `lgp join` checks the LDAP port of the domain controller it names to
+/// adcli, before it asks for the password: one that answered `adcli info`
+/// but drops TCP fails the join in seconds, without `adcli join` (which
+/// would wait at its blocking connect), saying to name another with `--dc`.
+#[test]
+fn join_refuses_a_dc_that_answers_info_but_drops_tcp() {
+    let (_d, sys, dcs) = domain();
+    dcs.set(DCB, Dc::DropsTcp);
+    let err = format!("{:#}", join(&sys, &join_args(None), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains(&format!("the domain controller {DCB} answered adcli info, but not on LDAP: {DCB} did not accept a connection on port 389")), "{err}");
+    assert!(err.contains("--dc"), "{err}");
+    assert!(!dcs.fake.ran("adcli join"), "{:?}", dcs.fake.commands());
+    assert_eq!(dcs.secs(), 1);
+    assert_eq!(port_check::take(), [DCB]);
+    join(&sys, &join_args(Some(DCA)), &mut std::io::sink()).unwrap();
+    assert_eq!(port_check::take(), [DCA]);
+}
+
 /// Every adcli command of join (with and without `--dc`) and of leave (with
 /// and without a preferred domain controller, and its retry) has the bounded
-/// connect time; join's goes through the domain controller `adcli info`
-/// found answering.
+/// connect time and a limit; join's goes through the domain controller
+/// `adcli info` found answering, whose LDAP port lgp checked.
 #[test]
 fn every_adcli_command_of_join_and_leave_bounds_its_connect_time() {
     for dc in [None, Some(DCA)] {
         let (_d, sys, dcs) = domain();
-        dcs.drop_packets(DCB, "*");
+        dcs.set(DCB, Dc::Silent);
         join(&sys, &join_args(dc), &mut std::io::sink()).unwrap();
         let joins = dcs.fake.cmds_of("adcli join");
         assert!(joins.len() == 1 && joins[0].args.contains(&format!("--domain-controller={DCA}")), "{dc:?}: {joins:?}");
+        assert_eq!(port_check::take(), [DCA], "{dc:?}");
         assert_eq!(assert_bounded(&dcs.fake), verbs(&["info", "join"]), "{dc:?}");
         assert!(dcs.secs() <= connect_timeout_secs(T) + 2, "{dc:?}: {} s", dcs.secs());
     }
     let (_d, sys, dcs) = joined();
     prefer(&sys, DCB);
-    dcs.drop_packets(DCB, "delete-computer");
+    dcs.fake.respond(&format!("adcli delete-computer --domain=example.test --login-user=Administrator --stdin-password --domain-controller={DCB}"), 4, "");
     assert!(leave_u(&sys).0.is_ok());
     assert_eq!(fake_deletes(&dcs).len(), 2, "the retry too");
     assert_eq!(assert_bounded(&dcs.fake), verbs(&["delete-computer", "info", "join"]));
 }
 
-/// The one place adcli commands are built: [`discover::adcli`]. A
-/// `Cmd::new("adcli")` anywhere else in lgp's code (tests aside) would have
-/// no bounded connect time.
+/// The string literal at the start of `text` (after white space), if any.
+fn leading_literal(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix('"')?;
+    let mut lit = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(lit),
+            '\\' => lit.extend(chars.next()),
+            c => lit.push(c),
+        }
+    }
+    None
+}
+
+/// Whether the program `lit` names is adcli: `adcli`, or a path to it.
+fn names_adcli(lit: &str) -> bool {
+    !lit.contains("://") && (lit == "adcli" || lit.ends_with("/adcli"))
+}
+
+/// The lines of `code` (comment lines aside) that build an adcli command:
+/// `Cmd::new` of a literal naming adcli (a path included, its argument on
+/// the next line included), a `Cmd { program: ... }` literal naming it, or a
+/// `const` or `static` naming it (which `Cmd::new(NAME)` could use).
+fn adcli_builders(code: &str) -> Vec<usize> {
+    let code: String = code.lines().map(|l| if l.trim_start().starts_with("//") { "" } else { l }).collect::<Vec<_>>().join("\n");
+    let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+    let mut found = BTreeSet::new();
+    for marker in ["Cmd::new(", "program:", "program ="] {
+        for (at, _) in code.match_indices(marker) {
+            if leading_literal(&code[at + marker.len()..]).is_some_and(|l| names_adcli(&l)) {
+                found.insert(line_of(at));
+            }
+        }
+    }
+    for (n, line) in code.lines().enumerate() {
+        let item = line.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+        if (item.starts_with("const ") || item.starts_with("static "))
+            && line.split_once('=').and_then(|(_, v)| leading_literal(v)).is_some_and(|l| names_adcli(&l))
+        {
+            found.insert(n + 1);
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[test]
+fn the_scan_finds_adcli_commands_built_by_hand() {
+    for bad in [
+        "Cmd::new(\"adcli\")",
+        "Cmd::new( \"/usr/sbin/adcli\" ).arg(\"join\")",
+        "let c = Cmd::new(\n    \"adcli\",\n);",
+        "Cmd { program: \"adcli\".into(), args: vec![] }",
+        "Cmd {\n    program: \"/usr/bin/adcli\".to_owned(),\n}",
+        "c.program = \"adcli\".into();",
+        "const ADCLI: &str = \"/usr/sbin/adcli\";",
+        "pub(crate) static ADCLI: &str = \"adcli\";",
+    ] {
+        assert_eq!(adcli_builders(bad).len(), 1, "{bad}");
+    }
+    for fine in [
+        "sys.have(\"adcli\")",
+        "vec![\"adcli\", \"sssd\"]",
+        "Cmd::new(\"pacman\").args([\"-Q\", \"adcli\"])",
+        "pub const ARCH_ADCLI: &str = \"https://aur.archlinux.org/packages/adcli\";",
+        "/// Cmd::new(\"adcli\") is built in one place",
+        "    // Cmd::new(\"adcli\")",
+        "Cmd::new(\"adcli-helper\")",
+    ] {
+        assert!(adcli_builders(fine).is_empty(), "{fine}");
+    }
+}
+
+/// The one place adcli commands are built: [`discover::adcli`]. An adcli
+/// command built anywhere else in lgp's code (tests aside) would bypass it.
 #[test]
 fn only_the_helper_builds_an_adcli_command() {
     use crate::compat_doc_tests::{non_test_code, rust_files};
@@ -295,10 +534,8 @@ fn only_the_helper_builds_an_adcli_command() {
     let mut found = Vec::new();
     for file in files.iter().filter(|f| !f.to_string_lossy().ends_with("tests.rs")) {
         let code = non_test_code(&std::fs::read_to_string(file).unwrap());
-        for (n, line) in code.lines().enumerate() {
-            if !line.trim_start().starts_with("//") && line.contains("Cmd::new(\"adcli\")") {
-                found.push(format!("{}:{}", file.strip_prefix(&src).unwrap().display(), n + 1));
-            }
+        for n in adcli_builders(&code) {
+            found.push(format!("{}:{n}", file.strip_prefix(&src).unwrap().display()));
         }
     }
     assert_eq!(found.len(), 1, "{found:?}");

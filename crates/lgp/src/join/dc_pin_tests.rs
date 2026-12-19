@@ -480,7 +480,10 @@ fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
         assert_eq!(adcli_infos(&fake), [preferred_info(DCB)], "no discovery of lgp's own: adcli finds one");
         assert!(worst_case_secs(&fake) <= DELETE_SECS, "case {case}: {} s", worst_case_secs(&fake));
         if case != 0 {
-            assert_eq!(worst_case_secs(&fake), DELETE_SECS, "case {case}: what the attempts may take together");
+            // The check of the preferred one's LDAP port (when it answered
+            // `adcli info`) takes its share too, but is no command.
+            let check = if case == REFERRAL { crate::ad::discover::connect_timeout_secs(T) } else { 0 };
+            assert_eq!(worst_case_secs(&fake) + check, DELETE_SECS, "case {case}: what the attempts may take together");
         }
         let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: ") && l.contains(DCB)).collect();
         assert_eq!(warned.len(), usize::from(case != 0), "case {case}: {text}");
