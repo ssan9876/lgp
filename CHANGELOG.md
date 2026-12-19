@@ -100,6 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `zypper install ./lgp-<version>-1.x86_64.rpm` pulls in what `lgp join` installs on
   SUSE, and dnf on Rocky 8 and 9, AlmaLinux 10 and Fedora 45 pulls in the same packages
   as before.
+- **A join run again after a failed one lost `sss` in `/etc/nsswitch.conf`**: the
+  failed attempt had added it, so the retry left the file out of what it writes and
+  put back the file from before the join (on Tumbleweed and Leap 16 it deleted the
+  file it had written): no domain user was known. The retry now keeps the file;
+  `lgp leave` still restores the one from before the first attempt.
 - **Changed user environment variables made lgp take its own helper for a logon**:
   after writing a user's variable file, lgp reloaded the user's systemd manager with
   `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM

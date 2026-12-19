@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 use std::io::BufRead;
 
 const OWNER: &str = "join";
+/// Join adds `sss` here, unless authselect does.
+const NSSWITCH: &str = "/etc/nsswitch.conf";
 
 /// PAM and NSS as they were before the first join attempt, kept until a join
 /// succeeds (see [`before_first_attempt`]).
@@ -305,7 +307,7 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
 
     step("Configuring Kerberos, SSSD and lgp");
     let desired =
-        join_files(sys, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
+        join_files(sys, &st, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
     // The backups are on disk now; without the record of them a later failure
@@ -481,7 +483,9 @@ fn install_binary(sys: &Sys, exe: &std::path::Path) -> Result<()> {
 
 /// The files join writes (and leave restores). Units come from the package
 /// when it is installed; join writes its own copies only when they are missing.
-fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<DesiredFile>> {
+/// `st` is the state as an earlier, failed attempt left it: a file that attempt
+/// wrote stays wanted.
+fn join_files(sys: &Sys, st: &State, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<DesiredFile>> {
     let mut desired = vec![DesiredFile::new("/etc/krb5.conf", krb5, 0o644), DesiredFile::new("/etc/sssd/sssd.conf", sssd, 0o600)];
     for (name, text) in units::UNITS {
         if !sys.exists(format!("{}/{name}", units::PACKAGE_UNIT_DIR)) {
@@ -492,9 +496,14 @@ fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<
     // with a file; the custom/lgp profile adds sss there instead.
     // On SUSE with only /usr/etc/nsswitch.conf, the file written is a new one,
     // which leave deletes.
+    // After a failed attempt the file already has `sss`, from that attempt: it stays
+    // as it is (left out, it would go back to the original without `sss`).
     if !pam_setup::uses_authselect(sys, distro) {
-        if let Some(ns) = pam_setup::nsswitch_text(sys)?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
-            desired.push(DesiredFile::new("/etc/nsswitch.conf", ns, 0o644));
+        let text = pam_setup::nsswitch_text(sys)?;
+        let earlier = st.files.get(NSSWITCH).is_some_and(|m| m.owner == OWNER);
+        let wanted = text.as_deref().and_then(pam_setup::nsswitch_with_sss).or(text.filter(|_| earlier));
+        if let Some(ns) = wanted {
+            desired.push(DesiredFile::new(NSSWITCH, ns, 0o644));
         }
     }
     if distro.family == Family::Debian {
@@ -833,7 +842,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         std::fs::create_dir_all(sys.path("/etc")).unwrap();
         std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd\n").unwrap();
-        let has_nsswitch = |d: &Distro| join_files(&sys, d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
+        let has_nsswitch = |d: &Distro| join_files(&sys, &State::default(), d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
         let debian = Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04");
         let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
         assert!(has_nsswitch(&debian));
@@ -851,13 +860,47 @@ mod tests {
         let vendor = "passwd:\t\tcompat systemd\ngroup:\t\tcompat [SUCCESS=merge] systemd\nhosts:\t\tfiles dns\n";
         sys.write_file("/usr/etc/nsswitch.conf", vendor.as_bytes(), 0o644).unwrap();
         let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
-        let desired: Vec<DesiredFile> = join_files(&sys, &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
+        let desired: Vec<DesiredFile> = join_files(&sys, &State::default(), &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
         assert_eq!(desired[0].content, b"passwd:\t\tcompat systemd sss\ngroup:\t\tcompat [SUCCESS=merge] systemd sss\nhosts:\t\tfiles dns\n");
         let mut st = State::default();
         state::sync_files(&sys, &mut st, OWNER, &desired, &mut Vec::new(), None).unwrap();
         state::sync_files(&sys, &mut st, OWNER, &[], &mut Vec::new(), None).unwrap();
         assert!(!sys.exists("/etc/nsswitch.conf"));
         assert_eq!(std::fs::read_to_string(sys.path("/usr/etc/nsswitch.conf")).unwrap(), vendor);
+    }
+
+    /// The lab on Tumbleweed (docs/LAB.md, "Distribution matrix"): a join that failed
+    /// after writing /etc/nsswitch.conf (SSSD did not start) was run again; the file
+    /// had `sss` already, so the retry left it out of its files and deleted it, and no
+    /// domain user was known. The retry keeps it; leave still restores the original.
+    #[test]
+    fn a_retried_join_keeps_the_nsswitch_conf_of_the_failed_attempt() {
+        let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
+        let deb = Distro::from_os_release("ID=debian\nVERSION_ID=12");
+        for (distro, etc_before) in [(&tw, None), (&deb, Some("passwd: files\ngroup: files\n"))] {
+            let (_d, sys, _fake) = testing::sys();
+            sys.write_file("/usr/etc/nsswitch.conf", b"passwd: compat\ngroup: compat\n", 0o644).unwrap();
+            if let Some(t) = etc_before {
+                sys.write_file(NSSWITCH, t.as_bytes(), 0o644).unwrap();
+            }
+            let mut st = State::default();
+            let first = join_files(&sys, &st, distro, "", "").unwrap();
+            state::sync_files(&sys, &mut st, OWNER, &first, &mut Vec::new(), None).unwrap();
+            let written = std::fs::read_to_string(sys.path(NSSWITCH)).unwrap();
+            assert!(written.contains("sss"), "{written}");
+
+            let retry = join_files(&sys, &st, distro, "", "").unwrap();
+            assert!(retry.iter().any(|f| f.path == NSSWITCH), "{distro:?}: the retry wants the file the first attempt wrote");
+            state::sync_files(&sys, &mut st, OWNER, &retry, &mut Vec::new(), None).unwrap();
+            assert_eq!(std::fs::read_to_string(sys.path(NSSWITCH)).unwrap(), written);
+
+            state::sync_files(&sys, &mut st, OWNER, &[], &mut Vec::new(), None).unwrap();
+            assert_eq!(sys.read_string_opt(NSSWITCH).unwrap().as_deref(), etc_before, "leave restores the file from before the first attempt");
+        }
+        // Not managed by an earlier attempt, a file that has `sss` is not join's to write.
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(NSSWITCH, b"passwd: files sss\ngroup: files sss\n", 0o644).unwrap();
+        assert!(!join_files(&sys, &State::default(), &deb, "", "").unwrap().iter().any(|f| f.path == NSSWITCH));
     }
 
     /// A join that failed after adding lgp's PAM lines keeps their record for the next
@@ -1886,7 +1929,7 @@ mod tests {
 
     fn unit_files(sys: &Sys) -> Vec<String> {
         let arch = Distro::from_os_release("ID=arch");
-        join_files(sys, &arch, "", "").unwrap().into_iter().map(|f| f.path).filter(|p| p.ends_with(".service")).collect()
+        join_files(sys, &State::default(), &arch, "", "").unwrap().into_iter().map(|f| f.path).filter(|p| p.ends_with(".service")).collect()
     }
 
     #[test]
@@ -1942,7 +1985,8 @@ mod tests {
             joined(&sys, &JoinState { pam: "manual".into(), sssd_was_enabled: true, ..Default::default() });
             let mut st = State::load(&sys).unwrap();
             let arch = Distro::from_os_release("ID=arch");
-            state::sync_files(&sys, &mut st, OWNER, &join_files(&sys, &arch, "sssd", "krb5").unwrap(), &mut Vec::new(), None).unwrap();
+            let files = join_files(&sys, &st, &arch, "sssd", "krb5").unwrap();
+            state::sync_files(&sys, &mut st, OWNER, &files, &mut Vec::new(), None).unwrap();
             st.save(&sys).unwrap();
             assert_eq!(sys.exists("/etc/systemd/system/lgp.service"), !package);
 
