@@ -1796,10 +1796,7 @@ pub(crate) mod tests {
         let kinit = |text: &str| anyhow::Error::new(NoTicket(anyhow::anyhow!("cannot authenticate as LINUX01$ with /etc/krb5.keytab: {text}")));
         let no_ticket_clock = "the watch could not get a ticket: the clock differs from the domain controller's";
         assert_eq!(failure_cause(&kinit(KINIT_SKEW)).as_deref(), Some(no_ticket_clock));
-        assert_eq!(
-            failure_cause(&kinit("kinit: Cannot contact any KDC for realm 'CORP.EXAMPLE.COM'")).as_deref(),
-            Some("the watch could not get a ticket")
-        );
+        assert_eq!(failure_cause(&kinit("kinit: Cannot contact any KDC for realm 'CORP.EXAMPLE.COM'")).as_deref(), Some("the watch could not get a ticket"));
         assert_eq!(failure_cause(&anyhow::anyhow!("LDAP search of  on dc1 failed: {SKEW}")).as_deref(), kerberos_retry_cause(SKEW));
         assert!(kerberos_retry_cause(SKEW).is_some_and(|c| c.starts_with("the domain controller refused the watch's ticket")));
         assert_eq!(failure_cause(&anyhow::anyhow!("{NO_SERVER}")), None);
