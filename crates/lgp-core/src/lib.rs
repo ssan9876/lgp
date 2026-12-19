@@ -17,7 +17,8 @@
 //! * [`inf`]      parses the security templates of Security Settings
 //!   (`GptTmpl.inf`) and merges them across GPOs.
 //! * [`defs`]    the Linux policy definitions (one YAML file) and typed access
-//!   to settings; [`admx`] renders the same definitions as ADMX/ADML.
+//!   to settings; [`admx`] renders the same definitions as ADMX/ADML, and
+//!   [`policydoc`] as the policy reference, `docs/policies.md`.
 
 pub mod admx;
 pub mod certblob;
@@ -28,6 +29,7 @@ pub mod gpo;
 pub mod gpp;
 pub mod inf;
 pub mod inifile;
+pub mod policydoc;
 pub mod registry;
 pub mod regpol;
 pub mod resolve;
