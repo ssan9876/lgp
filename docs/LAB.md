@@ -768,9 +768,13 @@ taken after it, and its holder's `/proc/<pid>/exe` and `status` read to tell an 
 from anything else), and the user manager is reloaded through `setpriv` (`systemctl
 --user`, as the user). Both were checked on 2026-12-19 with SELinux enforcing, on a
 Proxmox cloud image of Rocky Linux 9.9 (kernel 5.14.0-741.37, selinux-policy-targeted
-38.1.86, systemd 252, OpenSSH 9.9p1, SSSD 2.9.9; 1.25 GB of RAM, 2 GB and a display for
-GDM) joined to Windows Server 2025 (DC-01, `ssander.local`) in `OU=selinux,OU=lgp-test`.
-lgp was `633f4bb`, built as package `0.1.0-alpha.8.se`. Two user GPOs were linked to
+38.1.86, systemd 252, OpenSSH 9.9p1, SSSD 2.9.9; 1.25 GB of RAM and no display for every
+check but M2, which ran with 2 GB and a display, `qm set --vga std`) joined to Windows
+Server 2025 (DC-01, `ssander.local`) in `OU=selinux,OU=lgp-test`. lgp was `633f4bb`,
+built as package `0.1.0-alpha.8.se` so that it sorts after alpha.8: `cargo build
+--release --locked --target x86_64-unknown-linux-musl`, then `packaging/build.sh
+0.1.0-alpha.8.se x86_64 target/x86_64-unknown-linux-musl/release/lgp <out dir>` (the
+`.rpm`, installed with `dnf`; U1 upgrades to it from alpha.8). Two user GPOs were linked to
 that OU: row 25's drive (`\\dc-01.ssander.local\lgp-se-home\%LogonUser%`, H:, *Remove
 this item...*) and row 34's logoff script with *User environment variables*
 `ACME_MODE` and `EDITOR`. The domain user logged on with a password over ssh, at the
@@ -791,7 +795,7 @@ nothing).
 | Row 27 | PASS (2): key logon: "not connected: lgp-se-jdoe has no Kerberos ticket"; the comma item "not a share lgp can connect: it contains a comma"; the *Connect as* password: the MS14-025 warning, H: connected with the user's ticket |
 | Row 28 | PASS: nothing mounted, `~/Home Drive` "removed" |
 | Row 34 | PASS: the logoff script ran once, 14 s after the logout ("session 19 ended; running its logoff work"), the share unmounted; one AVC, the hook's (3) |
-| U1: upgrade window: alpha.8's `lgp -v update` holding `/run/lgp.lock`, run as a transient service (`unconfined_service_t`, as `lgp.service`) and stopped with `kill -STOP`; `dnf upgrade` to the branch's package | PASS: the holder's program read `/usr/sbin/lgp (deleted)`; the restarted service's `lgp update` held the new lock and waited; an ssh logon then waited 15 s and refreshed nothing (4) |
+| U1: upgrade window: alpha.8's `lgp -v update` holding `/run/lgp.lock`, run as a transient service (`sudo systemd-run --unit lgp-old-hold -p Type=exec /usr/sbin/lgp -v update`: `unconfined_service_t`, as `lgp.service`) and stopped with `kill -STOP` once `/proc/locks` lists it as the holder of `/run/lgp.lock`'s inode; `dnf upgrade` to the branch's package | PASS: the holder's program read `/usr/sbin/lgp (deleted)`; the restarted service's `lgp update` held the new lock and waited; an ssh logon then waited 15 s and refreshed nothing (4) |
 | U2: the same with `lgp.service` stopped (the new lock free): an ssh logon; `lgp -v update` by hand | PASS: the hook took the new lock, saw the older lgp and waited (no refresh at once: the user's result kept its earlier time); the update by hand logged "waiting for lgp process 6664, an older lgp, to release /run/lgp.lock" |
 | U3: `/proc/<pid>/exe` and `status` of that holder read in `sshd_t` and `local_login_t` (copies of `readlink` and `grep` labelled `sshd_exec_t` / `login_exec_t`, run with `runcon`) | PASS: both read in both domains (`/usr/sbin/lgp (deleted)`, `Uid: 0`; exit codes for `local_login_t`, which may not write to the ssh session's pipe), no AVC for the reads (only `execmem` for the probe's own `grep -P`); the policy allows it (`allow login_pgm domain:file read`, `lnk_file read`, also for `xdm_t`) (5) |
 | U4: `kill -CONT` | PASS: the old refresh ended (unit result `success`), the service started, the pending logoff work ran |
@@ -826,9 +830,13 @@ nothing).
    labelled `sshd_exec_t` or `login_exec_t`, `runcon`), `lgp -v update` stopped at "cannot
    open /run/lgp-refresh.lock: Permission denied" (`write` on `var_run_t` denied), and the
    logoff hook stops earlier, at its session record (3).
-6. SSSD's GPO access control denies GDM's automatic logon of a domain user
-   (`pam_sss(gdm-autologin:account): Access denied ... 6`) until `ad_gpo_map_interactive =
-   +gdm-autologin` is in the domain section of `sssd.conf` (set by hand for the lab);
+6. GDM's automatic logon was set in `/etc/gdm/custom.conf`: `AutomaticLoginEnable=True`
+   and `AutomaticLogin=lgp-se-jdoe` under `[daemon]`; the default target stayed
+   `multi-user.target` and `gdm` was started by hand (`systemctl start gdm`). SSSD's GPO
+   access control denies GDM's automatic logon of a domain user
+   (`pam_sss(gdm-autologin:account): Access denied ... 6`) until the line
+   `ad_gpo_map_interactive = +gdm-autologin` is in the `[domain/ssander.local]` section of
+   `/etc/sssd/sssd.conf` (set by hand for the lab, then `systemctl restart sssd`);
    `gdm-password`, a logon at the login screen, is in SSSD's default list.
 
 ## 6. When something fails

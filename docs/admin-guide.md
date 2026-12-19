@@ -628,9 +628,9 @@ task running.
 
 ### Logoff under SELinux
 
-On RHEL, Rocky and Alma with SELinux enforcing, sshd runs the PAM hook at logoff in its
-own SELinux domain (`sshd_t`), which may not read lgp's files in `/run/lgp` and
-`/var/lib/lgp`. The hook then exits quietly and the lgp daemon (`lgp.service`), which
+On RHEL, Rocky and Alma with SELinux enforcing, the login program runs the PAM hook at
+logoff in its own SELinux domain (`sshd_t` for ssh, `local_login_t` at the console,
+`xdm_t` for GDM), which may not read lgp's files in `/run/lgp` and `/var/lib/lgp`. The hook then exits quietly and the lgp daemon (`lgp.service`), which
 watches logind's sessions, does the logoff work instead: **logoff scripts run right
 after the session ends** rather than inside it, and the user's drives are disconnected
 when no session is left. No policy module or permissive mode is needed. Elsewhere (Debian,

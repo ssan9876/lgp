@@ -112,7 +112,10 @@ pub fn logon_pending(sys: &Sys) -> bool {
 /// so every lgp locks the same file. Directly in `/run`, which only root can
 /// write to, like the old lock. Under SELinux (Rocky 9 lab, docs/LAB.md
 /// "SELinux") the logon hook runs after `pam_selinux open`, in the user's
-/// domain, and makes and takes it; the logoff hook runs in the login
+/// domain, and makes and takes it: checked for `unconfined_t`, a domain user
+/// under the default `semanage login` mapping. Users mapped to `user_u` or
+/// `staff_u` are untested: the hook would run in `user_t` or `staff_t`, which
+/// may not be allowed to create files in `/run`. The logoff hook runs in the login
 /// program's domain (`sshd_t`, `local_login_t`, `xdm_t`), which may not open
 /// it, and never takes it: it stops at its session record ([`crate::sessions`]).
 pub const LOCK: &str = "/run/lgp-refresh.lock";
