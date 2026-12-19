@@ -76,6 +76,26 @@ answer) and any code lgp does not know. A second attempt with a wrong password
 would count toward the account's lockout. The delete's attempts share the 120
 seconds the step had before.
 
+Every adcli command lgp runs against a domain controller (`adcli info`, `adcli join`
+and `adcli delete-computer`) waits at most a quarter of `network_timeout_secs` (2 to 10
+seconds; 5 by default) to connect to each domain controller, so one that drops packets
+(off behind a router, a firewall's `DROP`) costs those seconds before adcli tries the
+next, not the kernel's two minutes of connection retries. With the site's domain
+controller dropping packets, `lgp leave -U` deletes the account through another one in
+seconds. When no domain controller deletes it, leave still finishes on the computer
+(Group Policy reverted, SSSD and Kerberos put back, `/etc/lgp/lgp.toml` removed), then
+says so in a warning with the command that deletes the account by hand, and exits 1:
+
+```text
+    warning: could not delete the computer account UBU01 (adcli timed out after 120s); delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
+Left corp.example.com on this computer, but its computer account is still in the domain. /usr/sbin/lgp was kept so the computer can join again.
+lgp: the computer account UBU01 was not deleted from corp.example.com: delete it by hand (see the warning above)
+```
+
+Once leave has finished, another `lgp leave -U` cannot retry the delete: the computer
+is no longer joined. If leave kept `lgp.toml` because policy is left to revert, the
+next `lgp leave -U` tries the delete again.
+
 ## The HTML report
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file

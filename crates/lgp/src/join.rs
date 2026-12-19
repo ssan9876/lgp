@@ -366,8 +366,10 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     save_record(sys, &mut st, &js)?;
 
     step(out, &format!("Creating computer account {computer}$"));
-    let mut cmd = Cmd::new("adcli")
-        .args(["join", &format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
+    // Through the domain controller `adcli info` just found answering, with a
+    // bounded connect time all the same.
+    let mut cmd = discover::adcli("join", NETWORK_TIMEOUT_SECS)
+        .args([&format!("--domain={domain}"), &format!("--domain-realm={realm}"), &format!("--domain-controller={dc}")])
         .args([format!("--login-user={user}"), "--stdin-password".into(), format!("--computer-name={computer}"), format!("--host-fqdn={fqdn}")])
         .args([
             format!("--os-name={}", if distro.name.is_empty() { "Linux".into() } else { distro.name.clone() }),
@@ -750,7 +752,11 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// Leaves the domain, printing its progress on `out`. With `-U`, the computer
 /// account is deleted through the preferred domain controller when it
 /// answers, else (or when it fails as [`delete_elsewhere`] allows) through the
-/// one adcli finds, within [`DELETE_SECS`].
+/// one adcli finds, within [`DELETE_SECS`], each attempt with a bounded
+/// connect time ([`discover::adcli`]). When it could not be deleted, the
+/// local leave still finishes (lgp.toml is not kept for a retry, which would
+/// make lgp think the computer is still joined), a warning says how to delete
+/// it by hand, and leave fails (exit 1).
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let cfg = Config::require(sys)?;
     readable_record(sys)?;
@@ -808,11 +814,13 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     drop(lock);
 
+    // The computer account `-U` asked to delete, when it could not be: the
+    // local leave still finishes, and leave then fails (exit 1).
+    let mut undeleted = None;
     if let (Some(user), Some(pw)) = (&args.user, password) {
         step(out, &format!("Deleting computer account {}", cfg.computer_account));
         let delete = |dc: Option<&str>, secs: u64| {
-            let mut cmd = Cmd::new("adcli").args([
-                "delete-computer",
+            let mut cmd = discover::adcli("delete-computer", cfg.network_timeout_secs).args([
                 &format!("--domain={}", cfg.domain),
                 &format!("--login-user={}", login_name(user)),
                 "--stdin-password",
@@ -854,7 +862,8 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             None => delete(None, left)?,
         };
         if !deleted.ok() {
-            say!(out, "    could not delete the computer account: {}", deleted.error_text());
+            warnings.push(not_deleted_warning(&cfg.domain, cfg.computer_name(), &deleted.error_text()));
+            undeleted = Some(cfg.computer_name().to_owned());
         }
     }
 
@@ -939,14 +948,38 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     if retry {
         say!(out, "Left {} with policy still to revert: fix the warnings above, then run `lgp leave` again.", cfg.domain);
+    } else if undeleted.is_some() {
+        say!(
+            out,
+            "Left {} on this computer, but its computer account is still in the domain. {INSTALLED_BINARY} was kept so the computer can join again.",
+            cfg.domain
+        );
     } else {
         say!(out, "Left {}. {INSTALLED_BINARY} was kept so the computer can join again.", cfg.domain);
+    }
+    if let Some(name) = undeleted {
+        // lgp.toml is gone (unless policy is left to revert): another `lgp leave
+        // -U` cannot retry the delete, so the warning says how to do it by hand.
+        bail!("the computer account {name} was not deleted from {}: delete it by hand (see the warning above)", cfg.domain);
     }
     Ok(())
 }
 
+/// The warning when `lgp leave -U` could not delete the computer account
+/// `name` from `domain` (adcli's `error`, on one line), with how to delete it
+/// by hand: once leave has finished, lgp.toml is gone, so another `lgp leave
+/// -U` cannot.
+fn not_deleted_warning(domain: &str, name: &str, error: &str) -> String {
+    let why = error.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    format!(
+        "could not delete the computer account {name} ({why}); delete it by hand: `adcli delete-computer --domain={domain} {name}`, or `Remove-ADComputer {name}` on Windows"
+    )
+}
+
 #[cfg(test)]
 mod dc_pin_tests;
+#[cfg(test)]
+mod silent_dc_tests;
 
 #[cfg(test)]
 mod tests {

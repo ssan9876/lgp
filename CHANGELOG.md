@@ -113,6 +113,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave -U` no longer keeps the computer account when the site's domain
+  controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
+  docs/LAB.md row M5b): `adcli delete-computer` and `adcli join` had no connect
+  timeout, so adcli waited out the kernel's connection retries (about two minutes) on a
+  domain controller that answers nothing before it tried another, and lgp's 120-second
+  limit ended the delete first. Every adcli command lgp runs against a domain
+  controller now waits at most a quarter of `network_timeout_secs` (2 to 10 seconds, 5
+  by default) to connect to each one, as `adcli info` already did, so the delete goes
+  through another domain controller within seconds. When no domain controller deletes
+  the account, leave still finishes on the computer and removes `/etc/lgp/lgp.toml`,
+  then prints a `warning:` with the command that deletes the account by hand
+  (`adcli delete-computer --domain=<domain> <name>`, or `Remove-ADComputer <name>`) and
+  exits 1; before, it printed a plain line and exited 0. A script that runs
+  `lgp leave -U` can now tell by the exit code that the account is still in AD
+  ([COMPATIBILITY.md, Exit codes](docs/COMPATIBILITY.md#exit-codes)).
 - **`lgp join --dc` no longer holds every refresh to that domain controller**
   ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
   `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller

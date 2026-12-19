@@ -28,6 +28,18 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
     (network_timeout_secs / 4).clamp(2, 10)
 }
 
+/// `adcli <verb>`, with the bounded connect time every adcli command that
+/// talks to a domain controller needs: `LDAPNETWORK_TIMEOUT` at
+/// [`connect_timeout_secs`] of `network_timeout_secs`. `adcli info`, `adcli
+/// join` and `adcli delete-computer` are all built here, and a test fails on
+/// a `Cmd::new("adcli")` anywhere else. Without it a domain controller that
+/// drops packets holds adcli for the kernel's SYN retries, about two minutes,
+/// before it tries another one, past the command's own limit (docs/LAB.md
+/// "Several domain controllers", rows M3b and M5b).
+pub fn adcli(verb: &str, network_timeout_secs: u64) -> Cmd {
+    Cmd::new("adcli").arg(verb).env("LDAPNETWORK_TIMEOUT",connect_timeout_secs(network_timeout_secs).to_string())
+}
+
 /// How long `adcli info` may take: time for three domain controllers that
 /// answer nothing, at [`connect_timeout_secs`] each.
 const INFO_SECS: u64 = 30;
@@ -68,8 +80,7 @@ pub fn preferred_dc_warning(dc: &str, error: &str, instead: &str) -> String {
 }
 
 fn info_within(sys: &Sys, domain: &str, dc: Option<&str>, network_timeout_secs: u64, limit_secs: u64) -> Result<DomainInfo> {
-    let connect = connect_timeout_secs(network_timeout_secs).to_string();
-    let mut cmd = Cmd::new("adcli").arg("info").env("LDAPNETWORK_TIMEOUT", connect).timeout_secs(limit_secs);
+    let mut cmd = adcli("info", network_timeout_secs).timeout_secs(limit_secs);
     if let Some(dc) = dc {
         cmd = cmd.arg(format!("--domain-controller={dc}"));
     }
