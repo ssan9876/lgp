@@ -815,7 +815,8 @@ mod tests {
     /// rollback-modes: a sync that fails after reading the files puts each one
     /// back with its content, never with set-uid, set-gid or sticky bits, and a
     /// file another user owns (their environment file, given to them) comes back
-    /// with that owner or not at all, never as lgp's own. (Unprivileged, the
+    /// with that owner, never as lgp's own (removal, when the owner cannot be
+    /// given, is a_file_is_put_back_with_its_owner_or_removed). (Unprivileged, the
     /// kernel drops the set-uid bit when the file is written, so 0o6777 also
     /// checks the bits it keeps; as root it keeps them all.)
     #[test]
@@ -840,14 +841,11 @@ mod tests {
 
             let fail = || -> Result<()> { bail!("a later step failed") };
             assert!(sync_files(&sys, &mut st, "environment-user:jdoe", &want, &mut ch, Some(&fail)).is_err());
-            match std::fs::symlink_metadata(&real) {
-                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
-                Ok(m) => {
-                    assert_eq!((m.uid(), m.gid()), (before.uid(), before.gid()), "{mode:o}: the owner it had");
-                    assert_eq!(m.mode() & 0o7777, 0o755, "{mode:o}: no special bits, nor group or other write");
-                    assert_eq!(std::fs::read_to_string(&real).unwrap(), "#!/bin/sh\nid\n");
-                }
-            }
+            // Its owner can be given back here (lgp's own unprivileged, 65534 as root), so it is not removed.
+            let m = std::fs::symlink_metadata(&real).unwrap_or_else(|e| panic!("{mode:o}: put back, not removed: {e}"));
+            assert_eq!((m.uid(), m.gid()), (before.uid(), before.gid()), "{mode:o}: the owner it had");
+            assert_eq!(m.mode() & 0o7777, 0o755, "{mode:o}: no special bits, nor group or other write");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "#!/bin/sh\nid\n");
         }
     }
 
