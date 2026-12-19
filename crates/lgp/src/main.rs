@@ -365,6 +365,8 @@ mod compat_doc_tests;
 #[cfg(test)]
 mod json_schema_tests;
 #[cfg(test)]
+mod policy_doc_tests;
+#[cfg(test)]
 mod release_doc_tests;
 
 #[cfg(test)]

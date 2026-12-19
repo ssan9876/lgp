@@ -1217,6 +1217,7 @@ code.
 
 ## Documentation
 
+* [docs/policies.md](docs/policies.md) — every Linux policy: its GPMC path, options and defaults, and registry names
 * [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — what 1.0 keeps stable, and the semver rules
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works, file layout, how to add a policy
 * [docs/LAB.md](docs/LAB.md) — build a test domain on Hyper-V

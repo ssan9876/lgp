@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Policy reference**: [docs/policies.md](docs/policies.md) lists every Linux policy with
+  its GPMC path, class, options (type, range, default), registry key and value names, and
+  what it does. It is generated from `policies/linux.yaml`, and a test fails when it is out
+  of date (`LGP_BLESS=1 cargo test -p lgp-core policy_doc` rewrites it). The help text of
+  *Turn on the lgp firewall*, *Install packages* and *Remove packages* now also says what
+  Not Configured does (regenerated `LinuxGP.adml`).
 - **apt and dnf repositories**: the release workflow publishes signed repositories on
   GitHub Pages (`https://ssan9876.github.io/lgp`), channel `stable` for releases and
   `testing` for releases and pre-releases, for x86_64 and aarch64, so `apt upgrade` and
