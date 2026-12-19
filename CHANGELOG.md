@@ -113,6 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Files and Folders preferences in folders other users can write to** (`/tmp`): lgp no
+  longer reads or changes the mode of an existing file with more than one link there: a
+  Replace item, or an Update item that would change its mode, reports it as refused, and
+  removing an item that changed its mode leaves that mode, with a warning, and undoes
+  the rest. A Delete item, or removing an item that created or replaced the file (lgp's
+  backup goes back as a new file), acts on that name only; its other names stay as they
+  are. A file lgp opens there is checked again once open, and refused if it is no longer
+  the file that was checked.
 - **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
   with the processes in its group, and lgp no longer waits for its output past the
   limit: once a command has ended, its output is read for at most 2 seconds more (a
