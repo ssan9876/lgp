@@ -1,5 +1,6 @@
 //! Privileges -> `/etc/sudoers.d/lgp`, validated with `visudo -c`.
 
+use super::gpp::local_users_groups::{sudoers, sudoers_reads_dropins};
 use super::groups::GroupNames;
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
@@ -59,9 +60,9 @@ impl Cse for Sudo {
         let desired: Vec<DesiredFile> = if lines.is_empty() {
             Vec::new()
         } else {
-            let sudoers = ctx.sys.read_string_opt("/etc/sudoers")?.unwrap_or_default();
-            if !sudoers.lines().any(|l| l.contains("includedir /etc/sudoers.d")) {
-                ctx.warnings.push("/etc/sudoers has no `@includedir /etc/sudoers.d`; GPO sudo rules will be ignored by sudo".into());
+            if !sudoers_reads_dropins(ctx.sys) {
+                let (path, _) = sudoers(ctx.sys);
+                ctx.warnings.push(format!("{path} has no `@includedir /etc/sudoers.d`; GPO sudo rules will be ignored by sudo"));
             }
             vec![DesiredFile::new(FILE, format!("{}{}\n", header("#", "sudo privileges"), lines.join("\n")), 0o440)]
         };
@@ -114,6 +115,30 @@ mod tests {
         h.clear();
         assert_eq!(h.run(&Sudo).status, CseStatus::Ok);
         assert!(h.file(FILE).is_none());
+    }
+
+    /// The lab on openSUSE Leap 16 and Tumbleweed: no /etc/sudoers, sudo reads
+    /// /usr/etc/sudoers, which includes /etc/sudoers.d. lgp warned that its rules
+    /// would be ignored; they were not.
+    #[test]
+    fn opensuse_vendor_sudoers_is_the_one_read() {
+        let mut h = Harness::new();
+        install(&h.sys, "sudo");
+        h.put("/usr/etc/sudoers", "root ALL=(ALL:ALL) ALL\n@includedir /usr/etc/sudoers.d\n@includedir /etc/sudoers.d\n");
+        h.enable("SudoRules", &[("Rules", Val::List(&["%helpdesk ALL=(root) /usr/bin/true"]))]);
+        let r = h.run(&Sudo);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+        h.put("/usr/etc/sudoers", "root ALL=(ALL:ALL) ALL\n@includedir /usr/etc/sudoers.d\n");
+        let r = h.run(&Sudo);
+        assert_eq!(r.warnings, ["/usr/etc/sudoers has no `@includedir /etc/sudoers.d`; GPO sudo rules will be ignored by sudo"]);
+
+        // /etc/sudoers, when there is one, is the file sudo reads.
+        h.put("/usr/etc/sudoers", "@includedir /etc/sudoers.d\n");
+        h.put("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n");
+        let r = h.run(&Sudo);
+        assert_eq!(r.warnings, ["/etc/sudoers has no `@includedir /etc/sudoers.d`; GPO sudo rules will be ignored by sudo"]);
     }
 
     #[test]

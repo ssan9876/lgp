@@ -25,24 +25,26 @@ fn quote(s: &str) -> String {
     }
 }
 
-/// Where `Include .../sshd_config.d/...` appears in sshd_config, and whether
-/// real directives come before it (those would win over lgp's).
-fn include_status(sys: &Sys) -> Result<(bool, bool)> {
-    let text = sys.read_string_opt("/etc/ssh/sshd_config")?.unwrap_or_default();
+/// The sshd_config sshd reads (/etc's, else openSUSE's /usr/etc/ssh/sshd_config),
+/// whether it includes `/etc/ssh/sshd_config.d/*.conf`, and whether real directives
+/// come before that Include (those would win over lgp's).
+fn include_status(sys: &Sys) -> Result<(String, bool, bool)> {
+    let (path, text) = sys.read_etc_or_vendor("/etc/ssh/sshd_config")?.unwrap_or_else(|| ("/etc/ssh/sshd_config".into(), String::new()));
     let mut directives_before = false;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.to_ascii_lowercase().starts_with("include") && line.contains("sshd_config.d") {
-            return Ok((true, directives_before));
+        // openSUSE's vendor file also includes /usr/etc/ssh/sshd_config.d (after /etc's).
+        if line.to_ascii_lowercase().starts_with("include") && line.contains("sshd_config.d") && !line.contains("/usr/etc/") {
+            return Ok((path, true, directives_before));
         }
         if line.to_ascii_lowercase().starts_with("match") {
             break;
         }
         directives_before = true;
     }
-    Ok((false, directives_before))
+    Ok((path, false, directives_before))
 }
 
 /// `sshd -t` refuses to run without its privilege separation directory. On
@@ -127,12 +129,12 @@ impl Cse for Ssh {
             return Ok(Outcome::NotApplicable("OpenSSH server is not installed".into()));
         }
         if !lines.is_empty() {
-            let (included, shadowed) = include_status(ctx.sys)?;
+            let (config, included, shadowed) = include_status(ctx.sys)?;
             if !included {
-                bail!("/etc/ssh/sshd_config does not include /etc/ssh/sshd_config.d/*.conf; add `Include /etc/ssh/sshd_config.d/*.conf` at its top");
+                bail!("{config} does not include /etc/ssh/sshd_config.d/*.conf; add `Include /etc/ssh/sshd_config.d/*.conf` at its top");
             }
             if shadowed {
-                ctx.warnings.push("sshd_config sets directives before its Include line; those take precedence over GPO settings".into());
+                ctx.warnings.push(format!("{config} sets directives before its Include line; those take precedence over GPO settings"));
             }
             files.push(DesiredFile::new(DROPIN, format!("{}{}\n", header("#", "SSH Server policies"), lines.join("\n")), 0o644));
         }
@@ -243,6 +245,34 @@ mod tests {
         let mut h = harness();
         h.put("/etc/ssh/sshd_config", "Port 22\n");
         h.enable("SshX11Forwarding", &[]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Error);
+    }
+
+    /// The lab on openSUSE Leap 16 and Tumbleweed: there is no /etc/ssh/sshd_config,
+    /// sshd reads the vendor file, which includes /etc's drop-in directory first. lgp
+    /// reported an error and wrote nothing.
+    #[test]
+    fn opensuse_vendor_sshd_config_is_the_one_read() {
+        let mut h = Harness::new();
+        install(&h.sys, "sshd");
+        let vendor = "# comment\nInclude /etc/ssh/sshd_config.d/*.conf\n\n# defaults\nInclude /usr/etc/ssh/sshd_config.d/*.conf\nUsePAM yes\n";
+        h.put("/usr/etc/ssh/sshd_config", vendor);
+        h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(h.file(DROPIN).unwrap().contains("MaxAuthTries 3\n"));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(h.file("/usr/etc/ssh/sshd_config").unwrap(), vendor, "the vendor file is not written");
+
+        // Its own drop-in directory is not lgp's: without /etc's Include it is an error naming the file read.
+        h.put("/usr/etc/ssh/sshd_config", "Include /usr/etc/ssh/sshd_config.d/*.conf\nUsePAM yes\n");
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Error);
+        assert!(format!("{:?}", r.detail).contains("/usr/etc/ssh/sshd_config does not include"), "{:?}", r.detail);
+
+        // An /etc file, when there is one, is the one sshd reads.
+        h.put("/usr/etc/ssh/sshd_config", vendor);
+        h.put("/etc/ssh/sshd_config", "Port 22\n");
         assert_eq!(h.run(&Ssh).status, CseStatus::Error);
     }
 }

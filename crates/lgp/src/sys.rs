@@ -238,6 +238,20 @@ impl Sys {
         Ok(self.read_opt(logical)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
     }
 
+    /// A configuration file as the program that reads it finds it: `/etc/<name>`, or
+    /// when there is none the distribution's default in `/usr/etc/<name>` (openSUSE
+    /// Tumbleweed and Leap 16 ship sshd_config, sudoers, login.defs and nsswitch.conf
+    /// only there). Returns the path read and its text.
+    pub fn read_etc_or_vendor(&self, etc_path: &str) -> Result<Option<(String, String)>> {
+        let vendor = etc_path.strip_prefix("/etc/").map(|rest| format!("/usr/etc/{rest}"));
+        for path in std::iter::once(etc_path.to_owned()).chain(vendor) {
+            if let Some(text) = self.read_string_opt(&path)? {
+                return Ok(Some((path, text)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Writes a file atomically (temp file + rename) with the given mode.
     /// Honors dry-run. Used for lgp's own files; policy-managed files go
     /// through `state::sync_files` so they can be reverted.

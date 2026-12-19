@@ -100,6 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `zypper install ./lgp-<version>-1.x86_64.rpm` pulls in what `lgp join` installs on
   SUSE, and dnf on Rocky 8 and 9, AlmaLinux 10 and Fedora 45 pulls in the same packages
   as before.
+- **SSH Server and sudo policies on openSUSE Tumbleweed and Leap 16**: these ship
+  `sshd_config` and `sudoers` only in `/usr/etc`. The SSH Server policies failed
+  ("/etc/ssh/sshd_config does not include /etc/ssh/sshd_config.d/*.conf") and wrote
+  nothing, and sudo rules came with a false warning that sudo ignores them. lgp now reads
+  the file the program reads (`/etc`'s, else `/usr/etc`'s); the vendor files include
+  `/etc/ssh/sshd_config.d` and `/etc/sudoers.d`, so the policies apply.
 - **A join run again after a failed one lost `sss` in `/etc/nsswitch.conf`**: the
   failed attempt had added it, so the retry left the file out of what it writes and
   put back the file from before the join (on Tumbleweed and Leap 16 it deleted the
