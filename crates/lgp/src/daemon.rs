@@ -86,6 +86,9 @@ fn random() -> u64 {
 pub fn run(sys: &Sys) -> Result<()> {
     log::info!("lgp daemon started");
     upgrade_join_setup(sys);
+    if let Some(notice) = newer_results_notice(sys) {
+        log::error!("{notice}");
+    }
     let watched = Mutex::new(Watched::default());
     std::thread::scope(|scope| {
         scope.spawn(|| supervise("the session watch", RESTART_PAUSE, None, || crate::sessions::watch(sys)));
@@ -120,6 +123,22 @@ fn upgrade_join_setup(sys: &Sys) {
     } else {
         log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}");
     }
+}
+
+/// At start, once: the saved results a newer lgp wrote (a downgrade), and what
+/// they stop until they are replaced (each such refresh fails with its own error).
+fn newer_results_notice(sys: &Sys) -> Option<String> {
+    let mut newer: Vec<String> =
+        rsop::keys(sys).ok()?.iter().filter_map(|k| rsop::load(sys, k).err()?.downcast::<rsop::NewerResult>().ok()).map(|n| n.path).collect();
+    newer.sort();
+    (!newer.is_empty()).then(|| {
+        format!(
+            "results saved by a newer lgp: {}. Until a refresh with the domain reachable replaces each, or lgp is upgraded again, \
+             refreshes that cannot read the domain stop before they change anything, and user refreshes stop while the \
+             computer's is one of them",
+            newer.join(", ")
+        )
+    })
 }
 
 /// How long a thread that stopped waits before it starts again.
@@ -223,10 +242,11 @@ struct Found {
 }
 
 impl Watched {
-    /// Whether to refresh the principal whose RSOP is `key`, its directory now
+    /// Whether to refresh `who`, whose RSOP is `key`, its directory now
     /// reading `polled`: when [`watch_due`] says so, and once per polled value.
-    /// After a logon's online read the first check only takes the baseline.
-    fn should_refresh(&mut self, sys: &Sys, key: &str, polled: &str) -> bool {
+    /// After a logon's online read the first check only takes the baseline,
+    /// and says so once: an edit made after that line is seen (LAB row 99).
+    fn should_refresh(&mut self, sys: &Sys, who: &str, key: &str, polled: &str) -> bool {
         let saved = match rsop::load(sys, key).ok().flatten() {
             // The user's ticket may see other GPOs than the computer's (a GPO
             // only the computer may read), so the watch's own read is the
@@ -234,6 +254,7 @@ impl Watched {
             Some(r) if r.watch_user_ticket => match self.baselines.get(key) {
                 Some((read, fp)) if read == r.watch_read() => Some(fp.clone()),
                 _ => {
+                    log::info!("change watch: watching {who}'s Group Policy from now on");
                     self.baselines.insert(key.to_owned(), (r.watch_read().to_owned(), polled.to_owned()));
                     self.triggered.remove(key);
                     return false;
@@ -560,13 +581,13 @@ pub fn watch_tick(
         w.forget_others(&users.values().map(user_key).chain(["machine".to_owned()]).collect());
         for (uid, fp) in &polled.users {
             let Some(name) = users.get(uid) else { continue };
-            if w.should_refresh(sys, &user_key(name), fp) {
+            if w.should_refresh(sys, name, &user_key(name), fp) {
                 let jitter = watch_jitter(random());
                 log::info!("change watch: Group Policy for {name} changed in the domain; refreshing it in {} seconds", jitter.as_secs());
                 w.due.insert(*uid, now + jitter);
             }
         }
-        polled.machine.as_deref().is_some_and(|fp| w.should_refresh(sys, "machine", fp))
+        polled.machine.as_deref().is_some_and(|fp| w.should_refresh(sys, "this computer", "machine", fp))
     };
     if machine_due {
         let jitter = watch_jitter(random());
@@ -764,6 +785,21 @@ pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u3
 pub(crate) mod tests {
     use super::*;
     use crate::sys::testing;
+
+    /// rsop-newer-refresh: the daemon names the results a newer lgp saved once,
+    /// at start; a damaged or current one is not named (a cache, rebuilt).
+    #[test]
+    fn the_daemon_names_results_a_newer_lgp_saved() {
+        let (_d, sys, _fake) = testing::sys();
+        assert_eq!(newer_results_notice(&sys), None);
+        let newer = format!(r#"{{"schema_version": {}, "a_newer_field": true}}"#, rsop::SCHEMA_VERSION + 1);
+        sys.write_file("/var/lib/lgp/rsop/user-jdoe.json", newer.as_bytes(), 0o644).unwrap();
+        sys.write_file("/var/lib/lgp/rsop/machine.json", newer.as_bytes(), 0o644).unwrap();
+        sys.write_file("/var/lib/lgp/rsop/user-broken.json", b"{", 0o644).unwrap();
+        let notice = newer_results_notice(&sys).unwrap();
+        assert!(notice.starts_with("results saved by a newer lgp: /var/lib/lgp/rsop/machine.json, /var/lib/lgp/rsop/user-jdoe.json. Until"), "{notice}");
+        assert!(!notice.contains("user-broken"), "{notice}");
+    }
 
     #[test]
     fn delays() {
@@ -1002,12 +1038,12 @@ pub(crate) mod tests {
     }
 
     /// What a [`watch_tick`] did, in order: `wait <seconds>` and `refresh`.
-    fn tick(sys: &Sys, shared: &Mutex<Watched>, src: &Fixture) -> Vec<String> {
+    fn tick(sys: &Sys, shared: &Mutex<Watched>, src: &dyn PolicySource) -> Vec<String> {
         tick_with(sys, shared, src, &|| {})
     }
 
     /// [`tick`], whose refresh of the computer runs `refresh` too.
-    fn tick_with(sys: &Sys, shared: &Mutex<Watched>, src: &Fixture, refresh: &dyn Fn()) -> Vec<String> {
+    fn tick_with(sys: &Sys, shared: &Mutex<Watched>, src: &dyn PolicySource, refresh: &dyn Fn()) -> Vec<String> {
         let events = std::cell::RefCell::new(Vec::new());
         watch_tick(sys, shared, &mut |users| poll(sys, src, users), &mut |d| events.borrow_mut().push(format!("wait {}", d.as_secs())), &mut || {
             events.borrow_mut().push("refresh".into());
@@ -1498,6 +1534,72 @@ pub(crate) mod tests {
         refresh_machine_from(&sys, &src);
         tick(&sys, &shared, &src);
         assert_eq!(watched(&shared).due.keys().copied().collect::<Vec<_>>(), vec![1500], "B is a change again, not a refresh already started");
+    }
+
+    /// A [`Fixture`] whose users' GPOs cannot be read; the computer's can.
+    struct UsersUnreadable<'a>(&'a Fixture<'a>);
+
+    impl PolicySource for UsersUnreadable<'_> {
+        fn snapshot(&self, p: &Principal) -> Result<Snapshot> {
+            match p {
+                Principal::User { .. } => anyhow::bail!("the domain controller refused the user's read"),
+                Principal::Machine => self.0.snapshot(p),
+            }
+        }
+        fn wmi_filter(&self, reference: &str) -> Result<Option<(String, String)>> {
+            self.0.wmi_filter(reference)
+        }
+        fn fetch_gpo(&self, gpo: &Gpo) -> Result<std::path::PathBuf> {
+            self.0.fetch_gpo(gpo)
+        }
+        fn directory(&self) -> Option<&dyn crate::source::Directory> {
+            None
+        }
+    }
+
+    /// LAB row 99 waits for this line before editing: the watch says at info
+    /// when it takes a logged-on user's baseline, once (not at every check),
+    /// and again after a logoff and a logon; not while it cannot read the
+    /// user's GPOs (no baseline is taken then).
+    #[test]
+    fn the_watch_says_once_when_it_takes_a_logons_baseline() {
+        let (_d, sys, _fake) = testing::sys();
+        let shared = Mutex::new(Watched::default());
+        let src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        let log_on = || {
+            let user = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+            let principal = Principal::User { name: "jdoe".into(), ccache: Some("FILE:/tmp/krb5cc_1500".into()) };
+            assert!(Engine::new(&sys, None).refresh(Some(&src), &principal, Some(&user), vec![]).unwrap().watch_user_ticket);
+            watched(&shared).users.insert(1500, "jdoe".into());
+        };
+        let said = |f: &dyn Fn()| {
+            let lines = logged(f);
+            lines.into_iter().filter(|(_, m)| m.contains("watching jdoe's")).collect::<Vec<_>>()
+        };
+        let line = vec![(log::Level::Info, "change watch: watching jdoe's Group Policy from now on".to_owned())];
+        let nothing: Vec<(log::Level, String)> = Vec::new();
+        log_on();
+
+        // jdoe's GPOs cannot be read: no baseline, nothing said.
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &UsersUnreadable(&src)).is_empty())), nothing);
+        assert!(watched(&shared).baselines.is_empty());
+        // The first check that reads them takes it and says so.
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &src).is_empty())), line);
+        assert!(watched(&shared).baselines.contains_key("user-jdoe"));
+        // Not at the next checks, a failed read among them.
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &src).is_empty())), nothing);
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &UsersUnreadable(&src)).is_empty())), nothing);
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &src).is_empty())), nothing);
+
+        // Logoff, then a logon: a new baseline, said again, once.
+        watched(&shared).users.clear();
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &src).is_empty())), nothing);
+        assert!(watched(&shared).baselines.is_empty(), "forgotten");
+        log_on();
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &src).is_empty())), line);
+        assert_eq!(said(&|| assert!(tick(&sys, &shared, &src).is_empty())), nothing);
+        assert!(watched(&shared).due.is_empty(), "the baselines are no change");
     }
 
     /// AC4: off by policy, the watch reads nothing (no kinit, no LDAP); on, it

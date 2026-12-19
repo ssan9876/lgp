@@ -103,9 +103,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal protects downgrades to this release or a later one. An alpha has no format
   check: it reads a format 1 file as its own (it ignores the field) and writes it back
   without one, so going back to an alpha works as before, with no protection.
+- **The change watch says when it starts watching a logged-on user**: after a logon, the
+  daemon logs "change watch: watching jdoe's Group Policy from now on" at the check that
+  takes the user's baseline, once (again after a logoff and a logon; not while it cannot
+  read the user's GPOs). A GPO edited after that line is seen at the next check; one
+  edited before it waits for the regular refresh. The lab's change-watch test
+  ([LAB row 99](docs/LAB.md)) waits for that line instead of a fixed time, which a check
+  that also refreshed the computer could exceed.
 
 ### Fixed
 
+- **`lgp join` and `lgp leave` no longer stop part way when their output's reader goes
+  away**: with `lgp join ... | head`, or `ssh host sudo lgp join ...` (no terminal) whose
+  connection closed during a join, the next progress line panicked ("failed printing to
+  stdout: Broken pipe", exit 101), which could leave a join or leave half done (packages
+  installed, keytab written, PAM or SSSD half configured). Both now drop the lines they
+  cannot print and run to the end with their own exit code. An interactive ssh session
+  that drops still sends SIGHUP, which ends lgp where it is: run a long join in `tmux`,
+  `screen` or `nohup`. A closed standard error no longer turns a command's exit code into
+  101 either: the `lgp: <message>` line is dropped and the command exits 1.
+- **A refresh that could not read the domain undid every domain GPO when the saved result
+  was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
+  no result. That covers a damaged one, and one a newer lgp wrote (a higher
+  `schema_version`, after a downgrade). Offline, that left it no cached GPOs to apply
+  again, so the extensions reverted everything those GPOs had set. On a joined computer,
+  such a refresh now stops before any extension runs and changes nothing. The error gives
+  why the domain could not be read and names the file. A refresh with the domain
+  reachable replaces the file, as before; for a newer one, upgrading lgp works too. A user
+  refresh builds on the computer's result (loopback processing, slow link settings, the
+  computer for item-level targeting). It now stops on an unreadable computer result,
+  online too, and names `sudo lgp update`, which replaces it. The daemon names newer
+  results once at start. Online, and on a computer not joined to a domain, an unreadable
+  result is still treated as absent and replaced. See
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#5-files-and-paths), "Caches".
+- **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
+  `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
+  but the next refresh found the files already in place and did not reload, and nor did
+  `lgp leave`, so sshd kept running the old settings while the files and `lgp result`
+  said the new ones applied. lgp now records the failed reload and tries it again at
+  every refresh and at `lgp leave` until it succeeds, as it does for journald, the time
+  service and automatic updates (`lgp leave` names it while it is owed). With neither
+  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts.
+  Each retry first checks the configuration with `sshd -t`, since `sshd_config` may have
+  been edited since lgp wrote its drop-in: a configuration `sshd -t` rejects is never
+  loaded, and the reload stays owed until it passes.
 - **`lgp result --user <name> --html` contradicted itself when the computer's saved
   result was corrupt**: the report listed `machine.json` under Errors and also said, in
   the computer's place, "No policy has been applied yet". The computer section now says

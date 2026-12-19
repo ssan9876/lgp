@@ -189,8 +189,10 @@ scripts still run, as on Windows); it exits 1 only when it cannot run the phase.
 
 A reader that closes standard output early (`lgp result --json | head -1`) is no
 error: `lgp result`, `update`, `admx` and `policies` stop printing and exit with the
-command's own code, with nothing on standard error. `lgp join` and `lgp leave` print
-progress that is not covered yet.
+command's own code, with nothing on standard error. `lgp join` and `lgp leave` drop
+what they cannot print and run to the end, exiting with their own code; their log
+warnings still go to standard error. A closed standard error does not change the exit
+code either: the `lgp: <message>` line is dropped.
 
 ## 4. Machine-readable output
 
@@ -314,6 +316,19 @@ names it.
 **Caches** may be deleted, or found damaged, at any time: lgp treats a missing or
 damaged one as absent and the next refresh writes it again (until then `lgp result`
 reports a damaged result file, and `lgp scripts` a damaged manifest).
+
+A result file is the exception to "treated as absent" where absent would change the
+system. This covers a result that is damaged, and one a newer lgp wrote (a higher
+`schema_version`, after a downgrade). Online, a refresh still replaces it like any
+cache. On a joined computer, a refresh that cannot read the domain stops before it
+changes anything. The cached GPOs it would apply again are the ones that result lists,
+so a refresh that took the result for absent would revert them all. A user refresh also
+stops, online too, while the computer's result is such a file, because it reads loopback
+processing, the slow link settings and the computer's identity from it. The error gives
+why the domain could not be read and names the file. A refresh with the domain reachable
+replaces the file, and for the computer's result that is `sudo lgp update`; for a newer
+one, upgrading lgp works too. On a computer not joined to a domain, a refresh replaces
+such a file.
 
 ### Cache and runtime
 

@@ -6,7 +6,7 @@ use crate::cse::{CseResult, CseStatus};
 use crate::link::LinkInfo;
 use crate::source::Principal;
 use crate::sys::Sys;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use lgp_core::defs::{PolicyState, PolicySummary};
 use lgp_core::gpo::Scope;
 use lgp_core::resolve::{AppliedGpo, DeniedGpo};
@@ -166,6 +166,25 @@ fn newer(version: u64) -> String {
     format!("it was written by a newer lgp (schema_version {version}; this lgp reads up to {SCHEMA_VERSION}): upgrade lgp, or refresh to replace it")
 }
 
+/// A saved result of a `schema_version` newer than this lgp reads (a downgrade):
+/// typed, so that a refresh can tell it from a missing or damaged one, which it
+/// treats as absent (a cache), and stop instead (see `Engine::refresh`).
+#[derive(Debug, Clone)]
+pub struct NewerResult {
+    pub path: String,
+    pub found: u64,
+}
+
+impl std::fmt::Display for NewerResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, newer(self.found))
+    }
+}
+
+impl std::error::Error for NewerResult {}
+
+/// The result saved under `key`: `None` when there is none; an error when it
+/// is damaged, or a [`NewerResult`] (the error itself, not wrapped).
 pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     #[derive(Deserialize)]
     struct Version {
@@ -175,7 +194,7 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     // Checked first, so that a newer result is not reported as corrupt.
     if let Ok(Version { schema_version: Some(v) }) = serde_json::from_slice(&b) {
         if v > u64::from(SCHEMA_VERSION) {
-            bail!("{}: {}", path(key), newer(v));
+            return Err(NewerResult { path: path(key), found: v }.into());
         }
     }
     Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", path(key)))?))
