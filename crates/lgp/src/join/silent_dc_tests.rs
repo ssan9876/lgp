@@ -8,17 +8,21 @@
 //! (exit 1) with a warning that says how to delete the account by hand when
 //! it could not.
 //!
-//! [`SilentDcs`] models the lab with adcli 0.9.2 on Ubuntu as the strict
-//! review measured it: a client in site Branch, whose domain controller DCB
-//! adcli's discovery asks first, and DCA in site Hub. adcli's ping is LDAP
-//! over TCP 389 (Ubuntu's libldap has no CLDAP). In discovery, a domain
-//! controller that drops packets costs the connect timeout adcli was given
-//! (`LDAPNETWORK_TIMEOUT`, 5 s measured), else the kernel's SYN retries; one
-//! that accepts and then stalls does not hold the others up (adcli pings 0.4
-//! s apart without waiting on any one); when none answers, adcli runs to
-//! lgp's time limit. A domain controller named with `--domain-controller`
+//! [`SilentDcs`] models the lab with adcli as the strict review measured it
+//! on Ubuntu 26.04 (adcli 0.9.2): a client in site Branch, whose domain
+//! controller DCB adcli's discovery asks first, and DCA in site Hub. adcli's
+//! ping is LDAP over TCP 389 there (that libldap has no CLDAP). In
+//! discovery, a domain controller that drops packets costs the connect
+//! timeout adcli was given (`LDAPNETWORK_TIMEOUT`, 5 s measured), else the
+//! kernel's SYN retries; one that accepts and then stalls does not hold the
+//! others up (adcli pings 0.4 s apart without waiting on any one), but costs
+//! its 15 s wait when adcli asks it again; before it uses a domain controller
+//! outside the computer's site, adcli pings the site's again (row M3b's
+//! "about 10 s" is 5 + 5); when none answers, adcli runs to lgp's time
+//! limit. lgp's own port check is on the clock too. A domain controller named with `--domain-controller`
 //! that drops packets or stalls holds adcli until lgp's limit kills it (the
-//! SYN retries for one that drops, 140 s measured with the variable set).
+//! SYN retries for one that drops, 140 s measured with the variable set;
+//! both ran to a 31 s limit).
 //! The model adds up the seconds, as the lab's clock did.
 use super::*;
 use crate::ad::discover::{connect_timeout_secs, port_check};
@@ -88,12 +92,17 @@ impl SilentDcs {
         }
     }
 
-    /// lgp's own check of a domain controller's LDAP port, in this thread:
-    /// one that drops packets fails it; one that stalls accepts the
-    /// connection, so it passes.
+    /// lgp's own check of a domain controller's LDAP port, in this thread,
+    /// on the clock too: one that drops packets fails it after the connect
+    /// timeout (5 s measured); one that stalls accepts the connection, so it
+    /// passes at once (0 s measured).
     fn check_ports(&self) -> port_check::Guard {
         let dcs = self.clone();
-        port_check::set(move |dc| dcs.state(dc) == Dc::Silent)
+        port_check::set(move |dc| {
+            let silent = dcs.state(dc) == Dc::Silent;
+            *dcs.clock.lock().unwrap() += if silent { connect_timeout_secs(T) } else { 0 };
+            silent
+        })
     }
 
     fn secs(&self) -> u64 {
@@ -126,6 +135,16 @@ impl SilentDcs {
                         break;
                     }
                 }
+            }
+            // The site round: a domain controller outside the computer's
+            // site (DCA, in Hub) is only "maybe" usable (adcli_disco_usable),
+            // so adcli pings the site's (DCB) again before it uses DCA.
+            if named.is_none() && answered == Some(DCA) {
+                spent += match self.state(DCB) {
+                    Dc::Silent => connect,
+                    Dc::Stalls => STALL_WAIT_SECS,
+                    Dc::Up => 0,
+                };
             }
             if answered.is_none() {
                 spent = match verb {
@@ -285,7 +304,8 @@ fn the_model_reproduces_what_adcli_does() {
         (dcs.adcli(&cmd).code, dcs.secs())
     };
     assert_eq!(ran(delete(None)), (124, 120), "row M5b as measured");
-    assert_eq!(ran(bounded(delete(None))), (0, connect_timeout_secs(T) + 1), "discovery moves on");
+    let c = connect_timeout_secs(T);
+    assert_eq!(ran(bounded(delete(None))), (0, c + 1 + c), "discovery moves on: DCB, DCA, DCB again (the site round)");
     assert_eq!(ran(bounded(delete(Some(DCB)))), (124, 120), "a named one: the blocking connect");
     assert!(*dcs.deleted.lock().unwrap());
 }
@@ -300,7 +320,8 @@ fn leave_deletes_through_another_dc_when_the_site_dc_drops_packets() {
     let (result, text) = leave_u(&sys);
     assert!(result.is_ok(), "{result:?}: {text}");
     assert!(*dcs.deleted.lock().unwrap(), "{text}");
-    assert_eq!(dcs.secs(), connect_timeout_secs(T) + 1, "DCB's connect timeout, then DCA");
+    let c = connect_timeout_secs(T);
+    assert_eq!(dcs.secs(), c + 1 + c, "DCB's connect timeout, DCA, DCB's again (the site round): 11 s");
     assert!(!text.contains("could not delete") && !text.contains(DCB), "{text}");
     assert!(text.ends_with(&format!("Left example.test. {INSTALLED_BINARY} was kept so the computer can join again.\n")), "{text}");
     assert_eq!(fake_deletes(&dcs).len(), 1);
@@ -322,8 +343,9 @@ fn fake_deletes(dcs: &SilentDcs) -> Vec<Cmd> {
 fn leave_with_a_silent_preferred_dc_deletes_through_another_quickly() {
     let c = connect_timeout_secs(T);
     // (DCB answers adcli info, then stops; lgp's port checks; seconds: DCB's
-    // adcli info, then discovery)
-    for (stops_after_info, checked, secs) in [(false, vec![], c + (c + 1)), (true, vec![DCB.to_owned()], 1 + (c + 1))] {
+    // adcli info, lgp's check, then discovery with its site round: 16 and 17 s)
+    let discovery = c + 1 + c;
+    for (stops_after_info, checked, secs) in [(false, vec![], c + discovery), (true, vec![DCB.to_owned()], 1 + c + discovery)] {
         let (_d, sys, dcs) = joined();
         prefer(&sys, DCB);
         if stops_after_info {
@@ -344,7 +366,7 @@ fn leave_with_a_silent_preferred_dc_deletes_through_another_quickly() {
         let warned: Vec<&str> = text.lines().filter(|l| l.starts_with("    warning: ")).collect();
         assert!(warned.len() == 1 && warned[0].contains(DCB), "{case}: {text}");
         if stops_after_info {
-            assert!(warned[0].contains(&format!("{DCB} did not accept a connection on port 389")), "{}", warned[0]);
+            assert!(warned[0].contains(&format!("{DCB} does not accept a connection on port 389 now")), "{}", warned[0]);
         }
         assert!(!text.contains("could not delete"), "{case}: {text}");
         assert_eq!(assert_bounded(&dcs.fake), verbs(&["delete-computer", "info", "join"]));
@@ -369,7 +391,7 @@ fn a_preferred_dc_that_stalls_gets_a_third_of_the_time() {
     let limits: Vec<u64> = deletes.iter().map(|d| d.timeout.unwrap().as_secs()).collect();
     assert_eq!(limits, [FIRST, LEFT - FIRST]);
     assert!(!deletes[1].args.iter().any(|a| a.starts_with("--domain-controller")), "the second by discovery");
-    assert_eq!(dcs.secs(), 1 + FIRST + 1, "adcli info, the first attempt to its limit, then DCA");
+    assert_eq!(dcs.secs(), 1 + FIRST + 1 + STALL_WAIT_SECS, "adcli info, the first attempt to its limit, then DCA after DCB's wait in the site round: 48 s");
     assert!(text.contains(&format!("the preferred domain controller {DCB} did not delete the computer account (adcli timed out after {FIRST}s)")), "{text}");
     assert!(!text.contains("could not delete"), "{text}");
 }
@@ -451,10 +473,10 @@ fn join_refuses_a_dc_that_stops_answering_after_info() {
     let (_d, sys, dcs) = domain();
     dcs.after_info(DCB, Dc::Silent);
     let err = format!("{:#}", join(&sys, &join_args(None), &mut std::io::sink()).unwrap_err());
-    assert!(err.contains(&format!("the domain controller {DCB} stopped answering after adcli info: {DCB} did not accept a connection on port 389")), "{err}");
+    assert!(err.contains(&format!("cannot join through {DCB}: {DCB} does not accept a connection on port 389 now")), "{err}");
     assert!(err.contains("--dc"), "{err}");
     assert!(!dcs.fake.ran("adcli join"), "{:?}", dcs.fake.commands());
-    assert_eq!(dcs.secs(), 1);
+    assert_eq!(dcs.secs(), 1 + connect_timeout_secs(T), "adcli info, then lgp's check");
     assert_eq!(port_check::take(), [DCB]);
     join(&sys, &join_args(Some(DCA)), &mut std::io::sink()).unwrap();
     assert_eq!(port_check::take(), [DCA]);
@@ -474,7 +496,7 @@ fn every_adcli_command_of_join_and_leave_bounds_its_connect_time() {
         assert!(joins.len() == 1 && joins[0].args.contains(&format!("--domain-controller={DCA}")), "{dc:?}: {joins:?}");
         assert_eq!(port_check::take(), [DCA], "{dc:?}");
         assert_eq!(assert_bounded(&dcs.fake), verbs(&["info", "join"]), "{dc:?}");
-        assert!(dcs.secs() <= connect_timeout_secs(T) + 2, "{dc:?}: {} s", dcs.secs());
+        assert!(dcs.secs() <= 2 * connect_timeout_secs(T) + 2, "{dc:?}: {} s", dcs.secs());
     }
     let (_d, sys, dcs) = joined();
     prefer(&sys, DCB);

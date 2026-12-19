@@ -354,7 +354,7 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // its own: one that answered `adcli info` and then stopped answering would
     // hold `adcli join` to its time limit. Checked before the password is asked.
     if let Err(e) = discover::ldap_port_accepts(&dc, NETWORK_TIMEOUT_SECS) {
-        bail!("the domain controller {dc} stopped answering after adcli info: {e:#}\nJoin through another one with --dc <domain controller>.");
+        bail!("cannot join through {dc}: {e:#}\nJoin through another domain controller with --dc <domain controller>.");
     }
 
     let hostname = sys.read_string_opt("/proc/sys/kernel/hostname")?.unwrap_or_default().trim().to_owned();

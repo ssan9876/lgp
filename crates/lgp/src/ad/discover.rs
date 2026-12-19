@@ -36,10 +36,12 @@ pub fn connect_timeout_secs(network_timeout_secs: u64) -> u64 {
 /// What it bounds is adcli's discovery (no `--domain-controller`): a domain
 /// controller that drops packets costs it the connect timeout before it tries
 /// the next, not the kernel's SYN retries, about two minutes (docs/LAB.md
-/// "Several domain controllers", rows M3b and M5b). It does not bound a
-/// connection to a domain controller named with `--domain-controller`:
-/// adcli 0.9.2 connects to that one with a plain blocking `connect()`
-/// (`connect_to_address`), measured at 140 s with the variable set. Before
+/// "Several domain controllers", rows M3b and M5b). A silent site domain
+/// controller costs it twice: before using one outside the site, adcli asks
+/// the site's again. It does not bound a connection to a domain controller
+/// named with `--domain-controller`: adcli 0.9.2 connects to that one with a
+/// plain blocking `connect()` (`connect_to_address`), measured at 140 s with
+/// the variable set (on Ubuntu 26.04). Before
 /// naming one, lgp checks its LDAP port itself ([`ldap_port_accepts`]), and
 /// only the command's own time limit bounds the rest.
 pub fn adcli(verb: &str, network_timeout_secs: u64) -> Cmd {
@@ -53,8 +55,8 @@ const LDAP_PORT: u16 = 389;
 /// within [`connect_timeout_secs`] of `network_timeout_secs`, the name lookup
 /// included: checked before adcli is given `--domain-controller=<dc>`, which
 /// adcli connects to without a bound of its own ([`adcli`]). A domain
-/// controller that answered `adcli info` (whose ping is LDAP, over TCP with
-/// Ubuntu's libldap) and then stopped answering fails here in seconds instead
+/// controller that answered `adcli info` (whose ping is LDAP over TCP, as
+/// measured on Ubuntu 26.04 with adcli 0.9.2) and then stopped answering fails here in seconds instead
 /// of holding adcli to its time limit. One that accepts the connection and
 /// then stalls passes; the caller's time limit is all that bounds it.
 #[cfg(not(test))]
@@ -71,7 +73,7 @@ pub fn ldap_port_accepts(dc: &str, network_timeout_secs: u64) -> Result<()> {
 
 /// The error of [`ldap_port_accepts`].
 fn port_refused(host: &str, port: u16, why: &str) -> anyhow::Error {
-    anyhow::anyhow!("{host} did not accept a connection on port {port} ({why})")
+    anyhow::anyhow!("{host} does not accept a connection on port {port} now ({why})")
 }
 
 /// A TCP connection to `host`:`port` within `secs` in all, the name lookup
@@ -285,9 +287,9 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let started = std::time::Instant::now();
         let err = format!("{:#}", tcp_accepts("127.0.0.1", closed, 2).unwrap_err());
-        assert!(err.starts_with(&format!("127.0.0.1 did not accept a connection on port {closed} (127.0.0.1:{closed}: ")), "{err}");
+        assert!(err.starts_with(&format!("127.0.0.1 does not accept a connection on port {closed} now (127.0.0.1:{closed}: ")), "{err}");
         let err = format!("{:#}", tcp_accepts("no-such-host.invalid", 389, 2).unwrap_err());
-        assert!(err.starts_with("no-such-host.invalid did not accept a connection on port 389 ("), "{err}");
+        assert!(err.starts_with("no-such-host.invalid does not accept a connection on port 389 now ("), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 

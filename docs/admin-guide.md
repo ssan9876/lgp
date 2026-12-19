@@ -81,10 +81,13 @@ delete-computer` without a domain controller named; lgp always names one to `adc
 join`), lgp has it wait at most a
 quarter of `network_timeout_secs` (2 to 10 seconds; 5 by default) for each one, so one
 that drops packets (off behind a router, a firewall's `DROP`) costs those seconds
-before adcli tries the next, not the kernel's two minutes of connection retries. With
-the site's domain controller dropping packets, `lgp leave -U` deletes the account
-through another one in seconds. adcli has no such limit for a domain controller it is
-named (`--domain-controller`; adcli 0.9.2 waited 140 s for one that drops packets), so
+before adcli tries the next, not the kernel's two minutes of connection retries (a
+silent domain controller of the computer's site costs them twice, as adcli asks the
+site's again before it uses one elsewhere: about 10 seconds by default). With the
+site's domain controller dropping packets, `lgp leave -U` deletes the account through
+another one in seconds. adcli has no such limit for a domain controller it is
+named (`--domain-controller`; adcli 0.9.2 on Ubuntu 26.04 waited 140 s for one that
+drops packets), so
 before naming one lgp checks that it accepts a connection on its LDAP port (389) within
 those same few seconds:
 

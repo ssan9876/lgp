@@ -124,7 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller, as `adcli info`'s already did (`LDAPNETWORK_TIMEOUT`), so with the site's
   domain controller dropping packets the delete goes through another one within
   seconds. That variable does not bound adcli's connection to a domain controller lgp
-  names with `--domain-controller` (adcli 0.9.2 connects to it without a timeout:
+  names with `--domain-controller` (adcli 0.9.2 on Ubuntu 26.04 connects to it without a timeout:
   140 s measured), so lgp first checks that the named one accepts a connection on its
   LDAP port (389) within the same few seconds: `lgp leave -U` skips a preferred domain
   controller that fails the check, and `lgp join` stops before it asks for the password
