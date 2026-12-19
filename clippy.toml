@@ -1,6 +1,7 @@
 # print macros panic (exit 101) when the reader of standard output or standard error has
-# gone away (`lgp join ... | head`, a closed ssh session), possibly part way through a
-# command. lgp's test builds allow them (crates/lgp/src/main.rs, `cfg_attr(test, ...)`).
+# gone away (`lgp join ... | head`, a closed pipe), possibly part way through a command.
+# Only the lgp binary's unit tests allow them (crates/lgp/src/main.rs, `cfg_attr(test, ...)`);
+# lgp-core (its tests too) and crates/lgp/tests/cli are refused them like any other code.
 disallowed-macros = [
     { path = "std::println", reason = "panics when stdout's reader is gone: write to exit::Stdout (main.rs `out!`) or a writer passed in" },
     { path = "std::print", reason = "panics when stdout's reader is gone: write to exit::Stdout (main.rs `out!`) or a writer passed in" },

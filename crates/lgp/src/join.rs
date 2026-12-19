@@ -93,8 +93,9 @@ struct JoinState {
 }
 
 /// A line of join's or leave's progress on `out`. A write that fails (the reader
-/// went away: `lgp join ... | head`, a closed ssh session) is dropped: output
-/// never stops a join or leave part way, where `println!` panicked (exit 101).
+/// of a pipe went away: `lgp join ... | head`, `ssh host sudo lgp join ...` without
+/// a terminal) is dropped: output never stops a join or leave part way, where
+/// `println!` panicked (exit 101). A dropped interactive session's SIGHUP still does.
 macro_rules! say {
     ($out:expr, $($arg:tt)*) => {
         let _ = writeln!($out, $($arg)*);
@@ -1348,8 +1349,9 @@ mod tests {
         }
     }
 
-    /// join-leave-epipe: `lgp join ... | head`, or an ssh session that closed, must
-    /// not stop a join or leave part way. With every write failing, both keep
+    /// join-leave-epipe: a closed pipe on stdout (`lgp join ... | head`, or
+    /// `ssh host sudo lgp join ...` without a terminal) must not stop a join or
+    /// leave part way. With every write failing, both keep
     /// printing, run to their last step and succeed.
     #[test]
     fn join_and_leave_run_to_the_end_when_stdout_is_gone() {
