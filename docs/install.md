@@ -26,7 +26,7 @@ Upgrading: [upgrading.md](upgrading.md). What is tested and supported:
 | Debian, Ubuntu, Mint, ... | Debian 12 and 13, Ubuntu 22.04 and 24.04 | automatic | automatic (`pam-auth-update`) |
 | RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9, AlmaLinux 10, Fedora 45 | automatic | automatic (`authselect` custom profile) |
 | SUSE, openSUSE | openSUSE Leap 16.0 (SELinux enforcing) and Tumbleweed 20261216, from the `.rpm` ([LAB.md](LAB.md#distribution-matrix)); Tumbleweed needs the SELinux workaround below | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
-| Arch and derivatives | — (Arch Linux 2026-12-15 got as far as the join: [LAB.md](LAB.md#distribution-matrix)) | automatic, after [adcli from the AUR](https://aur.archlinux.org/packages/adcli) (it is not in Arch's repositories; join stops and says so) | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
+| Arch and derivatives | Arch Linux (cloud image of 2026-12-15, updated 2026-12-19, systemd 262), from the release tarball ([LAB.md](LAB.md#distribution-matrix)); password quality needs pam_pwquality added by hand (`lgp result` says how) | automatic, after [adcli from the AUR](https://aur.archlinux.org/packages/adcli) (it is not in Arch's repositories; join stops and says so) | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
 
 On SUSE and Arch, `lgp join` adds its PAM lines itself, each block after a comment
