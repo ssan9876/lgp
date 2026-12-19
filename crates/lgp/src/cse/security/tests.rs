@@ -265,6 +265,78 @@ fn a_login_defs_layout_change_moves_the_ages_and_reverts_each_file() {
     assert_eq!(h.file("/usr/etc/login.defs").unwrap(), admin_copy);
 }
 
+/// A line the administrator added to lgp's drop-in stays, whether the ages leave it by
+/// an unlink or because /etc/login.defs appeared; each refresh reports one action for it.
+#[test]
+fn an_administrators_line_in_the_drop_in_survives_a_layout_change() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    const HEADER: &str = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n";
+    let admin_copy = "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n";
+    let dropin_changes = |r: &crate::cse::CseResult| r.changes.iter().filter(|c| c.contains("60-lgp.defs")).cloned().collect::<Vec<_>>();
+
+    // Unlink, layout unchanged: the administrator's line is kept.
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    h.put(LOGIN_DEFS_DROPIN, format!("{}ENCRYPT_METHOD YESCRYPT\n", h.file(LOGIN_DEFS_DROPIN).unwrap()).as_str());
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+
+    // The reviewer's sequence: the administrator's line, then /etc/login.defs, then unlink.
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    h.put(LOGIN_DEFS_DROPIN, format!("{}ENCRYPT_METHOD YESCRYPT\n", h.file(LOGIN_DEFS_DROPIN).unwrap()).as_str());
+    h.put(LOGIN_DEFS, admin_copy);
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    assert_eq!(dropin_changes(&r), vec![format!("edited {LOGIN_DEFS_DROPIN} (PASS_MAX_DAYS, PASS_MIN_DAYS)")]);
+    let r = h.run(&SecuritySettings);
+    assert!(dropin_changes(&r).is_empty(), "{:?}", r.changes);
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), admin_copy);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+    assert!(!h.state.cse.contains_key(ID));
+}
+
+/// lgp's drop-in with no saved lines while /etc/login.defs is in use: its ages come
+/// out; it is deleted only when nothing else is in it, otherwise kept with a warning.
+#[test]
+fn an_unrecorded_drop_in_loses_only_the_ages() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    const HEADER: &str = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n";
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    h.put(LOGIN_DEFS, "UID_MIN\t1000\n");
+    h.put(LOGIN_DEFS_DROPIN, format!("{HEADER}PASS_MAX_DAYS\t42\nENCRYPT_METHOD YESCRYPT\nPASS_MIN_DAYS\t1\nPASS_MAX_DAYS\t30\n").as_str());
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+    assert!(r.warnings.iter().any(|w| w.contains("has settings lgp did not write")), "{:?}", r.warnings);
+    assert_eq!(r.changes.iter().filter(|c| c.contains("60-lgp.defs")).count(), 1, "{:?}", r.changes);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "UID_MIN\t1000\n");
+    // Nothing left to take out: no change, no warning.
+    let r = h.run(&SecuritySettings);
+    assert!(r.warnings.is_empty() && r.changes.is_empty(), "{r:?}");
+
+    // Only the ages: the drop-in goes, without a warning.
+    h.put(LOGIN_DEFS_DROPIN, format!("{HEADER}PASS_MAX_DAYS\t42\n").as_str());
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert_eq!(r.changes, vec![format!("removed {LOGIN_DEFS_DROPIN}")]);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+    // Not lgp's (no header): left alone.
+    let theirs = "PASS_MAX_DAYS\t42\n";
+    h.put(LOGIN_DEFS_DROPIN, theirs);
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), theirs);
+}
+
 /// State saved before lgp recorded the file of each key (`login_defs` alone) still
 /// reverts: to lgp's drop-in when it is there, else to /etc/login.defs.
 #[test]
