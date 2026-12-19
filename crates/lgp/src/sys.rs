@@ -96,58 +96,297 @@ pub trait Runner: Send + Sync {
 
 /// Runs real processes. Output is captured on threads so a chatty child
 /// cannot deadlock on a full pipe while we wait for it.
+///
+/// Each command runs in its own process group. A command that outlives its
+/// time limit is stopped with the processes in its group, and once the
+/// command has ended its output is read for at most [`OUTPUT_GRACE`] more, so
+/// the runner returns even when a process it started (in or out of the group)
+/// still has the output open; the threads reading and writing its pipes then
+/// end within [`PIPE_POLL`]. Each of stdout and stderr keeps at most
+/// [`OUTPUT_CAP`] bytes; a command whose output went past that counts as
+/// failed, so a cut output is never read as a whole one. SIGINT and SIGTERM
+/// that lgp gets while a command runs are passed on to the command's group,
+/// and lgp then ends as it would without it (see [`forward_signal`]).
 pub struct RealRunner;
+
+/// The most bytes kept of each of a command's stdout and stderr.
+pub const OUTPUT_CAP: usize = 16 << 20;
+
+/// How long the output is still read after the command has ended.
+pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the runner waits for a command it stopped to be reaped; past it a
+/// thread reaps it and the runner returns.
+pub const REAP_WAIT: Duration = Duration::from_secs(1);
+
+/// How often a pipe thread checks whether the runner has given up on it.
+pub const PIPE_POLL: Duration = Duration::from_millis(200);
+
+/// Waits until `fd` is ready for `events`, [`PIPE_POLL`] at most. False on a
+/// timeout or an interrupted wait.
+fn poll_fd(fd: std::os::fd::RawFd, events: libc::c_short) -> bool {
+    let mut p = libc::pollfd { fd, events, revents: 0 };
+    // SAFETY: one pollfd, valid for the call.
+    unsafe { libc::poll(&mut p, 1, PIPE_POLL.as_millis() as libc::c_int) > 0 }
+}
+
+/// The signals passed on to the commands running when lgp gets them. Not
+/// SIGHUP: a hang-up goes to the terminal's foreground group (lgp's), and a
+/// command lgp runs is left to finish, as join and leave should.
+const FORWARDED: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
+
+/// The process groups of the commands running now (0: a free slot).
+static RUNNING: [std::sync::atomic::AtomicI32; 32] = [const { std::sync::atomic::AtomicI32::new(0) }; 32];
+
+/// Passes `sig` on to the groups of the running commands, then takes the
+/// signal's default action, as lgp did before it had a handler. Only calls
+/// that are safe in a signal handler.
+extern "C" fn forward_signal(sig: libc::c_int) {
+    for slot in &RUNNING {
+        let pgid = slot.load(std::sync::atomic::Ordering::SeqCst);
+        if pgid > 0 {
+            // SAFETY: killpg is async-signal-safe.
+            unsafe { libc::killpg(pgid, sig) };
+        }
+    }
+    // SAFETY: signal and raise are async-signal-safe; the raised signal is
+    // delivered with the default action once this handler returns.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Installs [`forward_signal`] for each of [`FORWARDED`] that has its default
+/// action; one lgp ignores (`nohup`, a handler of its own) is left alone.
+fn forward_signals() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for sig in FORWARDED {
+            // SAFETY: sigaction with zeroed (valid) structs; the handler only
+            // makes async-signal-safe calls.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 || old.sa_sigaction != libc::SIG_DFL {
+                    continue;
+                }
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                libc::sigemptyset(&mut new.sa_mask);
+                libc::sigaction(sig, &new, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+/// A running command's group in [`RUNNING`], taken out again when dropped.
+struct Registered(Option<usize>);
+
+impl Registered {
+    fn new(pgid: libc::pid_t) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        Self(RUNNING.iter().position(|s| pgid > 0 && s.compare_exchange(0, pgid, SeqCst, SeqCst).is_ok()))
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if let Some(i) = self.0.take() {
+            RUNNING[i].store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// What a reader thread sends: bytes it kept, or that the output went past
+/// [`OUTPUT_CAP`]. It hangs up at the end of the output.
+enum Piece {
+    Data(Vec<u8>),
+    Cut,
+}
+
+/// Reads `r` to its end on a thread, sending at most [`OUTPUT_CAP`] bytes; the
+/// rest is read and dropped, so the writer never blocks on a full pipe. The
+/// thread ends, closing its end of the pipe, within [`PIPE_POLL`] of
+/// `given_up` being set.
+fn read_capped<R>(mut r: R, given_up: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::sync::mpsc::Receiver<Piece>
+where
+    R: Read + std::os::fd::AsRawFd + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut kept = 0usize;
+        let mut cut = false;
+        while !given_up.load(std::sync::atomic::Ordering::SeqCst) {
+            if !poll_fd(r.as_raw_fd(), libc::POLLIN) {
+                continue;
+            }
+            let n = match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let keep = n.min(OUTPUT_CAP - kept);
+            if keep > 0 {
+                kept += keep;
+                if tx.send(Piece::Data(buf[..keep].to_vec())).is_err() {
+                    break;
+                }
+            }
+            if keep < n && !cut {
+                cut = true;
+                if tx.send(Piece::Cut).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Writes `data` to the command's stdin on a thread, a pipe-buffer's worth at
+/// a time once the pipe has room, so the thread ends, closing the pipe, within
+/// [`PIPE_POLL`] of `given_up` being set even when nothing reads it.
+fn write_stdin(mut w: std::process::ChildStdin, data: Vec<u8>, given_up: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::os::fd::AsRawFd;
+    std::thread::spawn(move || {
+        let mut rest = &data[..];
+        while !rest.is_empty() && !given_up.load(std::sync::atomic::Ordering::SeqCst) {
+            if !poll_fd(w.as_raw_fd(), libc::POLLOUT) {
+                continue;
+            }
+            // POLLOUT means room for at least PIPE_BUF bytes, so this does not block.
+            match w.write(&rest[..rest.len().min(libc::PIPE_BUF)]) {
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Reaps `child`, waiting `bound` at most; when it has not ended by then, a
+/// thread waits for it. True if it was reaped here.
+fn reap_within(mut child: std::process::Child, bound: Duration) -> bool {
+    let by = Instant::now() + bound;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return true;
+        }
+        if Instant::now() >= by {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A stream's output as collected by [`collect`].
+#[derive(Default)]
+struct Collected {
+    bytes: Vec<u8>,
+    /// Went past [`OUTPUT_CAP`].
+    cut: bool,
+    /// The reader reached the end of the output before the deadline.
+    complete: bool,
+}
+
+/// Takes what the reader sent until it hangs up or `deadline` passes.
+fn collect(rx: &std::sync::mpsc::Receiver<Piece>, deadline: Instant) -> Collected {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let mut c = Collected::default();
+    loop {
+        let next = match rx.try_recv() {
+            Ok(p) => Ok(p),
+            Err(TryRecvError::Disconnected) => Err(true),
+            Err(TryRecvError::Empty) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(p) => Ok(p),
+                Err(RecvTimeoutError::Disconnected) => Err(true),
+                Err(RecvTimeoutError::Timeout) => Err(false),
+            },
+        };
+        let piece = match next {
+            Ok(p) => p,
+            Err(complete) => {
+                c.complete = complete;
+                return c;
+            }
+        };
+        match piece {
+            Piece::Data(b) => c.bytes.extend_from_slice(&b),
+            Piece::Cut => c.cut = true,
+        }
+    }
+}
 
 impl Runner for RealRunner {
     fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new(&cmd.program);
         c.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        c.process_group(0);
         if cmd.clean_env {
             c.env_clear().env("PATH", CLEAN_PATH).env("LANG", "C");
         }
         for (k, v) in &cmd.env {
             c.env(k, v);
         }
+        forward_signals();
         let mut child = c.spawn()?;
-        if let (Some(data), Some(mut sin)) = (cmd.stdin.clone(), child.stdin.take()) {
-            std::thread::spawn(move || {
-                let _ = sin.write_all(&data);
-            });
+        // With process_group(0) the child's pid names its group.
+        let pgid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+        let registered = Registered::new(pgid);
+        let given_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let (Some(data), Some(sin)) = (cmd.stdin.clone(), child.stdin.take()) {
+            write_stdin(sin, data, given_up.clone());
         }
-        let mut so = child.stdout.take().expect("piped");
-        let mut se = child.stderr.take().expect("piped");
-        let to = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = so.read_to_end(&mut b);
-            b
-        });
-        let te = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = se.read_to_end(&mut b);
-            b
-        });
+        let to = read_capped(child.stdout.take().expect("piped"), given_up.clone());
+        let te = read_capped(child.stderr.take().expect("piped"), given_up.clone());
         let start = Instant::now();
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break Some(st);
             }
             if cmd.timeout.is_some_and(|t| start.elapsed() > t) {
+                // The child is not reaped yet, so its pid still names its group.
+                if pgid > 0 {
+                    // SAFETY: killpg only sends a signal.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                }
+                // The child itself, should it have left its group.
                 let _ = child.kill();
-                let _ = child.wait();
+                reap_within(child, REAP_WAIT);
                 break None;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let stdout = String::from_utf8_lossy(&to.join().unwrap_or_default()).into_owned();
-        let mut stderr = String::from_utf8_lossy(&te.join().unwrap_or_default()).into_owned();
-        let code = match status {
+        drop(registered);
+        let deadline = Instant::now() + OUTPUT_GRACE;
+        let out = collect(&to, deadline);
+        let err = collect(&te, deadline);
+        given_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let stdout = String::from_utf8_lossy(&out.bytes).into_owned();
+        let mut stderr = String::from_utf8_lossy(&err.bytes).into_owned();
+        let mut code = match status {
             Some(st) => st.code().unwrap_or(-1),
             None => {
                 stderr.push_str(&format!("\n{} timed out after {:?}", cmd.program, cmd.timeout.unwrap_or_default()));
                 124
             }
         };
+        if !(out.complete && err.complete) {
+            stderr.push_str(&format!("\n{}: output cut off: still open {OUTPUT_GRACE:?} after the command ended", cmd.program));
+        }
+        if out.cut || err.cut {
+            stderr.push_str(&format!("\n{}: output cut at {} MiB", cmd.program, OUTPUT_CAP >> 20));
+            if code == 0 {
+                code = 1;
+            }
+        }
         Ok(CmdOut { code, stdout, stderr })
     }
 }
@@ -416,6 +655,239 @@ mod tests {
         assert!(format!("{:#}", write_atomic(&out, b"new", 0o644).unwrap_err()).contains("cannot replace"));
         assert_eq!(entries(d.path()), ["conf"]);
         assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(), "x");
+    }
+
+    /// Runs `cmd` through [`RealRunner`] on a thread and fails the test if the
+    /// runner has not returned within `limit`, so a runner that waits too long
+    /// shows as a failure, not a stuck test. Returns the output and the time taken.
+    fn run_within(cmd: Cmd, limit: Duration) -> (CmdOut, Duration) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(RealRunner.run(&cmd));
+        });
+        match rx.recv_timeout(limit) {
+            Ok(out) => (out.expect("the command starts"), start.elapsed()),
+            Err(_) => panic!("the runner had not returned after {limit:?}"),
+        }
+    }
+
+    fn sh(script: &str) -> Cmd {
+        Cmd::new("sh").args(["-c", script])
+    }
+
+    /// Whether the process `pid` has ended (gone, or a zombie waiting to be reaped).
+    fn ended(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+
+    fn wait_ended(pid: i32) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) {
+            if ended(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A command that outlives its time limit is stopped with the processes in
+    /// its group, and the runner returns soon after the limit even though a
+    /// process the command started had its output open.
+    #[test]
+    fn a_command_past_its_time_limit_is_stopped_with_what_it_started() {
+        let (out, took) = run_within(sh("sleep 60 & echo $!; sleep 60").timeout_secs(1), Duration::from_secs(15));
+        assert_eq!(out.code, 124, "{out:?}");
+        assert!(took < Duration::from_secs(8), "took {took:?}");
+        assert!(out.stderr.contains("timed out"), "{out:?}");
+        let pid: i32 = out.stdout.trim().parse().expect("the started process's pid");
+        assert!(wait_ended(pid), "process {pid} started by the command still runs");
+    }
+
+    /// A stopped process the command started, with its output open, does not
+    /// keep the runner past the limit either.
+    #[test]
+    fn a_stopped_command_past_its_time_limit_is_stopped() {
+        let (out, took) = run_within(sh("sleep 60 & echo $!; kill -STOP $!; kill -STOP $$").timeout_secs(1), Duration::from_secs(15));
+        assert_eq!(out.code, 124, "{out:?}");
+        assert!(took < Duration::from_secs(8), "took {took:?}");
+        let pid: i32 = out.stdout.trim().parse().expect("the started process's pid");
+        assert!(wait_ended(pid), "process {pid} started by the command still runs");
+    }
+
+    /// A command that ends in time keeps what it started in the background (a
+    /// logon script may start a program), and the runner returns once the
+    /// output grace has passed, with the output written so far and the exit code.
+    #[test]
+    fn a_command_that_ends_leaves_what_it_started_and_the_runner_returns() {
+        for cmd in [sh("sleep 60 & echo $!; echo started; exit 3"), sh("sleep 60 & echo $!; echo started; exit 3").timeout_secs(30)] {
+            let (out, took) = run_within(cmd, Duration::from_secs(15));
+            assert_eq!(out.code, 3, "{out:?}");
+            assert!(took < OUTPUT_GRACE + Duration::from_secs(4), "took {took:?}");
+            let mut lines = out.stdout.lines();
+            let pid: i32 = lines.next().and_then(|l| l.parse().ok()).expect("the started process's pid");
+            assert_eq!(lines.next(), Some("started"), "{out:?}");
+            assert!(out.stderr.contains("output cut off"), "{out:?}");
+            assert!(!ended(pid), "the command's background process was stopped");
+            // SAFETY: only sends a signal to the sleep this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Ordinary commands: output, exit code and stdin as before, no notes added.
+    #[test]
+    fn an_ordinary_command_gives_its_output_and_exit_code() {
+        let (out, _) = run_within(sh("echo out; echo err >&2; exit 3").timeout_secs(30), Duration::from_secs(15));
+        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (3, "out\n", "err\n"));
+        let (out, _) = run_within(Cmd::new("cat").stdin("from stdin\n"), Duration::from_secs(15));
+        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (0, "from stdin\n", ""));
+        let (out, _) = run_within(sh("kill -KILL $$"), Duration::from_secs(15));
+        assert_eq!(out.code, -1, "{out:?}");
+    }
+
+    /// Output past the cap is cut, the rest is read and dropped (the command
+    /// does not block on a full pipe), and a cut output does not count as a
+    /// success.
+    #[test]
+    fn output_past_the_cap_is_cut_and_the_command_fails() {
+        let script = format!("head -c {} /dev/zero; echo done >&2", OUTPUT_CAP + 300_000);
+        let (out, _) = run_within(sh(&script).timeout_secs(30), Duration::from_secs(20));
+        assert_eq!(out.stdout.len(), OUTPUT_CAP);
+        assert!(out.stderr.starts_with("done\n") && out.stderr.contains("output cut at 16 MiB"), "{}", out.stderr);
+        assert_eq!(out.code, 1);
+        let (out, _) = run_within(sh(&format!("head -c {OUTPUT_CAP} /dev/zero")).timeout_secs(30), Duration::from_secs(20));
+        assert_eq!((out.code, out.stdout.len(), out.stderr.as_str()), (0, OUTPUT_CAP, ""));
+    }
+
+    /// A child that has not ended within the bound is left to a thread to
+    /// reap, and the call returns.
+    #[test]
+    fn a_child_not_reaped_in_time_is_left_to_a_thread() {
+        let child = std::process::Command::new("sleep").arg("2").spawn().unwrap();
+        let pid = child.id() as i32;
+        let t0 = Instant::now();
+        assert!(!reap_within(child, Duration::from_millis(300)));
+        assert!(t0.elapsed() < Duration::from_secs(1), "took {:?}", t0.elapsed());
+        let t0 = Instant::now();
+        while std::fs::metadata(format!("/proc/{pid}")).is_ok() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "process {pid} was not reaped");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let child = std::process::Command::new("true").spawn().unwrap();
+        assert!(reap_within(child, Duration::from_secs(5)));
+    }
+
+    /// Runs the ignored test `name` of this test binary alone, in a process of
+    /// its own, with `LGP_TEST_DIR` set to `dir`.
+    fn spawn_alone(name: &str, dir: &Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--ignored", "--test-threads=1"])
+            .env("LGP_TEST_DIR", dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Waits for `child` for `limit` at most, killing it past that.
+    fn wait_alone(mut child: std::process::Child, limit: Duration) -> std::process::ExitStatus {
+        let t0 = Instant::now();
+        loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                return st;
+            }
+            if t0.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the test process had not ended after {limit:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The pipe threads of a run end soon after the runner returns, also when a
+    /// process outside the command's group keeps the pipes open, writing
+    /// nothing (sleep) or without end (yes); the latter then stops writing.
+    #[test]
+    fn pipe_threads_end_after_the_runner_returns() {
+        let d = tempfile::tempdir().unwrap();
+        let mut child = spawn_alone("sys::tests::pipe_threads_alone", d.path());
+        let mut err = String::new();
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let _ = pipe.read_to_string(&mut err);
+            err
+        });
+        let st = wait_alone(child, Duration::from_secs(90));
+        let err = reader.join().unwrap();
+        assert!(st.success(), "{st:?}\n{err}");
+    }
+
+    #[test]
+    #[ignore = "run alone by pipe_threads_end_after_the_runner_returns"]
+    fn pipe_threads_alone() {
+        let count = |dir: &str| std::fs::read_dir(dir).unwrap().count();
+        let (threads, fds) = (count("/proc/self/task"), count("/proc/self/fd"));
+        let mut sleeps = Vec::new();
+        let mut yeses = Vec::new();
+        for _ in 0..3 {
+            for (script, pids) in [("setsid sleep 60 & echo $! >&2", &mut sleeps), ("setsid yes & echo $! >&2", &mut yeses)] {
+                let out = RealRunner.run(&sh(script).timeout_secs(30)).unwrap();
+                assert!(out.stderr.contains("output cut off"), "{}", out.stderr);
+                pids.push(out.stderr.lines().next().and_then(|l| l.trim().parse::<i32>().ok()).expect("the started process's pid"));
+            }
+        }
+        let settled = Instant::now() + PIPE_POLL + Duration::from_secs(2);
+        while (count("/proc/self/task"), count("/proc/self/fd")) != (threads, fds) && Instant::now() < settled {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!((count("/proc/self/task"), count("/proc/self/fd")), (threads, fds), "threads and fds left after the runs");
+        for pid in &yeses {
+            assert!(wait_ended(*pid), "yes ({pid}) still writes");
+        }
+        for pid in &sleeps {
+            assert!(!ended(*pid), "sleep ({pid}), outside the command's group, was stopped");
+            // SAFETY: only signals a sleep this test started.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Ctrl-C (SIGINT) that lgp gets while a command runs reaches the command,
+    /// and lgp then ends on it as it did without forwarding.
+    #[test]
+    fn sigint_reaches_the_running_command_and_then_ends_lgp() {
+        use std::os::unix::process::ExitStatusExt;
+        let d = tempfile::tempdir().unwrap();
+        let child = spawn_alone("sys::tests::sigint_alone", d.path());
+        let t0 = Instant::now();
+        while !d.path().join("ready").exists() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "the command did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // SAFETY: signals the test process started above.
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+        let st = wait_alone(child, Duration::from_secs(30));
+        assert_eq!(st.signal(), Some(libc::SIGINT), "{st:?}");
+        let t0 = Instant::now();
+        while std::fs::read_to_string(d.path().join("got")).unwrap_or_default() != "int\n" {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the command did not get the SIGINT");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    #[ignore = "run alone by sigint_reaches_the_running_command_and_then_ends_lgp"]
+    fn sigint_alone() {
+        let dir = std::env::var("LGP_TEST_DIR").expect("LGP_TEST_DIR");
+        let d = sh_quote(&dir);
+        // Ends by itself after about 10 s, should the signal not reach it.
+        let script = format!("trap 'echo int > {d}/got; exit 0' INT; i=0; while [ $i -lt 100 ]; do [ $i = 1 ] && : > {d}/ready; sleep 0.1; i=$((i+1)); done");
+        let _ = RealRunner.run(&sh(&script).timeout_secs(30));
     }
 }
 
