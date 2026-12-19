@@ -160,6 +160,48 @@ fn login_defs_is_edited_in_place_and_put_back() {
     assert_eq!(h.file(LOGIN_DEFS).unwrap(), twice);
 }
 
+/// The lab on openSUSE Tumbleweed and Leap 16: no /etc/login.defs (shadow-utils reads
+/// /usr/etc/login.defs, then /etc/login.defs.d). lgp reported "PASS_MAX_DAYS 42 for
+/// new accounts" and wrote nothing. It now writes a drop-in there and deletes it when
+/// the GPO goes; with neither file nor directory the ages are reported skipped.
+#[test]
+fn opensuse_gets_a_login_defs_drop_in() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let mut h = Harness::new();
+    h.put("/usr/etc/login.defs", "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n");
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\nMinimumPasswordAge = 1\n"));
+    let r = h.run(&SecuritySettings);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    let dropin = h.file(LOGIN_DEFS_DROPIN).unwrap();
+    assert!(dropin.starts_with("# Written by lgp"), "{dropin}");
+    assert!(dropin.ends_with("\nPASS_MAX_DAYS\t42\nPASS_MIN_DAYS\t1\n"), "{dropin}");
+    assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied);
+    assert!(h.file(LOGIN_DEFS).is_none(), "no /etc/login.defs is made");
+    assert_eq!(h.file("/usr/etc/login.defs").unwrap(), "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n");
+    // A second refresh changes nothing.
+    let r = h.run(&SecuritySettings);
+    assert!(!r.changes.iter().any(|c| c.contains("login.defs")), "{:?}", r.changes);
+
+    // One setting goes: its line goes; the last one: the drop-in goes.
+    h.gpo_dirs.clear();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().ends_with("\nPASS_MAX_DAYS\t42\n"));
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).is_none());
+    assert!(!h.state.cse.contains_key(ID));
+
+    // Neither /etc/login.defs nor the directory: skipped, and said so.
+    std::fs::remove_dir(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    let r = h.run(&SecuritySettings);
+    let max = item(&r, "Maximum password age");
+    assert_eq!(max.outcome, ItemOutcome::Skipped, "{max:?}");
+    assert_eq!(max.detail.as_deref(), Some("neither /etc/login.defs nor /etc/login.defs.d exists"));
+}
+
 fn today() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86400
 }

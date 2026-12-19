@@ -264,9 +264,9 @@ pub(crate) fn shadow_field(sys: &Sys, name: &str, index: usize) -> String {
     text.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name).and_then(|f| f.get(index).map(|v| v.trim().to_owned())).unwrap_or_default()
 }
 
-/// A numeric setting from `/etc/login.defs`.
+/// A numeric setting from login.defs (openSUSE: `/usr/etc/login.defs` and lgp's drop-in).
 pub(crate) fn login_defs(sys: &Sys, key: &str, default: u32) -> u32 {
-    let text = sys.read_string_opt("/etc/login.defs").ok().flatten().unwrap_or_default();
+    let text = crate::cse::security::account::login_defs_text(sys);
     text.lines()
         .filter_map(|l| {
             let mut w = l.split_whitespace();

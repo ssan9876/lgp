@@ -4,7 +4,7 @@
 //! | Setting | Linux |
 //! |---|---|
 //! | Minimum password length, complexity | pwquality `minlen`, `minclass = 3` (written by [`crate::cse::pwquality`]) |
-//! | Maximum / minimum password age | `PASS_MAX_DAYS` / `PASS_MIN_DAYS` in `/etc/login.defs` (new accounts); `chage -M` / `-m` for existing local accounts only with the Linux policy "Apply password age policy to existing local accounts"; no minimum where chage has no `-m` (shadow-utils 4.20) |
+//! | Maximum / minimum password age | `PASS_MAX_DAYS` / `PASS_MIN_DAYS` in `/etc/login.defs`, or where there is none (openSUSE) in `/etc/login.defs.d/60-lgp.defs` (new accounts); `chage -M` / `-m` for existing local accounts only with the Linux policy "Apply password age policy to existing local accounts"; no minimum where chage has no `-m` (shadow-utils 4.20) |
 //! | Enforce password history | pam_pwhistory `remember` |
 //! | Lockout threshold, reset counter after, lockout duration | pam_faillock `deny`, `fail_interval`, `unlock_time` |
 //! | Allow Administrator account lockout | without it, `admin_group` (sudo or wheel) is never locked |
@@ -35,6 +35,11 @@ use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 
 pub const LOGIN_DEFS: &str = "/etc/login.defs";
+/// openSUSE Tumbleweed and Leap 16 have no /etc/login.defs: shadow-utils reads
+/// /usr/etc/login.defs, then the drop-ins of this directory.
+pub const LOGIN_DEFS_DIR: &str = "/etc/login.defs.d";
+/// lgp's drop-in there, written only when there is no /etc/login.defs.
+pub const LOGIN_DEFS_DROPIN: &str = "/etc/login.defs.d/60-lgp.defs";
 pub const FAILLOCK_CONF: &str = "/etc/security/faillock.conf";
 pub const PWHISTORY_CONF: &str = "/etc/security/pwhistory.conf";
 /// A password age of "never", as Linux spells it.
@@ -109,10 +114,11 @@ pub fn apply(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes)
     note(notes, "LockoutBadCount", ItemOutcome::Applied, "0: accounts are never locked out".into());
     pwquality_notes(ctx, p, notes);
     let min_kept = min_age_kept(ctx, p, st);
-    if let Err(e) = login_defs(ctx, p, st, notes, min_kept) {
-        errors.push(format!("{LOGIN_DEFS}: {e:#}"));
+    let defs = defs_file(ctx.sys);
+    if let Err(e) = login_defs(ctx, p, st, notes, min_kept, defs) {
+        errors.push(format!("{}: {e:#}", defs.unwrap_or(LOGIN_DEFS)));
     }
-    if let Err(e) = aging(ctx, p, st, notes, min_kept) {
+    if let Err(e) = aging(ctx, p, st, notes, min_kept, defs.is_some()) {
         errors.push(format!("password ages: {e:#}"));
     }
     if let Err(e) = pam(ctx, p, st, notes) {
@@ -224,22 +230,51 @@ fn min_age_kept(ctx: &CseCtx, p: &Policy, st: &SecState) -> bool {
     }
 }
 
-/// `PASS_MAX_DAYS` and `PASS_MIN_DAYS`, edited in place; the line each had before
-/// is kept in the state and put back when the setting goes. `PASS_MIN_DAYS` only
-/// where the system keeps a minimum age (`min_kept`).
-fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool) -> Result<()> {
+/// The file lgp sets the password ages of new accounts in: `/etc/login.defs`, else
+/// its drop-in in `/etc/login.defs.d` (openSUSE: shadow-utils reads the vendor
+/// `/usr/etc/login.defs`, then that directory); None when there is neither.
+fn defs_file(sys: &Sys) -> Option<&'static str> {
+    if sys.exists(LOGIN_DEFS) {
+        Some(LOGIN_DEFS)
+    } else if std::fs::metadata(sys.path(LOGIN_DEFS_DIR)).is_ok_and(|m| m.is_dir()) {
+        Some(LOGIN_DEFS_DROPIN)
+    } else {
+        None
+    }
+}
+
+/// login.defs as shadow-utils reads it, for `UID_MIN`, `UID_MAX` and `PASS_WARN_AGE`:
+/// `/etc/login.defs` (else openSUSE's `/usr/etc/login.defs`), then lgp's drop-in.
+pub fn login_defs_text(sys: &Sys) -> String {
+    let mut text = sys.read_etc_or_vendor(LOGIN_DEFS).ok().flatten().map(|(_, t)| t).unwrap_or_default();
+    if !sys.exists(LOGIN_DEFS) {
+        text.push_str(&sys.read_string_opt(LOGIN_DEFS_DROPIN).ok().flatten().unwrap_or_default());
+    }
+    text
+}
+
+/// `PASS_MAX_DAYS` and `PASS_MIN_DAYS` in `file` ([`defs_file`]), edited in place;
+/// the line each had before is kept in the state and put back when the setting goes,
+/// and lgp's drop-in is deleted when it sets nothing. `PASS_MIN_DAYS` only where the
+/// system keeps a minimum age (`min_kept`).
+fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool, file: Option<&str>) -> Result<()> {
     let wanted = [("PASS_MAX_DAYS", p.max_age), ("PASS_MIN_DAYS", p.min_age.filter(|_| min_kept))];
-    let Some(original) = ctx.sys.read_string_opt(LOGIN_DEFS)? else {
+    let Some(file) = file else {
         st.login_defs.clear();
         for (key, v) in wanted {
             if v.is_some() {
                 let setting = if key == "PASS_MAX_DAYS" { "MaximumPasswordAge" } else { "MinimumPasswordAge" };
-                note(notes, setting, ItemOutcome::Skipped, format!("{LOGIN_DEFS} does not exist"));
+                note(notes, setting, ItemOutcome::Skipped, format!("neither {LOGIN_DEFS} nor {LOGIN_DEFS_DIR} exists"));
             }
         }
         return Ok(());
     };
+    let dropin = file == LOGIN_DEFS_DROPIN;
+    let original = ctx.sys.read_string_opt(file)?.unwrap_or_default();
     let mut text = original.clone();
+    if dropin && text.is_empty() {
+        text = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n".into();
+    }
     for (key, v) in wanted {
         match v {
             Some(v) => {
@@ -258,10 +293,16 @@ fn login_defs(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes
             }
         }
     }
-    if text != original {
-        let mode = std::fs::metadata(ctx.sys.path(LOGIN_DEFS)).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
-        ctx.sys.write_file(LOGIN_DEFS, text.as_bytes(), mode)?;
-        ctx.changes.push(format!("edited {LOGIN_DEFS} (PASS_MAX_DAYS, PASS_MIN_DAYS)"));
+    let sets_nothing = text.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
+    if dropin && sets_nothing {
+        if !original.is_empty() {
+            ctx.sys.remove_file(file)?;
+            ctx.changes.push(format!("removed {file}"));
+        }
+    } else if text != original {
+        let mode = std::fs::metadata(ctx.sys.path(file)).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
+        ctx.sys.write_file(file, text.as_bytes(), mode)?;
+        ctx.changes.push(format!("edited {file} (PASS_MAX_DAYS, PASS_MIN_DAYS)"));
     }
     Ok(())
 }
@@ -340,14 +381,15 @@ pub const EXISTING_ACCOUNTS_POLICY: &str = "PasswordAgeExistingAccounts";
 /// account's previous values are recorded and put back when the setting goes. Where
 /// the system keeps no minimum age (`min_kept` false) the minimum is skipped and a
 /// recorded one is forgotten.
-fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool) -> Result<()> {
+fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min_kept: bool, has_defs: bool) -> Result<()> {
     let existing = ctx.settings.policy(EXISTING_ACCOUNTS_POLICY).enabled();
     let (want_min, want_max) = if existing { (p.min_age.filter(|_| min_kept), p.max_age) } else { (None, None) };
     let new_only = "existing local accounts are unchanged (the Linux policy \"Apply password age policy to existing local accounts\" changes them)";
-    if let Some(m) = p.max_age {
+    // Without a login.defs file, login_defs has noted the ages as skipped.
+    if let Some(m) = p.max_age.filter(|_| has_defs) {
         note(notes, "MaximumPasswordAge", ItemOutcome::Applied, format!("{}: PASS_MAX_DAYS {m} for new accounts; {new_only}", days(m)));
     }
-    if let Some(m) = p.min_age {
+    if let Some(m) = p.min_age.filter(|_| has_defs || !min_kept) {
         if min_kept {
             note(notes, "MinimumPasswordAge", ItemOutcome::Applied, format!("{m} days: PASS_MIN_DAYS {m} for new accounts; {new_only}"));
         } else {
@@ -362,7 +404,7 @@ fn aging(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes, min
     if want_max.is_none() && want_min.is_none() && st.aging.is_empty() {
         return Ok(());
     }
-    let defs = ctx.sys.read_string_opt(LOGIN_DEFS)?.unwrap_or_default();
+    let defs = login_defs_text(ctx.sys);
     let (uid_min, uid_max) = (defs_number(&defs, "UID_MIN", 1000).max(1), defs_number(&defs, "UID_MAX", 60000));
     let warn = defs_number(&defs, "PASS_WARN_AGE", 7).max(0);
     let passwd = ctx.sys.read_string_opt("/etc/passwd")?.unwrap_or_default();
