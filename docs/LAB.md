@@ -884,9 +884,10 @@ Rocky Linux 9.9 clients; each cell is both clients, `orchid run` ids in brackets
 | 15: environment variable and proxy | PASS | PASS | PASS | PASS |
 | 16: `leave -U Administrator` | PASS | PASS | PASS | PASS |
 
-**Two domain controllers** (`rows.sh --two-dc 2016`, run #428): dc02 joined as a
-DC in a site `Branch`, rocky01's address in `Branch`, ubu01's in the default site.
-Every row above passes again with both DCs up (both clients), and:
+**Two domain controllers** (`rows.sh --two-dc 2016`): dc02 joined as a DC in a site
+`Branch`, rocky01's address in `Branch`, ubu01's in the default site. First run #428
+(2026-12-16, lgp at 5923c11); re-run on main `b358219` on 2026-12-19, "0 failed".
+Every row above passes again with both DCs up (both clients), and, in the re-run:
 
 | Row | ubu01 (default site, dc01's) | rocky01 (site Branch, dc02's) |
 |---|---|---|
@@ -894,21 +895,37 @@ Every row above passes again with both DCs up (both clients), and:
 | T2: `lgp result` shows that site | PASS (reads from dc01) | PASS (reads from dc02) |
 | T3: a GPO linked to the site `Branch` | PASS (not applied) | PASS (applied) |
 | T4: a GPO made on dc01 reaches dc02 (directory by DRS, SYSVOL by rsync) | PASS | PASS |
-| T5: dc01 stopped, the resolver asks dc02's DNS first: refresh online from dc02 | **FAIL**: `adcli info` timed out after lgp's 30 s, the refresh ran offline; bug `dc-down-slow-dns` | PASS (1 s) |
-| T5b: dc01 stopped, the resolver asks the stopped dc01's DNS first | PASS, but 173 s | PASS, but 145 s |
+| T5: dc01 stopped, the resolver asks dc02's DNS first: refresh online from dc02 | PASS (15 s): `adcli info` 4.0-10.4 s, `lgp update` 6.8-7.8 s | PASS (2 s): `adcli info` 0.8 s, `lgp update` 1.2 s |
+| T5b: dc01 stopped, the resolver asks the stopped dc01's DNS first | PASS, but 126 s: `adcli info` 21.9 s, `lgp update` 117 s | PASS, but 141 s: `adcli info` 9.0-10.0 s, `lgp update` 131-132 s |
 
-T5 fails where the computer's own site has no DC left: `adcli info` took 15 to 35 s
-on ubu01 in these runs (about 1 s on rocky01, whose site DC is up), around lgp's
-30-second limit; most likely adcli waits for the site's stopped DC before it takes
-dc02. Why T5b passed on ubu01 although every lookup waits for the stopped DC first
-(hence two to three minutes) was not established: the timing sits on that limit. Behind Docker's own resolver (127.0.0.11), which asks the
-stopped DC first on every query, both clients ran offline: `rows.sh` points the
-clients' resolver at the DCs directly for T5 and T5b, as a host's resolver would be.
-T5 and T5b were measured before `13bffea` (section 5, *Several domain controllers*,
-row M3b), which bounds each of adcli's connections to a DC; whether it fixes T5 is not
-known until `rows.sh --two-dc` runs again: a stopped container's address may fail fast
-(no ARP answer) rather than wait for SYN retries, and a slow DNS lookup is not bounded
-by it.
+How T5 and T5b were measured: the time in brackets is `rows.sh`'s, one `lgp update` per
+row. A second script then built the same two-DC lab, stopped dc01 and timed, on each
+client, `LDAPNETWORK_TIMEOUT=5 adcli info corp.example.com` (the connect bound lgp
+itself gives adcli at the default network timeout) and `lgp update`: five runs each for
+T5, two for T5b. Every run exited 0, and every refresh was online, "(from
+dc02.corp.example.com)". With both DCs up, `adcli info` took 0.8 s on each client.
+
+T5 failed in the first run, before `13bffea` (section 5, *Several domain controllers*,
+row M3b), which bounds each of adcli's connections to a DC: on ubu01, whose site has no
+DC left, `adcli info` took 15 to 35 s, around lgp's 30-second limit, and the refresh
+ran offline (bug `dc-down-slow-dns`, [#68](https://github.com/ssan9876/lgp/issues/68),
+closed after the re-run). The re-run did **not** reproduce that 15-35 s case, so it is
+not shown fixed either: in this lab the stopped dc01 container's address fails fast (no
+ARP answer), so the slow-DNS case of the report, lookups that wait on a DC that answers
+nothing, does not arise. A DC whose address does not fail fast (dropped packets, a
+router in between) can still make DNS lookups slow, and `13bffea` bounds connections,
+not lookups.
+
+T5b's long updates (117 s on ubu01, 131 s on rocky01, against 7 s and 1.2 s in T5) are
+flagged, not explained by measurement: no step timed out, and the per-lookup cost was
+not timed. The likely cause is the resolver, not a timeout path in lgp: with the
+stopped dc01 first in `resolv.conf`, every name lookup of the refresh asks dc01 first
+and waits for it to fail before dc02 answers, so the cost grows with the number of
+lookups. It needs no task of its own while the refresh stays online, but the margin is
+small: ubu01's `adcli info` took 21.9 s of lgp's 30. Behind Docker's own resolver
+(127.0.0.11), which asks the stopped DC first on every query, both clients ran offline
+in the first run: `rows.sh` points the clients' resolver at the DCs directly for T5 and
+T5b, as a host's resolver would be.
 
 What the Samba lab taught, beyond lgp:
 
