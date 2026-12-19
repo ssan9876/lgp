@@ -36,7 +36,7 @@ marked *safe* rests on.
 
 | Path | Who controls it | lgp assumes | Verdict |
 |---|---|---|---|
-| Files, Folders, Shortcuts targets (`Fs::write`, `chmod`, `unlink`, `mkdirs`, `rmdir`, `delete_tree`) | GPO author (path, `%`-variables); any local user for `/tmp` and other folders others can write to; the user for their home (user scope) | see fsops above | safe, except one filed finding: `chmod` of a root-owned entry with a second hard link in a sticky folder follows it when `fs.protected_hardlinks=0` (task fsops-chmod-hardlink-in-sticky) |
+| Files, Folders, Shortcuts targets (`Fs::write`, `chmod`, `unlink`, `mkdirs`, `rmdir`, `delete_tree`) | GPO author (path, `%`-variables); any local user for `/tmp` and other folders others can write to; the user for their home (user scope) | see fsops above | safe |
 | GPP Files backups `/var/lib/lgp/backup/gpp/<path with %>` (files.rs `save_backup`) | root's | `write_atomic`; name cut to 180 bytes | safe |
 | GPP Files downloads `/var/cache/lgp/gpp-files` (files.rs `fetch`, smbclient `lcd`) | root's; file names from the file server | `remove_dir_all` then `create_dir_all`, 0700 | safe (`remove_dir_all` does not follow links) |
 | Scheduled task units `/etc/systemd/system/<base>.{service,timer}` (`Sys::write_file`) | root's; unit names built from the task name (lower-case letters, digits, `-`) | `root_only` checks the program a root task runs | safe |
@@ -108,7 +108,9 @@ No `cp`, `mv`, `install`, `tee` or `sed -i` is run.
   that is the logon's umask; `pam_umask`'s usual 002 gives 0775 root:root, which still
   only root can write. Every file lgp writes has its mode set explicitly.
 - **`fs.protected_hardlinks=1` and `fs.protected_symlinks=1`** (systemd's defaults). fsops
-  does not rely on them except for the filed hard-link `chmod` finding.
+  does not rely on them: in a folder others can write to, it leaves an existing file with
+  more than one link as it is, and a file it opens there is refused if it is no longer
+  the file that was checked.
 - **Old-lock holders lgp does not recognize**: an older lgp run as root from another
   path than `/usr/sbin/lgp` and the new lgp's own (a tarball unpacked elsewhere) is not
   waited for during the upgrade, so the two may refresh at once.

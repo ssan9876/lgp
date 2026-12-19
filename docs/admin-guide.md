@@ -437,7 +437,8 @@ item does not empty `/etc` or `/home` either).
   escaping, and a deletion removes a link, never its target.
 * **Folders other users can write to** (Computer Configuration): lgp changes and
   deletes only in folders root owns that nobody else can write to, and in a sticky
-  root folder such as `/tmp`, only entries root owns. Elsewhere (a home folder, a
+  root folder such as `/tmp`, only entries root owns. There it leaves an existing file
+  with more than one link as it is, and reports the item as refused. Elsewhere (a home folder, a
   world-writable folder) it only creates new files and folders, exclusively, and
   refuses the rest: use User Configuration for users' files.
 * Every write is atomic (a temporary file renamed into place).
