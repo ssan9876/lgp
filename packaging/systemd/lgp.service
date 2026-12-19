@@ -10,6 +10,10 @@ ExecStart=/usr/sbin/lgp daemon
 Restart=on-failure
 RestartSec=60
 TimeoutStartSec=30min
+# adcli and ldapsearch, run at every refresh and change-watch check, log each
+# SASL GSSAPI step at debug priority (cyrus-sasl on RHEL): ~400 lines an hour.
+# lgp's own lines (stderr) are info, also with -v/-vv or RUST_LOG=debug.
+LogLevelMax=info
 
 [Install]
 WantedBy=multi-user.target
