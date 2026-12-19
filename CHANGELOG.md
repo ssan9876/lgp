@@ -106,6 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, and sudo rules came with a false warning that sudo ignores them. lgp now reads
   the file the program reads (`/etc`'s, else `/usr/etc`'s); the vendor files include
   `/etc/ssh/sshd_config.d` and `/etc/sudoers.d`, so the policies apply.
+- **Trusted Root Certificates on SUSE and Arch**: the policy was "Not applicable" there
+  ("no supported system trust store"), so neither GPO roots nor the AD enterprise roots
+  were trusted. lgp now writes `/etc/pki/trust/anchors/lgp-<sha1>.pem` and runs
+  `update-ca-certificates` on SUSE, and `/etc/ca-certificates/trust-source/anchors/lgp-<sha1>.pem`
+  with `update-ca-trust extract` on Arch.
 - **`ksu`, `run0`, `run_init` and `vlock` are no logon**: on openSUSE Leap 16 and
   Tumbleweed their PAM files include `common-session`, so join added lgp's session
   hook to them, and `ksu <domain user>` or `run0 -u <domain user>` would have applied
