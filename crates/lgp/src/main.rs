@@ -241,7 +241,7 @@ fn run(cli: Cli) -> Result<Exit> {
             for note in &c.unreadable {
                 eprintln!("lgp: warning: left out of the report: {note}");
             }
-            let report = rsop_html::render_html(&c.rsops, &c.unreadable, &rsop_html::HostInfo::read(&sys)?);
+            let report = rsop_html::render_html(&c, &rsop_html::HostInfo::read(&sys)?);
             if rsop_html::write_report(out, &report, &mut exit::Stdout)? {
                 out!("Wrote {}", out.display());
             }
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), Exit::Success);
         let html = std::fs::read_to_string(&out).unwrap();
         assert!(html.contains("LINUX01$") && html.contains("<span class=\"scope\">USER</span> jdoe"), "{html}");
-        assert!(html.contains("<h2>Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
+        assert!(html.contains("<h2 id=\"errors\">Errors</h2>") && html.contains("/var/lib/lgp/rsop/user-broken.json: EOF while parsing"), "{html}");
     }
 
     /// `main` turns an error from `run` into exit 1, so an error here is the command failing.

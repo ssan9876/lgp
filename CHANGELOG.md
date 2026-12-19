@@ -98,6 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp result --user <name> --html` contradicted itself when the computer's saved
+  result was corrupt**: the report listed `machine.json` under Errors and also said, in
+  the computer's place, "No policy has been applied yet". The computer section now says
+  the saved result could not be read, shows the error and links to Errors. With no
+  computer result saved, the note is unchanged; the plain-text `lgp result --user` output
+  is unchanged too.
 - **SELinux mode after a restart and a hand edit of lgp's line** (#44): with SELinux mode
   set to Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart
   (which starts SELinux permissive, from lgp's line), then an edit by hand of lgp's line
