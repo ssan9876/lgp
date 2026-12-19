@@ -283,6 +283,9 @@ policies:
       "Uninstall packages when they leave this list" mirrors the Windows option "Uninstall this application
       when it falls out of the scope of management": packages lgp installed are removed again when they are
       no longer listed or the GPO no longer applies. Packages that were already installed are never removed.
+
+      If you disable or do not configure this policy, lgp installs nothing, and the packages it installed are
+      removed only if "Uninstall packages when they leave this list" was checked.
     elements:
       - { type: list, id: Packages, label: "Packages to install:" }
       - { type: boolean, id: UninstallWhenRemoved, label: "Uninstall packages when they leave this list", default: false }
@@ -295,6 +298,9 @@ policies:
     explain: |
       If you enable this policy, the listed packages are removed if they are installed. A package listed in
       both "Install packages" and "Remove packages" is left installed.
+
+      If you disable or do not configure this policy, lgp removes nothing, and packages it removed are not
+      installed again.
     elements:
       - { type: list, id: Packages, label: "Packages to remove:" }
 
@@ -347,8 +353,8 @@ policies:
       "Always allow SSH" keeps TCP port 22 open even when the default is to block, so a policy mistake
       cannot lock administrators out of remote servers.
 
-      If you disable this policy, the lgp table is removed. Other firewalls (firewalld, ufw) keep working
-      alongside it: traffic must be allowed by all of them.
+      If you disable or do not configure this policy, the lgp table is removed. Other firewalls (firewalld,
+      ufw) keep working alongside it: traffic must be allowed by all of them.
     elements:
       - type: enum
         id: DefaultInbound

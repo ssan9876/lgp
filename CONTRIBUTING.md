@@ -36,7 +36,9 @@ build a test domain.
 Follow [docs/ARCHITECTURE.md, "Adding a policy"](docs/ARCHITECTURE.md#adding-a-policy):
 define it in `policies/linux.yaml`, read it in a client-side extension, add a test that
 enables it, checks the result, clears it and checks that everything was reverted, then
-regenerate the ADMX files (`lgp admx --out admx`) and commit them.
+regenerate the ADMX files (`lgp admx --out admx`) and the policy reference
+(`LGP_BLESS=1 cargo test -p lgp-core policy_doc`, which rewrites
+[docs/policies.md](docs/policies.md)) and commit them.
 
 Policy ids, registry keys and element ids are a stable contract: GPOs store values under
 them, so never rename one that has been released.
