@@ -114,9 +114,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Files and Folders preferences in folders other users can write to** (`/tmp`): lgp no
-  longer reads or changes an existing file with more than one link there (its mode, its
-  content, or deleting it); the item reports it as refused. A file lgp opens there is
-  checked again once open, and refused if it is no longer the file that was checked.
+  longer reads or changes the mode of an existing file with more than one link there; the
+  item reports it as refused. Deleting such a file removes only its name there, and
+  replacing it puts a new file under that name; its other names stay as they are. A file lgp opens there is checked again
+  once open, and refused if it is no longer the file that was checked.
 - **Putting files back after a failed policy write**: when a step fails, lgp puts back
   the files it was changing. It no longer restores set-uid, set-gid or sticky bits or
   group and other write permission, from those files or from the originals it saved, and

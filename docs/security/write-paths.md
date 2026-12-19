@@ -108,9 +108,10 @@ No `cp`, `mv`, `install`, `tee` or `sed -i` is run.
   that is the logon's umask; `pam_umask`'s usual 002 gives 0775 root:root, which still
   only root can write. Every file lgp writes has its mode set explicitly.
 - **`fs.protected_hardlinks=1` and `fs.protected_symlinks=1`** (systemd's defaults). fsops
-  does not rely on them: in a folder others can write to, it leaves an existing file with
-  more than one link as it is, and a file it opens there is refused if it is no longer
-  the file that was checked.
+  does not rely on them: in a folder others can write to, it neither reads nor changes
+  the mode of an existing file with more than one link (replacing or deleting its name
+  leaves the other names as they are), and a file it opens there is refused if it is no
+  longer the file that was checked.
 - **Old-lock holders lgp does not recognize**: an older lgp run as root from another
   path than `/usr/sbin/lgp` and the new lgp's own (a tarball unpacked elsewhere) is not
   waited for during the upgrade, so the two may refresh at once.

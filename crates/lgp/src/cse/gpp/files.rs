@@ -914,6 +914,35 @@ mod tests {
         }
     }
 
+    /// A file lgp created in a sticky folder others can write to, which then
+    /// gained a second link elsewhere: removing the item deletes lgp's name
+    /// only, and the other name keeps its content and mode.
+    #[test]
+    fn removal_completes_when_the_file_gained_another_link() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/tmp")).unwrap();
+        std::fs::set_permissions(h.sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/tmp/app.conf", "U", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        std::fs::hard_link(h.sys.path("/tmp/app.conf"), h.sys.path("/srv/other")).unwrap();
+        let before = mode(&h, "/srv/other");
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert!(h.file("/tmp/app.conf").is_none());
+        assert_eq!(h.file("/srv/other").as_deref(), Some("from gpo"));
+        assert_eq!(mode(&h, "/srv/other"), before);
+        // Done: nothing left to retry at the next refresh.
+        let r = h.run(&Files);
+        assert!(r.items.is_empty(), "{:?}", r.items);
+        assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+    }
+
     #[test]
     fn gpmc_fixture() {
         let mut h = Harness::new();

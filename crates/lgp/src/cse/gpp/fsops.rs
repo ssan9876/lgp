@@ -19,8 +19,10 @@
 //! * **Folders other users can write to** (Computer Configuration): lgp works
 //!   only in folders root owns that no one else can write to. In a sticky one
 //!   that root owns (`/tmp`), it also changes entries root owns, which other
-//!   users cannot rename or delete, except a file with more than one link
-//!   (its other names are outside the folder lgp checked); a file it opens
+//!   users cannot rename or delete. A file there with more than one link (its
+//!   other names are outside the folder lgp checked) keeps its content and
+//!   mode: lgp does not read it or change its mode, but may still replace or
+//!   delete the name, which leaves the other names as they are. A file it opens
 //!   there is checked again on the open file. Anywhere else it only creates new files
 //!   and folders (`O_EXCL`, `O_NOFOLLOW`), and refuses the rest.
 //! * **Writes are atomic**: a temporary file in the same folder, created with
@@ -368,24 +370,32 @@ impl Walk {
         }
     }
 
-    /// May an existing entry `m` (at `shown`) of a folder trusted `dir` be
-    /// read, changed, replaced or deleted? In a shared folder, an entry that
-    /// is not a folder must have one link: other names of it could be anywhere.
+    /// May the name of an existing entry `m` (at `shown`) of a folder trusted
+    /// `dir` be replaced (a rename over it) or deleted? Neither touches the
+    /// file itself, so its other links, if any, keep their content and mode.
     fn may_change(&self, dir: Trust, m: &Meta, shown: &str) -> Result<()> {
         match dir {
             Trust::Trusted => Ok(()),
-            Trust::Shared if self.owned(m) && m.kind != Kind::Dir && m.nlink != 1 => {
-                refuse(format!("refused: {shown} has other links, in a folder other users can write to; lgp leaves it as it is"))
-            }
             Trust::Shared if self.owned(m) => Ok(()),
             _ => refuse(format!("refused: {shown} is in a folder other users can write to; lgp only creates new files there")),
         }
     }
 
+    /// May the file itself of an existing entry `m` be read or have its mode
+    /// changed? As [`Walk::may_change`], and in a shared folder a file must
+    /// have one link: its other names are outside the folder lgp checked.
+    fn may_touch_file(&self, dir: Trust, m: &Meta, shown: &str) -> Result<()> {
+        self.may_change(dir, m, shown)?;
+        if dir == Trust::Shared && m.kind != Kind::Dir && m.nlink != 1 {
+            return refuse(format!("refused: {shown} has other links, in a folder other users can write to; lgp leaves its content and mode as they are"));
+        }
+        Ok(())
+    }
+
     /// Opens the existing entry `name` of `dir` (`O_NOFOLLOW`, `O_NONBLOCK`)
     /// that `judged` (its `lstat`) describes, and checks the open file again,
     /// since the name could point elsewhere by then: it must be the same file,
-    /// and [`Walk::may_change`] must allow the open file. `None`: it is missing.
+    /// and [`Walk::may_touch_file`] must allow the open file. `None`: it is missing.
     fn open_checked(&self, dir: &OwnedFd, trust: Trust, name: &str, judged: &Meta, shown: &str) -> Result<Option<(OwnedFd, Meta)>> {
         let fd = match openat(dir.as_raw_fd(), name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
             Ok(fd) => fd,
@@ -397,7 +407,7 @@ impl Walk {
         if (m.dev, m.ino) != (judged.dev, judged.ino) {
             return refuse(format!("refused: {shown} was replaced by another file after lgp checked it"));
         }
-        self.may_change(trust, &m, shown)?;
+        self.may_touch_file(trust, &m, shown)?;
         Ok(Some((fd, m)))
     }
 
@@ -520,7 +530,7 @@ impl Walk {
 
 fn read_at(w: &Walk, dir: &OwnedFd, trust: Trust, name: &str, shown: &str, max: u64) -> Result<Option<(Vec<u8>, Meta)>> {
     let Some(m) = io_ctx(lstat_at(dir, name), || format!("cannot stat {shown}"))? else { return Ok(None) };
-    w.may_change(trust, &m, shown)?;
+    w.may_touch_file(trust, &m, shown)?;
     let Some((fd, meta)) = w.open_checked(dir, trust, name, &m, shown)? else { return Ok(None) };
     if meta.kind != Kind::File {
         bail!("{shown} is not a regular file");
@@ -789,7 +799,7 @@ impl<'a> Fs<'a> {
         self.run(move |w| {
             let (dir, trust) = w.open_dir(&parent, None, &mut Vec::new())?;
             let m = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?.with_context(|| format!("{shown} is not there"))?;
-            w.may_change(trust, &m, &shown)?;
+            w.may_touch_file(trust, &m, &shown)?;
             let (fd, now) = w.open_checked(&dir, trust, &leaf, &m, &shown)?.with_context(|| format!("{shown} is not there"))?;
             if !matches!(now.kind, Kind::File | Kind::Dir) {
                 bail!("{shown} is not a file or folder");
@@ -1205,33 +1215,47 @@ mod tests {
     }
 
     /// A file with more than one link in a sticky folder others can write to:
-    /// its other names are outside what lgp judged, so it is left as it is.
+    /// its other names are outside what lgp judged, so the file's content and
+    /// mode are left as they are. Its name may still be replaced or deleted.
     #[test]
-    fn files_with_other_links_in_shared_folders_are_left_alone() {
+    fn files_with_other_links_in_shared_folders_keep_content_and_mode() {
         let (_d, sys, _) = testing::sys();
         let fs = Fs::new(&sys, None);
         fs.mkdirs("/tmp", 0o755).unwrap();
         std::fs::set_permissions(sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
         fs.write("/srv/keep/data", b"keep", 0o640, None).unwrap();
-        std::fs::hard_link(sys.path("/srv/keep/data"), sys.path("/tmp/data")).unwrap();
+        let link = |name: &str| std::fs::hard_link(sys.path("/srv/keep/data"), sys.path(name)).unwrap();
         let mode = || format!("{:o}", std::fs::metadata(sys.path("/srv/keep/data")).unwrap().permissions().mode() & 0o7777);
+        let kept = |after: &str| {
+            assert_eq!(mode(), "640", "after {after}: the other name's mode is kept");
+            assert_eq!(std::fs::read_to_string(sys.path("/srv/keep/data")).unwrap(), "keep", "after {after}");
+        };
 
-        let tries = [
-            ("chmod", fs.chmod("/tmp/data", 0o666).err()),
-            ("read", fs.read("/tmp/data", MAX_FILE).err()),
-            ("write", fs.write("/tmp/data", b"changed", 0o666, None).err()),
-            ("unlink", fs.unlink("/tmp/data").err()),
-        ];
-        assert_eq!(mode(), "640", "the other name's mode is kept");
-        assert_eq!(std::fs::read_to_string(sys.path("/srv/keep/data")).unwrap(), "keep");
+        // The file itself: neither read nor its mode changed.
+        link("/tmp/data");
+        let tries = [("chmod", fs.chmod("/tmp/data", 0o666).err()), ("read", fs.read("/tmp/data", MAX_FILE).err())];
+        kept("chmod and read");
         for (op, e) in tries {
             let e = e.unwrap_or_else(|| panic!("{op} of /tmp/data went ahead"));
             assert!(refusal(&e).is_some_and(|r| r.contains("/tmp/data has other links")), "{op}: {e:#}");
         }
+
+        // The name: replaced (a new file renamed over it) or deleted, the other name untouched.
+        fs.write("/tmp/data", b"changed", 0o600, None).unwrap();
+        kept("write");
+        assert_eq!(std::fs::read_to_string(sys.path("/tmp/data")).unwrap(), "changed");
+        assert_eq!(std::fs::metadata(sys.path("/tmp/data")).unwrap().nlink(), 1, "a new file");
+        link("/tmp/gone");
+        assert!(fs.unlink("/tmp/gone").unwrap());
+        kept("unlink");
+        assert!(!sys.path("/tmp/gone").exists());
+        link("/tmp/swept");
         let d = fs.delete_tree("/tmp", DeleteOptions { files: true, ..Default::default() }).unwrap();
-        assert!(d.removed == 0 && d.refused.len() == 1 && d.refused[0].contains("/tmp/data has other links"), "{d:?}");
-        assert_eq!(std::fs::metadata(sys.path("/tmp/data")).unwrap().nlink(), 2, "both names are still there");
+        assert!(d.removed == 2 && d.refused.is_empty() && d.errors.is_empty(), "{d:?}");
+        kept("delete_tree");
+        assert_eq!(std::fs::metadata(sys.path("/srv/keep/data")).unwrap().nlink(), 1);
         // In a folder no one else can write to, the links are the trusted owner's: unchanged.
+        link("/srv/keep/second");
         fs.chmod("/srv/keep/data", 0o600).unwrap();
         assert_eq!(mode(), "600");
 
