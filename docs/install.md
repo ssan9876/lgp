@@ -25,8 +25,8 @@ Upgrading: [upgrading.md](upgrading.md). What is tested and supported:
 |---|---|---|---|
 | Debian, Ubuntu, Mint, ... | Debian 12 and 13, Ubuntu 22.04 and 24.04 | automatic | automatic (`pam-auth-update`) |
 | RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9, AlmaLinux 10, Fedora 45 | automatic | automatic (`authselect` custom profile) |
-| SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
-| Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
+| SUSE, openSUSE | openSUSE Leap 16.0 (SELinux enforcing) and Tumbleweed 20261216, from the `.rpm` ([LAB.md](LAB.md#distribution-matrix)); Tumbleweed needs the SELinux workaround below | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
+| Arch and derivatives | — (Arch Linux 2026-12-15 got as far as the join: [LAB.md](LAB.md#distribution-matrix)) | automatic, after [adcli from the AUR](https://aur.archlinux.org/packages/adcli) (it is not in Arch's repositories; join stops and says so) | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
 | Others | — | install adcli, sssd, krb5, ldapsearch, smbclient yourself (`--no-install`) | manual |
 
 On SUSE and Arch, `lgp join` adds its PAM lines itself, each block after a comment
@@ -47,6 +47,18 @@ line starting `# lgp:`, and `lgp leave` takes out exactly those lines:
   `pam-config -d` for what join turned on; a `pam-config` that fails stops the join, as
   `authselect` does on RHEL. Without `/etc/nsswitch.conf` (Tumbleweed,
   Leap 16), join writes one from `/usr/etc/nsswitch.conf` with `sss`, and leave deletes it.
+
+  **Tumbleweed with SELinux** (selinux-policy 20261211, sssd 2.13.2): the policy does not
+  let SSSD read the `/etc/krb5.conf.d/crypto-policies` link (`sssd_t` reading an
+  `lnk_file` labeled `krb5_conf_t`), so SSSD does not start ("Included profile file could
+  not be read") and `lgp join` stops at `systemctl restart sssd`. Until openSUSE's policy
+  allows it, add a local module before the join (Leap 16 labels the link `etc_t` and
+  needs nothing):
+
+  ```bash
+  echo '(allow sssd_t krb5_conf_t (lnk_file (read getattr)))' > sssd-krb5-conf-link.cil
+  sudo semodule -i sssd-krb5-conf-link.cil
+  ```
 - **Arch**: lgp's two session lines at the end of `/etc/pam.d/system-login` (every logon:
   login, sshd and display managers include it); in `/etc/pam.d/system-auth`, pam_sss first
   in auth, account and password, each after a pam_localuser line that skips it for users
