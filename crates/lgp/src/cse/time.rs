@@ -15,6 +15,10 @@
 //! and timesyncd (5 s) accept by default: Windows members take time from it
 //! anyway, so lgp allows 16 s for DCs. Listed servers keep the defaults.
 //!
+//! On openSUSE (Leap 16, Tumbleweed) chronyd reads `/usr/etc/chrony.conf`, a vendor
+//! file lgp never writes: lgp's files go to `/etc/chrony.d`, and a vendor confdir
+//! file is turned off by a copy of the same name there (see [`chrony_files`]).
+//!
 //! A sources file alone is reloaded (`chronyc reload sources`); any other change
 //! restarts the service, if it runs (`systemctl try-restart`). A reload that
 //! failed is tried again at the next refresh.
@@ -38,8 +42,10 @@ pub const W32TIME_PARAMETERS: &str = r"Software\Policies\Microsoft\W32time\Param
 pub const TIMESYNCD_DROPIN: &str = "/etc/systemd/timesyncd.conf.d/60-lgp.conf";
 const TIMESYNCD: [&str; 2] = ["/usr/lib/systemd/systemd-timesyncd", "/lib/systemd/systemd-timesyncd"];
 const TIMESYNCD_UNIT: &str = "systemd-timesyncd";
-/// chrony's configuration file and service: Debian's layout, then RHEL's.
-const CHRONY: [(&str, &str); 2] = [("/etc/chrony/chrony.conf", "chrony"), ("/etc/chrony.conf", "chronyd")];
+/// chrony's configuration file and service: Debian's layout, RHEL's, then
+/// openSUSE's vendor file (Leap 16, Tumbleweed: chronyd reads it while there is no
+/// `/etc/chrony.conf`), which lgp reads but never writes.
+const CHRONY: [(&str, &str); 3] = [("/etc/chrony/chrony.conf", "chrony"), ("/etc/chrony.conf", "chronyd"), ("/usr/etc/chrony.conf", "chronyd")];
 /// Put in front of a distribution's `pool` or `server` line that lgp turns off.
 pub const OFF_MARK: &str = "#lgp-off: ";
 /// Starts what lgp appends to a chrony.conf without a directory for it.
@@ -275,10 +281,18 @@ fn timesyncd_file(hosts: &[String], keep: bool, dcs: bool) -> DesiredFile {
 /// in the confdir, else the configuration file (a sources file takes only
 /// sources); unless `keep`, the distribution's sources in all of them commented
 /// out. Edited files are built from their originals.
-fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool, dcs: bool) -> Result<Vec<DesiredFile>> {
+///
+/// A vendor file or directory (below `/usr`, openSUSE's `/usr/etc`) is never
+/// written: lgp's files go to the first confdir below `/etc`, and a vendor confdir
+/// file with the distribution's servers is turned off by a copy of the same name
+/// there, which chrony reads instead (it takes each name once, from the first
+/// confdir that has it).
+fn chrony_files(ctx: &mut CseCtx, conf: &str, hosts: &[String], keep: bool, dcs: bool) -> Result<Vec<DesiredFile>> {
     // Without lgp's edits, should the original be the managed copy (a lost backup).
     let original = uncomment(text(ctx.original(conf)?).split(SERVERS_BLOCK).next().unwrap_or_default());
-    let (sourcedir, confdir) = chrony_dirs(&original);
+    let (sourcedir, confdirs) = chrony_dirs(&original);
+    let sourcedir = sourcedir.filter(|d| !vendor(d));
+    let confdir = confdirs.iter().find(|d| !vendor(d)).cloned();
     let servers: String = hosts.iter().map(|h| format!("server {h} iburst\n")).collect();
     let distance = if dcs { format!("maxdistance {DC_MAX_DISTANCE}\n") } else { String::new() };
     let head = header("#", "time servers");
@@ -301,9 +315,8 @@ fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool, dcs: boo
     }
     let mut main = if keep { original.clone() } else { comment_sources(&original) };
     if !keep {
-        for (dir, ext, ours) in [(&sourcedir, ".sources", SOURCES_NAME), (&confdir, ".conf", CONFDIR_NAME)] {
-            let Some(dir) = dir else { continue };
-            for path in files_in(ctx.sys, dir, ext, ours) {
+        if let Some(dir) = &sourcedir {
+            for path in files_in(ctx.sys, dir, ".sources", SOURCES_NAME) {
                 let before = uncomment(&text(ctx.original(&path)?));
                 let off = comment_sources(&before);
                 if off != before {
@@ -311,8 +324,36 @@ fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool, dcs: boo
                 }
             }
         }
+        // Each name once, from the first confdir that has it, as chrony reads them.
+        let mut seen = BTreeSet::new();
+        for (i, dir) in confdirs.iter().enumerate() {
+            for path in files_in(ctx.sys, dir, ".conf", CONFDIR_NAME) {
+                let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+                if !vendor(dir) && ctx.state.files.get(&path).is_some_and(|m| m.backup.is_none()) {
+                    continue; // lgp's copy of a vendor file: made again below
+                }
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let before = uncomment(&text(if vendor(dir) { ctx.sys.read_opt(&path)? } else { ctx.original(&path)? }));
+                let off = comment_sources(&before);
+                if off == before {
+                    continue;
+                }
+                if !vendor(dir) {
+                    files.push(DesiredFile::new(&path, off, mode_of(ctx.sys, &path)));
+                } else if let Some(etc) = confdir.as_ref().filter(|e| confdirs.iter().position(|d| d == *e) < Some(i)) {
+                    files.push(DesiredFile::new(format!("{etc}/{name}"), off, mode_of(ctx.sys, &path)));
+                } else {
+                    ctx.warnings.push(format!("the distribution's time servers in {path} stay: lgp does not write below /usr"));
+                }
+            }
+        }
     }
     if !block.is_empty() {
+        if vendor(conf) {
+            bail!("chrony reads {conf}, which names no confdir below /etc for lgp's servers: time servers not set");
+        }
         if !main.is_empty() && !main.ends_with('\n') {
             main.push('\n');
         }
@@ -320,29 +361,37 @@ fn chrony_files(ctx: &CseCtx, conf: &str, hosts: &[String], keep: bool, dcs: boo
         main.push_str(&block);
     }
     if main != original {
-        files.push(DesiredFile::new(conf, main, mode_of(ctx.sys, conf)));
+        if vendor(conf) {
+            ctx.warnings.push(format!("the distribution's time servers in {conf} stay: lgp does not write below /usr"));
+        } else {
+            files.push(DesiredFile::new(conf, main, mode_of(ctx.sys, conf)));
+        }
     }
     Ok(files)
 }
 
-/// The first `sourcedir` and `confdir` of a chrony configuration, other than
-/// run-time directories such as DHCP's `/run/chrony-dhcp`.
-fn chrony_dirs(conf: &str) -> (Option<String>, Option<String>) {
-    let (mut sourcedir, mut confdir) = (None, None);
+/// A vendor file or directory, which lgp never writes (openSUSE's `/usr/etc`).
+fn vendor(path: &str) -> bool {
+    path.starts_with("/usr/")
+}
+
+/// The first `sourcedir` of a chrony configuration and the directories of its
+/// first `confdir` (in order: openSUSE's `confdir /etc/chrony.d /usr/etc/chrony.d`),
+/// other than run-time directories such as DHCP's `/run/chrony-dhcp`.
+fn chrony_dirs(conf: &str) -> (Option<String>, Vec<String>) {
+    let (mut sourcedir, mut confdirs) = (None, Vec::new());
     for line in conf.lines() {
         let mut words = line.split_whitespace();
-        let (Some(key), Some(dir)) = (words.next(), words.next()) else { continue };
-        if !dir.starts_with('/') || dir.starts_with("/run") || dir.starts_with("/var/run") {
-            continue;
-        }
-        let dir = dir.trim_end_matches('/').to_owned();
+        let key = words.next();
+        let dirs: Vec<String> =
+            words.filter(|d| d.starts_with('/') && !d.starts_with("/run") && !d.starts_with("/var/run")).map(|d| d.trim_end_matches('/').to_owned()).collect();
         match key {
-            "sourcedir" if sourcedir.is_none() => sourcedir = Some(dir),
-            "confdir" if confdir.is_none() => confdir = Some(dir),
+            Some("sourcedir") if sourcedir.is_none() => sourcedir = dirs.into_iter().next(),
+            Some("confdir") if confdirs.is_empty() => confdirs = dirs,
             _ => {}
         }
     }
-    (sourcedir, confdir)
+    (sourcedir, confdirs)
 }
 
 /// `text` with its `pool` and `server` lines commented out with [`OFF_MARK`].

@@ -106,6 +106,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, and sudo rules came with a false warning that sudo ignores them. lgp now reads
   the file the program reads (`/etc`'s, else `/usr/etc`'s); the vendor files include
   `/etc/ssh/sshd_config.d` and `/etc/sudoers.d`, so the policies apply.
+- **Time servers on openSUSE Tumbleweed and Leap 16**: chronyd reads
+  `/usr/etc/chrony.conf` there (there is no `/etc/chrony.conf`), so lgp found no chrony,
+  warned "neither chrony nor systemd-timesyncd is installed" and set no time servers.
+  lgp now finds the vendor file, writes its servers to `/etc/chrony.d/lgp.conf`, and,
+  when the distribution's servers are to go, writes a copy of
+  `/usr/etc/chrony.d/pool.conf` with its pool commented out as
+  `/etc/chrony.d/pool.conf`, which chrony reads instead; nothing below `/usr` is written,
+  and leave deletes both.
 - **Trusted Root Certificates on SUSE and Arch**: the policy was "Not applicable" there
   ("no supported system trust store"), so neither GPO roots nor the AD enterprise roots
   were trusted. lgp now writes `/etc/pki/trust/anchors/lgp-<sha1>.pem` and runs
