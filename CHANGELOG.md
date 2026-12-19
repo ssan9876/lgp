@@ -106,6 +106,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refresh that could not read the domain undid every domain GPO when the saved result
+  was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
+  no result. That covers a damaged one, and one a newer lgp wrote (a higher
+  `schema_version`, after a downgrade). Offline, that left it no cached GPOs to apply
+  again, so the extensions reverted everything those GPOs had set. On a joined computer,
+  such a refresh now stops before any extension runs and changes nothing. The error gives
+  why the domain could not be read and names the file. A refresh with the domain
+  reachable replaces the file, as before; for a newer one, upgrading lgp works too. A user
+  refresh builds on the computer's result (loopback processing, slow link settings, the
+  computer for item-level targeting). It now stops on an unreadable computer result,
+  online too, and names `sudo lgp update`, which replaces it. The daemon names newer
+  results once at start. Online, and on a computer not joined to a domain, an unreadable
+  result is still treated as absent and replaced. See
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#5-files-and-paths), "Caches".
 - **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
   `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
   but the next refresh found the files already in place and did not reload, and nor did

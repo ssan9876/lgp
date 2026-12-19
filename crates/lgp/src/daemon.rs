@@ -86,6 +86,9 @@ fn random() -> u64 {
 pub fn run(sys: &Sys) -> Result<()> {
     log::info!("lgp daemon started");
     upgrade_join_setup(sys);
+    if let Some(notice) = newer_results_notice(sys) {
+        log::error!("{notice}");
+    }
     let watched = Mutex::new(Watched::default());
     std::thread::scope(|scope| {
         scope.spawn(|| supervise("the session watch", RESTART_PAUSE, None, || crate::sessions::watch(sys)));
@@ -120,6 +123,22 @@ fn upgrade_join_setup(sys: &Sys) {
     } else {
         log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}");
     }
+}
+
+/// At start, once: the saved results a newer lgp wrote (a downgrade), and what
+/// they stop until they are replaced (each such refresh fails with its own error).
+fn newer_results_notice(sys: &Sys) -> Option<String> {
+    let mut newer: Vec<String> =
+        rsop::keys(sys).ok()?.iter().filter_map(|k| rsop::load(sys, k).err()?.downcast::<rsop::NewerResult>().ok()).map(|n| n.path).collect();
+    newer.sort();
+    (!newer.is_empty()).then(|| {
+        format!(
+            "results saved by a newer lgp: {}. Until a refresh with the domain reachable replaces each, or lgp is upgraded again, \
+             refreshes that cannot read the domain stop before they change anything, and user refreshes stop while the \
+             computer's is one of them",
+            newer.join(", ")
+        )
+    })
 }
 
 /// How long a thread that stopped waits before it starts again.
@@ -764,6 +783,21 @@ pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u3
 pub(crate) mod tests {
     use super::*;
     use crate::sys::testing;
+
+    /// rsop-newer-refresh: the daemon names the results a newer lgp saved once,
+    /// at start; a damaged or current one is not named (a cache, rebuilt).
+    #[test]
+    fn the_daemon_names_results_a_newer_lgp_saved() {
+        let (_d, sys, _fake) = testing::sys();
+        assert_eq!(newer_results_notice(&sys), None);
+        let newer = format!(r#"{{"schema_version": {}, "a_newer_field": true}}"#, rsop::SCHEMA_VERSION + 1);
+        sys.write_file("/var/lib/lgp/rsop/user-jdoe.json", newer.as_bytes(), 0o644).unwrap();
+        sys.write_file("/var/lib/lgp/rsop/machine.json", newer.as_bytes(), 0o644).unwrap();
+        sys.write_file("/var/lib/lgp/rsop/user-broken.json", b"{", 0o644).unwrap();
+        let notice = newer_results_notice(&sys).unwrap();
+        assert!(notice.starts_with("results saved by a newer lgp: /var/lib/lgp/rsop/machine.json, /var/lib/lgp/rsop/user-jdoe.json. Until"), "{notice}");
+        assert!(!notice.contains("user-broken"), "{notice}");
+    }
 
     #[test]
     fn delays() {
