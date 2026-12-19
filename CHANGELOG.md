@@ -106,6 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, and sudo rules came with a false warning that sudo ignores them. lgp now reads
   the file the program reads (`/etc`'s, else `/usr/etc`'s); the vendor files include
   `/etc/ssh/sshd_config.d` and `/etc/sudoers.d`, so the policies apply.
+- **`lgp join` on Arch Linux stopped at `pacman -S ... adcli`** ("target not found"):
+  adcli is not in Arch's repositories, only in the AUR, and `pacman -S` refuses it even
+  when it is installed from there. Join now leaves out the packages already installed
+  (`pacman -Q`), takes an adcli from the AUR or built by hand, and without one stops
+  before pacman runs, naming https://aur.archlinux.org/packages/adcli.
 - **Time servers on openSUSE Tumbleweed and Leap 16**: chronyd reads
   `/usr/etc/chrony.conf` there (there is no `/etc/chrony.conf`), so lgp found no chrony,
   warned "neither chrony nor systemd-timesyncd is installed" and set no time servers.

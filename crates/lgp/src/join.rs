@@ -121,6 +121,33 @@ pub fn required_packages(family: Family) -> Vec<&'static str> {
     }
 }
 
+/// Where Arch Linux users get adcli, which is not in Arch's repositories.
+pub const ARCH_ADCLI: &str = "https://aur.archlinux.org/packages/adcli";
+
+/// The packages join installs: [`required_packages`], on Arch without those
+/// already installed. Arch has adcli only in the AUR, and `pacman -S` refuses it
+/// ("target not found") whether it is installed or not: an adcli from the AUR (or
+/// built by hand) is left out, and without one join stops and says where to get it.
+fn packages_to_install(sys: &Sys, distro: &Distro) -> Result<Vec<String>> {
+    let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
+    if distro.family != Family::Arch {
+        return Ok(pkgs);
+    }
+    let mut missing = Vec::new();
+    for p in pkgs {
+        if !distro.package_installed(sys, &p)? {
+            missing.push(p);
+        }
+    }
+    if missing.iter().any(|p| p == "adcli") {
+        if !sys.have("adcli") {
+            bail!("adcli is not in Arch Linux's repositories: install it from the AUR ({ARCH_ADCLI}), then run `lgp join` again");
+        }
+        missing.retain(|p| p != "adcli");
+    }
+    Ok(missing)
+}
+
 /// Installed by join on Debian but not a .deb dependency (AC4): krb5-user pulls
 /// krb5-config, whose debconf question about the default realm would stop
 /// `apt install ./lgp*.deb` for input. Join installs it non-interactively.
@@ -251,15 +278,17 @@ pub fn join(sys: &Sys, args: &JoinArgs) -> Result<()> {
     let before = before_first_attempt(sys, distro.family)?;
 
     if !args.no_install {
-        let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
-        if pkgs.is_empty() {
+        if required_packages(distro.family).is_empty() {
             println!(
                 "    unknown distribution {:?}: install adcli, sssd (with the AD provider), MIT Kerberos clients, ldapsearch and smbclient yourself",
                 distro.id
             );
         } else {
-            step(&format!("Installing {}", pkgs.join(" ")));
-            distro.install_packages(sys, &pkgs)?;
+            let pkgs = packages_to_install(sys, &distro)?;
+            if !pkgs.is_empty() {
+                step(&format!("Installing {}", pkgs.join(" ")));
+                distro.install_packages(sys, &pkgs)?;
+            }
         }
     }
     let missing: Vec<&str> = ["adcli", "kinit", "ldapsearch", "smbclient", "sssd"].into_iter().filter(|p| !sys.have(p)).collect();
@@ -810,6 +839,36 @@ pub fn leave(sys: &Sys, args: &LeaveArgs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::sys::testing::{self, install};
+
+    /// The lab on Arch Linux (cloud image 2026-12-15): `lgp join` stopped at
+    /// "pacman -S ... adcli: error: target not found: adcli". adcli is in the AUR
+    /// only; join now says so before pacman runs, and leaves out what is installed,
+    /// an adcli from the AUR included.
+    #[test]
+    fn arch_gets_adcli_from_the_aur() {
+        let (_d, sys, fake) = testing::sys();
+        let arch = Distro::from_os_release("ID=arch\nNAME=\"Arch Linux\"");
+        fake.respond("pacman -Q", 1, "");
+        let e = format!("{:#}", packages_to_install(&sys, &arch).unwrap_err());
+        assert!(e.contains("install it from the AUR") && e.contains(ARCH_ADCLI), "{e}");
+        assert!(!fake.ran("pacman -S"), "nothing installed before it stops");
+
+        // adcli built from the AUR, sssd already there: the rest, from pacman.
+        fake.respond("pacman -Q adcli", 0, "adcli 0.9.2-2");
+        fake.respond("pacman -Q sssd", 0, "sssd 2.13.2-1");
+        install(&sys, "adcli");
+        assert_eq!(packages_to_install(&sys, &arch).unwrap(), ["krb5", "openldap", "smbclient", "cifs-utils"]);
+        // adcli built by hand (no package): the program is enough.
+        fake.respond("pacman -Q adcli", 1, "");
+        assert!(!packages_to_install(&sys, &arch).unwrap().contains(&"adcli".to_owned()));
+        // Everything installed: nothing to install.
+        fake.respond("pacman -Q", 0, "x 1");
+        assert!(packages_to_install(&sys, &arch).unwrap().is_empty());
+
+        // Other families: the whole list, as before.
+        let debian = Distro::from_os_release("ID=debian");
+        assert_eq!(packages_to_install(&sys, &debian).unwrap(), required_packages(Family::Debian));
+    }
 
     /// Leave's output, per extension: the error first, then the changes, then the
     /// warnings, so what the revert left in place is named after what it did.
