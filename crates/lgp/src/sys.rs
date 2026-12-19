@@ -281,17 +281,17 @@ impl Sys {
     }
 }
 
-/// Atomically replaces `path` with `content` and sets its mode. The temp file
-/// next to it is made new (`O_EXCL|O_NOFOLLOW`) after whatever has its name is
-/// unlinked, so a symlink, fifo or hard link left there is never written
-/// through; a failed write removes it and leaves `path` as it was.
+/// [`write_atomic_as`] with no owner: the file is lgp's own.
 pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     write_atomic_as(path, content, mode, None)
 }
 
-/// [`write_atomic`], the new file given to `owner` (uid, gid) before it takes
-/// `path`'s name. When it cannot be given (lgp is not root), nothing is
-/// written: `path` is left as it was and the error returned.
+/// Atomically replaces `path` with `content` and sets its mode. The temp file
+/// next to it is made new (`O_EXCL|O_NOFOLLOW`) after whatever has its name is
+/// unlinked, so a symlink, fifo or hard link left there is never written
+/// through; a failed write removes it and leaves `path` as it was. With an
+/// `owner` (uid, gid), the temp file is given to it before it takes `path`'s
+/// name; when it cannot be (lgp is not root), `path` is left as it was.
 pub fn write_atomic_as(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path.parent().context("path has no parent")?;
