@@ -105,8 +105,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   said the new ones applied. lgp now records the failed reload and tries it again at
   every refresh and at `lgp leave` until it succeeds, as it does for journald, the time
   service and automatic updates (`lgp leave` names it while it is owed). With neither
-  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts. A
-  configuration `sshd -t` rejects is still never loaded.
+  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts.
+  Each retry first checks the configuration with `sshd -t`, since `sshd_config` may have
+  been edited since lgp wrote its drop-in: a configuration `sshd -t` rejects is never
+  loaded, and the reload stays owed until it passes.
 - **SELinux mode after a restart and a hand edit of lgp's line** (#44): with SELinux mode
   set to Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart
   (which starts SELinux permissive, from lgp's line), then an edit by hand of lgp's line

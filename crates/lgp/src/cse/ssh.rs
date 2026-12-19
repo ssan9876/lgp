@@ -28,6 +28,16 @@ struct SshState {
     reload_pending: Option<String>,
 }
 
+/// `sshd -t`: fails, naming `what` it rejected, when sshd could not load its configuration.
+fn validate(sys: &Sys, what: &str) -> Result<()> {
+    ensure_privsep_dir(sys)?;
+    let out = sys.query(Cmd::new("sshd").arg("-t"))?;
+    if !out.ok() {
+        bail!("sshd rejected {what}: {}", out.error_text());
+    }
+    Ok(())
+}
+
 /// Makes the running sshd read its configuration: reloads the unit that is
 /// active, `sshd` (RHEL, SUSE, Arch) or `ssh` (Debian family). With neither
 /// active there is nothing to reload: sshd reads the files when it starts.
@@ -168,17 +178,15 @@ impl Cse for Ssh {
             files.push(DesiredFile::new(DROPIN, format!("{}{}\n", header("#", "SSH Server policies"), lines.join("\n")), 0o644));
         }
 
-        let changed = ctx.sync_files_validated(&files, &|sys| {
-            ensure_privsep_dir(sys)?;
-            let out = sys.query(Cmd::new("sshd").arg("-t"))?;
-            if !out.ok() {
-                bail!("sshd rejected the GPO settings, previous configuration kept: {}", out.error_text());
-            }
-            Ok(())
-        })?;
+        let changed = ctx.sync_files_validated(&files, &|sys| validate(sys, "the GPO settings, previous configuration kept"))?;
         // A config `sshd -t` rejected returned above: the previous one is kept,
         // so there is nothing new to load (and a pending reload stays pending).
         if changed || st.reload_pending.is_some() {
+            if !changed {
+                // Checked when lgp wrote it, but sshd_config may have been edited
+                // since, and a reload (SIGHUP) re-executes sshd into whatever it reads.
+                validate(ctx.sys, "its configuration, reload not run (tried again at the next refresh)")?;
+            }
             let reloaded = reload(ctx);
             st.reload_pending = crate::state::reload_pending(&reloaded);
             ctx.state.cse_set(ID, &st);
@@ -355,6 +363,68 @@ mod tests {
         h.fake.respond("sshd -t", 255, "");
         assert_eq!(h.run(&Ssh).status, CseStatus::Error);
         assert_eq!((reloads(&h), pending(&h).as_deref()), (0, Some("earlier")));
+    }
+
+    /// A pending reload with the drop-in unchanged checks the config first: after
+    /// sshd_config was broken by hand, neither a refresh nor `lgp leave` reloads
+    /// (a SIGHUP would re-execute sshd into a config it cannot read); the reload stays owed.
+    #[test]
+    fn a_pending_reload_is_not_run_into_a_config_sshd_rejects() {
+        let mut h = harness();
+        active(&h, Some("sshd"));
+        h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
+        h.fake.respond("systemctl reload sshd", 1, "");
+        assert_eq!(h.run(&Ssh).status, CseStatus::Error);
+        let owed = pending(&h);
+        assert!(owed.is_some());
+        h.fake.respond("systemctl reload sshd", 0, "");
+        h.fake.respond("sshd -t", 255, "");
+        let tests = |h: &Harness| h.fake.commands().iter().filter(|c| c.starts_with("sshd -t")).count();
+        let before = tests(&h);
+
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(r.detail.as_deref().is_some_and(|d| d.contains("sshd rejected its configuration")), "{r:?}");
+        assert_eq!((tests(&h), reloads(&h), pending(&h)), (before + 1, 1, owed));
+    }
+
+    /// The same at `lgp leave`, with the drop-in already removed (the reload
+    /// after its removal failed): leave changes no file, checks, and does not reload.
+    #[test]
+    fn leave_does_not_run_a_pending_reload_into_a_config_sshd_rejects() {
+        let mut h = harness();
+        active(&h, Some("ssh"));
+        h.enable("SshX11Forwarding", &[]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        h.clear();
+        h.fake.respond("systemctl reload ssh", 1, "");
+        assert_eq!(h.run(&Ssh).status, CseStatus::Error);
+        assert!(h.file(DROPIN).is_none() && pending(&h).is_some());
+        h.state.save(&h.sys).unwrap();
+
+        h.fake.respond("systemctl reload ssh", 0, "");
+        h.fake.respond("sshd -t", 255, "");
+        let tests = |h: &Harness| h.fake.commands().iter().filter(|c| c.starts_with("sshd -t")).count();
+        let before = tests(&h);
+        let results = crate::engine::Engine::new(&h.sys, Some(&h.cfg)).revert_all(Scope::Machine, None).unwrap();
+        let ours = results.iter().find(|r| r.id == ID).unwrap();
+        assert_eq!(ours.status, CseStatus::Error, "{ours:?}");
+        assert!(ours.detail.as_deref().is_some_and(|d| d.contains("sshd rejected its configuration")), "{ours:?}");
+        assert_eq!(tests(&h), before + 1);
+        assert_eq!(reloads(&h), 2, "the first reload and the failed one; none at leave");
+        let st = crate::state::State::load(&h.sys).unwrap();
+        assert!(st.cse.get(ID).is_some_and(crate::state::holds_records), "{:?}", st.cse.get(ID));
+    }
+
+    /// OpenSSH server removed while a reload was owed: no sshd to reload, the record goes.
+    #[test]
+    fn no_sshd_installed_clears_pending() {
+        let mut h = Harness::new();
+        h.state.cse_set(ID, &serde_json::json!({"reload_pending": "`systemctl reload ssh` failed: x"}));
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::NotApplicable, "{r:?}");
+        assert_eq!(reloads(&h), 0);
+        assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
     }
 
     /// The record both ways: a state from before ssh had one (no record) reads
