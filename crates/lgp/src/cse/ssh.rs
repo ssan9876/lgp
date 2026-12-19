@@ -2,7 +2,8 @@
 //!
 //! sshd uses the first value it reads for each keyword, and distributions
 //! include `sshd_config.d/*.conf` at the top of `sshd_config`, so `00-lgp.conf`
-//! takes precedence over local settings, like a GPO over local policy.
+//! takes precedence over local settings, like a GPO over local policy. A
+//! reload of sshd that failed is tried again at the next refresh and by `lgp leave`.
 
 use super::groups::GroupNames;
 use super::{header, Cse, CseCtx, Outcome};
@@ -10,12 +11,36 @@ use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
+use serde::{Deserialize, Serialize};
 
 pub const DROPIN: &str = "/etc/ssh/sshd_config.d/00-lgp.conf";
 pub const BANNER: &str = "/etc/ssh/lgp-banner";
 const PRIVSEP_DIR: &str = "/run/sshd";
+const ID: &str = "ssh";
 
 pub struct Ssh;
+
+#[derive(Default, Serialize, Deserialize)]
+struct SshState {
+    /// Why reloading sshd failed: tried again at the next refresh, even if the
+    /// drop-in does not change, and by `lgp leave` (see [`crate::state::reload_pending`]).
+    #[serde(default, deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
+    reload_pending: Option<String>,
+}
+
+/// Makes the running sshd read its configuration: reloads the unit that is
+/// active, `sshd` (RHEL, SUSE, Arch) or `ssh` (Debian family). With neither
+/// active there is nothing to reload: sshd reads the files when it starts.
+fn reload(ctx: &mut CseCtx) -> Result<()> {
+    for unit in ["sshd", "ssh"] {
+        if ctx.sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok() {
+            ctx.sys.exec_ok(Cmd::new("systemctl").args(["reload", unit]))?;
+            ctx.changes.push(format!("reloaded {unit}"));
+            break;
+        }
+    }
+    Ok(())
+}
 
 fn quote(s: &str) -> String {
     if s.chars().any(|c| c.is_whitespace() || c == '"') {
@@ -71,6 +96,8 @@ impl Cse for Ssh {
     }
 
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
+        // First: a record that does not read stops the extension before any change.
+        let mut st: SshState = ctx.state.cse_get(ID)?;
         let s = ctx.settings;
         let mut lines: Vec<String> = Vec::new();
         let mut files = Vec::new();
@@ -124,6 +151,10 @@ impl Cse for Ssh {
 
         if !ctx.sys.have("sshd") {
             ctx.sync_files(&[])?;
+            // No sshd left to run the old settings: nothing to reload.
+            if st.reload_pending.take().is_some() {
+                ctx.state.cse_set(ID, &st);
+            }
             return Ok(Outcome::NotApplicable("OpenSSH server is not installed".into()));
         }
         if !lines.is_empty() {
@@ -145,14 +176,13 @@ impl Cse for Ssh {
             }
             Ok(())
         })?;
-        if changed {
-            for unit in ["sshd", "ssh"] {
-                if ctx.sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok() {
-                    ctx.sys.exec_ok(Cmd::new("systemctl").args(["reload", unit]))?;
-                    ctx.changes.push(format!("reloaded {unit}"));
-                    break;
-                }
-            }
+        // A config `sshd -t` rejected returned above: the previous one is kept,
+        // so there is nothing new to load (and a pending reload stays pending).
+        if changed || st.reload_pending.is_some() {
+            let reloaded = reload(ctx);
+            st.reload_pending = crate::state::reload_pending(&reloaded);
+            ctx.state.cse_set(ID, &st);
+            reloaded?;
         }
         Ok(Outcome::Applied)
     }
@@ -236,6 +266,120 @@ mod tests {
         let r = h.run(&Ssh);
         assert_eq!(r.status, CseStatus::Error);
         assert!(!h.file(DROPIN).unwrap().contains("NotARealKeyword"));
+    }
+
+    /// Answers `systemctl is-active` for both units: `unit` active, the other not.
+    fn active(h: &Harness, unit: Option<&str>) {
+        for u in ["ssh", "sshd"] {
+            h.fake.respond(&format!("systemctl is-active --quiet {u}"), if Some(u) == unit { 0 } else { 3 }, "");
+        }
+    }
+
+    fn reloads(h: &Harness) -> usize {
+        h.fake.commands().iter().filter(|c| c.starts_with("systemctl reload")).count()
+    }
+
+    fn pending(h: &Harness) -> Option<String> {
+        h.state.cse_get::<SshState>(ID).unwrap().reload_pending
+    }
+
+    /// A reload that failed fails the refresh and is recorded; the next refresh,
+    /// with the drop-in unchanged, reloads again, then nothing is owed.
+    #[test]
+    fn a_failed_reload_is_retried_at_the_next_refresh() {
+        let mut h = harness();
+        active(&h, Some("ssh"));
+        h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
+        h.fake.respond("systemctl reload ssh", 1, "");
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(h.file(DROPIN).unwrap().contains("MaxAuthTries 3\n"));
+        assert!(pending(&h).is_some_and(|w| w.contains("systemctl reload ssh")), "{:?}", h.state.cse);
+        assert!(crate::state::holds_records(&h.state.cse[ID]));
+
+        h.fake.respond("systemctl reload ssh", 0, "");
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+        assert_eq!(r.changes, ["reloaded ssh"]);
+        assert_eq!((reloads(&h), pending(&h)), (2, None));
+
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        assert_eq!(reloads(&h), 2, "retried once, then done");
+    }
+
+    /// `lgp leave` (the engine's revert_all) retries a reload that failed when the
+    /// policy was removed, though leave itself changes no file.
+    #[test]
+    fn leave_retries_a_pending_reload() {
+        assert!(crate::cse::all().iter().any(|c| c.id() == ID), "Ssh is not among the CSEs leave runs");
+        let mut h = harness();
+        active(&h, Some("sshd"));
+        h.enable("SshX11Forwarding", &[]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        h.clear();
+        h.fake.respond("systemctl reload sshd", 1, "");
+        assert_eq!(h.run(&Ssh).status, CseStatus::Error);
+        assert!(h.file(DROPIN).is_none());
+        assert!(pending(&h).is_some());
+        h.state.save(&h.sys).unwrap();
+
+        h.fake.respond("systemctl reload sshd", 0, "");
+        let results = crate::engine::Engine::new(&h.sys, Some(&h.cfg)).revert_all(Scope::Machine, None).unwrap();
+        let ours = results.iter().find(|r| r.id == ID).unwrap();
+        assert_eq!(ours.status, CseStatus::Ok, "{ours:?}");
+        assert_eq!(reloads(&h), 3);
+        let st = crate::state::State::load(&h.sys).unwrap();
+        assert!(!st.cse.get(ID).is_some_and(crate::state::holds_records), "{:?}", st.cse.get(ID));
+    }
+
+    /// Neither unit active (a stopped or socket-activated sshd reads the files
+    /// when it starts): the pending reload is dropped without a reload.
+    #[test]
+    fn neither_unit_active_clears_pending_without_reloading() {
+        let mut h = harness();
+        active(&h, None);
+        h.state.cse_set(ID, &serde_json::json!({"reload_pending": "`systemctl reload ssh` failed: x"}));
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+        assert_eq!(reloads(&h), 0);
+        assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
+    }
+
+    /// A config `sshd -t` rejects is not loaded: no reload, and one owed stays owed.
+    #[test]
+    fn a_rejected_config_keeps_a_pending_reload() {
+        let mut h = harness();
+        active(&h, Some("ssh"));
+        h.state.cse_set(ID, &serde_json::json!({"reload_pending": "earlier"}));
+        h.enable("SshCustomDirectives", &[("Lines", Val::List(&["NotARealKeyword yes"]))]);
+        h.fake.respond("sshd -t", 255, "");
+        assert_eq!(h.run(&Ssh).status, CseStatus::Error);
+        assert_eq!((reloads(&h), pending(&h).as_deref()), (0, Some("earlier")));
+    }
+
+    /// The record both ways: a state from before ssh had one (no record) reads
+    /// and needs no reload; with nothing pending none of the field is written; a
+    /// reason written reads back, and so does the bool other CSEs saved before #43.
+    #[test]
+    fn state_compat_both_ways() {
+        let mut h = harness();
+        active(&h, Some("ssh"));
+        h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        assert_eq!(h.state.cse[ID], serde_json::json!({}), "nothing pending, no field");
+        // As an earlier lgp left it: the drop-in managed, no ssh record.
+        h.state.cse.remove(ID);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        assert_eq!(reloads(&h), 1);
+
+        assert_eq!(serde_json::to_value(SshState::default()).unwrap(), serde_json::json!({}));
+        let why = SshState { reload_pending: Some("`systemctl reload ssh` failed: x".into()) };
+        let saved = serde_json::to_value(&why).unwrap();
+        assert_eq!(saved, serde_json::json!({"reload_pending": "`systemctl reload ssh` failed: x"}));
+        for (record, owed) in [(saved, true), (serde_json::json!({}), false), (serde_json::json!({"reload_pending": true}), true)] {
+            let st: SshState = serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(st.reload_pending.is_some(), owed, "{record}");
+        }
     }
 
     #[test]

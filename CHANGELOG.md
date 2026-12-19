@@ -98,6 +98,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
+  `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
+  but the next refresh found the files already in place and did not reload, and nor did
+  `lgp leave`, so sshd kept running the old settings while the files and `lgp result`
+  said the new ones applied. lgp now records the failed reload and tries it again at
+  every refresh and at `lgp leave` until it succeeds, as it does for journald, the time
+  service and automatic updates (`lgp leave` names it while it is owed). With neither
+  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts. A
+  configuration `sshd -t` rejects is still never loaded.
 - **SELinux mode after a restart and a hand edit of lgp's line** (#44): with SELinux mode
   set to Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart
   (which starts SELinux permissive, from lgp's line), then an edit by hand of lgp's line
