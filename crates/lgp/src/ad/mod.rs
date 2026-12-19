@@ -309,17 +309,19 @@ impl<'a> AdSource<'a> {
     /// [`preferred::Asker::Logon`]). It warns of the preferred domain
     /// controller once for each change ([`preferred`]).
     pub fn connect(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker) -> Result<Self> {
-        Self::connect_after(sys, cfg, force_download, asker, None)
+        Self::connect_after(sys, cfg, force_download, asker, false)
     }
 
-    /// [`Self::connect`], for the first computer refresh after `lgp join --dc`
-    /// with the domain controller the join used (`joined_through`, from
-    /// [`join_dc::take`]): asked first, like a preferred one; when it fails,
-    /// the usual way, with one warning naming both.
-    pub fn connect_after(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker, joined_through: Option<&str>) -> Result<Self> {
+    /// [`Self::connect`]; for the computer refresh (`after_join`), the domain
+    /// controller `lgp join --dc` used, when it left one for its first refresh
+    /// ([`join_dc::take`], once the computer has its ticket, so that a failed
+    /// kinit leaves it to the next refresh): asked first, like a preferred
+    /// one; when it fails, the usual way, with one warning naming both.
+    pub fn connect_after(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker, after_join: bool) -> Result<Self> {
         let machine_ccache = machine_ccache(sys, cfg)?;
+        let joined_through = if after_join { join_dc::take(sys, &cfg.domain, preferred::now()) } else { None };
         let mut join_failed = None;
-        if let Some(dc) = joined_through {
+        if let Some(dc) = joined_through.as_deref() {
             match Self::ask(sys, cfg, &machine_ccache, dc) {
                 Ok(conn) => return Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download)),
                 Err(e) => join_failed = Some((dc, discover::first_line(&e))),
@@ -357,16 +359,26 @@ impl<'a> AdSource<'a> {
         };
         let Some(preferred) = cfg.domain_controller.as_deref() else { return Ok(Discovered { conn: found()?, note: None }) };
         let now = preferred::now();
+        // The failure that could not be recorded: said now, or never.
+        let mut unrecorded = None;
         if preferred::due(sys, preferred, asker, now) {
             match Self::ask(sys, cfg, ccache, preferred) {
                 Ok(conn) => return Ok(Discovered { conn, note: preferred::answered(sys, preferred) }),
-                Err(e) => preferred::failed(sys, preferred, &discover::first_line(&e), now),
+                Err(e) => {
+                    let error = discover::first_line(&e);
+                    if let Err(why) = preferred::failed(sys, preferred, &error, now) {
+                        unrecorded = Some((error, why));
+                    }
+                }
             }
         } else {
             log::debug!("the preferred domain controller {preferred} did not answer lately: not asked now");
         }
         let conn = found().with_context(|| format!("the preferred domain controller {preferred} did not answer, and discovery found no other"))?;
-        let note = preferred::unsaid(sys, preferred, &conn.dc);
+        let note = match unrecorded {
+            Some((error, why)) => Some(preferred::Note::Down { dc: preferred.to_owned(), error, instead: conn.dc.clone(), unrecorded: Some(why) }),
+            None => preferred::unsaid(sys, preferred, &conn.dc),
+        };
         Ok(Discovered { conn, note })
     }
 

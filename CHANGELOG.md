@@ -130,12 +130,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attempt longer (20 seconds by default when it answers nothing; 50 when only its LDAP
   fails, which waits for the LDAP limit, `network_timeout_secs` plus 10 seconds). The
   failure is then remembered in `/run/lgp/preferred-dc.json` for an hour, so later
-  refreshes and the change watch do not ask it again, and a logon never waits for it
-  while it is recorded as failing. A refresh warns once when it starts failing, naming
-  both, and once when it answers again; the change watch logs it at debug only.
+  refreshes and the change watch do not ask it again, and once a failure is recorded,
+  a logon does not ask it again (the first logon before any record does). A refresh
+  warns once when it starts failing, naming both, and once when it answers again; the
+  change watch logs it at debug only. When `/run/lgp` cannot be written, every refresh
+  that falls back warns, saying why the failure cannot be recorded.
   `lgp leave -U` deletes through the preferred domain controller when it answers, and
-  lets adcli find a writable one when it does not or refuses the delete (a read-only
-  domain controller's referral), within the step's 120 seconds. Preference Files read
+  lets adcli find a writable one when the delete through it gets no answer, times out
+  or is referred (a read-only domain controller), within the step's 120 seconds; a
+  delete refused for the credentials or permissions is not tried again, so a wrong
+  password counts once toward lockout. Preference Files read
   a path on the domain name from the domain controller the refresh reads from.
   Computers joined with `--dc` need no change.
 - **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed

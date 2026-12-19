@@ -52,17 +52,25 @@ read of the rootDSE fails, which can take up to `network_timeout_secs` plus 10
 seconds more. So the refresh that finds it failing takes at most that one attempt
 longer: 20 seconds by default when it answers nothing, 50 when only its LDAP fails.
 lgp then remembers the failure in `/run/lgp/preferred-dc.json` (gone at reboot): for
-an hour no refresh or change watch check asks it again, and a user's refresh at
-logon never asks it while it is recorded as failing, so a logon never waits for it.
+an hour no refresh or change watch check asks it again, and once a failure is
+recorded, a user's refresh at logon does not ask it again until it answers. The first
+logon after it starts failing, before a refresh or the change watch has recorded
+that, does ask it and waits up to that one attempt; it records the failure too.
 A refresh warns once when it starts failing, naming both, for example `the preferred
 domain controller dcb.corp.example.com (domain_controller in /etc/lgp/lgp.toml) did
 not answer (...); reading from dca.corp.example.com, which discovery found, instead,
 and asking dcb.corp.example.com again after 60 minutes`, and once when it answers
-again; the change watch logs it at debug only. `lgp leave -U` deletes the computer
-account through the preferred domain controller when it answers `adcli info`; when
-it does not, or refuses the delete (a read-only domain controller), adcli finds a
-writable one itself, and leave's warnings name the preferred domain controller and
-why. The delete's attempts share the 120 seconds the step had before.
+again; the change watch logs it at debug only. When `/run/lgp` cannot be written,
+nothing is remembered: every refresh asks the preferred domain controller again, and
+every one that falls back warns, saying that lgp cannot record the failure and why.
+`lgp leave -U` deletes the computer account through the preferred domain controller
+when it answers `adcli info`; when it does not, or the delete through it fails for
+want of an answer, a timeout or a referral (a read-only domain controller), adcli
+finds a writable one itself, and leave's warnings name the preferred domain
+controller and why. A delete refused for the credentials (a wrong or expired
+password, a locked account) or for permissions is not tried again: a second attempt
+would count toward the account's lockout. The delete's attempts share the 120
+seconds the step had before.
 
 ## The HTML report
 

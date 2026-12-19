@@ -37,7 +37,9 @@ pub fn write(sys: &Sys, domain: &str, dc: &str, now: u64) -> anyhow::Result<()> 
 /// The first computer refresh's part: the domain controller the join of
 /// `domain` used, when the file is join's, fresh and about `domain`. The file
 /// goes in every case, before the domain controller is used: a symlink, or a
-/// file that is stale or about another domain, is ignored.
+/// file that is stale or about another domain, is ignored; one that cannot be
+/// removed is not used (it would hold every refresh to it), with one warning
+/// for the process. None there, or no runtime folder, is said by nobody.
 pub fn take(sys: &Sys, domain: &str, now: u64) -> Option<String> {
     let path = sys.path(JOIN_DC);
     let opened = {
@@ -50,11 +52,20 @@ pub fn take(sys: &Sys, domain: &str, now: u64) -> Option<String> {
             let mut body = Vec::new();
             f.take(4096).read_to_end(&mut body).ok().and_then(|_| serde_json::from_slice::<JoinDc>(&body).ok())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // None there (a /run/lgp that is no folder holds none either).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) => return None,
         _ => None,
     };
     if let Err(e) = sys.remove_file(JOIN_DC) {
-        log::warn!("{e:#}");
+        // Not used: a file that stays would hold every refresh to it. Said
+        // once for the process (the daemon refreshes again and again).
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::debug!("{e:#}");
+        } else {
+            log::warn!("{e:#}: the domain controller lgp join used is not asked first");
+        }
+        return None;
     }
     match read {
         Some(j) if j.domain.eq_ignore_ascii_case(domain) && now >= j.at && now - j.at <= FRESH_SECS => Some(j.dc),

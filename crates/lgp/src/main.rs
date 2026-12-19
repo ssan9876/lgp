@@ -160,11 +160,10 @@ pub fn update_machine(sys: &Sys, force: bool) -> Result<Rsop> {
     let _lock = engine::lock(sys)?;
     let cfg = Config::load(sys)?;
     let engine = Engine::new(sys, cfg.as_ref());
-    // The first refresh after `lgp join --dc` asks the join's domain controller first.
-    let joined_through = cfg.as_ref().and_then(|c| ad::join_dc::take(sys, &c.domain, ad::preferred::now()));
     match &cfg {
         None => engine.refresh(None, &Principal::Machine, None, vec![]),
-        Some(c) => match AdSource::connect_after(sys, c, force, ad::preferred::Asker::Refresh, joined_through.as_deref()) {
+        // The first refresh after `lgp join --dc` asks the join's domain controller first.
+        Some(c) => match AdSource::connect_after(sys, c, force, ad::preferred::Asker::Refresh, true) {
             Ok(src) => engine.refresh(Some(&src), &Principal::Machine, None, vec![]),
             Err(e) => {
                 log::error!("{e:#}");

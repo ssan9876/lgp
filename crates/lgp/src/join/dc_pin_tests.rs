@@ -320,11 +320,12 @@ fn the_fallback_adds_at_most_one_attempt_on_the_preferred_domain_controller() {
     assert_eq!(worst_case_secs(&fake), without);
 }
 
-/// A logon (the PAM hook's user refresh) never waits for a preferred domain
-/// controller that failed, also once the failure is an hour old: its
-/// discovery costs what it does without a preferred domain controller.
+/// Once a failure of the preferred domain controller is recorded, a logon
+/// (the PAM hook's user refresh) does not ask it again, also once the failure
+/// is an hour old: its discovery costs what it does without a preferred
+/// domain controller.
 #[test]
-fn a_logon_never_waits_for_a_failing_preferred_domain_controller() {
+fn a_logon_does_not_ask_a_preferred_domain_controller_whose_failure_is_recorded() {
     let (_d, sys, fake) = domain();
     let mut cfg = joined_preferring_dcb(&sys);
     cfg.domain_controller = None;
@@ -353,8 +354,99 @@ fn a_logon_never_waits_for_a_failing_preferred_domain_controller() {
     }
 }
 
+/// The first logon after the preferred domain controller stops answering,
+/// before any refresh or the watch has recorded it, asks it and waits for it
+/// (its `adcli info`'s limit, the network timeout); it records the failure,
+/// so the next logon does not ask it.
+#[test]
+fn the_first_logon_after_a_failure_asks_the_preferred_domain_controller_once() {
+    let (_d, sys, fake) = domain();
+    let mut cfg = joined_preferring_dcb(&sys);
+    cfg.domain_controller = None;
+    clear(&fake);
+    AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
+    let without = worst_case_secs(&fake);
+    cfg.domain_controller = Some(DCB.into());
+
+    dcb_down(&fake);
+    assert!(!sys.exists(preferred::RECORD), "nothing recorded yet");
+    let mut costs = Vec::new();
+    for _ in 0..2 {
+        clear(&fake);
+        let found = AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Logon).unwrap();
+        assert_eq!(found.conn.dc, DCA);
+        costs.push((fake.cmds_of(&preferred_info(DCB)).len(), worst_case_secs(&fake)));
+    }
+    assert_eq!(costs, [(1, without + preferred_info_secs(T)), (0, without)], "the first logon pays the probe; the second does not");
+
+    // The PAM hook's refresh, the same: asked once.
+    sys.remove_file(preferred::RECORD).unwrap();
+    let jdoe = crate::cse::UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+    clear(&fake);
+    for _ in 0..2 {
+        let _ = crate::update_user(&sys, &jdoe, Some(crate::cse::Logon { ccache: None, session: None }), 15);
+    }
+    assert_eq!(fake.cmds_of(&preferred_info(DCB)).len(), 1, "{:?}", fake.commands());
+}
+
+/// /run/lgp cannot be written (here a file is in its place, as the reviewer
+/// made it): the failure cannot be recorded, so every refresh asks the
+/// preferred domain controller again, and every one that falls back says so,
+/// with why it cannot record it; never silently. The missing hand-off of
+/// `lgp join --dc` is said by nobody.
+#[test]
+fn a_refresh_that_cannot_record_the_failure_says_it_every_time() {
+    let (_d, sys, fake) = domain();
+    joined_preferring_dcb(&sys);
+    std::fs::create_dir_all(sys.path("/run")).unwrap();
+    std::fs::write(sys.path("/run/lgp"), b"").unwrap();
+    dcb_down(&fake);
+    clear(&fake);
+    let mut dcs = Vec::new();
+    let lines = crate::daemon::tests::logged(|| {
+        for _ in 0..3 {
+            let rsop = crate::update_machine(&sys, false).unwrap();
+            assert!(rsop.online, "{:?}", rsop.errors);
+            dcs.push(rsop.dc);
+        }
+    });
+    assert_eq!(dcs, vec![Some(DCA.to_owned()); 3]);
+    assert_eq!(fake.cmds_of(&preferred_info(DCB)).len(), 3, "asked by each refresh");
+    let warned = warnings_naming(&lines, DCB);
+    assert_eq!(warned.len(), 3, "{lines:?}");
+    for w in &warned {
+        assert!(
+            w.contains(&format!(
+                "reading from {DCA}, which discovery found, instead, and asking {DCB} again at the next refresh, as lgp cannot record the failure ("
+            )),
+            "{w}"
+        );
+    }
+    let join_dc: Vec<_> = lines.iter().filter(|(l, m)| *l <= log::Level::Warn && m.contains(crate::ad::join_dc::JOIN_DC)).collect();
+    assert!(join_dc.is_empty(), "no hand-off there, nothing to say: {join_dc:?}");
+}
+
+/// A hand-off of `lgp join --dc` that cannot be removed (a directory in its
+/// place) is not used, and is said at most once however many refreshes run
+/// (once for the process: another test may have said it already).
+#[test]
+fn a_join_dc_that_cannot_be_removed_is_said_at_most_once() {
+    use crate::ad::join_dc::JOIN_DC;
+    let (_d, sys, fake) = domain();
+    join(&sys, &join_args(None), &mut std::io::sink()).unwrap();
+    std::fs::create_dir_all(sys.path(JOIN_DC).join("x")).unwrap();
+    let lines = crate::daemon::tests::logged(|| {
+        for _ in 0..3 {
+            assert_eq!(crate::update_machine(&sys, false).unwrap().dc.as_deref(), Some(DCA));
+        }
+    });
+    let warned: Vec<_> = lines.iter().filter(|(l, m)| *l == log::Level::Warn && m.contains(JOIN_DC)).collect();
+    assert!(warned.len() <= 1, "{warned:?}");
+    assert!(!fake.ran(&preferred_info(DCB)));
+}
+
 /// `lgp leave -U` deletes the computer account through the preferred domain
-/// controller while it answers; when it does not, or refuses the delete (the
+/// controller while it answers; when it does not, or refers the delete elsewhere (the
 /// reviewer's probe: a read-only domain controller's "Referral"), through the
 /// one adcli finds, with one warning naming the preferred one among leave's
 /// warnings. Every attempt's limit comes out of the step's 120 seconds, as
@@ -408,4 +500,56 @@ fn leave_falls_back_from_a_preferred_domain_controller_that_does_not_answer() {
     leave(&sys, &LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false }, &mut std::io::sink()).unwrap();
     assert!(adcli_infos(&fake).is_empty(), "{:?}", fake.commands());
     assert_eq!(worst_case_secs(&fake), DELETE_SECS);
+}
+
+/// A wrong password at the preferred domain controller is not tried again
+/// elsewhere: a second attempt would count toward the account's lockout,
+/// and fail the same. `adcli delete-computer` runs once, and leave says it
+/// could not delete the account.
+#[test]
+fn leave_does_not_retry_a_delete_refused_for_its_credentials() {
+    let (_d, sys, fake) = domain();
+    joined_preferring_dcb(&sys);
+    fake.respond(
+        &format!("adcli delete-computer --domain=example.test --login-user=Administrator --stdin-password --domain-controller={DCB}"),
+        1,
+        "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Preauthentication failed",
+    );
+    clear(&fake);
+    let mut out = Vec::new();
+    leave(&sys, &LeaveArgs { user: Some("Administrator".into()), password_stdin: true, keep_policy: false }, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(fake.cmds_of("adcli delete-computer").len(), 1, "{:?}", fake.commands());
+    assert!(text.contains("could not delete the computer account: adcli: couldn't connect to example.test domain: Couldn't authenticate"), "{text}");
+    assert!(!text.contains("deleting it through the domain controller adcli finds instead"), "{text}");
+}
+
+/// Which failures of the preferred domain controller's delete are tried
+/// through the one adcli finds: the domain controller's (a referral, no
+/// answer, a timeout), never the credentials' or the permissions'.
+#[test]
+fn a_delete_is_retried_elsewhere_only_for_the_domain_controllers_failure() {
+    for retried in [
+        "adcli: couldn't delete computer account: Referral",
+        "adcli: couldn't connect to example.test domain: Couldn't find usable domain controller",
+        "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Cannot contact any KDC for realm 'EXAMPLE.TEST'",
+        "ldap_sasl_interactive_bind: Can't contact LDAP server (-1)",
+        "\nadcli timed out after 50s",
+        "Connection refused",
+        "No route to host",
+    ] {
+        assert!(delete_elsewhere(retried), "{retried}");
+    }
+    for refused in [
+        "adcli: couldn't connect to example.test domain: Couldn't authenticate as: Administrator@EXAMPLE.TEST: Preauthentication failed",
+        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Password incorrect",
+        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Password has expired",
+        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Client's credentials have been revoked",
+        "Couldn't authenticate as: Administrator@EXAMPLE.TEST: Client's entry in database has expired",
+        "adcli: couldn't delete computer account: CN=LGP-UBU24,OU=Linux,DC=example,DC=test: Insufficient access",
+        "something else entirely",
+        "",
+    ] {
+        assert!(!delete_elsewhere(refused), "{refused}");
+    }
 }

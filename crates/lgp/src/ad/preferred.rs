@@ -6,8 +6,10 @@
 //!
 //! While a failure is fresh ([`RECHECK_SECS`]) nobody asks the preferred domain
 //! controller; after that a refresh or the watch asks it again, a logon never
-//! (it would wait for it). A refresh warns once when it starts failing and once
-//! when it answers again; the watch only logs at debug.
+//! while the failure is recorded (it would wait for it; a logon that finds no
+//! record asks it, and records the failure). A refresh warns once when it
+//! starts failing and once when it answers again; the watch only logs at
+//! debug. A failure that cannot be recorded is said by every refresh it costs.
 
 use crate::sys::Sys;
 use serde::{Deserialize, Serialize};
@@ -51,22 +53,33 @@ pub enum Asker {
 /// change: it stopped answering, or it answers again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Note {
-    Down { dc: String, error: String, instead: String },
-    Back { dc: String },
+    /// `unrecorded`: why the failure could not be recorded; then every
+    /// refresh asks `dc` again, and says so each time.
+    Down {
+        dc: String,
+        error: String,
+        instead: String,
+        unrecorded: Option<String>,
+    },
+    Back {
+        dc: String,
+    },
 }
 
 impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Note::Down { dc, error, instead } => write!(
-                f,
-                "{}",
-                super::discover::preferred_dc_warning(
-                    dc,
-                    error,
-                    &format!("reading from {instead}, which discovery found, instead, and asking {dc} again after {} minutes", RECHECK_SECS / 60)
+            Note::Down { dc, error, instead, unrecorded } => {
+                let again = match unrecorded {
+                    None => format!("asking {dc} again after {} minutes", RECHECK_SECS / 60),
+                    Some(why) => format!("asking {dc} again at the next refresh, as lgp cannot record the failure ({why})"),
+                };
+                write!(
+                    f,
+                    "{}",
+                    super::discover::preferred_dc_warning(dc, error, &format!("reading from {instead}, which discovery found, instead, and {again}"))
                 )
-            ),
+            }
             Note::Back { dc } => {
                 write!(f, "the preferred domain controller {dc} (domain_controller in {}) answers again: reading from it", crate::config::CONFIG_PATH)
             }
@@ -85,12 +98,13 @@ fn read(sys: &Sys, dc: &str) -> Option<Record> {
     serde_json::from_slice::<Record>(&bytes).ok().filter(|r| r.dc.eq_ignore_ascii_case(dc))
 }
 
-/// A record that cannot be written costs only a probe at the next refresh.
-fn write(sys: &Sys, r: &Record) {
+/// Writes the record; the error, in one line, when it cannot.
+fn write(sys: &Sys, r: &Record) -> Result<(), String> {
     let written = sys.create_dir_all("/run/lgp").and_then(|()| sys.write_file(RECORD, &serde_json::to_vec(r).unwrap_or_default(), 0o644));
-    if let Err(e) = written {
+    written.map_err(|e| {
         log::debug!("cannot record the preferred domain controller's state: {e:#}");
-    }
+        format!("{e:#}").lines().next().unwrap_or_default().to_owned()
+    })
 }
 
 fn remove(sys: &Sys) {
@@ -109,10 +123,12 @@ pub fn due(sys: &Sys, dc: &str, asker: Asker, now: u64) -> bool {
     }
 }
 
-/// `dc` did not answer: recorded, keeping whether this failure was said.
-pub fn failed(sys: &Sys, dc: &str, error: &str, now: u64) {
+/// `dc` did not answer: recorded, keeping whether this failure was said. A
+/// record that cannot be written is the caller's to say ([`Note::Down`]'s
+/// `unrecorded`), or nobody would.
+pub fn failed(sys: &Sys, dc: &str, error: &str, now: u64) -> Result<(), String> {
     let said = read(sys, dc).is_some_and(|r| r.down && r.said);
-    write(sys, &Record { dc: dc.to_owned(), down: true, at: now, error: error.to_owned(), said });
+    write(sys, &Record { dc: dc.to_owned(), down: true, at: now, error: error.to_owned(), said })
 }
 
 /// `dc` answered: forgotten, unless a refresh said it failed; then
@@ -124,7 +140,8 @@ pub fn answered(sys: &Sys, dc: &str) -> Option<Note> {
         return None;
     }
     if r.down {
-        write(sys, &Record { down: false, said: false, ..r });
+        // Unwritten, the next refresh says it again: no harm.
+        let _ = write(sys, &Record { down: false, said: false, ..r });
     }
     Some(Note::Back { dc: dc.to_owned() })
 }
@@ -132,7 +149,7 @@ pub fn answered(sys: &Sys, dc: &str) -> Option<Note> {
 /// The failure of `dc` no refresh has said yet, with the domain controller
 /// read from `instead`.
 pub fn unsaid(sys: &Sys, dc: &str, instead: &str) -> Option<Note> {
-    read(sys, dc).filter(|r| r.down && !r.said).map(|r| Note::Down { dc: r.dc, error: r.error, instead: instead.to_owned() })
+    read(sys, dc).filter(|r| r.down && !r.said).map(|r| Note::Down { dc: r.dc, error: r.error, instead: instead.to_owned(), unrecorded: None })
 }
 
 /// A refresh said `note`: not again.
@@ -140,7 +157,8 @@ pub fn said(sys: &Sys, note: &Note) {
     match note {
         Note::Down { dc, .. } => {
             if let Some(r) = read(sys, dc).filter(|r| r.down) {
-                write(sys, &Record { said: true, ..r });
+                // Unwritten, the next refresh says it again: no harm.
+                let _ = write(sys, &Record { said: true, ..r });
             }
         }
         Note::Back { dc } => {
@@ -157,31 +175,31 @@ mod tests {
 
     const DC: &str = "dcb.example.test";
 
-    /// A failure is said once, asked again after an hour (never by a logon),
+    /// A failure is said once, asked again after an hour (not by a logon while it is recorded),
     /// and its end is said once; a record of another domain controller is none.
     #[test]
     fn a_failure_is_said_once_and_asked_again_after_an_hour() {
         let (_d, sys, _fake) = crate::sys::testing::sys();
         let t = 1_000_000;
-        assert!(due(&sys, DC, Asker::Logon, t), "nothing known: asked");
-        failed(&sys, DC, "no answer", t);
+        assert!(due(&sys, DC, Asker::Logon, t), "nothing known: asked, also by a logon");
+        failed(&sys, DC, "no answer", t).unwrap();
         for asker in [Asker::Refresh, Asker::Logon, Asker::Watch] {
             assert!(!due(&sys, DC, asker, t + RECHECK_SECS - 1), "{asker:?}");
         }
         assert!(due(&sys, DC, Asker::Refresh, t + RECHECK_SECS) && due(&sys, DC, Asker::Watch, t + RECHECK_SECS));
-        assert!(!due(&sys, DC, Asker::Logon, t + 10 * RECHECK_SECS), "a logon never waits for it while it fails");
+        assert!(!due(&sys, DC, Asker::Logon, t + 10 * RECHECK_SECS), "a logon does not ask it again while the failure is recorded");
         assert!(due(&sys, DC, Asker::Refresh, t - 1), "the clock went back");
         assert!(due(&sys, "dca.example.test", Asker::Logon, t), "another domain controller");
 
         let note = unsaid(&sys, DC, "dca.example.test").unwrap();
-        assert_eq!(note, Note::Down { dc: DC.into(), error: "no answer".into(), instead: "dca.example.test".into() });
+        assert_eq!(note, Note::Down { dc: DC.into(), error: "no answer".into(), instead: "dca.example.test".into(), unrecorded: None });
         assert!(
             note.to_string().contains("reading from dca.example.test, which discovery found, instead, and asking dcb.example.test again after 60 minutes"),
             "{note}"
         );
         said(&sys, &note);
         assert_eq!(unsaid(&sys, DC, "dca.example.test"), None, "said once");
-        failed(&sys, DC, "still no answer", t + RECHECK_SECS);
+        failed(&sys, DC, "still no answer", t + RECHECK_SECS).unwrap();
         assert_eq!(unsaid(&sys, DC, "dca.example.test"), None, "the same failure");
         assert!(!due(&sys, DC, Asker::Refresh, t + RECHECK_SECS + 1), "asked again an hour later");
 
@@ -194,7 +212,7 @@ mod tests {
         assert_eq!(answered(&sys, DC), None);
 
         // A failure no refresh said, then an answer: nothing to say.
-        failed(&sys, DC, "no answer", t);
+        failed(&sys, DC, "no answer", t).unwrap();
         assert_eq!(answered(&sys, DC), None);
         assert!(!sys.exists(RECORD));
     }

@@ -200,6 +200,37 @@ const NETWORK_TIMEOUT_SECS: u64 = 20;
 /// preferred domain controller's `adcli info` included.
 const DELETE_SECS: u64 = 120;
 
+/// Whether a delete the preferred domain controller failed is asked again of
+/// the one adcli finds: only when that domain controller was the trouble (a
+/// referral, as a read-only one gives, no answer, or a timeout). Never for a
+/// credential or permission error: another attempt with a wrong password
+/// counts toward the account's lockout, and fails the same anywhere.
+fn delete_elsewhere(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    let refused = [
+        "preauthentication failed",
+        "password",
+        "credentials have been revoked",
+        "expired",
+        "locked",
+        "insufficient access",
+        "permission denied",
+        "access denied",
+    ];
+    let unreachable = [
+        "referral",
+        "can't contact",
+        "cannot contact",
+        "couldn't connect",
+        "couldn't find usable domain controller",
+        "timed out",
+        "connection refused",
+        "no route to host",
+        "network is unreachable",
+    ];
+    !refused.iter().any(|s| error.contains(s)) && unreachable.iter().any(|s| error.contains(s))
+}
+
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
 /// would look up as a user named `DOMAIN\user`; `user@domain` and `user` pass
 /// through unchanged.
@@ -786,9 +817,11 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             sys.exec(cmd.args(["--", cfg.computer_name()]).stdin(format!("{pw}\n")).timeout_secs(secs))
         };
         // The preferred domain controller first, as a refresh, and adcli's own
-        // choice of a writable one when it does not answer or refuses the
-        // delete (a read-only domain controller's referral). Every attempt's
-        // time comes out of DELETE_SECS, so that the step's worst case stays it.
+        // choice of a writable one when it does not answer or refers the
+        // delete elsewhere (a read-only domain controller), never after a
+        // credential or permission error ([`delete_elsewhere`]). Every
+        // attempt's time comes out of DELETE_SECS, so that the step's worst
+        // case stays it.
         let mut left = DELETE_SECS;
         let mut through = None;
         if let Some(preferred) = cfg.domain_controller.as_deref() {
@@ -805,7 +838,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
         let deleted = match through {
             Some(dc) => {
                 let first = delete(Some(dc), left / 2)?;
-                if first.ok() {
+                if first.ok() || !delete_elsewhere(&format!("{}\n{}", first.stderr, first.stdout)) {
                     first
                 } else {
                     let why = first.error_text();
