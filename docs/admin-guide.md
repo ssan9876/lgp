@@ -30,12 +30,18 @@ cloud-init with `manage_etc_hosts: true` writes `/etc/hosts` again at each boot:
 it the FQDN there (`fqdn:` in the user data).
 
 `lgp join --dc <DC>` finds the domain and creates the computer account through that
-domain controller, like `Add-Computer -Server` on Windows, and for the join only:
-it is not written to `/etc/lgp/lgp.toml`, and every refresh finds a domain controller
-the way Windows does (DNS and the computer's site). Right after a join through a
-domain controller of another site, a refresh may find the account missing on its own
-site's domain controller until replication brings it there; that refresh is then
-offline and says so, and a later refresh finds the account.
+domain controller, like `Add-Computer -Server` on Windows. It covers the join and its
+first refresh only: the account is new, and the other domain controllers may not
+have it until replication brings it there (across sites, that can take until the
+next scheduled replication). Join hands the domain controller to that refresh, which
+`lgp.service` runs, in `/run/lgp/join-dc` (0600, gone at reboot); the refresh removes
+the file before it reads, and asks that domain controller first, like a preferred one
+(below): when it does not answer, the refresh uses the one discovery finds and warns
+once. A file older than 10 minutes, or about another domain, is ignored and removed;
+`lgp leave` removes one left. `--dc` is not written to `/etc/lgp/lgp.toml`: every
+later refresh finds a domain controller the way Windows does (DNS and the computer's
+site). A later refresh that finds the account missing on its own site's domain
+controller is offline and says so, and one after replication finds it.
 
 To prefer a domain controller, set `domain_controller = "<DC>"` in
 `/etc/lgp/lgp.toml` (earlier releases wrote it for `--dc`). It is a preference, not

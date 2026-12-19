@@ -144,7 +144,7 @@ Defined with clap in `crates/lgp/src/main.rs` (`Cli`, `Command`) and
 | Command | Arguments and flags |
 |---|---|
 | `lgp` (global, before or after the subcommand) | `-v`/`--verbose` (repeatable: `-v` info, `-vv` debug), `--root <ROOT>` (a directory; hidden, for tests; not stable), `-h`/`--help`, `-V`/`--version` |
-| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>` (the join only, as Windows' `Add-Computer -Server`: not written to `lgp.toml`, so refreshes discover a domain controller), `--password-stdin`, `--no-install`, `--fully-qualified-names` |
+| `lgp join` | `<DOMAIN>`, `-U`/`--user <USER>` (default `Administrator`), `--ou <OU>` (a DN), `--computer-name <COMPUTER_NAME>`, `--dc <DC>` (the join and its first refresh, handed over in `/run/lgp/join-dc`, as Windows' `Add-Computer -Server`: not written to `lgp.toml`, so later refreshes discover a domain controller), `--password-stdin`, `--no-install`, `--fully-qualified-names` |
 | `lgp leave` | `-U`/`--user <USER>`, `--password-stdin`, `--keep-policy` |
 | `lgp update` | `--force`, `--user <USER>`, `--dry-run` |
 | `lgp result` | `--user <USER>`, `--json`, `--html <FILE>` (`-` for stdout; not with `--json`), `--all-users` (needs `--html`; not with `--user` or `--json`) |
@@ -337,7 +337,7 @@ such a file.
 | `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
-| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`, `preferred-dc.json` (the preferred domain controller's last failure): runtime state, gone at reboot |
+| `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`, `preferred-dc.json` (the preferred domain controller's last failure), `join-dc` (0600: the domain controller `lgp join --dc` used, taken and removed by the first computer refresh; ignored and removed when older than 10 minutes or about another domain; removed by `lgp leave`): runtime state, gone at reboot |
 
 The cache may be deleted at any time: the next refresh downloads again. The layout of
 `/var/cache/lgp` and `/run/lgp` is not stable.

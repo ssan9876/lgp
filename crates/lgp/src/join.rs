@@ -51,7 +51,7 @@ pub struct JoinArgs {
     /// Computer account name (default: the host name, upper case, 15 characters max)
     #[arg(long)]
     pub computer_name: Option<String>,
-    /// Join through this domain controller instead of discovering one (the join only: refreshes discover one)
+    /// Join through this domain controller instead of discovering one (the join and its first refresh: later refreshes discover one)
     #[arg(long)]
     pub dc: Option<String>,
     /// Read the password from standard input (for automation)
@@ -387,8 +387,9 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         realm: realm.clone(),
         computer_account: format!("{computer}$"),
         keytab: "/etc/krb5.keytab".into(),
-        // `--dc` is for the join only, as `Add-Computer -Server` on Windows:
-        // in lgp.toml it would be every refresh's first choice for good.
+        // `--dc` is for the join (and its first refresh, below), as
+        // `Add-Computer -Server` on Windows: in lgp.toml it would be every
+        // refresh's first choice for good.
         domain_controller: None,
         site: None,
         sssd_domain: None,
@@ -415,6 +416,16 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     save_record(sys, &mut st, &js)?;
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
+    }
+
+    // The first refresh (another process, below) reads from the domain
+    // controller the account was just created on: the others may not have it yet.
+    let handed = match &args.dc {
+        Some(dc) => crate::ad::join_dc::write(sys, &domain, dc, crate::ad::preferred::now()),
+        None => sys.remove_file(crate::ad::join_dc::JOIN_DC),
+    };
+    if let Err(e) = handed {
+        say!(out, "    warning: the first refresh will find a domain controller itself: {e:#}");
     }
 
     step(out, "Applying Group Policy");
@@ -862,6 +873,10 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
     if !js.keytab_existed {
         sys.remove_file("/etc/krb5.keytab")?;
+    }
+    // A join's hand-off its first refresh did not take (the service never started).
+    if let Err(e) = sys.remove_file(crate::ad::join_dc::JOIN_DC) {
+        warnings.push(format!("{e:#}"));
     }
     let _ = sys.exec(Cmd::new("systemctl").arg("daemon-reload"));
     if js.sssd_was_enabled {

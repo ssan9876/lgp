@@ -2,6 +2,7 @@
 //! discovery, LDAP for the GPO graph, SMB for SYSVOL.
 
 pub mod discover;
+pub mod join_dc;
 pub mod ldap;
 pub mod ldif;
 pub mod preferred;
@@ -308,8 +309,31 @@ impl<'a> AdSource<'a> {
     /// [`preferred::Asker::Logon`]). It warns of the preferred domain
     /// controller once for each change ([`preferred`]).
     pub fn connect(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker) -> Result<Self> {
+        Self::connect_after(sys, cfg, force_download, asker, None)
+    }
+
+    /// [`Self::connect`], for the first computer refresh after `lgp join --dc`
+    /// with the domain controller the join used (`joined_through`, from
+    /// [`join_dc::take`]): asked first, like a preferred one; when it fails,
+    /// the usual way, with one warning naming both.
+    pub fn connect_after(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker, joined_through: Option<&str>) -> Result<Self> {
         let machine_ccache = machine_ccache(sys, cfg)?;
-        let found = Self::discover(sys, cfg, &machine_ccache, asker)?;
+        let mut join_failed = None;
+        if let Some(dc) = joined_through {
+            match Self::ask(sys, cfg, &machine_ccache, dc) {
+                Ok(conn) => return Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download)),
+                Err(e) => join_failed = Some((dc, discover::first_line(&e))),
+            }
+        }
+        let found = Self::discover(sys, cfg, &machine_ccache, asker);
+        if let Some((dc, error)) = join_failed {
+            let instead = match &found {
+                Ok(f) => format!("reading from {}, which discovery found, instead", f.conn.dc),
+                Err(e) => format!("discovery found no other ({})", discover::first_line(e)),
+            };
+            log::warn!("the domain controller lgp join used, {dc}, did not answer ({error}); {instead}");
+        }
+        let found = found?;
         if let Some(note) = &found.note {
             log::warn!("{note}");
             preferred::said(sys, note);
@@ -334,9 +358,7 @@ impl<'a> AdSource<'a> {
         let Some(preferred) = cfg.domain_controller.as_deref() else { return Ok(Discovered { conn: found()?, note: None }) };
         let now = preferred::now();
         if preferred::due(sys, preferred, asker, now) {
-            match discover::preferred_info(sys, &cfg.domain, preferred, cfg.network_timeout_secs)
-                .and_then(|info| Self::read_root(sys, cfg, ccache, preferred.to_owned(), info.computer_site))
-            {
+            match Self::ask(sys, cfg, ccache, preferred) {
                 Ok(conn) => return Ok(Discovered { conn, note: preferred::answered(sys, preferred) }),
                 Err(e) => preferred::failed(sys, preferred, &discover::first_line(&e), now),
             }
@@ -346,6 +368,14 @@ impl<'a> AdSource<'a> {
         let conn = found().with_context(|| format!("the preferred domain controller {preferred} did not answer, and discovery found no other"))?;
         let note = preferred::unsaid(sys, preferred, &conn.dc);
         Ok(Discovered { conn, note })
+    }
+
+    /// The connection to one domain controller named first (the preferred
+    /// one, the join's): `adcli info` within the network timeout
+    /// ([`discover::preferred_info`]), then its rootDSE.
+    fn ask(sys: &Sys, cfg: &Config, ccache: &str, dc: &str) -> Result<Connection> {
+        let info = discover::preferred_info(sys, &cfg.domain, dc, cfg.network_timeout_secs)?;
+        Self::read_root(sys, cfg, ccache, dc.to_owned(), info.computer_site)
     }
 
     /// [`Self::discover`]'s connection to `dc`: the naming contexts from its

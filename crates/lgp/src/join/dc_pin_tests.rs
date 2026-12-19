@@ -1,5 +1,5 @@
 //! Issue #69 (Orchid bug 39, docs/LAB.md "Several domain controllers", row
-//! M5c): `lgp join --dc` is for the join only, and `domain_controller` in
+//! M5c): `lgp join --dc` is for the join and its first refresh only, and `domain_controller` in
 //! lgp.toml (an older join's, or an admin's) is a preferred domain controller:
 //! a refresh and `lgp leave` try it first and fall back to discovery when it
 //! does not answer, and a refresh warns once for each change ([`preferred`]).
@@ -116,6 +116,78 @@ fn join_dc_joins_through_it_and_writes_no_preferred_domain_controller() {
     let found = AdSource::discover(&sys, &cfg, "FILE:/nonexistent", Asker::Refresh).unwrap();
     assert_eq!((found.conn.dc.as_str(), found.note), (DCA, None));
     assert_eq!(adcli_infos(&fake), ["adcli info -- example.test"]);
+}
+
+/// Owner answer to question #130: `--dc` covers the join and its first
+/// refresh. Join hands the domain controller to that refresh (lgp.service's
+/// `lgp update`, another process) in a one-shot file, 0600, which the
+/// computer refresh takes: it reads from dcb and removes the file; the
+/// second refresh discovers. A user's refresh never reads it; `lgp leave`
+/// removes one left; a plain join writes none.
+#[test]
+fn join_dc_covers_the_first_refresh_only() {
+    use crate::ad::join_dc::JOIN_DC;
+    let (_d, sys, fake) = domain();
+    join(&sys, &join_args(Some(DCB)), &mut std::io::sink()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(sys.path(JOIN_DC)).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!std::fs::read_to_string(sys.path(crate::config::CONFIG_PATH)).unwrap().contains(DCB), "never in lgp.toml");
+
+    // A user's refresh (here at logon) leaves it to the computer's.
+    clear(&fake);
+    let jdoe = crate::cse::UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+    let _ = crate::update_user(&sys, &jdoe, Some(crate::cse::Logon { ccache: None, session: None }), 15);
+    assert!(sys.exists(JOIN_DC) && !fake.ran(&preferred_info(DCB)), "{:?}", fake.commands());
+
+    let (dcs, warned, asked) = refreshes(&sys, &fake, 2);
+    assert_eq!(dcs, [Some(DCB.to_owned()), Some(DCA.to_owned())], "the first from the join's domain controller, the second discovered");
+    assert_eq!((warned.len(), asked), (0, 1));
+    assert!(!sys.exists(JOIN_DC), "taken by the first refresh");
+
+    // Left by a join whose service never started: leave removes it.
+    crate::ad::join_dc::write(&sys, "example.test", DCB, preferred::now()).unwrap();
+    leave(&sys, &LeaveArgs { user: None, password_stdin: false, keep_policy: false }, &mut std::io::sink()).unwrap();
+    assert!(!sys.exists(JOIN_DC));
+
+    // A plain join writes none (and removes one an earlier attempt left).
+    let (_d, sys, _fake) = domain();
+    crate::ad::join_dc::write(&sys, "example.test", DCB, preferred::now()).unwrap();
+    join(&sys, &join_args(None), &mut std::io::sink()).unwrap();
+    assert!(!sys.exists(JOIN_DC));
+}
+
+/// A stale hand-off (older than 10 minutes) or one about another domain is
+/// ignored and removed: the refresh discovers.
+#[test]
+fn a_stale_or_foreign_join_dc_is_ignored_and_removed() {
+    use crate::ad::join_dc::{write, FRESH_SECS, JOIN_DC};
+    let (_d, sys, fake) = domain();
+    join(&sys, &join_args(None), &mut std::io::sink()).unwrap();
+    for (domain, at) in [("example.test", preferred::now() - FRESH_SECS - 60), ("other.test", preferred::now())] {
+        write(&sys, domain, DCB, at).unwrap();
+        let (dcs, warned, asked) = refreshes(&sys, &fake, 1);
+        assert_eq!((dcs, warned.len(), asked), (vec![Some(DCA.to_owned())], 0, 0), "{domain}");
+        assert!(!sys.exists(JOIN_DC), "{domain}");
+    }
+}
+
+/// The join's domain controller stops answering before the first refresh:
+/// it reads from dca, which discovery finds, with one warning naming both;
+/// the next refresh neither asks dcb nor warns.
+#[test]
+fn a_failing_join_dc_falls_back_with_one_warning() {
+    let (_d, sys, fake) = domain();
+    join(&sys, &join_args(Some(DCB)), &mut std::io::sink()).unwrap();
+    dcb_down(&fake);
+    let (dcs, warned, asked) = refreshes(&sys, &fake, 2);
+    assert_eq!((dcs, asked), (vec![Some(DCA.to_owned()); 2], 1));
+    assert!(
+        warned.len() == 1
+            && warned[0].contains(&format!("the domain controller lgp join used, {DCB}, did not answer"))
+            && warned[0].contains(&format!("reading from {DCA}")),
+        "{warned:?}"
+    );
+    assert!(!sys.exists(crate::ad::join_dc::JOIN_DC));
 }
 
 /// The record of the preferred domain controller's failure, made as old as

@@ -117,7 +117,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
   `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller
   stopped, every refresh and the change watch went offline although others were up.
-  `--dc` is now for the join only, as `Add-Computer -Server` on Windows, and refreshes
+  `--dc` now covers the join and its first refresh only, as `Add-Computer -Server` on
+  Windows: join hands it to that refresh (run by lgp.service) in `/run/lgp/join-dc`,
+  0600, which the refresh removes before it asks that domain controller first (falling
+  back to discovery with one warning); a file older than 10 minutes or about another
+  domain is ignored and removed, and `lgp leave` removes one left. Later refreshes
   find a domain controller by DNS and site. A `domain_controller` already in `lgp.toml`
   (an earlier join's, or set by hand) is now a preferred domain controller, not a pin:
   a refresh, the change watch and `lgp leave -U` try it first, and use the one
