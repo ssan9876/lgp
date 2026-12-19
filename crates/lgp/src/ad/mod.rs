@@ -2,8 +2,10 @@
 //! discovery, LDAP for the GPO graph, SMB for SYSVOL.
 
 pub mod discover;
+pub mod join_dc;
 pub mod ldap;
 pub mod ldif;
+pub mod preferred;
 pub mod sysvol;
 
 use crate::config::{Config, STATE_DIR};
@@ -199,6 +201,15 @@ pub struct Connection {
     pub other_domains: DomainDcs,
 }
 
+/// What [`AdSource::discover`] returns: the connection, and what a refresh
+/// says about the preferred domain controller ([`preferred::Note`]), which
+/// the caller logs at its own level and marks said.
+#[derive(Debug)]
+pub struct Discovered {
+    pub conn: Connection,
+    pub note: Option<preferred::Note>,
+}
+
 /// What a [`Connection`] learned of the forest's other domains, for GPOs
 /// linked here from them (a site's GPO, a parent domain's GPO linked to an
 /// OU): found once and shared by its clones, so the change watch's polls do
@@ -294,18 +305,96 @@ pub struct AdSource<'a> {
 }
 
 impl<'a> AdSource<'a> {
-    pub fn connect(sys: &'a Sys, cfg: &'a Config, force_download: bool) -> Result<Self> {
+    /// A refresh's connection (`asker`: [`preferred::Asker::Refresh`] or
+    /// [`preferred::Asker::Logon`]). It warns of the preferred domain
+    /// controller once for each change ([`preferred`]).
+    pub fn connect(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker) -> Result<Self> {
+        Self::connect_after(sys, cfg, force_download, asker, false)
+    }
+
+    /// [`Self::connect`]; for the computer refresh (`after_join`), the domain
+    /// controller `lgp join --dc` used, when it left one for its first refresh
+    /// ([`join_dc::take`], once the computer has its ticket, so that a failed
+    /// kinit leaves it to the next refresh): asked first, like a preferred
+    /// one; when it fails, the usual way, with one warning naming both.
+    pub fn connect_after(sys: &'a Sys, cfg: &'a Config, force_download: bool, asker: preferred::Asker, after_join: bool) -> Result<Self> {
         let machine_ccache = machine_ccache(sys, cfg)?;
-        let conn = Self::discover(sys, cfg, &machine_ccache)?;
-        Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download))
+        let joined_through = if after_join { join_dc::take(sys, &cfg.domain, preferred::now()) } else { None };
+        let mut join_failed = None;
+        if let Some(dc) = joined_through.as_deref() {
+            match Self::ask(sys, cfg, &machine_ccache, dc) {
+                Ok(conn) => return Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download)),
+                Err(e) => join_failed = Some((dc, discover::first_line(&e))),
+            }
+        }
+        let found = Self::discover(sys, cfg, &machine_ccache, asker);
+        if let Some((dc, error)) = join_failed {
+            let instead = match &found {
+                Ok(f) => format!("reading from {}, which discovery found, instead", f.conn.dc),
+                Err(e) => format!("discovery found no other ({})", discover::first_line(e)),
+            };
+            log::warn!("the domain controller lgp join used, {dc}, did not answer ({error}); {instead}");
+        }
+        let found = found?;
+        if let Some(note) = &found.note {
+            log::warn!("{note}");
+            preferred::said(sys, note);
+        }
+        Ok(Self::with_connection(sys, cfg, found.conn, machine_ccache, force_download))
     }
 
     /// A domain controller and the computer's site (`adcli info`), and the
-    /// naming contexts (the rootDSE).
-    pub fn discover(sys: &Sys, cfg: &Config, ccache: &str) -> Result<Connection> {
-        let info = discover::adcli_info(sys, &cfg.domain, cfg.domain_controller.as_deref(), cfg.network_timeout_secs)?;
-        let dc = cfg.domain_controller.clone().unwrap_or(info.domain_controller);
-        let site = cfg.site.clone().or(info.computer_site);
+    /// naming contexts (the rootDSE). The preferred domain controller
+    /// (`domain_controller` in lgp.toml) first, within the network timeout
+    /// ([`discover::preferred_info`]), unless [`preferred`] has it failing;
+    /// when it fails, the one discovery finds: a preference, not a pin
+    /// (docs/LAB.md "Several domain controllers", row M5c). It logs nothing
+    /// of it: the caller says the [`Discovered::note`] at its own level. So a
+    /// refresh takes at most one attempt on the preferred domain controller
+    /// longer than one without it, once an hour while it fails, and a logon
+    /// none once the failure is recorded.
+    pub fn discover(sys: &Sys, cfg: &Config, ccache: &str, asker: preferred::Asker) -> Result<Discovered> {
+        let found = || -> Result<Connection> {
+            let info = discover::adcli_info(sys, &cfg.domain, None, cfg.network_timeout_secs)?;
+            Self::read_root(sys, cfg, ccache, info.domain_controller, info.computer_site)
+        };
+        let Some(preferred) = cfg.domain_controller.as_deref() else { return Ok(Discovered { conn: found()?, note: None }) };
+        let now = preferred::now();
+        // The failure that could not be recorded: said now, or never.
+        let mut unrecorded = None;
+        if preferred::due(sys, preferred, asker, now) {
+            match Self::ask(sys, cfg, ccache, preferred) {
+                Ok(conn) => return Ok(Discovered { conn, note: preferred::answered(sys, preferred) }),
+                Err(e) => {
+                    let error = discover::first_line(&e);
+                    if let Err(why) = preferred::failed(sys, preferred, &error, now) {
+                        unrecorded = Some((error, why));
+                    }
+                }
+            }
+        } else {
+            log::debug!("the preferred domain controller {preferred} did not answer lately: not asked now");
+        }
+        let conn = found().with_context(|| format!("the preferred domain controller {preferred} did not answer, and discovery found no other"))?;
+        let note = match unrecorded {
+            Some((error, why)) => Some(preferred::Note::Down { dc: preferred.to_owned(), error, instead: conn.dc.clone(), unrecorded: Some(why) }),
+            None => preferred::unsaid(sys, preferred, &conn.dc),
+        };
+        Ok(Discovered { conn, note })
+    }
+
+    /// The connection to one domain controller named first (the preferred
+    /// one, the join's): `adcli info` within the network timeout
+    /// ([`discover::preferred_info`]), then its rootDSE.
+    fn ask(sys: &Sys, cfg: &Config, ccache: &str, dc: &str) -> Result<Connection> {
+        let info = discover::preferred_info(sys, &cfg.domain, dc, cfg.network_timeout_secs)?;
+        Self::read_root(sys, cfg, ccache, dc.to_owned(), info.computer_site)
+    }
+
+    /// [`Self::discover`]'s connection to `dc`: the naming contexts from its
+    /// rootDSE, and the site lgp.toml names, or else the one `adcli info` found.
+    fn read_root(sys: &Sys, cfg: &Config, ccache: &str, dc: String, found_site: Option<String>) -> Result<Connection> {
+        let site = cfg.site.clone().or(found_site);
         let probe = Ldap { sys, server: dc.clone(), ccache: ccache.to_owned(), timeout_secs: cfg.network_timeout_secs };
         let root = probe.base("", &["defaultNamingContext", "configurationNamingContext"])?.context("cannot read the rootDSE")?;
         Ok(Connection {
@@ -675,6 +764,10 @@ impl<'a> PolicySource for AdSource<'a> {
 }
 
 impl<'a> Directory for AdSource<'a> {
+    fn domain_controller(&self) -> Option<&str> {
+        Some(&self.dc)
+    }
+
     fn group_dn(&self, name: &str) -> Result<Option<String>> {
         let sam = Principal::sam_account_name(name);
         let filter = format!("(&(objectCategory=group)(|(sAMAccountName={0})(cn={0})))", escape_filter(sam));

@@ -96,6 +96,10 @@ pub fn with_loopback(user: &str, machine: &str) -> String {
 }
 
 pub trait Directory {
+    /// The domain controller this refresh reads from, when it reads from one.
+    fn domain_controller(&self) -> Option<&str> {
+        None
+    }
     /// DN of the group with this name (sAMAccountName or "name@domain"), if it exists.
     fn group_dn(&self, name: &str) -> Result<Option<String>>;
     /// sAMAccountName of the account or group with this SID (`S-1-5-21-...`), if
