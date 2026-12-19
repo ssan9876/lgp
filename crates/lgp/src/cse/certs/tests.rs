@@ -53,30 +53,47 @@ impl Runner for RealTools {
 enum Fam {
     Debian,
     RedHat,
+    /// openSUSE Leap 16 and Tumbleweed (the lab, docs/LAB.md "Distribution matrix").
+    Suse,
+    Arch,
 }
 
-const FAMILIES: [Fam; 2] = [Fam::Debian, Fam::RedHat];
+const FAMILIES: [Fam; 4] = [Fam::Debian, Fam::RedHat, Fam::Suse, Fam::Arch];
 
 fn harness(f: Fam) -> Harness {
     let mut h = Harness::new();
-    if f == Fam::RedHat {
-        h.distro = Distro::from_os_release("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\"");
+    match f {
+        Fam::Debian => {}
+        Fam::RedHat => h.distro = Distro::from_os_release("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\""),
+        Fam::Suse => h.distro = Distro::from_os_release("ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\nVERSION_ID=\"16.0\""),
+        Fam::Arch => h.distro = Distro::from_os_release("ID=arch"),
     }
     h.sys = Sys::new(h.dir.path().to_path_buf(), false, Box::new(RealTools(h.fake.clone())));
     h
 }
 
+/// The anchors directory; on every family but Debian it is the distribution's and
+/// exists before lgp runs (lgp's files have an `lgp-` prefix there).
+fn anchor_dir(f: Fam) -> &'static str {
+    match f {
+        Fam::Debian => DEBIAN_DIR,
+        Fam::RedHat => REDHAT_DIR,
+        Fam::Suse => SUSE_DIR,
+        Fam::Arch => ARCH_DIR,
+    }
+}
+
 fn anchor(f: Fam, sha1: &str) -> String {
     match f {
         Fam::Debian => format!("{DEBIAN_DIR}/{sha1}.crt"),
-        Fam::RedHat => format!("{REDHAT_DIR}/lgp-{sha1}.pem"),
+        _ => format!("{}/lgp-{sha1}.pem", anchor_dir(f)),
     }
 }
 
 fn update_tool(f: Fam) -> &'static str {
     match f {
-        Fam::Debian => "update-ca-certificates",
-        Fam::RedHat => "update-ca-trust extract",
+        Fam::Debian | Fam::Suse => "update-ca-certificates",
+        Fam::RedHat | Fam::Arch => "update-ca-trust extract",
     }
 }
 
@@ -284,11 +301,7 @@ fn ac3_bad_certificates_are_skipped_with_a_warning_naming_gpo_and_thumbprint() {
         assert_eq!(r.warnings.len(), 7, "{:?}", r.warnings);
         assert!(r.items.is_empty());
         assert_eq!(updates(&h, f), 0, "nothing trusted, nothing to update");
-        let dir = match f {
-            Fam::Debian => DEBIAN_DIR,
-            Fam::RedHat => REDHAT_DIR,
-        };
-        assert!(!h.sys.exists(dir), "{f:?}: no file written");
+        assert!(!h.sys.exists(anchor_dir(f)), "{f:?}: no file written");
     }
 }
 
@@ -546,14 +559,12 @@ fn ntauth_without_sssd_writes_nothing() {
 fn ac6_admin_ca_files_are_never_touched() {
     for f in FAMILIES {
         let mut h = harness(f);
-        let admin: Vec<(&str, &str)> = match f {
+        let admin: Vec<(String, &str)> = match f {
             Fam::Debian => vec![
-                ("/usr/local/share/ca-certificates/corp-root.crt", "admin root\n"),
-                ("/usr/local/share/ca-certificates/lgp/admin.crt", "admin, in lgp's directory\n"),
+                ("/usr/local/share/ca-certificates/corp-root.crt".into(), "admin root\n"),
+                ("/usr/local/share/ca-certificates/lgp/admin.crt".into(), "admin, in lgp's directory\n"),
             ],
-            Fam::RedHat => {
-                vec![("/etc/pki/ca-trust/source/anchors/corp-root.pem", "admin root\n"), ("/etc/pki/ca-trust/source/anchors/lgp-notes.txt", "admin\n")]
-            }
+            _ => vec![(format!("{}/corp-root.pem", anchor_dir(f)), "admin root\n"), (format!("{}/lgp-notes.txt", anchor_dir(f)), "admin\n")],
         };
         for (p, t) in &admin {
             h.put(p, t);
@@ -634,7 +645,7 @@ fn ac7_leave_removes_every_root_and_result_lists_them() {
 fn system_dirs(h: &Harness, f: Fam) {
     let dir = match f {
         Fam::Debian => "/usr/local/share/ca-certificates",
-        Fam::RedHat => REDHAT_DIR,
+        _ => anchor_dir(f),
     };
     std::fs::create_dir_all(h.sys.path(dir)).unwrap();
 }
@@ -672,7 +683,7 @@ fn ac7_leave_removes_the_folder_lgp_made_again() {
                 assert!(!h.sys.exists(DEBIAN_DIR), "leave removes the folder lgp made");
                 assert!(h.sys.exists("/usr/local/share/ca-certificates"), "it was there before");
             }
-            Fam::RedHat => assert!(h.sys.exists(REDHAT_DIR), "it was there before"),
+            _ => assert!(h.sys.exists(anchor_dir(f)), "it was there before"),
         }
     }
 }
@@ -686,11 +697,7 @@ fn ac7_leave_keeps_a_folder_with_an_admin_file_or_made_before() {
         system_dirs(&h, f);
         gpo_root(&mut h, "PKI Roots", ROOT_SHA1, blob(ROOT));
         h.run_with(&TrustedRoots, Some(&Ad { roots: Some(vec![ENTERPRISE]), ntauth: None }), None);
-        let dir = match f {
-            Fam::Debian => DEBIAN_DIR,
-            Fam::RedHat => REDHAT_DIR,
-        };
-        let admin = format!("{dir}/admin-root.crt");
+        let admin = format!("{}/admin-root.crt", anchor_dir(f));
         h.put(&admin, "admin root\n");
         h.clear();
         h.target.leaving = true;

@@ -36,6 +36,10 @@ use std::collections::BTreeMap;
 pub const DEBIAN_DIR: &str = "/usr/local/share/ca-certificates/lgp";
 /// RHEL/Rocky/Fedora: `update-ca-trust` reads the anchors directory.
 pub const REDHAT_DIR: &str = "/etc/pki/ca-trust/source/anchors";
+/// SUSE/openSUSE: `update-ca-certificates` (p11-kit underneath) reads this one.
+pub const SUSE_DIR: &str = "/etc/pki/trust/anchors";
+/// Arch: `update-ca-trust` reads this one.
+pub const ARCH_DIR: &str = "/etc/ca-certificates/trust-source/anchors";
 /// The NTAuth store as SSSD's smart-card CA database.
 pub const NTAUTH_PEM: &str = "/etc/sssd/pki/lgp-ntauth.pem";
 /// The SSSD snippet that points `pam_cert_db_path` at [`NTAUTH_PEM`].
@@ -187,6 +191,8 @@ fn is_ca(text: &str) -> bool {
 enum TrustStore {
     Debian,
     RedHat,
+    Suse,
+    Arch,
 }
 
 impl TrustStore {
@@ -194,7 +200,9 @@ impl TrustStore {
         match distro.family {
             Family::Debian => Some(TrustStore::Debian),
             Family::RedHat => Some(TrustStore::RedHat),
-            _ => None,
+            Family::Suse => Some(TrustStore::Suse),
+            Family::Arch => Some(TrustStore::Arch),
+            Family::Unknown => None,
         }
     }
 
@@ -202,13 +210,15 @@ impl TrustStore {
         match self {
             TrustStore::Debian => format!("{DEBIAN_DIR}/{thumbprint}.crt"),
             TrustStore::RedHat => format!("{REDHAT_DIR}/lgp-{thumbprint}.pem"),
+            TrustStore::Suse => format!("{SUSE_DIR}/lgp-{thumbprint}.pem"),
+            TrustStore::Arch => format!("{ARCH_DIR}/lgp-{thumbprint}.pem"),
         }
     }
 
     fn update(self) -> Cmd {
         match self {
-            TrustStore::Debian => Cmd::new("update-ca-certificates"),
-            TrustStore::RedHat => Cmd::new("update-ca-trust").arg("extract"),
+            TrustStore::Debian | TrustStore::Suse => Cmd::new("update-ca-certificates"),
+            TrustStore::RedHat | TrustStore::Arch => Cmd::new("update-ca-trust").arg("extract"),
         }
         .timeout_secs(300)
     }

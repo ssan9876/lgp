@@ -13,8 +13,11 @@ use crate::sys::{Cmd, Sys};
 use anyhow::Result;
 use std::os::unix::process::CommandExt;
 
-/// PAM services that are not a user logon (or are lgp's own `runuser`).
-pub(crate) const SKIP_SERVICES: &[&str] = &["sudo", "sudo-i", "su", "su-l", "runuser", "runuser-l", "cron", "crond", "atd", "systemd-user", "polkit-1"];
+/// PAM services that are not a user logon (or are lgp's own `runuser`): switching
+/// user (su, sudo, Kerberos' ksu, systemd's run0, SELinux's run_init), jobs, and
+/// vlock's console lock.
+pub(crate) const SKIP_SERVICES: &[&str] =
+    &["sudo", "sudo-i", "su", "su-l", "runuser", "runuser-l", "ksu", "systemd-run0", "run_init", "vlock", "cron", "crond", "atd", "systemd-user", "polkit-1"];
 
 pub fn lookup_user(sys: &Sys, name: &str) -> Result<Option<UserInfo>> {
     let out = sys.query(Cmd::new("getent").args(["passwd", name]))?;

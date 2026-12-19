@@ -214,6 +214,28 @@ fn tumbleweed_vendor_services_get_etc_copies_that_leave_deletes() {
     assert_eq!(snapshot(&sys), stock, "byte for byte: the copies are gone");
 }
 
+/// The lab on Leap 16 and Tumbleweed (cloud images): join also edited ksu, run_init,
+/// vlock and systemd-run0, whose session stacks include common-session but which
+/// are no logon (`ksu lgp-jdoe` would have run jdoe's user policy and logon scripts,
+/// as `su` does not). Their vendor files, as Tumbleweed 20261216 ships them.
+#[test]
+fn suse_user_switching_and_lock_services_get_no_hook() {
+    let common = "auth     include        common-auth\naccount  include        common-account\npassword include        common-password\n";
+    let ksu = format!("#%PAM-1.0\nauth     sufficient     pam_rootok.so\n{common}session  optional       pam_keyinit.so force revoke\nsession  include        common-session\nsession  optional       pam_xauth.so\n");
+    let run_init = format!("#%PAM-1.0\n{common}session    include      common-session\nsession    optional\tpam_xauth.so\n");
+    let vlock = format!("#%PAM-1.0\n{common}session  include        common-session\n");
+    let run0 = "account  include     common-account\nauth required pam_rootok.so\nsession  required    pam_loginuid.so\nsession  include     common-session\n";
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, "/usr/lib/pam.d", &TUMBLEWEED_FILES);
+    tree(&sys, "/usr/lib/pam.d", &[("ksu", &ksu), ("run_init", &run_init), ("vlock", &vlock), ("systemd-run0", run0)]);
+    let (out, _) = run(&sys, Family::Suse, &[]);
+    let paths: Vec<&str> = out.edited.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["/etc/pam.d/login", "/etc/pam.d/remote", "/etc/pam.d/sshd"]);
+    for name in ["ksu", "run_init", "vlock", "systemd-run0"] {
+        assert!(crate::pam::SKIP_SERVICES.contains(&name), "`lgp pam` ignores {name} too");
+    }
+}
+
 /// A vendor update to a service lgp copied reaches the copy at the daemon's start
 /// (else /etc's copy would hide it), and leave still deletes the copy.
 #[test]
@@ -510,9 +532,19 @@ fn a_service_installed_after_join_gets_the_lines() {
 #[test]
 fn readme_says_suse_and_arch_are_automatic() {
     let readme = include_str!("../../../../../docs/install.md");
-    let row = |start: &str| readme.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no row {start}"));
-    assert_eq!(row("| SUSE, openSUSE |"), "| SUSE, openSUSE | — | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |");
-    assert_eq!(row("| Arch and derivatives |"), "| Arch and derivatives | — | automatic | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |");
+    // The Join and PAM hook columns; "Tested as" names the lab runs (docs/LAB.md).
+    let cols = |start: &str| -> (String, String) {
+        let row = readme.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no row {start}"));
+        let c: Vec<&str> = row.trim_matches('|').split(" | ").map(str::trim).collect();
+        assert_eq!(c.len(), 4, "{row}");
+        (c[2].to_owned(), c[3].to_owned())
+    };
+    let (join, pam) = cols("| SUSE, openSUSE |");
+    assert_eq!(join, "automatic");
+    assert_eq!(pam, "automatic (`pam-config`, and lgp's lines in each logon service's file)");
+    let (join, pam) = cols("| Arch and derivatives |");
+    assert!(join.starts_with("automatic, after [adcli from the AUR]") && join.contains(crate::join::ARCH_ADCLI), "{join}");
+    assert_eq!(pam, "automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`)");
     // "each block after a comment line starting `# lgp:`"
     assert!(readme.contains("a comment\nline starting `# lgp:`"));
     assert!(HOOK_MARKER.starts_with("# lgp: ") && SSSD_MARKER.starts_with("# lgp: "));

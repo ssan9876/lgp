@@ -264,9 +264,9 @@ pub(crate) fn shadow_field(sys: &Sys, name: &str, index: usize) -> String {
     text.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name).and_then(|f| f.get(index).map(|v| v.trim().to_owned())).unwrap_or_default()
 }
 
-/// A numeric setting from `/etc/login.defs`.
+/// A numeric setting from login.defs (openSUSE: `/usr/etc/login.defs` and lgp's drop-in).
 pub(crate) fn login_defs(sys: &Sys, key: &str, default: u32) -> u32 {
-    let text = sys.read_string_opt("/etc/login.defs").ok().flatten().unwrap_or_default();
+    let text = crate::cse::security::account::login_defs_text(sys);
     text.lines()
         .filter_map(|l| {
             let mut w = l.split_whitespace();
@@ -462,14 +462,20 @@ pub(crate) fn write_admin_sudo(ctx: &mut CseCtx, sudo: &AdminSudo) -> Result<Opt
         std::fs::rename(&tmp, &path).with_context(|| format!("cannot replace {}", path.display()))?;
     }
     if !sudoers_reads_dropins(sys) {
-        ctx.warnings.push(format!("/etc/sudoers has no `@includedir /etc/sudoers.d`, so sudo ignores {ADMIN_SUDOERS}"));
+        ctx.warnings.push(format!("{} has no `@includedir /etc/sudoers.d`, so sudo ignores {ADMIN_SUDOERS}", sudoers(sys).0));
     }
     Ok(None)
 }
 
-/// Whether `/etc/sudoers` reads `/etc/sudoers.d` (so [`ADMIN_SUDOERS`] counts).
+/// The sudoers file sudo reads and its text: `/etc/sudoers`, else openSUSE's
+/// `/usr/etc/sudoers` (Tumbleweed and Leap 16 ship only that one).
+pub(crate) fn sudoers(sys: &Sys) -> (String, String) {
+    sys.read_etc_or_vendor("/etc/sudoers").ok().flatten().unwrap_or_else(|| ("/etc/sudoers".into(), String::new()))
+}
+
+/// Whether the sudoers file reads `/etc/sudoers.d` (so [`ADMIN_SUDOERS`] counts).
 pub(crate) fn sudoers_reads_dropins(sys: &Sys) -> bool {
-    let text = sys.read_string_opt("/etc/sudoers").ok().flatten().unwrap_or_default();
+    let (_, text) = sudoers(sys);
     text.lines().any(|l| {
         let mut w = l.split_whitespace();
         matches!(w.next(), Some("#includedir" | "@includedir")) && w.next().map(|d| d.trim_end_matches('/')) == Some("/etc/sudoers.d")

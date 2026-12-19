@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 
 const OWNER: &str = "join";
+/// Join adds `sss` here, unless authselect does.
+const NSSWITCH: &str = "/etc/nsswitch.conf";
 
 /// PAM and NSS as they were before the first join attempt, kept until a join
 /// succeeds (see [`before_first_attempt`]).
@@ -127,6 +129,33 @@ pub fn required_packages(family: Family) -> Vec<&'static str> {
         Family::Arch => vec!["adcli", "sssd", "krb5", "openldap", "smbclient", "cifs-utils"],
         Family::Unknown => vec![],
     }
+}
+
+/// Where Arch Linux users get adcli, which is not in Arch's repositories.
+pub const ARCH_ADCLI: &str = "https://aur.archlinux.org/packages/adcli";
+
+/// The packages join installs: [`required_packages`], on Arch without those
+/// already installed. Arch has adcli only in the AUR, and `pacman -S` refuses it
+/// ("target not found") whether it is installed or not: an adcli from the AUR (or
+/// built by hand) is left out, and without one join stops and says where to get it.
+fn packages_to_install(sys: &Sys, distro: &Distro) -> Result<Vec<String>> {
+    let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
+    if distro.family != Family::Arch {
+        return Ok(pkgs);
+    }
+    let mut missing = Vec::new();
+    for p in pkgs {
+        if !distro.package_installed(sys, &p)? {
+            missing.push(p);
+        }
+    }
+    if missing.iter().any(|p| p == "adcli") {
+        if !sys.have("adcli") {
+            bail!("adcli is not in Arch Linux's repositories: install it from the AUR ({ARCH_ADCLI}), then run `lgp join` again");
+        }
+        missing.retain(|p| p != "adcli");
+    }
+    Ok(missing)
 }
 
 /// Installed by join on Debian but not a .deb dependency (AC4): krb5-user pulls
@@ -260,16 +289,18 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let before = before_first_attempt(sys, distro.family)?;
 
     if !args.no_install {
-        let pkgs: Vec<String> = required_packages(distro.family).into_iter().map(str::to_owned).collect();
-        if pkgs.is_empty() {
+        if required_packages(distro.family).is_empty() {
             say!(
                 out,
                 "    unknown distribution {:?}: install adcli, sssd (with the AD provider), MIT Kerberos clients, ldapsearch and smbclient yourself",
                 distro.id
             );
         } else {
-            step(out, &format!("Installing {}", pkgs.join(" ")));
-            distro.install_packages(sys, &pkgs)?;
+            let pkgs = packages_to_install(sys, &distro)?;
+            if !pkgs.is_empty() {
+                step(out, &format!("Installing {}", pkgs.join(" ")));
+                distro.install_packages(sys, &pkgs)?;
+            }
         }
     }
     let missing: Vec<&str> = ["adcli", "kinit", "ldapsearch", "smbclient", "sssd"].into_iter().filter(|p| !sys.have(p)).collect();
@@ -316,8 +347,13 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     }
 
     step(out, "Configuring Kerberos, SSSD and lgp");
-    let desired =
-        join_files(sys, &distro, &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names), &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")))?;
+    let desired = join_files(
+        sys,
+        &st,
+        &distro,
+        &sssd_conf(&domain, &realm, &fqdn, args.fully_qualified_names),
+        &krb5_conf(&domain, &realm, sys.exists("/etc/krb5.conf.d")),
+    )?;
     let mut changes = Vec::new();
     state::sync_files(sys, &mut st, OWNER, &desired, &mut changes, None)?;
     // The backups are on disk now; without the record of them a later failure
@@ -500,7 +536,9 @@ fn install_binary(sys: &Sys, exe: &std::path::Path, out: &mut dyn Write) -> Resu
 
 /// The files join writes (and leave restores). Units come from the package
 /// when it is installed; join writes its own copies only when they are missing.
-fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<DesiredFile>> {
+/// `st` is the state as an earlier, failed attempt left it: a file that attempt
+/// wrote stays wanted.
+fn join_files(sys: &Sys, st: &State, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<DesiredFile>> {
     let mut desired = vec![DesiredFile::new("/etc/krb5.conf", krb5, 0o644), DesiredFile::new("/etc/sssd/sssd.conf", sssd, 0o600)];
     for (name, text) in units::UNITS {
         if !sys.exists(format!("{}/{name}", units::PACKAGE_UNIT_DIR)) {
@@ -511,9 +549,14 @@ fn join_files(sys: &Sys, distro: &Distro, sssd: &str, krb5: &str) -> Result<Vec<
     // with a file; the custom/lgp profile adds sss there instead.
     // On SUSE with only /usr/etc/nsswitch.conf, the file written is a new one,
     // which leave deletes.
+    // After a failed attempt the file already has `sss`, from that attempt: it stays
+    // as it is (left out, it would go back to the original without `sss`).
     if !pam_setup::uses_authselect(sys, distro) {
-        if let Some(ns) = pam_setup::nsswitch_text(sys)?.and_then(|t| pam_setup::nsswitch_with_sss(&t)) {
-            desired.push(DesiredFile::new("/etc/nsswitch.conf", ns, 0o644));
+        let text = pam_setup::nsswitch_text(sys)?;
+        let earlier = st.files.get(NSSWITCH).is_some_and(|m| m.owner == OWNER);
+        let wanted = text.as_deref().and_then(pam_setup::nsswitch_with_sss).or(text.filter(|_| earlier));
+        if let Some(ns) = wanted {
+            desired.push(DesiredFile::new(NSSWITCH, ns, 0o644));
         }
     }
     if distro.family == Family::Debian {
@@ -819,6 +862,36 @@ mod tests {
     use super::*;
     use crate::sys::testing::{self, install};
 
+    /// The lab on Arch Linux (cloud image 2026-12-15): `lgp join` stopped at
+    /// "pacman -S ... adcli: error: target not found: adcli". adcli is in the AUR
+    /// only; join now says so before pacman runs, and leaves out what is installed,
+    /// an adcli from the AUR included.
+    #[test]
+    fn arch_gets_adcli_from_the_aur() {
+        let (_d, sys, fake) = testing::sys();
+        let arch = Distro::from_os_release("ID=arch\nNAME=\"Arch Linux\"");
+        fake.respond("pacman -Q", 1, "");
+        let e = format!("{:#}", packages_to_install(&sys, &arch).unwrap_err());
+        assert!(e.contains("install it from the AUR") && e.contains(ARCH_ADCLI), "{e}");
+        assert!(!fake.ran("pacman -S"), "nothing installed before it stops");
+
+        // adcli built from the AUR, sssd already there: the rest, from pacman.
+        fake.respond("pacman -Q adcli", 0, "adcli 0.9.2-2");
+        fake.respond("pacman -Q sssd", 0, "sssd 2.13.2-1");
+        install(&sys, "adcli");
+        assert_eq!(packages_to_install(&sys, &arch).unwrap(), ["krb5", "openldap", "smbclient", "cifs-utils"]);
+        // adcli built by hand (no package): the program is enough.
+        fake.respond("pacman -Q adcli", 1, "");
+        assert!(!packages_to_install(&sys, &arch).unwrap().contains(&"adcli".to_owned()));
+        // Everything installed: nothing to install.
+        fake.respond("pacman -Q", 0, "x 1");
+        assert!(packages_to_install(&sys, &arch).unwrap().is_empty());
+
+        // Other families: the whole list, as before.
+        let debian = Distro::from_os_release("ID=debian");
+        assert_eq!(packages_to_install(&sys, &debian).unwrap(), required_packages(Family::Debian));
+    }
+
     /// Leave's output, per extension: the error first, then the changes, then the
     /// warnings, so what the revert left in place is named after what it did.
     #[test]
@@ -855,7 +928,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         std::fs::create_dir_all(sys.path("/etc")).unwrap();
         std::fs::write(sys.path("/etc/nsswitch.conf"), "passwd: files systemd\n").unwrap();
-        let has_nsswitch = |d: &Distro| join_files(&sys, d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
+        let has_nsswitch = |d: &Distro| join_files(&sys, &State::default(), d, "", "").unwrap().iter().any(|f| f.path == "/etc/nsswitch.conf");
         let debian = Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04");
         let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
         assert!(has_nsswitch(&debian));
@@ -873,13 +946,48 @@ mod tests {
         let vendor = "passwd:\t\tcompat systemd\ngroup:\t\tcompat [SUCCESS=merge] systemd\nhosts:\t\tfiles dns\n";
         sys.write_file("/usr/etc/nsswitch.conf", vendor.as_bytes(), 0o644).unwrap();
         let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
-        let desired: Vec<DesiredFile> = join_files(&sys, &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
+        let desired: Vec<DesiredFile> =
+            join_files(&sys, &State::default(), &tw, "", "").unwrap().into_iter().filter(|f| f.path == "/etc/nsswitch.conf").collect();
         assert_eq!(desired[0].content, b"passwd:\t\tcompat systemd sss\ngroup:\t\tcompat [SUCCESS=merge] systemd sss\nhosts:\t\tfiles dns\n");
         let mut st = State::default();
         state::sync_files(&sys, &mut st, OWNER, &desired, &mut Vec::new(), None).unwrap();
         state::sync_files(&sys, &mut st, OWNER, &[], &mut Vec::new(), None).unwrap();
         assert!(!sys.exists("/etc/nsswitch.conf"));
         assert_eq!(std::fs::read_to_string(sys.path("/usr/etc/nsswitch.conf")).unwrap(), vendor);
+    }
+
+    /// The lab on Tumbleweed (docs/LAB.md, "Distribution matrix"): a join that failed
+    /// after writing /etc/nsswitch.conf (SSSD did not start) was run again; the file
+    /// had `sss` already, so the retry left it out of its files and deleted it, and no
+    /// domain user was known. The retry keeps it; leave still restores the original.
+    #[test]
+    fn a_retried_join_keeps_the_nsswitch_conf_of_the_failed_attempt() {
+        let tw = Distro::from_os_release("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"");
+        let deb = Distro::from_os_release("ID=debian\nVERSION_ID=12");
+        for (distro, etc_before) in [(&tw, None), (&deb, Some("passwd: files\ngroup: files\n"))] {
+            let (_d, sys, _fake) = testing::sys();
+            sys.write_file("/usr/etc/nsswitch.conf", b"passwd: compat\ngroup: compat\n", 0o644).unwrap();
+            if let Some(t) = etc_before {
+                sys.write_file(NSSWITCH, t.as_bytes(), 0o644).unwrap();
+            }
+            let mut st = State::default();
+            let first = join_files(&sys, &st, distro, "", "").unwrap();
+            state::sync_files(&sys, &mut st, OWNER, &first, &mut Vec::new(), None).unwrap();
+            let written = std::fs::read_to_string(sys.path(NSSWITCH)).unwrap();
+            assert!(written.contains("sss"), "{written}");
+
+            let retry = join_files(&sys, &st, distro, "", "").unwrap();
+            assert!(retry.iter().any(|f| f.path == NSSWITCH), "{distro:?}: the retry wants the file the first attempt wrote");
+            state::sync_files(&sys, &mut st, OWNER, &retry, &mut Vec::new(), None).unwrap();
+            assert_eq!(std::fs::read_to_string(sys.path(NSSWITCH)).unwrap(), written);
+
+            state::sync_files(&sys, &mut st, OWNER, &[], &mut Vec::new(), None).unwrap();
+            assert_eq!(sys.read_string_opt(NSSWITCH).unwrap().as_deref(), etc_before, "leave restores the file from before the first attempt");
+        }
+        // Not managed by an earlier attempt, a file that has `sss` is not join's to write.
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(NSSWITCH, b"passwd: files sss\ngroup: files sss\n", 0o644).unwrap();
+        assert!(!join_files(&sys, &State::default(), &deb, "", "").unwrap().iter().any(|f| f.path == NSSWITCH));
     }
 
     /// A join that failed after adding lgp's PAM lines keeps their record for the next
@@ -1965,7 +2073,7 @@ mod tests {
 
     fn unit_files(sys: &Sys) -> Vec<String> {
         let arch = Distro::from_os_release("ID=arch");
-        join_files(sys, &arch, "", "").unwrap().into_iter().map(|f| f.path).filter(|p| p.ends_with(".service")).collect()
+        join_files(sys, &State::default(), &arch, "", "").unwrap().into_iter().map(|f| f.path).filter(|p| p.ends_with(".service")).collect()
     }
 
     #[test]
@@ -2021,7 +2129,8 @@ mod tests {
             joined(&sys, &JoinState { pam: "manual".into(), sssd_was_enabled: true, ..Default::default() });
             let mut st = State::load(&sys).unwrap();
             let arch = Distro::from_os_release("ID=arch");
-            state::sync_files(&sys, &mut st, OWNER, &join_files(&sys, &arch, "sssd", "krb5").unwrap(), &mut Vec::new(), None).unwrap();
+            let files = join_files(&sys, &st, &arch, "sssd", "krb5").unwrap();
+            state::sync_files(&sys, &mut st, OWNER, &files, &mut Vec::new(), None).unwrap();
             st.save(&sys).unwrap();
             assert_eq!(sys.exists("/etc/systemd/system/lgp.service"), !package);
 

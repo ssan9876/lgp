@@ -91,6 +91,26 @@ fn password_quality_without_pam_pwquality_is_written_but_not_enforced() {
 }
 
 #[test]
+fn arch_is_told_how_to_add_pam_pwquality() {
+    // Arch's system-auth has no pam_pwquality, and libpwquality is not installed:
+    // Debian's package name would send the administrator the wrong way.
+    let mut h = Harness::new();
+    h.distro = Distro::from_os_release("ID=arch\nNAME=\"Arch Linux\"");
+    h.put("/etc/pam.d/system-auth", "password [success=1 default=ignore] pam_localuser.so\npassword required pam_unix.so try_first_pass nullok shadow\n");
+    h.put("/etc/pam.d/passwd", "password\tinclude\t\tsystem-auth\n");
+    gpo(&mut h, "Domain", &template("MinimumPasswordLength = 14\n"));
+    let r = h.run(&SecuritySettings);
+    let d = item(&r, "Minimum password length").detail.clone().unwrap();
+    assert!(d.contains("written, but not enforced") && d.contains("install libpwquality and add `password requisite pam_pwquality.so"), "{d}");
+    assert!(!r.warnings.iter().any(|w| w.contains("libpam-pwquality")), "{:?}", r.warnings);
+    // Added as the hint says: enforced.
+    h.put("/etc/pam.d/system-auth", "password   requisite pam_pwquality.so retry=3\npassword   required  pam_unix.so try_first_pass nullok shadow\n");
+    let r = h.run(&SecuritySettings);
+    assert_eq!(item(&r, "Minimum password length").detail.as_deref(), Some("14: pwquality minlen = 14"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
 fn the_linux_password_quality_policy_wins_over_the_template() {
     let mut h = Harness::new();
     gpo(&mut h, "Domain", &template("MinimumPasswordLength = 8\nPasswordComplexity = 1\n"));
@@ -158,6 +178,195 @@ fn login_defs_is_edited_in_place_and_put_back() {
     h.gpo_dirs.clear();
     h.run(&SecuritySettings);
     assert_eq!(h.file(LOGIN_DEFS).unwrap(), twice);
+}
+
+/// The lab on openSUSE Tumbleweed and Leap 16: no /etc/login.defs (shadow-utils reads
+/// /usr/etc/login.defs, then /etc/login.defs.d). lgp reported "PASS_MAX_DAYS 42 for
+/// new accounts" and wrote nothing. It now writes a drop-in there and deletes it when
+/// the GPO goes; with neither file nor directory the ages are reported skipped.
+#[test]
+fn opensuse_gets_a_login_defs_drop_in() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let mut h = Harness::new();
+    h.put("/usr/etc/login.defs", "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n");
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\nMinimumPasswordAge = 1\n"));
+    let r = h.run(&SecuritySettings);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    let dropin = h.file(LOGIN_DEFS_DROPIN).unwrap();
+    assert!(dropin.starts_with("# Written by lgp"), "{dropin}");
+    assert!(dropin.ends_with("\nPASS_MAX_DAYS\t42\nPASS_MIN_DAYS\t1\n"), "{dropin}");
+    assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied);
+    assert!(h.file(LOGIN_DEFS).is_none(), "no /etc/login.defs is made");
+    assert_eq!(h.file("/usr/etc/login.defs").unwrap(), "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n");
+    // A second refresh changes nothing.
+    let r = h.run(&SecuritySettings);
+    assert!(!r.changes.iter().any(|c| c.contains("login.defs")), "{:?}", r.changes);
+
+    // One setting goes: its line goes; the last one: the drop-in goes.
+    h.gpo_dirs.clear();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().ends_with("\nPASS_MAX_DAYS\t42\n"));
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).is_none());
+    assert!(!h.state.cse.contains_key(ID));
+
+    // Neither /etc/login.defs nor the directory: skipped, and said so.
+    std::fs::remove_dir(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    let r = h.run(&SecuritySettings);
+    let max = item(&r, "Maximum password age");
+    assert_eq!(max.outcome, ItemOutcome::Skipped, "{max:?}");
+    assert_eq!(max.detail.as_deref(), Some("neither /etc/login.defs nor /etc/login.defs.d exists"));
+}
+
+/// openSUSE where the administrator copies /usr/etc/login.defs to /etc (or deletes
+/// that copy) while a GPO sets the ages: lgp's drop-in must not stay behind, read
+/// after /etc/login.defs, and a revert must give each file its own lines back.
+#[test]
+fn a_login_defs_layout_change_moves_the_ages_and_reverts_each_file() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let admin_copy = "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n";
+    let mut h = Harness::new();
+    h.put("/usr/etc/login.defs", admin_copy);
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().ends_with("\nPASS_MAX_DAYS\t42\n"));
+
+    // Drop-in to /etc/login.defs: the drop-in goes, /etc/login.defs gets 42, and its 99999 is kept.
+    h.put(LOGIN_DEFS, admin_copy);
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None, "{:?}", r.changes);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None, "a second refresh does not bring it back");
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), admin_copy, "the administrator's line is back");
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert!(!h.state.cse.contains_key(ID));
+
+    // And back: /etc/login.defs deleted while a GPO sets 42. It is not made again.
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    std::fs::remove_file(h.sys.path(LOGIN_DEFS)).unwrap();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS), None);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().ends_with("\nPASS_MAX_DAYS\t42\n"));
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert_eq!(h.file(LOGIN_DEFS), None);
+    assert!(!h.state.cse.contains_key(ID));
+    assert_eq!(h.file("/usr/etc/login.defs").unwrap(), admin_copy);
+}
+
+/// A line the administrator added to lgp's drop-in stays, whether the ages leave it by
+/// an unlink or because /etc/login.defs appeared; each refresh reports one action for it.
+#[test]
+fn an_administrators_line_in_the_drop_in_survives_a_layout_change() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    const HEADER: &str = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n";
+    let admin_copy = "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n";
+    let dropin_changes = |r: &crate::cse::CseResult| r.changes.iter().filter(|c| c.contains("60-lgp.defs")).cloned().collect::<Vec<_>>();
+
+    // Unlink, layout unchanged: the administrator's line is kept.
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    h.put(LOGIN_DEFS_DROPIN, format!("{}ENCRYPT_METHOD YESCRYPT\n", h.file(LOGIN_DEFS_DROPIN).unwrap()).as_str());
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+
+    // The reviewer's sequence: the administrator's line, then /etc/login.defs, then unlink.
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    h.put(LOGIN_DEFS_DROPIN, format!("{}ENCRYPT_METHOD YESCRYPT\n", h.file(LOGIN_DEFS_DROPIN).unwrap()).as_str());
+    h.put(LOGIN_DEFS, admin_copy);
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    assert_eq!(dropin_changes(&r), vec![format!("edited {LOGIN_DEFS_DROPIN} (PASS_MAX_DAYS, PASS_MIN_DAYS)")]);
+    let r = h.run(&SecuritySettings);
+    assert!(dropin_changes(&r).is_empty(), "{:?}", r.changes);
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), admin_copy);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+    assert!(!h.state.cse.contains_key(ID));
+}
+
+/// lgp's drop-in with no saved lines while /etc/login.defs is in use: its ages come
+/// out; it is deleted only when nothing else is in it, otherwise kept with a warning.
+#[test]
+fn an_unrecorded_drop_in_loses_only_the_ages() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    const HEADER: &str = "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\n";
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    h.put(LOGIN_DEFS, "UID_MIN\t1000\n");
+    h.put(LOGIN_DEFS_DROPIN, format!("{HEADER}PASS_MAX_DAYS\t42\nENCRYPT_METHOD YESCRYPT\nPASS_MIN_DAYS\t1\nPASS_MAX_DAYS\t30\n").as_str());
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), format!("{HEADER}ENCRYPT_METHOD YESCRYPT\n"));
+    assert!(r.warnings.iter().any(|w| w.contains("has settings lgp did not write")), "{:?}", r.warnings);
+    assert_eq!(r.changes.iter().filter(|c| c.contains("60-lgp.defs")).count(), 1, "{:?}", r.changes);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "UID_MIN\t1000\n");
+    // Nothing left to take out: no change, no warning.
+    let r = h.run(&SecuritySettings);
+    assert!(r.warnings.is_empty() && r.changes.is_empty(), "{r:?}");
+
+    // Only the ages: the drop-in goes, without a warning.
+    h.put(LOGIN_DEFS_DROPIN, format!("{HEADER}PASS_MAX_DAYS\t42\n").as_str());
+    let r = h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert_eq!(r.changes, vec![format!("removed {LOGIN_DEFS_DROPIN}")]);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+    // Not lgp's (no header): left alone.
+    let theirs = "PASS_MAX_DAYS\t42\n";
+    h.put(LOGIN_DEFS_DROPIN, theirs);
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN).unwrap(), theirs);
+}
+
+/// State saved before lgp recorded the file of each key (`login_defs` alone) still
+/// reverts: to lgp's drop-in when it is there, else to /etc/login.defs.
+#[test]
+fn login_defs_state_without_its_file_still_reverts() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let admin_copy = "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n";
+    let old = |keys: serde_json::Value| serde_json::json!({ "gpos": [], "login_defs": keys, "aging": {}, "authselect_features": [] });
+
+    // The drop-in written by a build that saved no file, then the administrator's /etc/login.defs.
+    let mut h = Harness::new();
+    std::fs::create_dir_all(h.sys.path(LOGIN_DEFS_DIR)).unwrap();
+    h.put(LOGIN_DEFS_DROPIN, "# Written by lgp: the password ages of the GPOs' Password Policy, for new accounts.\nPASS_MAX_DAYS\t42\n");
+    h.state.cse_set(ID, &old(serde_json::json!({ "PASS_MAX_DAYS": null })));
+    h.put(LOGIN_DEFS, admin_copy);
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\n"));
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS_DROPIN), None);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), "PASS_MAX_DAYS\t42\nUID_MIN\t1000\n");
+    h.gpo_dirs.clear();
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), admin_copy);
+    assert!(!h.state.cse.contains_key(ID));
+
+    // A release's state: /etc/login.defs only.
+    let mut h = Harness::new();
+    h.put(LOGIN_DEFS, LOGIN_DEFS_TEXT.replace("PASS_MAX_DAYS\t99999", "PASS_MAX_DAYS\t60").as_str());
+    h.state.cse_set(ID, &old(serde_json::json!({ "PASS_MAX_DAYS": "PASS_MAX_DAYS\t99999" })));
+    h.run(&SecuritySettings);
+    assert_eq!(h.file(LOGIN_DEFS).unwrap(), LOGIN_DEFS_TEXT);
+    assert!(!h.state.cse.contains_key(ID));
 }
 
 fn today() -> i64 {

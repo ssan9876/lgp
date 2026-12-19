@@ -30,6 +30,14 @@ sourcedir /run/chrony-dhcp\n\
 driftfile /var/lib/chrony/drift\n\
 makestep 1.0 3";
 
+/// openSUSE Leap 16's /usr/etc/chrony.conf (trimmed); its pool is in /usr/etc/chrony.d.
+const SUSE_CHRONY: &str = "! pool pool.ntp.org iburst\n\
+driftfile /var/lib/chrony/drift\n\
+makestep 1.0 3\n\
+confdir /etc/chrony.d /usr/etc/chrony.d\n\
+sourcedir /run/chrony-dhcp\n";
+const SUSE_POOL: &str = "pool 2.opensuse.pool.ntp.org iburst\n";
+
 const ADCLI_INFO: &str = "adcli info -- corp.example.com";
 
 /// `adcli info` naming `picked` (in `picked_site`) out of `dcs`, for a computer in `site`.
@@ -235,6 +243,66 @@ fn chrony_keeps_the_pool_when_asked_to() {
     let conf = h.file("/etc/chrony.conf").unwrap();
     assert!(conf.starts_with(ROCKY_CHRONY), "{conf}");
     assert!(conf.ends_with("\nserver ntp1.corp.example.com iburst\nserver 10.0.0.5 iburst\n"));
+}
+
+/// The lab on openSUSE Leap 16 and Tumbleweed: there is no /etc/chrony.conf
+/// (chronyd reads /usr/etc/chrony.conf), so lgp saw no chrony and set no time
+/// servers. Now its servers go to /etc/chrony.d, the vendor files stay untouched,
+/// and the distribution's pool (in /usr/etc/chrony.d/pool.conf) is turned off by
+/// a copy of that file in /etc/chrony.d, which chrony reads instead; leave deletes it.
+#[test]
+fn opensuse_vendor_chrony_conf() {
+    let mut h = Harness::new();
+    install(&h.sys, "chronyd");
+    h.put("/usr/etc/chrony.conf", SUSE_CHRONY);
+    h.put("/usr/etc/chrony.d/pool.conf", SUSE_POOL);
+    std::fs::create_dir_all(h.sys.path("/etc/chrony.d")).unwrap();
+    these_servers(&mut h, false);
+    let r = h.run(&TimeSync);
+    assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert!(h.file("/etc/chrony.d/lgp.conf").unwrap().ends_with("server ntp1.corp.example.com iburst\nserver 10.0.0.5 iburst\n"));
+    assert_eq!(h.file("/etc/chrony.d/pool.conf").unwrap(), format!("{OFF_MARK}{SUSE_POOL}"));
+    assert!(h.file("/etc/chrony.conf").is_none(), "chronyd would read it instead of the vendor file");
+    assert_eq!(h.file("/usr/etc/chrony.conf").unwrap(), SUSE_CHRONY);
+    assert_eq!(h.file("/usr/etc/chrony.d/pool.conf").unwrap(), SUSE_POOL);
+    assert!(h.fake.ran("systemctl try-restart chronyd"));
+
+    // A refresh finds its own copy in /etc/chrony.d and changes nothing.
+    assert!(h.run(&TimeSync).changes.is_empty());
+
+    // Keep the distribution's servers: the copy goes, the pool is back.
+    these_servers(&mut h, true);
+    h.run(&TimeSync);
+    assert!(h.file("/etc/chrony.d/pool.conf").is_none());
+    assert!(h.file("/etc/chrony.d/lgp.conf").is_some());
+
+    // An admin's own /etc/chrony.d/pool.conf is the one chrony reads: lgp edits that one.
+    let admin = "pool ntp.corp.example.com iburst\n";
+    h.put("/etc/chrony.d/pool.conf", admin);
+    these_servers(&mut h, false);
+    h.run(&TimeSync);
+    assert_eq!(h.file("/etc/chrony.d/pool.conf").unwrap(), format!("{OFF_MARK}{admin}"));
+    h.clear();
+    h.run(&TimeSync);
+    assert_eq!(h.file("/etc/chrony.d/pool.conf").unwrap(), admin, "restored byte for byte");
+    assert!(h.file("/etc/chrony.d/lgp.conf").is_none());
+    assert!(h.state.files.is_empty(), "{:?}", h.state.files);
+    assert_eq!(h.file("/usr/etc/chrony.d/pool.conf").unwrap(), SUSE_POOL);
+}
+
+/// A vendor chrony.conf without a confdir below /etc: lgp cannot place its servers and says so.
+#[test]
+fn a_vendor_chrony_conf_without_a_confdir_is_not_written() {
+    let mut h = Harness::new();
+    install(&h.sys, "chronyd");
+    h.put("/usr/etc/chrony.conf", "pool 2.opensuse.pool.ntp.org iburst\nconfdir /usr/etc/chrony.d\n");
+    these_servers(&mut h, true);
+    let r = h.run(&TimeSync);
+    assert_eq!(r.status, CseStatus::Error, "{r:?}");
+    assert!(r.detail.as_deref().unwrap_or_default().contains("names no confdir below /etc"), "{r:?}");
+    assert_eq!(h.file("/usr/etc/chrony.conf").unwrap(), "pool 2.opensuse.pool.ntp.org iburst\nconfdir /usr/etc/chrony.d\n");
+    assert!(h.file("/etc/chrony.conf").is_none());
 }
 
 /// A confdir and no sourcedir: the servers go to the confdir, which needs a restart.
@@ -516,8 +584,9 @@ fn leave_reverts_the_three_system_policies_on_rhel() {
 
 #[test]
 fn chrony_directives() {
-    assert_eq!(chrony_dirs(DEBIAN_CHRONY), (Some("/etc/chrony/sources.d".into()), Some("/etc/chrony/conf.d".into())));
-    assert_eq!(chrony_dirs(ROCKY_CHRONY), (None, None));
+    assert_eq!(chrony_dirs(DEBIAN_CHRONY), (Some("/etc/chrony/sources.d".into()), vec!["/etc/chrony/conf.d".into()]));
+    assert_eq!(chrony_dirs(ROCKY_CHRONY), (None, vec![]));
+    assert_eq!(chrony_dirs(SUSE_CHRONY), (None, vec!["/etc/chrony.d".to_owned(), "/usr/etc/chrony.d".to_owned()]));
     assert_eq!(comment_sources("  pool a\npoolside x\n# server b\nserver c"), "#lgp-off:   pool a\npoolside x\n# server b\n#lgp-off: server c");
     assert_eq!(uncomment(&comment_sources(ROCKY_CHRONY)), ROCKY_CHRONY);
 }
