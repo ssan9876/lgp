@@ -503,33 +503,56 @@ impl<'a> Engine<'a> {
             Principal::User { .. } => Scope::User,
         };
         let key = rsop::key_for(principal);
-        let previous = rsop::load(self.sys, &key).unwrap_or(None);
+        let previous = self.saved_result(&key);
+        // A user refresh builds on the computer's last result: without it, it
+        // would apply the user's GPOs without loopback processing, judge the link
+        // without the computer's settings and target no computer.
+        let machine = match scope {
+            Scope::Machine => None,
+            Scope::User => self.saved_result("machine").map_err(|n| {
+                anyhow::Error::new(n).context(
+                    "the computer's last result, which a user refresh builds on (loopback processing, slow link settings, \
+                     the computer for item-level targeting), cannot be read; nothing was changed",
+                )
+            })?,
+        };
         let mut errors = errors;
+        // Offline, the GPOs to apply again are the ones the last result lists:
+        // one this lgp cannot read is not taken for none, which would undo them.
+        let cached = |errors: &mut Vec<String>| match &previous {
+            Ok(p) => Ok(self.gather_cached(p.as_ref(), errors)),
+            Err(n) => Err(anyhow::Error::new(n.clone()).context(
+                "the domain cannot be read, and the GPOs to apply again from the cache are listed in a result this lgp \
+                 cannot read; nothing was changed",
+            )),
+        };
         let gathered = match source {
-            Some(src) => match self.gather_online(src, principal, scope) {
+            Some(src) => match self.gather_online(src, principal, scope, machine.as_ref().and_then(|m| m.native.loopback_mode)) {
                 Ok(g) => g,
                 Err(e) => {
                     log::error!("cannot read policy from the domain: {e:#}");
                     errors.push(format!("{e:#}"));
-                    self.gather_cached(previous.as_ref(), &mut errors)
+                    cached(&mut errors)?
                 }
             },
-            None => self.gather_cached(previous.as_ref(), &mut errors),
+            None => cached(&mut errors)?,
         };
+        // Read online: a result a newer lgp saved is replaced (a cache).
+        let previous = previous.ok().flatten();
         if let Some(src) = source {
             errors.extend(src.take_warnings());
         }
 
         let (reg, has_local) = self.merge(scope, &gathered.dirs, &mut errors);
         let directory = if gathered.online { source.and_then(|s| s.directory()) } else { None };
-        let target = self.target(principal, &gathered);
+        let target = self.target(principal, &gathered, machine.as_ref());
         if self.should_yield() {
             return Err(Yielded.into());
         }
         let native = native_settings(self.defs, &reg, scope);
         let computer = match scope {
             Scope::Machine => native.clone(),
-            Scope::User => rsop::load(self.sys, "machine").ok().flatten().map(|m| m.native).unwrap_or_default(),
+            Scope::User => machine.map(|m| m.native).unwrap_or_default(),
         };
         let link = gathered.online.then(|| self.measure_link(gathered.dc.as_deref(), &reg, &computer));
         let mut state = State::load(self.sys)?;
@@ -621,19 +644,18 @@ impl<'a> Engine<'a> {
     }
 
     /// What item-level targeting sees: the principal from this refresh, and for a
-    /// user refresh the computer from the last computer refresh.
-    fn target(&self, principal: &Principal, g: &Gathered) -> Target {
+    /// user refresh the computer from the last computer refresh (`machine`).
+    fn target(&self, principal: &Principal, g: &Gathered, machine: Option<&Rsop>) -> Target {
         let me = |name: String| Identity { name, dn: g.dn.clone(), sid: g.sid.clone(), sids: g.sids.clone() };
         let computer_account = self.cfg.map(|c| c.computer_account.clone()).unwrap_or_default();
         match principal {
             Principal::Machine => Target { computer: me(computer_account), user: None, site: g.site.clone(), offline: !g.online, logon: None, leaving: false },
             Principal::User { name, .. } => {
-                let machine = rsop::load(self.sys, "machine").ok().flatten();
                 let computer = Identity {
                     name: computer_account,
-                    dn: machine.as_ref().and_then(|m| m.principal_dn.clone()),
-                    sid: machine.as_ref().and_then(|m| m.principal_sid.as_deref()?.parse().ok()),
-                    sids: machine.as_ref().filter(|m| !m.sids.is_empty()).map(|m| m.sids.iter().filter_map(|s| s.parse().ok()).collect()),
+                    dn: machine.and_then(|m| m.principal_dn.clone()),
+                    sid: machine.and_then(|m| m.principal_sid.as_deref()?.parse().ok()),
+                    sids: machine.filter(|m| !m.sids.is_empty()).map(|m| m.sids.iter().filter_map(|s| s.parse().ok()).collect()),
                 };
                 Target {
                     computer,
@@ -701,7 +723,8 @@ impl<'a> Engine<'a> {
         (results, false)
     }
 
-    fn gather_online(&self, src: &dyn PolicySource, principal: &Principal, scope: Scope) -> Result<Gathered> {
+    /// `loopback`: the computer's loopback processing mode, for a user.
+    fn gather_online(&self, src: &dyn PolicySource, principal: &Principal, scope: Scope, loopback: Option<u32>) -> Result<Gathered> {
         let snap = src.snapshot(principal)?;
         let facts = self.distro.wmi_facts(self.sys);
         let cache: RefCell<HashMap<String, Result<(), String>>> = RefCell::new(HashMap::new());
@@ -732,8 +755,7 @@ impl<'a> Engine<'a> {
         let mut fingerprint = crate::source::fingerprint(&snap.soms, &snap.gpos);
 
         if let Principal::User { .. } = principal {
-            let mode = rsop::load(self.sys, "machine").ok().flatten().and_then(|r| r.native.loopback_mode);
-            if let Some(mode) = mode {
+            if let Some(mode) = loopback {
                 // Loopback: the user sections of the GPOs that apply to the
                 // computer, filtered with the user's token.
                 let msnap = src.snapshot(&Principal::Machine)?;
@@ -767,6 +789,21 @@ impl<'a> Engine<'a> {
             fingerprint: Some(fingerprint),
             user_ticket: matches!(principal, Principal::User { ccache: Some(_), .. }),
         })
+    }
+
+    /// The result saved under `key`, for a refresh to build on. A missing or
+    /// damaged one is none: the result files are a cache (docs/COMPATIBILITY.md,
+    /// "Caches"). One a newer lgp saved is a [`rsop::NewerResult`] on a joined
+    /// computer; on one not joined (`lgp leave` removed the results, and there
+    /// is no domain to have cached GPOs from) it is none too, and replaced.
+    fn saved_result(&self, key: &str) -> std::result::Result<Option<Rsop>, rsop::NewerResult> {
+        match rsop::load(self.sys, key) {
+            Ok(r) => Ok(r),
+            Err(e) => match e.downcast::<rsop::NewerResult>() {
+                Ok(n) if self.cfg.is_some() => Err(n),
+                _ => Ok(None),
+            },
+        }
     }
 
     /// Offline: re-apply the GPOs of the last successful refresh from the cache.
@@ -835,6 +872,9 @@ mod slow_link_tests;
 
 #[cfg(test)]
 mod state_version_tests;
+
+#[cfg(test)]
+mod newer_result_tests;
 
 #[cfg(test)]
 mod tests {

@@ -98,6 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **After a downgrade, a refresh that could not read the domain undid the newer lgp's
+  policy**: a refresh took a saved result in `/var/lib/lgp/rsop/` that a newer lgp wrote
+  (a higher `schema_version`) for no result. Offline, that left it no cached GPOs to apply
+  again, so the extensions reverted everything those GPOs had set. On a joined computer,
+  such a refresh now stops before any extension runs, changes nothing and names the file:
+  upgrade lgp, or refresh with the domain reachable, which replaces the result as before. A
+  user refresh, which builds on the computer's result (loopback processing, slow link
+  settings, the computer for item-level targeting), stops on a newer computer result,
+  online too, until a computer refresh replaces it. The daemon names such results once at
+  start. A damaged result is still treated as absent, and a computer not joined to a
+  domain still replaces a newer one. See
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#5-files-and-paths), "Caches".
 - **`lgp result --user <name> --html` contradicted itself when the computer's saved
   result was corrupt**: the report listed `machine.json` under Errors and also said, in
   the computer's place, "No policy has been applied yet". The computer section now says
