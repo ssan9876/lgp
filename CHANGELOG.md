@@ -103,6 +103,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal protects downgrades to this release or a later one. An alpha has no format
   check: it reads a format 1 file as its own (it ignores the field) and writes it back
   without one, so going back to an alpha works as before, with no protection.
+- **The change watch says when it starts watching a logged-on user**: after a logon, the
+  daemon logs "change watch: watching jdoe's Group Policy from now on" at the check that
+  takes the user's baseline, once (again after a logoff and a logon; not while it cannot
+  read the user's GPOs). A GPO edited after that line is seen at the next check; one
+  edited before it waits for the regular refresh. The lab's change-watch test
+  ([LAB row 99](docs/LAB.md)) waits for that line instead of a fixed time, which a check
+  that also refreshed the computer could exceed.
 
 ### Fixed
 
