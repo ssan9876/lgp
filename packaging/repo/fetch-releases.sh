@@ -6,7 +6,7 @@
 #
 # testing gets the newest <keep> releases (default 10), pre-releases included;
 # stable gets the newest <keep> releases whose tag has no "-" (the release job's
-# rule for a pre-release). A release is taken only after the checks of README
+# rule for a pre-release). A release is taken only after the checks of docs/install.md
 # "Verifying a release": its SHA256SUMS is signed by the release workflow for that
 # very tag, run by a tag push in this repository (cosign, Sigstore bundle), and every
 # package matches its hash there.

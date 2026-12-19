@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GitHub Pages (`https://ssan9876.github.io/lgp`), channel `stable` for releases and
   `testing` for releases and pre-releases, for x86_64 and aarch64, so `apt upgrade` and
   `dnf upgrade` keep lgp current. apt checks the signed `InRelease`; dnf checks the
-  signed `repomd.xml` and each package's signature. Setup in README, "Installing from the
-  package repositories"; they go live once the repository key is set up
+  signed `repomd.xml` and each package's signature. Setup in [docs/install.md, "Installing from
+  the package repositories"](docs/install.md#installing-from-the-package-repositories); they go live once the repository key is set up
   ([docs/maintainers.md](docs/maintainers.md)).
 - **`schema_version` in `lgp result --json`**: the JSON now starts with
   `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Sigstore build provenance, checked with `gh attestation verify` (gh 2.102.0 or later,
   with `--signer-workflow` and the release's tag in `--source-ref`), and `SHA256SUMS` is
   signed keylessly with cosign (`SHA256SUMS.sigstore.json`, checked with `cosign
-  verify-blob`); see README, "Verifying a release". No signing key exists to leak: the
+  verify-blob`); see [docs/install.md, "Verifying a release"](docs/install.md#verifying-a-release). No signing key exists to leak: the
   signature binds the file to the release workflow running for a tag in this
   repository. The release workflow runs those checks before publishing, and the publish
   job checks the signature, every hash and that it uploads only the files
@@ -70,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The README is split into guides**: [docs/install.md](docs/install.md) (requirements,
+  supported distributions, packages, the package repositories, verifying a release,
+  building), [docs/admin-guide.md](docs/admin-guide.md) (every policy area, moved as it
+  was), [docs/troubleshooting.md](docs/troubleshooting.md),
+  [docs/upgrading.md](docs/upgrading.md) (with the upgrade notes of each release) and
+  [docs/support.md](docs/support.md) (the tested domain controllers and distributions).
+  CI checks every relative link and anchor of the README and `docs/`
+  (`scripts/check-links.py`).
 - **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
   names are frozen; no policy id, element, registry key, value name or enum value was
   renamed, so GPOs edited with an alpha release keep working unchanged.
@@ -112,6 +120,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   results once at start. Online, and on a computer not joined to a domain, an unreadable
   result is still treated as absent and replaced. See
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#5-files-and-paths), "Caches".
+- **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
+  `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
+  but the next refresh found the files already in place and did not reload, and nor did
+  `lgp leave`, so sshd kept running the old settings while the files and `lgp result`
+  said the new ones applied. lgp now records the failed reload and tries it again at
+  every refresh and at `lgp leave` until it succeeds, as it does for journald, the time
+  service and automatic updates (`lgp leave` names it while it is owed). With neither
+  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts.
+  Each retry first checks the configuration with `sshd -t`, since `sshd_config` may have
+  been edited since lgp wrote its drop-in: a configuration `sshd -t` rejects is never
+  loaded, and the reload stays owed until it passes.
 - **`lgp result --user <name> --html` contradicted itself when the computer's saved
   result was corrupt**: the report listed `machine.json` under Errors and also said, in
   the computer's place, "No policy has been applied yet". The computer section now says
