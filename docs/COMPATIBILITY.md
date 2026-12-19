@@ -315,6 +315,19 @@ names it.
 damaged one as absent and the next refresh writes it again (until then `lgp result`
 reports a damaged result file, and `lgp scripts` a damaged manifest).
 
+A result file is the exception to "treated as absent" where absent would change the
+system. This covers a result that is damaged, and one a newer lgp wrote (a higher
+`schema_version`, after a downgrade). Online, a refresh still replaces it like any
+cache. On a joined computer, a refresh that cannot read the domain stops before it
+changes anything. The cached GPOs it would apply again are the ones that result lists,
+so a refresh that took the result for absent would revert them all. A user refresh also
+stops, online too, while the computer's result is such a file, because it reads loopback
+processing, the slow link settings and the computer's identity from it. The error gives
+why the domain could not be read and names the file. A refresh with the domain reachable
+replaces the file, and for the computer's result that is `sudo lgp update`; for a newer
+one, upgrading lgp works too. On a computer not joined to a domain, a refresh replaces
+such a file.
+
 ### Cache and runtime
 
 | Path | What |
@@ -460,8 +473,8 @@ A minor release may add properties, classes and WQL operators.
 | Package version | the Cargo version; a prerelease `0.1.0-alpha.8` is `0.1.0~alpha.8-1` | `packaging/nfpm.yaml` |
 | Installed files | `/usr/sbin/lgp`, `/usr/lib/systemd/system/lgp.service`, `/usr/lib/systemd/system/lgp-scripts.service`, `/usr/share/lgp/admx/LinuxGP.admx`, `/usr/share/lgp/admx/en-US/LinuxGP.adml`, `/usr/share/doc/lgp/` | `packaging/nfpm.yaml` |
 | Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS`, `SHA256SUMS.sigstore.json` (cosign bundle) | `.github/workflows/release.yml`, `packaging/build.sh` |
-| Release signatures | every asset has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` (README, "Verifying a release") | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |
-| Package repositories | apt: `https://ssan9876.github.io/lgp/deb`, suites `stable` and `testing`, component `main`, architectures `amd64` and `arm64`; dnf: `https://ssan9876.github.io/lgp/rpm/stable` and `https://ssan9876.github.io/lgp/rpm/testing` (x86_64 and aarch64); public key `lgp-archive-keyring.gpg` (binary) and `RPM-GPG-KEY-lgp` (armored) at the site's root; `stable` has releases, `testing` releases and pre-releases (README, "Installing from the package repositories") | `.github/workflows/release.yml`, `packaging/repo/`, checked by `packaging/repo/e2e-test.sh` |
+| Release signatures | every asset has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` ([docs/install.md, "Verifying a release"](install.md#verifying-a-release)) | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |
+| Package repositories | apt: `https://ssan9876.github.io/lgp/deb`, suites `stable` and `testing`, component `main`, architectures `amd64` and `arm64`; dnf: `https://ssan9876.github.io/lgp/rpm/stable` and `https://ssan9876.github.io/lgp/rpm/testing` (x86_64 and aarch64); public key `lgp-archive-keyring.gpg` (binary) and `RPM-GPG-KEY-lgp` (armored) at the site's root; `stable` has releases, `testing` releases and pre-releases ([docs/install.md, "Installing from the package repositories"](install.md#installing-from-the-package-repositories)) | `.github/workflows/release.yml`, `packaging/repo/`, checked by `packaging/repo/e2e-test.sh` |
 | Package dependencies | what `lgp join` installs (`join::required_packages`), minus `krb5-user` on Debian | `packaging/nfpm.yaml`, checked by a test in `units.rs` |
 | Minimum Rust version | 1.85 (`rust-version`) | `Cargo.toml` |
 | Crates | `lgp` (the binary) and `lgp-core` (the parsers): not published; `lgp-core`'s Rust API is not stable | `Cargo.toml` |

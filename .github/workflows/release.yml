@@ -5,8 +5,8 @@ name: Release
 # SHA256SUMS) and publish them as a GitHub release.
 #
 # Every asset gets Sigstore build provenance, and SHA256SUMS is signed keylessly
-# with cosign (task harden-signing); README "Verifying a release" has the user's
-# commands. No key or secret is involved beyond GITHUB_TOKEN and the job's OIDC
+# with cosign (task harden-signing); docs/install.md "Verifying a release" has the
+# user's commands. No key or secret is involved beyond GITHUB_TOKEN and the job's OIDC
 # token. Only the sign job can mint that token for signing (harden-signing AC3,
 # pinned by crates/lgp/src/release_doc_tests.rs); the publish job, which can write
 # to the repository, cannot. pages-deploy also holds it, for actions/deploy-pages
@@ -77,7 +77,7 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/lgp" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp -R admx "dist/$name/"
-          # The Windows side of a remote refresh (README, "Refreshing from Windows").
+          # The Windows side of a remote refresh (docs/admin-guide.md, "Refreshing from Windows").
           mkdir -p "dist/$name/tools/windows"
           cp tools/windows/Invoke-LgpUpdate.ps1 "dist/$name/tools/windows/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
@@ -177,7 +177,7 @@ jobs:
       - name: Sign SHA256SUMS (keyless)
         working-directory: dist
         run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
-      - name: Verify as README "Verifying a release" does
+      - name: Verify as docs/install.md "Verifying a release" does
         # A release whose documented checks fail is not published.
         working-directory: dist
         env:

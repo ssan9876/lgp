@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Policy reference**: [docs/policies.md](docs/policies.md) lists every Linux policy with
+  its GPMC path, class, options (type, range, default), registry key and value names, and
+  what it does. It is generated from `policies/linux.yaml`, and a test fails when it is out
+  of date (`LGP_BLESS=1 cargo test -p lgp-core policy_doc` rewrites it). The help text of
+  *Turn on the lgp firewall*, *Install packages* and *Remove packages* now also says what
+  Not Configured does (regenerated `LinuxGP.adml`).
 - **apt and dnf repositories**: the release workflow publishes signed repositories on
   GitHub Pages (`https://ssan9876.github.io/lgp`), channel `stable` for releases and
   `testing` for releases and pre-releases, for x86_64 and aarch64, so `apt upgrade` and
   `dnf upgrade` keep lgp current. apt checks the signed `InRelease`; dnf checks the
-  signed `repomd.xml` and each package's signature. Setup in README, "Installing from the
-  package repositories"; they go live once the repository key is set up
+  signed `repomd.xml` and each package's signature. Setup in [docs/install.md, "Installing from
+  the package repositories"](docs/install.md#installing-from-the-package-repositories); they go live once the repository key is set up
   ([docs/maintainers.md](docs/maintainers.md)).
 - **`schema_version` in `lgp result --json`**: the JSON now starts with
   `"schema_version": 1`, and [docs/schema/rsop.schema.json](docs/schema/rsop.schema.json)
@@ -54,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Sigstore build provenance, checked with `gh attestation verify` (gh 2.102.0 or later,
   with `--signer-workflow` and the release's tag in `--source-ref`), and `SHA256SUMS` is
   signed keylessly with cosign (`SHA256SUMS.sigstore.json`, checked with `cosign
-  verify-blob`); see README, "Verifying a release". No signing key exists to leak: the
+  verify-blob`); see [docs/install.md, "Verifying a release"](docs/install.md#verifying-a-release). No signing key exists to leak: the
   signature binds the file to the release workflow running for a tag in this
   repository. The release workflow runs those checks before publishing, and the publish
   job checks the signature, every hash and that it uploads only the files
@@ -64,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The README is split into guides**: [docs/install.md](docs/install.md) (requirements,
+  supported distributions, packages, the package repositories, verifying a release,
+  building), [docs/admin-guide.md](docs/admin-guide.md) (every policy area, moved as it
+  was), [docs/troubleshooting.md](docs/troubleshooting.md),
+  [docs/upgrading.md](docs/upgrading.md) (with the upgrade notes of each release) and
+  [docs/support.md](docs/support.md) (the tested domain controllers and distributions).
+  CI checks every relative link and anchor of the README and `docs/`
+  (`scripts/check-links.py`).
 - **The policy names are frozen for 1.0.** Every Linux policy was reviewed before its
   names are frozen; no policy id, element, registry key, value name or enum value was
   renamed, so GPOs edited with an alpha release keep working unchanged.
@@ -142,6 +156,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   put back the file from before the join (on Tumbleweed and Leap 16 it deleted the
   file it had written): no domain user was known. The retry now keeps the file;
   `lgp leave` still restores the one from before the first attempt.
+- **A refresh that could not read the domain undid every domain GPO when the saved result
+  was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
+  no result. That covers a damaged one, and one a newer lgp wrote (a higher
+  `schema_version`, after a downgrade). Offline, that left it no cached GPOs to apply
+  again, so the extensions reverted everything those GPOs had set. On a joined computer,
+  such a refresh now stops before any extension runs and changes nothing. The error gives
+  why the domain could not be read and names the file. A refresh with the domain
+  reachable replaces the file, as before; for a newer one, upgrading lgp works too. A user
+  refresh builds on the computer's result (loopback processing, slow link settings, the
+  computer for item-level targeting). It now stops on an unreadable computer result,
+  online too, and names `sudo lgp update`, which replaces it. The daemon names newer
+  results once at start. Online, and on a computer not joined to a domain, an unreadable
+  result is still treated as absent and replaced. See
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#5-files-and-paths), "Caches".
+- **A failed reload of sshd was never tried again**: when `systemctl reload sshd` (or
+  `ssh`) failed after the SSH Server extension changed its drop-in, the refresh failed,
+  but the next refresh found the files already in place and did not reload, and nor did
+  `lgp leave`, so sshd kept running the old settings while the files and `lgp result`
+  said the new ones applied. lgp now records the failed reload and tries it again at
+  every refresh and at `lgp leave` until it succeeds, as it does for journald, the time
+  service and automatic updates (`lgp leave` names it while it is owed). With neither
+  `sshd` nor `ssh` active the record is dropped: sshd reads the files when it starts.
+  Each retry first checks the configuration with `sshd -t`, since `sshd_config` may have
+  been edited since lgp wrote its drop-in: a configuration `sshd -t` rejects is never
+  loaded, and the reload stays owed until it passes.
+- **`lgp result --user <name> --html` contradicted itself when the computer's saved
+  result was corrupt**: the report listed `machine.json` under Errors and also said, in
+  the computer's place, "No policy has been applied yet". The computer section now says
+  the saved result could not be read, shows the error and links to Errors. With no
+  computer result saved, the note is unchanged; the plain-text `lgp result --user` output
+  is unchanged too.
+- **SELinux mode after a restart and a hand edit of lgp's line** (#44): with SELinux mode
+  set to Permissive on a computer whose `/etc/selinux/config` says enforcing, a restart
+  (which starts SELinux permissive, from lgp's line), then an edit by hand of lgp's line
+  back to enforcing, lgp took that permissive start for the mode before lgp. Unlinking
+  the policy in the same boot then left SELinux permissive while the config it put back
+  says enforcing, or, with the policy switched to Enforcing first, ran `setenforce 0`
+  against it. When a refresh finds lgp's line in force in a config not changed since the
+  boot began (its change time is before the boot time in `/proc/stat`), lgp now notes
+  that this boot started from its line, and a later hand edit in the same boot no longer
+  hides it: the unlink leaves SELinux in the mode the restored line names. lgp's daemon
+  refreshes at boot, so this covers an edit made after that refresh; an edit made before
+  any refresh in the boot is judged by the file as it is, as before.
 - **Changed user environment variables made lgp take its own helper for a logon**:
   after writing a user's variable file, lgp reloaded the user's systemd manager with
   `systemctl --user -M <uid>@`, which systemd runs through a bridge started with PAM
@@ -157,6 +214,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 420 of the 433 lines an hour in `journalctl -u lgp` on Rocky 9. `lgp.service`
   now stores info and above (`LogLevelMax=info`); lgp's own lines, debug output
   included, are stored at info as before.
+- **The change watch's warning blamed a refused ticket when kinit had failed**: with the
+  clock off and no ticket to reuse, every check's kinit failed with "Clock skew too great
+  while getting initial credentials", and the warning for checks that keep failing said
+  "the domain controller refused the watch's ticket", though no ticket was ever got. It
+  now says "the watch could not get a ticket: the clock differs from the domain
+  controller's" (or only that no ticket was got, for another kinit error), and names a
+  refused ticket only when the last check had one; with several domain controllers, the
+  last check's cause is named. Retries are unchanged.
 - **A GPO copied while SYSVOL replication was behind is downloaded again** (several
   domain controllers): when the domain controller's `gpt.ini` had another version than
   its AD object (DFS-R not caught up yet), lgp applied that copy, as Windows does, but

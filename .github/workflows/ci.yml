@@ -31,6 +31,15 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # Every relative link and #anchor of the documentation resolves (task docs-split).
+  links:
+    name: doc links
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/check-links.py README.md docs CONTRIBUTING.md SECURITY.md
+
   clippy:
     name: clippy
     if: github.event_name != 'schedule'

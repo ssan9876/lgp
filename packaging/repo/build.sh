@@ -180,8 +180,8 @@ cat >"$site/index.html" <<'EOF'
 <h1>lgp package repositories</h1>
 <p>apt and dnf repositories for <a href="https://github.com/ssan9876/lgp">lgp</a>,
 signed with the key in <a href="lgp-archive-keyring.gpg">lgp-archive-keyring.gpg</a>
-(<a href="RPM-GPG-KEY-lgp">armored</a>). Setup: README, "Installing from the
-package repositories".</p>
+(<a href="RPM-GPG-KEY-lgp">armored</a>). Setup: docs/install.md, "Installing from
+the package repositories".</p>
 <ul>
 <li><a href="deb/">deb/</a>: apt, suites <code>stable</code> and <code>testing</code></li>
 <li><a href="rpm/stable/">rpm/stable/</a>, <a href="rpm/testing/">rpm/testing/</a>: dnf</li>
