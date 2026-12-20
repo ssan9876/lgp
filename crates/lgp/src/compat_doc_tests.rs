@@ -125,6 +125,28 @@ fn compat_doc_ac4_names_the_json_schema_and_its_fields() {
     assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 4 does not name: {missing:?}");
 }
 
+/// REV-compat-3: section 4 names `values_by_name` as the field scripts read,
+/// the labels are display text, and section 1 and the semver table agree that
+/// rewording a label is a patch-level change.
+#[test]
+fn compat_doc_values_by_name_is_the_key_for_scripts_and_labels_are_patch_level() {
+    let json = section("## 4. Machine-readable output");
+    assert!(row_in(json, "settings").expect("the settings row").contains("`values_by_name`"), "the settings row does not name `values_by_name`");
+    assert!(json.contains("Scripts read a policy's values from `settings[].values_by_name`"), "section 4 does not tell scripts to read `values_by_name`");
+    let not_stable = section("## Not stable");
+    for field in ["`settings[].name`", "`settings[].category`", "`settings[].values`"] {
+        assert!(not_stable.contains(field), "Not stable does not name {field}");
+    }
+    let s1 = section("## 1. Linux policies (ADMX/ADML)");
+    assert!(s1.contains("a patch release may reword them"), "section 1 does not say a patch release may reword labels");
+    assert!(!s1.contains("a minor release may reword"), "section 1 still says a minor release rewords labels");
+    let rules = section("## Semver rules");
+    let row = rules.lines().find(|l| l.starts_with("| Linux policies (ADMX) |")).expect("the ADMX semver row");
+    let cells: Vec<&str> = row.split(" | ").collect();
+    assert!(cells[1].contains("labels"), "the ADMX row's Patch column does not name labels: {row}");
+    assert!(!cells[2].contains("reword"), "the ADMX row's Minor column rewords too: {row}");
+}
+
 /// Every `.rs` file under `dir`.
 pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {

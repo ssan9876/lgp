@@ -204,14 +204,14 @@
     },
     "setting": {
       "type": "object",
-      "required": ["id", "category", "name", "state", "values", "winning_gpo"],
+      "required": ["id", "category", "name", "state", "values", "values_by_name", "winning_gpo"],
       "properties": {
         "id": { "description": "The Linux policy's id (docs/COMPATIBILITY.md section 1).", "type": "string" },
-        "category": { "type": "string" },
-        "name": { "type": "string" },
+        "category": { "description": "Display text: its wording is not stable.", "type": "string" },
+        "name": { "description": "Display text: its wording is not stable.", "type": "string" },
         "state": { "enum": ["NotConfigured", "Enabled", "Disabled"] },
         "values": {
-          "description": "[label, value] pairs.",
+          "description": "[label, value] pairs for people. The labels are display text whose wording is not stable, and a value joins a list's items with \", \" and multi-line text's lines with \" | \". Scripts read values_by_name.",
           "type": "array",
           "items": {
             "type": "array",
@@ -220,8 +220,20 @@
             "maxItems": 2
           }
         },
+        "values_by_name": {
+          "description": "The element values keyed by their frozen value name (<policy>_<element>, docs/COMPATIBILITY.md section 1): the stable form for scripts. Empty when the policy is not Enabled.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/setting_value" }
+        },
         "winning_gpo": { "type": "string" }
       }
+    },
+    "setting_value": {
+      "description": "boolean: a boolean element; integer: a decimal element; string: a text element, or an enum element's stored value; array of strings: a list element's items or multi-line text's lines; object of strings: an explicit-value list element's value names and values.",
+      "type": ["boolean", "integer", "string", "array", "object"],
+      "minimum": 0,
+      "items": { "type": "string" },
+      "additionalProperties": { "type": "string" }
     },
     "native": {
       "description": "The Windows Group Policy settings lgp honors.",
