@@ -29,6 +29,10 @@
 //! * **Writes are atomic**: a temporary file in the same folder, created with
 //!   `O_EXCL|O_NOFOLLOW` under a name unique to the write (a name that is
 //!   taken is left as it is), then renamed over the target.
+//! * **Errors say whether the target changed**: a refusal ([`Refusal`]) or an
+//!   error before the first change ([`Unchanged`]) left it as it was
+//!   ([`may_have_changed`]). Folders made on the way are handed back whether
+//!   the operation succeeds or not. A name too long for any entry is never there.
 //! * **User scope**: every operation runs on a thread whose file system
 //!   credentials (`setfsuid`, `setfsgid`, supplementary groups) are the user's:
 //!   the kernel checks the user's own rights and new files belong to the user,
@@ -147,6 +151,33 @@ pub fn other_links(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refusal>().is_some_and(|r| r.other_links)
 }
 
+/// A file operation failed before its first change: its target (the file,
+/// or its mode) is as it was. Folders it made on the way are reported on
+/// their own (the `made` of [`Fs::write`] and [`Fs::mkdirs`]).
+#[derive(Debug)]
+pub struct Unchanged(anyhow::Error);
+
+impl std::fmt::Display for Unchanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Unchanged {}
+
+/// `r`, with its error marked as one before the operation's first change (a
+/// refusal already is one, and stays a refusal).
+pub(crate) fn unchanged<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| if may_have_changed(&e) { anyhow::Error::new(Unchanged(e)) } else { e })
+}
+
+/// Whether the operation that failed with `e` may have changed its target:
+/// not when it was refused or failed before its first change ([`Unchanged`]),
+/// whatever context was added on the way up.
+pub fn may_have_changed(e: &anyhow::Error) -> bool {
+    refusal(e).is_none() && e.downcast_ref::<Unchanged>().is_none()
+}
+
 /// A handler result where a refusal from the file operations becomes a
 /// skipped item (`Ok(Some(why))`), like a path rule.
 pub fn skip_refusals(r: Result<Option<String>>) -> Result<Option<String>> {
@@ -256,6 +287,50 @@ thread_local! {
     pub static TRUSTED_FOR_TESTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Tests: where a failure is injected into a file operation.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The step that would make the operation's first change fails (`EACCES`).
+    BeforeChange,
+    /// The operation fails right after its first change.
+    AfterChange,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a failure injected into the operations on a path (as errors show
+    /// it). Set on the test's thread; [`Fs::run`] carries it to the operation's.
+    pub static FAULT_FOR_TESTS: std::cell::RefCell<Option<(Fault, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn injected(at: Fault, shown: &str) -> bool {
+    FAULT_FOR_TESTS.with(|f| f.borrow().as_ref().is_some_and(|(a, p)| *a == at && p == shown))
+}
+
+/// Runs `step`, the operation's first change (in tests, it may fail instead).
+fn first_change<T>(shown: &str, step: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(test)]
+    if injected(Fault::BeforeChange, shown) {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    #[cfg(not(test))]
+    let _ = shown;
+    step()
+}
+
+/// Called right after an operation's first change (in tests, it may fail there).
+fn after_first_change(shown: &str) -> Result<()> {
+    #[cfg(test)]
+    if injected(Fault::AfterChange, shown) {
+        bail!("a failure injected after the first change of {shown}");
+    }
+    #[cfg(not(test))]
+    let _ = shown;
+    Ok(())
+}
+
 fn io_ctx<T>(r: io::Result<T>, what: impl FnOnce() -> String) -> Result<T> {
     r.map_err(|e| anyhow!("{}: {e}", what()))
 }
@@ -312,7 +387,8 @@ fn lstat_at(dir: &OwnedFd, name: &str) -> io::Result<Option<Meta>> {
     // SAFETY: valid fd, C string and out pointer.
     match check(unsafe { libc::fstatat(dir.as_raw_fd(), n.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }) {
         Ok(()) => Ok(Some(meta_of(&st))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        // A name too long for any entry cannot be there either.
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENAMETOOLONG) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -611,9 +687,11 @@ fn create_temp_at(dir: &OwnedFd, name: &str, mut unique: impl FnMut() -> String)
     Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("the {TEMP_TRIES} temporary names tried are all taken")))
 }
 
-/// Replaces `name` atomically: a temporary file of its own, then a rename (a folder lgp trusts).
+/// Replaces `name` atomically: a temporary file of its own, then a rename (a
+/// folder lgp trusts). Until the rename the target is as it was, and a failure
+/// removes the temporary file: such an error is [`Unchanged`].
 fn write_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, shown: &str) -> Result<()> {
-    let (tmp, fd) = io_ctx(create_temp_at(dir, name, next_unique), || format!("cannot write {shown}"))?;
+    let (tmp, fd) = unchanged(io_ctx(first_change(shown, || create_temp_at(dir, name, next_unique)), || format!("cannot write {shown}")))?;
     let written = (|| -> Result<()> {
         finish_file(fd, content, mode, owner, shown)?;
         let (t, n) = (cname(&tmp)?, cname(name)?);
@@ -623,20 +701,25 @@ fn write_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<
     if written.is_err() {
         let _ = unlink_at(dir, &tmp, false);
     }
-    written.with_context(|| format!("cannot write {shown}"))
+    unchanged(written.with_context(|| format!("cannot write {shown}")))?;
+    after_first_change(shown)
 }
 
 /// Creates `name`, which must not exist, in place (`O_EXCL|O_NOFOLLOW`): for
 /// folders other users can write to, where a temporary name could be theirs.
+/// Once the file is made, an error may leave it incomplete.
 fn create_new_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, shown: &str) -> Result<()> {
-    let fd = match openat(dir.as_raw_fd(), name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let fd = match first_change(shown, || openat(dir.as_raw_fd(), name, flags, 0o600)) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             return refuse(format!("refused: {shown} appeared while lgp created it, in a folder other users can write to"))
         }
-        Err(e) => bail!("cannot write {shown}: {e}"),
+        Err(e) => return unchanged(Err(anyhow!("cannot write {shown}: {e}"))),
     };
-    finish_file(fd, content, mode, owner, shown).with_context(|| format!("cannot write {shown} (it may be left incomplete)"))
+    after_first_change(shown)
+        .and_then(|()| finish_file(fd, content, mode, owner, shown))
+        .with_context(|| format!("cannot write {shown} (it may be left incomplete)"))
 }
 
 fn unlink_at(dir: &OwnedFd, name: &str, is_dir: bool) -> io::Result<()> {
@@ -720,28 +803,35 @@ impl<'a> Fs<'a> {
 
     /// Runs `f` on a thread of its own, with the user's file system credentials
     /// in user scope (lgp running as root on the real root), and gives up
-    /// after [`Fs::timeout`] (the thread is left to finish on its own).
+    /// after [`Fs::timeout`] (the thread is left to finish on its own). An
+    /// error before `f` starts is [`Unchanged`]; a time-out or a panic is not.
     fn run<R: Send + 'static>(&self, f: impl FnOnce(&Walk) -> Result<R> + Send + 'static) -> Result<R> {
         if let Some(u) = &self.user {
             if u.uid == 0 {
-                bail!("refusing to work on a user's files as root: the user is not known (uid 0)");
+                return unchanged(Err(anyhow!("refusing to work on a user's files as root: the user is not known (uid 0)")));
             }
         }
         // SAFETY: geteuid has no preconditions.
         let root_process = unsafe { libc::geteuid() } == 0 && self.sys.is_real_root();
         let creds = self.user.clone().filter(|_| root_process);
         let walk = self.walk();
+        #[cfg(test)]
+        let fault = FAULT_FOR_TESTS.with(|f| f.borrow().clone());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("lgp-files".into())
-            .spawn(move || {
-                let r = match &creds {
-                    Some(c) => switch_fs_creds(c, true).and_then(|_| f(&walk)),
-                    None => f(&walk),
-                };
-                let _ = tx.send(r);
-            })
-            .context("cannot start a thread for a file operation")?;
+        unchanged(
+            std::thread::Builder::new()
+                .name("lgp-files".into())
+                .spawn(move || {
+                    #[cfg(test)]
+                    FAULT_FOR_TESTS.with(|f| *f.borrow_mut() = fault);
+                    let r = match &creds {
+                        Some(c) => unchanged(switch_fs_creds(c, true)).and_then(|_| f(&walk)),
+                        None => f(&walk),
+                    };
+                    let _ = tx.send(r);
+                })
+                .context("cannot start a thread for a file operation"),
+        )?;
         match rx.recv_timeout(self.timeout) {
             Ok(r) => r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -790,7 +880,12 @@ impl<'a> Fs<'a> {
             for comp in components(&path) {
                 fd = match openat(fd.as_raw_fd(), comp, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
                     Ok(f) => f,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => return Ok(None),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENAMETOOLONG)) =>
+                    {
+                        return Ok(None)
+                    }
                     Err(e) => bail!("cannot open {path}: {e}"),
                 };
             }
@@ -810,48 +905,78 @@ impl<'a> Fs<'a> {
         })
     }
 
+    /// [`Fs::run`] of `f` with a list for the folders it makes, which go to
+    /// `made` when `f` fails too (not when it is abandoned at the time limit).
+    fn run_making<R: Send + 'static>(&self, made: &mut Vec<String>, f: impl FnOnce(&Walk, &mut Vec<String>) -> Result<R> + Send + 'static) -> Result<R> {
+        use std::sync::{Arc, Mutex, PoisonError};
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let theirs = Arc::clone(&shared);
+        let r = self.run(move |w| {
+            let mut mine = Vec::new();
+            let r = f(w, &mut mine);
+            theirs.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
+            r
+        });
+        made.append(&mut shared.lock().unwrap_or_else(PoisonError::into_inner));
+        r
+    }
+
     /// Writes `path` atomically with `mode` (and `owner`), creating missing
-    /// folders (mode 0755); returns the folders it created. In a folder other
-    /// users can write to, only a new file is created (in place, `O_EXCL`).
-    pub fn write(&self, path: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<Vec<String>> {
+    /// folders (mode 0755), which go to `made`, whether the write succeeds or
+    /// not. In a folder other users can write to, only a new file is created
+    /// (in place, `O_EXCL`). An error before the file was changed is [`Unchanged`].
+    pub fn write(&self, path: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, made: &mut Vec<String>) -> Result<()> {
         if self.sys.dry_run {
             log::info!("dry-run: would write {path}");
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let (parent, leaf) = owned_split(path)?;
+        let (parent, leaf) = unchanged(owned_split(path))?;
         let (shown, content) = (path.to_owned(), content.to_vec());
-        self.run(move |w| {
-            let mut created = Vec::new();
-            let (dir, trust) = w.open_dir(&parent, Some(0o755), &mut created)?;
-            match io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))? {
-                Some(m) if m.kind != Kind::File => bail!("{shown} exists and is not a regular file"),
-                Some(m) => {
+        self.run_making(made, move |w, made| {
+            let (dir, trust, existing) = unchanged((|| {
+                let (dir, trust) = w.open_dir(&parent, Some(0o755), made)?;
+                let existing = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?;
+                if let Some(m) = existing {
+                    if m.kind != Kind::File {
+                        bail!("{shown} exists and is not a regular file");
+                    }
                     w.may_change(trust, &m, &shown)?;
-                    write_at(&dir, &leaf, &content, mode, owner, &shown)?
                 }
-                None if trust == Trust::Trusted => write_at(&dir, &leaf, &content, mode, owner, &shown)?,
-                None => create_new_at(&dir, &leaf, &content, mode, owner, &shown)?,
+                if leaf.len() > NAME_MAX {
+                    bail!("cannot write {shown}: {}", io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+                }
+                Ok((dir, trust, existing))
+            })())?;
+            if existing.is_some() || trust == Trust::Trusted {
+                write_at(&dir, &leaf, &content, mode, owner, &shown)
+            } else {
+                create_new_at(&dir, &leaf, &content, mode, owner, &shown)
             }
-            Ok(created)
         })
     }
 
+    /// Sets the mode of a file or folder. Every error but a time-out is
+    /// [`Unchanged`]: a mode that could not be set is the one it was.
     pub fn chmod(&self, path: &str, mode: u32) -> Result<()> {
         if self.sys.dry_run {
             return Ok(());
         }
-        let (parent, leaf) = owned_split(path)?;
+        let (parent, leaf) = unchanged(owned_split(path))?;
         let shown = path.to_owned();
         self.run(move |w| {
-            let (dir, trust) = w.open_dir(&parent, None, &mut Vec::new())?;
-            let m = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?.with_context(|| format!("{shown} is not there"))?;
-            w.may_touch_file(trust, &m, &shown)?;
-            let (fd, now) = w.open_checked(&dir, trust, &leaf, &m, &shown)?.with_context(|| format!("{shown} is not there"))?;
-            if !matches!(now.kind, Kind::File | Kind::Dir) {
-                bail!("{shown} is not a file or folder");
-            }
-            // SAFETY: valid fd.
-            io_ctx(check(unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) }), || format!("cannot set the mode of {shown}"))
+            unchanged((|| {
+                let (dir, trust) = w.open_dir(&parent, None, &mut Vec::new())?;
+                let m = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?.with_context(|| format!("{shown} is not there"))?;
+                w.may_touch_file(trust, &m, &shown)?;
+                let (fd, now) = w.open_checked(&dir, trust, &leaf, &m, &shown)?.with_context(|| format!("{shown} is not there"))?;
+                if !matches!(now.kind, Kind::File | Kind::Dir) {
+                    bail!("{shown} is not a file or folder");
+                }
+                // SAFETY: valid fd.
+                io_ctx(first_change(&shown, || check(unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) })), || {
+                    format!("cannot set the mode of {shown}")
+                })
+            })())
         })
     }
 
@@ -875,17 +1000,14 @@ impl<'a> Fs<'a> {
         })
     }
 
-    /// Creates `path` and missing parents with `mode`; returns the folders created.
-    pub fn mkdirs(&self, path: &str, mode: u32) -> Result<Vec<String>> {
+    /// Creates `path` and missing parents with `mode`; the folders it created
+    /// go to `made`, whether it succeeds or not.
+    pub fn mkdirs(&self, path: &str, mode: u32, made: &mut Vec<String>) -> Result<()> {
         if self.sys.dry_run {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let path = path.to_owned();
-        self.run(move |w| {
-            let mut created = Vec::new();
-            w.open_dir(&path, Some(mode), &mut created)?;
-            Ok(created)
-        })
+        self.run_making(made, move |w, made| w.open_dir(&path, Some(mode), made).map(drop))
     }
 
     /// Removes an empty folder. `Ok(false)`: not empty, or not there.
@@ -1167,14 +1289,14 @@ mod tests {
         assert_eq!(fs.resolve("/opt/app/new/dir/f").unwrap(), "/etc/new/dir/f");
         assert_eq!(fs.resolve_parent("/opt/app").unwrap(), "/opt/app");
         // Walking a path with a link in it fails instead of following it.
-        assert!(fs.write("/opt/app/x", b"x", 0o644, None).unwrap_err().to_string().contains("symbolic link"));
+        assert!(fs.write("/opt/app/x", b"x", 0o644, None, &mut Vec::new()).unwrap_err().to_string().contains("symbolic link"));
         assert!(!sys.path("/etc/x").exists());
         // A link as the last component is removed itself, not its target.
         std::fs::write(sys.path("/etc/target"), "t").unwrap();
         std::os::unix::fs::symlink("../etc/target", sys.path("/opt/link")).unwrap();
         assert_eq!(fs.meta("/opt/link").unwrap().unwrap().kind, Kind::Symlink);
         assert!(fs.read("/opt/link", MAX_FILE).is_err());
-        assert!(fs.write("/opt/link", b"x", 0o644, None).is_err(), "not written through");
+        assert!(fs.write("/opt/link", b"x", 0o644, None, &mut Vec::new()).is_err(), "not written through");
         assert!(fs.unlink("/opt/link").unwrap());
         assert_eq!(std::fs::read_to_string(sys.path("/etc/target")).unwrap(), "t");
         // A loop ends.
@@ -1216,25 +1338,25 @@ mod tests {
         let fs = Fs::new(&sys, None);
         let chmod = |p: &str, m: u32| std::fs::set_permissions(sys.path(p), std::fs::Permissions::from_mode(m)).unwrap();
         // A sticky shared folder (/tmp), and a writable one without the sticky bit.
-        fs.mkdirs("/tmp", 0o755).unwrap();
+        fs.mkdirs("/tmp", 0o755, &mut Vec::new()).unwrap();
         chmod("/tmp", 0o1777);
-        fs.mkdirs("/srv/drop", 0o755).unwrap();
+        fs.mkdirs("/srv/drop", 0o755, &mut Vec::new()).unwrap();
         chmod("/srv/drop", 0o777);
         std::fs::write(sys.path("/srv/drop/theirs"), "t").unwrap();
 
         // New files: created in place (no temporary name).
-        fs.write("/tmp/new.txt", b"n", 0o644, None).unwrap();
-        fs.write("/srv/drop/new.txt", b"n", 0o644, None).unwrap();
+        fs.write("/tmp/new.txt", b"n", 0o644, None, &mut Vec::new()).unwrap();
+        fs.write("/srv/drop/new.txt", b"n", 0o644, None, &mut Vec::new()).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/srv/drop/new.txt")).unwrap(), "n");
         // New folders too; once made, the folder could have been swapped for another, so it is not used again.
-        fs.write("/srv/drop/made/f", b"f", 0o644, None).unwrap();
+        fs.write("/srv/drop/made/f", b"f", 0o644, None, &mut Vec::new()).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/srv/drop/made/f")).unwrap(), "f");
-        assert!(refusal(&fs.write("/srv/drop/made/f", b"g", 0o644, None).unwrap_err())
+        assert!(refusal(&fs.write("/srv/drop/made/f", b"g", 0o644, None, &mut Vec::new()).unwrap_err())
             .unwrap()
             .contains("/srv/drop/made is in a folder other users can write to"));
         // Existing entries in the non-sticky folder: refused, whoever owns them.
         for e in [
-            fs.write("/srv/drop/theirs", b"x", 0o644, None).unwrap_err(),
+            fs.write("/srv/drop/theirs", b"x", 0o644, None, &mut Vec::new()).unwrap_err(),
             fs.unlink("/srv/drop/theirs").unwrap_err(),
             fs.chmod("/srv/drop/theirs", 0o600).unwrap_err(),
             fs.read("/srv/drop/theirs", MAX_FILE).unwrap_err(),
@@ -1243,7 +1365,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(sys.path("/srv/drop/theirs")).unwrap(), "t");
         // The sticky folder: entries the trusted owner has are fine.
-        fs.write("/tmp/new.txt", b"m", 0o644, None).unwrap();
+        fs.write("/tmp/new.txt", b"m", 0o644, None, &mut Vec::new()).unwrap();
         assert!(fs.unlink("/tmp/new.txt").unwrap());
         // Deleting a tree in the non-sticky folder keeps everything.
         let all = DeleteOptions { folder: true, subfolders: true, files: true, read_only: true };
@@ -1254,9 +1376,9 @@ mod tests {
         // An ordinary user's folder (root alone trusted): nothing below it but new entries.
         let mut strict = Fs::new(&sys, None);
         strict.trusted = 0;
-        let e = strict.write("/srv/drop/made/f", b"x", 0o644, None).unwrap_err();
+        let e = strict.write("/srv/drop/made/f", b"x", 0o644, None, &mut Vec::new()).unwrap_err();
         assert!(refusal(&e).is_some(), "{e:#}");
-        fs.write("/tmp/mine", b"m", 0o644, None).unwrap();
+        fs.write("/tmp/mine", b"m", 0o644, None, &mut Vec::new()).unwrap();
         assert!(refusal(&strict.read("/tmp/mine", MAX_FILE).unwrap_err()).is_some(), "/tmp is an ordinary user's now");
     }
 
@@ -1267,9 +1389,9 @@ mod tests {
     fn files_with_other_links_in_shared_folders_keep_content_and_mode() {
         let (_d, sys, _) = testing::sys();
         let fs = Fs::new(&sys, None);
-        fs.mkdirs("/tmp", 0o755).unwrap();
+        fs.mkdirs("/tmp", 0o755, &mut Vec::new()).unwrap();
         std::fs::set_permissions(sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
-        fs.write("/srv/keep/data", b"keep", 0o640, None).unwrap();
+        fs.write("/srv/keep/data", b"keep", 0o640, None, &mut Vec::new()).unwrap();
         let link = |name: &str| std::fs::hard_link(sys.path("/srv/keep/data"), sys.path(name)).unwrap();
         let mode = || format!("{:o}", std::fs::metadata(sys.path("/srv/keep/data")).unwrap().permissions().mode() & 0o7777);
         let kept = |after: &str| {
@@ -1287,7 +1409,7 @@ mod tests {
         }
 
         // The name: replaced (a new file renamed over it) or deleted, the other name untouched.
-        fs.write("/tmp/data", b"changed", 0o600, None).unwrap();
+        fs.write("/tmp/data", b"changed", 0o600, None, &mut Vec::new()).unwrap();
         kept("write");
         assert_eq!(std::fs::read_to_string(sys.path("/tmp/data")).unwrap(), "changed");
         assert_eq!(std::fs::metadata(sys.path("/tmp/data")).unwrap().nlink(), 1, "a new file");
@@ -1306,8 +1428,8 @@ mod tests {
         assert_eq!(mode(), "600");
 
         // A file with one link that the trusted owner has is still lgp's to change.
-        fs.write("/tmp/mine", b"one", 0o644, None).unwrap();
-        fs.write("/tmp/mine", b"two", 0o600, None).unwrap();
+        fs.write("/tmp/mine", b"one", 0o644, None, &mut Vec::new()).unwrap();
+        fs.write("/tmp/mine", b"two", 0o600, None, &mut Vec::new()).unwrap();
         fs.chmod("/tmp/mine", 0o640).unwrap();
         let (content, meta) = fs.read("/tmp/mine", MAX_FILE).unwrap().unwrap();
         assert_eq!((content.as_slice(), meta.mode), (&b"two"[..], 0o640));
@@ -1320,10 +1442,10 @@ mod tests {
     fn the_open_file_is_checked_again() {
         let (_d, sys, _) = testing::sys();
         let fs = Fs::new(&sys, None);
-        fs.mkdirs("/tmp", 0o755).unwrap();
+        fs.mkdirs("/tmp", 0o755, &mut Vec::new()).unwrap();
         std::fs::set_permissions(sys.path("/tmp"), std::fs::Permissions::from_mode(0o1777)).unwrap();
-        fs.write("/tmp/a", b"a", 0o644, None).unwrap();
-        fs.write("/tmp/b", b"b", 0o644, None).unwrap();
+        fs.write("/tmp/a", b"a", 0o644, None, &mut Vec::new()).unwrap();
+        fs.write("/tmp/b", b"b", 0o644, None, &mut Vec::new()).unwrap();
         let w = fs.walk();
         let (dir, trust) = w.open_dir("/tmp", None, &mut Vec::new()).unwrap();
         assert_eq!(trust, Trust::Shared);
@@ -1351,7 +1473,7 @@ mod tests {
     fn reads_are_bounded() {
         let (_d, sys, _) = testing::sys();
         let fs = Fs::new(&sys, None);
-        fs.write("/srv/big", &[b'x'; 2048], 0o644, None).unwrap();
+        fs.write("/srv/big", &[b'x'; 2048], 0o644, None, &mut Vec::new()).unwrap();
         assert_eq!(fs.read("/srv/big", 4096).unwrap().unwrap().0.len(), 2048);
         let e = fs.read("/srv/big", 1024).unwrap_err();
         assert!(refusal(&e).unwrap().contains("larger than 1 KiB"), "{e:#}");
@@ -1428,18 +1550,21 @@ mod tests {
     fn writes_are_atomic_and_create_folders() {
         let (_d, sys, _) = testing::sys();
         let fs = Fs::new(&sys, None);
-        let created = fs.write("/srv/a/b/f.txt", b"one", 0o640, None).unwrap();
+        let mut created = Vec::new();
+        fs.write("/srv/a/b/f.txt", b"one", 0o640, None, &mut created).unwrap();
         assert_eq!(created, vec!["/srv".to_string(), "/srv/a".into(), "/srv/a/b".into()]);
         assert_eq!(std::fs::metadata(sys.path("/srv/a")).unwrap().permissions().mode() & 0o777, 0o755);
         let (content, meta) = fs.read("/srv/a/b/f.txt", MAX_FILE).unwrap().unwrap();
         assert_eq!((content.as_slice(), meta.mode, meta.kind, meta.size), (&b"one"[..], 0o640, Kind::File, 3));
-        assert!(fs.write("/srv/a/b/f.txt", b"two", 0o444, None).unwrap().is_empty());
+        created.clear();
+        fs.write("/srv/a/b/f.txt", b"two", 0o444, None, &mut created).unwrap();
+        assert!(created.is_empty());
         assert_eq!(std::fs::read_to_string(sys.path("/srv/a/b/f.txt")).unwrap(), "two");
         assert!(fs.meta("/srv/a/b/f.txt").unwrap().unwrap().read_only());
         assert_eq!(std::fs::read_dir(sys.path("/srv/a/b")).unwrap().count(), 1, "no temporary file left");
         fs.chmod("/srv/a/b/f.txt", 0o600).unwrap();
         assert_eq!(fs.meta("/srv/a/b/f.txt").unwrap().unwrap().mode, 0o600);
-        assert!(fs.write("/srv/a", b"x", 0o644, None).is_err(), "a folder is not replaced by a file");
+        assert!(fs.write("/srv/a", b"x", 0o644, None, &mut Vec::new()).is_err(), "a folder is not replaced by a file");
         assert!(!fs.rmdir("/srv/a/b").unwrap(), "not empty");
         assert!(fs.unlink("/srv/a/b/f.txt").unwrap());
         assert!(!fs.unlink("/srv/a/b/f.txt").unwrap());
@@ -1465,9 +1590,9 @@ mod tests {
         for n in [".f.txt.lgp-tmp", ".lgp-tmp"] {
             std::fs::write(sys.path(format!("/srv/d/{n}")), format!("{n} is mine")).unwrap();
         }
-        fs.write("/srv/d/f.txt", b"one", 0o644, None).unwrap();
-        fs.write("/srv/d/f.txt", b"two", 0o644, None).unwrap();
-        fs.write(&format!("/srv/d/{long}"), b"long", 0o644, None).unwrap();
+        fs.write("/srv/d/f.txt", b"one", 0o644, None, &mut Vec::new()).unwrap();
+        fs.write("/srv/d/f.txt", b"two", 0o644, None, &mut Vec::new()).unwrap();
+        fs.write(&format!("/srv/d/{long}"), b"long", 0o644, None, &mut Vec::new()).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/srv/d/f.txt")).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{long}"))).unwrap(), "long");
         for n in [".f.txt.lgp-tmp", ".lgp-tmp"] {
@@ -1544,8 +1669,8 @@ mod tests {
             unlink_at(&dir, t, false).unwrap();
         }
         let fs = Fs::new(&sys, None);
-        fs.write(&format!("/srv/d/{a}"), b"A", 0o644, None).unwrap();
-        fs.write(&format!("/srv/d/{b}"), b"B", 0o644, None).unwrap();
+        fs.write(&format!("/srv/d/{a}"), b"A", 0o644, None, &mut Vec::new()).unwrap();
+        fs.write(&format!("/srv/d/{b}"), b"B", 0o644, None, &mut Vec::new()).unwrap();
         assert_eq!(names_in(&sys, "/srv/d"), vec![a.clone(), b.clone()]);
         assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{a}"))).unwrap(), "A");
         assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{b}"))).unwrap(), "B");
@@ -1573,12 +1698,61 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sys.path("/srv/d/other")).unwrap(), "other");
     }
 
+    /// What an error says about the target: a failure before the first change
+    /// is [`Unchanged`] (AC1, AC6), one after it or a time-out is not (AC3);
+    /// folders made before a failure are handed back (AC4, AC5); a name too
+    /// long for any entry is never there (AC7).
+    #[test]
+    fn errors_say_whether_the_target_changed() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        let inject = |f: Option<(Fault, &str)>| FAULT_FOR_TESTS.with(|x| *x.borrow_mut() = f.map(|(a, p)| (a, p.to_owned())));
+
+        inject(Some((Fault::BeforeChange, "/srv/a/f")));
+        let mut made = Vec::new();
+        let e = fs.write("/srv/a/f", b"x", 0o644, None, &mut made).unwrap_err();
+        assert!(!may_have_changed(&e) && refusal(&e).is_none(), "{e:#}");
+        assert!(format!("{e:#}").contains("cannot write /srv/a/f: Permission denied"), "{e:#}");
+        assert_eq!(made, vec!["/srv".to_string(), "/srv/a".into()], "handed back on failure");
+        assert!(names_in(&sys, "/srv/a").is_empty(), "no temporary file either");
+
+        inject(Some((Fault::AfterChange, "/srv/a/f")));
+        let e = fs.write("/srv/a/f", b"x", 0o644, None, &mut Vec::new()).unwrap_err();
+        assert!(may_have_changed(&e), "{e:#}");
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/a/f")).unwrap(), "x");
+
+        inject(Some((Fault::BeforeChange, "/srv/a/f")));
+        let e = fs.chmod("/srv/a/f", 0o600).unwrap_err();
+        assert!(!may_have_changed(&e), "{e:#}");
+        inject(None);
+        assert_eq!(fs.meta("/srv/a/f").unwrap().unwrap().mode, 0o644);
+
+        let mut slow = Fs::new(&sys, None);
+        slow.timeout = Duration::from_millis(50);
+        let e = slow
+            .run(|_| -> Result<()> {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(may_have_changed(&e), "an abandoned operation may still change it: {e:#}");
+
+        let long = "n".repeat(256);
+        let mut made = Vec::new();
+        let e = fs.mkdirs(&format!("/srv/b/{long}"), 0o755, &mut made).unwrap_err();
+        assert!(format!("{e:#}").contains("too long"), "{e:#}");
+        assert_eq!(made, vec!["/srv/b".to_string()], "handed back on failure");
+        assert_eq!(fs.meta(&format!("/srv/a/{long}")).unwrap(), None);
+        assert!(!fs.unlink(&format!("/srv/a/{long}")).unwrap());
+        assert_eq!(fs.dir_id(&format!("/srv/{long}")).unwrap(), None);
+    }
+
     #[test]
     fn delete_tree_follows_the_options_and_the_rules() {
         let (_d, sys, _) = testing::sys();
         let fs = Fs::new(&sys, None);
         let put = |p: &str, mode: u32| {
-            fs.write(p, b"x", mode, None).unwrap();
+            fs.write(p, b"x", mode, None, &mut Vec::new()).unwrap();
         };
         put("/srv/data/a.txt", 0o644);
         put("/srv/data/ro.txt", 0o444);
