@@ -127,6 +127,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the item later deleted, restored or reset the mode of a file or folder lgp never
   changed. A refused change now records nothing (and keeps no backup); an error partway
   through a write still keeps its record, so removal cleans up after it.
+- **Files and Shortcuts preferences: temporary names are unique per write**: a write
+  went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
+  `.lgp-tmp` for a long name) and first removed any file that had that name, so a file
+  with that name was lost and two writes in one folder at once could share it. Each
+  write now creates a temporary file under a name of its own (`.<name>.lgp-tmp.<pid>-<n>`,
+  within the 255-byte name limit), skips a name that is taken, and removes only the
+  temporary file it made.
 - **A leave during a join no longer undoes it** ([#142](https://github.com/ssan9876/lgp/issues/142)):
   an `lgp leave` run while `lgp join` was between `adcli join` and writing
   `/etc/lgp/lgp.toml` took the failed-join path: it removed the keytab and `sssd.conf`

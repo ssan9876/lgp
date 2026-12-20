@@ -26,7 +26,8 @@
 //!   there is checked again on the open file. Anywhere else it only creates new files
 //!   and folders (`O_EXCL`, `O_NOFOLLOW`), and refuses the rest.
 //! * **Writes are atomic**: a temporary file in the same folder, created with
-//!   `O_EXCL|O_NOFOLLOW`, then renamed over the target.
+//!   `O_EXCL|O_NOFOLLOW` under a name unique to the write (a name that is
+//!   taken is left as it is), then renamed over the target.
 //! * **User scope**: every operation runs on a thread whose file system
 //!   credentials (`setfsuid`, `setfsgid`, supplementary groups) are the user's:
 //!   the kernel checks the user's own rights and new files belong to the user,
@@ -573,12 +574,45 @@ fn finish_file(fd: OwnedFd, content: &[u8], mode: u32, owner: Option<(u32, u32)>
     Ok(())
 }
 
-/// Replaces `name` atomically: a temporary file, then a rename (a folder lgp trusts).
+/// The longest name of one directory entry (Linux `NAME_MAX`).
+const NAME_MAX: usize = 255;
+/// How many temporary names [`write_at`] tries before it gives up.
+const TEMP_TRIES: usize = 100;
+/// Numbers the temporary names of this process, so writes on other threads get other names.
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `.{name}.lgp-tmp.{unique}`, with `name` cut (at a character boundary) so the
+/// whole fits in [`NAME_MAX`]: the unique part is what keeps writes apart, so it is never cut.
+fn temp_name(name: &str, unique: &str) -> String {
+    let suffix = format!(".lgp-tmp.{unique}");
+    let room = NAME_MAX.saturating_sub(1 + suffix.len()).min(name.len());
+    let cut = (0..=room).rev().find(|i| name.is_char_boundary(*i)).unwrap_or(0);
+    format!(".{}{suffix}", &name[..cut])
+}
+
+/// The unique part of the next temporary name: this process and a number.
+fn next_unique() -> String {
+    format!("{}-{}", std::process::id(), TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Creates a new temporary file for `name` in `dir` (`O_EXCL|O_NOFOLLOW`) under
+/// a name no one has, made with `unique`: a taken name is left as it is and the next one tried.
+fn create_temp_at(dir: &OwnedFd, name: &str, mut unique: impl FnMut() -> String) -> io::Result<(String, OwnedFd)> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    for _ in 0..TEMP_TRIES {
+        let tmp = temp_name(name, &unique());
+        match openat(dir.as_raw_fd(), &tmp, flags, 0o600) {
+            Ok(fd) => return Ok((tmp, fd)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("the {TEMP_TRIES} temporary names tried are all taken")))
+}
+
+/// Replaces `name` atomically: a temporary file of its own, then a rename (a folder lgp trusts).
 fn write_at(dir: &OwnedFd, name: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, shown: &str) -> Result<()> {
-    let tmp = if name.len() > 200 { ".lgp-tmp".to_owned() } else { format!(".{name}.lgp-tmp") };
-    let _ = unlink_at(dir, &tmp, false);
-    let fd =
-        io_ctx(openat(dir.as_raw_fd(), &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600), || format!("cannot write {shown}"))?;
+    let (tmp, fd) = io_ctx(create_temp_at(dir, name, next_unique), || format!("cannot write {shown}"))?;
     let written = (|| -> Result<()> {
         finish_file(fd, content, mode, owner, shown)?;
         let (t, n) = (cname(&tmp)?, cname(name)?);
@@ -1411,6 +1445,117 @@ mod tests {
         assert!(fs.rmdir("/srv/a/b").unwrap());
         assert_eq!(fs.meta("/nope/x").unwrap(), None);
         assert_eq!(fs.read("/nope/x", MAX_FILE).unwrap(), None);
+    }
+
+    fn names_in(sys: &Sys, dir: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(sys.path(dir)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// Files that have the names earlier versions of lgp used for their
+    /// temporary files are someone's: a write next to them leaves them.
+    #[test]
+    fn a_write_leaves_files_named_like_temporary_files() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        let long = "l".repeat(240);
+        std::fs::create_dir_all(sys.path("/srv/d")).unwrap();
+        for n in [".f.txt.lgp-tmp", ".lgp-tmp"] {
+            std::fs::write(sys.path(format!("/srv/d/{n}")), format!("{n} is mine")).unwrap();
+        }
+        fs.write("/srv/d/f.txt", b"one", 0o644, None).unwrap();
+        fs.write("/srv/d/f.txt", b"two", 0o644, None).unwrap();
+        fs.write(&format!("/srv/d/{long}"), b"long", 0o644, None).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/d/f.txt")).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{long}"))).unwrap(), "long");
+        for n in [".f.txt.lgp-tmp", ".lgp-tmp"] {
+            assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{n}"))).unwrap(), format!("{n} is mine"));
+        }
+        assert_eq!(names_in(&sys, "/srv/d").len(), 4, "no temporary file left: {:?}", names_in(&sys, "/srv/d"));
+    }
+
+    /// A temporary name that is taken is skipped, never removed; when every
+    /// name tried is taken, the write fails and removes nothing.
+    #[test]
+    fn taken_temporary_names_are_skipped_not_removed() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/srv/d")).unwrap();
+        for n in ["t-0", "t-1"] {
+            std::fs::write(sys.path(format!("/srv/d/.f.txt.lgp-tmp.{n}")), n).unwrap();
+        }
+        let dir = openat(libc::AT_FDCWD, &sys.path("/srv/d").to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap();
+        let mut n = 0;
+        let (tmp, fd) = create_temp_at(&dir, "f.txt", || {
+            n += 1;
+            format!("t-{}", n - 1)
+        })
+        .unwrap();
+        assert_eq!(tmp, ".f.txt.lgp-tmp.t-2");
+        drop(fd);
+        unlink_at(&dir, &tmp, false).unwrap();
+        let e = create_temp_at(&dir, "f.txt", || "t-0".into()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        for n in ["t-0", "t-1"] {
+            assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/.f.txt.lgp-tmp.{n}"))).unwrap(), n);
+        }
+        assert_eq!(names_in(&sys, "/srv/d").len(), 2);
+    }
+
+    /// Temporary names fit in NAME_MAX whatever the target's name, keep the
+    /// part that tells writes apart, and differ from one write to the next.
+    #[test]
+    fn temporary_names_are_unique_and_fit_in_name_max() {
+        for name in ["f".to_string(), "a".repeat(200), "b".repeat(255), "é".repeat(127)] {
+            let t = temp_name(&name, "4294967295-18446744073709551615");
+            assert!(t.len() <= NAME_MAX, "{} bytes", t.len());
+            assert!(t.starts_with('.') && t.ends_with(".lgp-tmp.4294967295-18446744073709551615"), "{t}");
+            assert!(name.starts_with(t[1..].split(".lgp-tmp.").next().unwrap()), "a prefix of the name: {t}");
+        }
+        assert_eq!(temp_name("f.txt", "1-2"), ".f.txt.lgp-tmp.1-2");
+
+        // Two long names in one folder: both written; each write had a name of its own.
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/srv/d")).unwrap();
+        let dir = openat(libc::AT_FDCWD, &sys.path("/srv/d").to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap();
+        let (a, b) = ("a".repeat(255), "b".repeat(255));
+        let (ta, fa) = create_temp_at(&dir, &a, next_unique).unwrap();
+        let (tb, fb) = create_temp_at(&dir, &b, next_unique).unwrap();
+        assert_ne!(ta, tb);
+        let (ta2, fa2) = create_temp_at(&dir, &a, next_unique).unwrap();
+        assert_ne!(ta, ta2, "the same target, two writes at once");
+        drop((fa, fb, fa2));
+        for t in [&ta, &tb, &ta2] {
+            unlink_at(&dir, t, false).unwrap();
+        }
+        let fs = Fs::new(&sys, None);
+        fs.write(&format!("/srv/d/{a}"), b"A", 0o644, None).unwrap();
+        fs.write(&format!("/srv/d/{b}"), b"B", 0o644, None).unwrap();
+        assert_eq!(names_in(&sys, "/srv/d"), vec![a.clone(), b.clone()]);
+        assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{a}"))).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(sys.path(format!("/srv/d/{b}"))).unwrap(), "B");
+    }
+
+    /// A write that fails after its temporary file was made removes that file
+    /// only: the target and the folder's other files are left as they were.
+    #[test]
+    fn a_failed_write_removes_only_its_temporary_file() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/srv/d/f.txt/inside")).unwrap();
+        std::fs::write(sys.path("/srv/d/.f.txt.lgp-tmp"), "mine").unwrap();
+        std::fs::write(sys.path("/srv/d/other"), "other").unwrap();
+        let dir = openat(libc::AT_FDCWD, &sys.path("/srv/d").to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap();
+        // The rename is blocked by a folder that is not empty.
+        assert!(write_at(&dir, "f.txt", b"x", 0o644, None, "/srv/d/f.txt").is_err());
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            // Giving the file to root is refused when not root.
+            assert!(write_at(&dir, "g.txt", b"x", 0o644, Some((0, 0)), "/srv/d/g.txt").is_err());
+        }
+        assert_eq!(names_in(&sys, "/srv/d"), vec![".f.txt.lgp-tmp", "f.txt", "other"]);
+        assert_eq!(names_in(&sys, "/srv/d/f.txt"), vec!["inside"]);
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/d/.f.txt.lgp-tmp")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(sys.path("/srv/d/other")).unwrap(), "other");
     }
 
     #[test]
