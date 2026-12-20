@@ -129,6 +129,31 @@ Once leave has finished, another `lgp leave -U` cannot retry the delete: the com
 is no longer joined. If leave kept `lgp.toml` because policy is left to revert, the
 next `lgp leave -U` tries the delete again.
 
+### Undoing a failed join
+
+A join that fails before it writes `/etc/lgp/lgp.toml` (a binary it cannot install,
+SSSD that does not restart, a wrong password) leaves what it changed so far, and its
+record of it in `/var/lib/lgp/state.json`. `lgp leave` then puts that back as a leave
+does: PAM and NSS (with the authselect profile from before join), the `/etc/hosts`
+line, `krb5.conf`, `sssd.conf` and lgp's units, SSSD enabled or not as before join, and
+`/etc/krb5.keytab` when the failed attempt made it. It reverts no Group Policy (a join
+applies none before `lgp.toml` is written) and keeps Local Group Policy. It then
+removes the record and `/var/lib/lgp/join-before.json`; another `lgp leave` says the
+computer is not joined, as it does when no join was tried.
+
+leave cannot delete the computer account without `lgp.toml`. When the failed attempt
+wrote the keytab, adcli had created the account (or taken over one of that name), so
+leave names it, from the keytab, with the commands that delete it by hand:
+
+```text
+    warning: the failed join wrote /etc/krb5.keytab, so its computer account UBU01 may still be in corp.example.com, and without lgp.toml leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
+Put back what the failed join changed, but its computer account may still be in the domain.
+```
+
+It exits 0, or 1 with `-U` (the delete it asked for was not done), after it has put
+everything back. With `-U` and no keytab of the failed attempt's, it says it deleted no
+account and exits 0.
+
 ## The HTML report
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file

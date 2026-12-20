@@ -1,0 +1,309 @@
+//! Issue #84 (REV-join-hosts-2): a join that failed after it edited /etc/hosts
+//! and wrote /etc/krb5.conf left no lgp.toml, so `lgp leave` said "not joined"
+//! and the computer kept join's changes until a later join succeeded (run #659).
+//! leave now undoes a failed join from join's record: PAM and NSS, SSSD, join's
+//! files, the /etc/hosts line and the keytab, then removes the record and
+//! join-before.json.
+use super::*;
+use crate::sys::testing::{self, install};
+
+const REVERT: LeaveArgs = LeaveArgs { user: None, password_stdin: false, keep_policy: false };
+const DELETE: LeaveArgs = LeaveArgs { user: Some(String::new()), password_stdin: true, keep_policy: false };
+const CLOUD_HOSTS: &str = "127.0.0.1 localhost\n127.0.1.1 lgp-ubu24 lgp-ubu24\n\n::1 ip6-localhost ip6-loopback\n";
+const OWN_KRB5: &str = "# the computer's own\n";
+const ROCKY: &str = "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
+const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n";
+const NOT_JOINED: &str = "this computer is not joined to a domain (run `lgp join <domain>` first)";
+
+/// A cloud VM named lgp-ubu24 with its own krb5.conf and the tools join needs.
+fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+    let (d, sys, fake) = testing::sys();
+    sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
+    sys.write_file("/proc/sys/kernel/hostname", b"lgp-ubu24\n", 0o644).unwrap();
+    sys.write_file("/etc/krb5.conf", OWN_KRB5.as_bytes(), 0o644).unwrap();
+    for program in ["adcli", "kinit", "ldapsearch", "smbclient", "sssd", "pam-auth-update"] {
+        install(&sys, program);
+    }
+    fake.respond("adcli info", 0, "[domain]\ndomain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+    (d, sys, fake)
+}
+
+fn args() -> JoinArgs {
+    JoinArgs { domain: "corp.example.com".into(), ..super::example_test_join_args(None) }
+}
+
+/// An MIT keytab (format 0x0502) with one entry per principal, as adcli writes
+/// them (`NAME$@REALM`, `host/name@REALM`), with a hole between the first two.
+fn keytab(principals: &[(&[&str], &str)]) -> Vec<u8> {
+    let counted = |s: &str| [&(s.len() as u16).to_be_bytes()[..], s.as_bytes()].concat();
+    let mut out = vec![5, 2];
+    for (i, (components, realm)) in principals.iter().enumerate() {
+        let mut entry = (components.len() as u16).to_be_bytes().to_vec();
+        entry.extend(counted(realm));
+        for c in *components {
+            entry.extend(counted(c));
+        }
+        // name type, timestamp, vno8, key (type, counted key), vno32.
+        entry.extend([0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 18, 0, 4, 1, 2, 3, 4, 0, 0, 0, 2]);
+        out.extend((entry.len() as i32).to_be_bytes());
+        out.extend(entry);
+        if i == 0 {
+            out.extend((-6i32).to_be_bytes());
+            out.extend([0; 6]);
+        }
+    }
+    out
+}
+
+fn computer_keytab() -> Vec<u8> {
+    keytab(&[(&["LGP-UBU24$"], "CORP.EXAMPLE.COM"), (&["host", "lgp-ubu24.corp.example.com"], "CORP.EXAMPLE.COM")])
+}
+
+/// Join fails as `how` sets up; returns its error.
+fn failed_join(sys: &Sys, how: impl Fn(&Sys, &testing::FakeRunner), fake: &testing::FakeRunner) -> String {
+    how(sys, fake);
+    format!("{:#}", join(sys, &args(), &mut std::io::sink()).unwrap_err())
+}
+
+/// /usr/sbin/lgp is a directory: join fails installing the binary, after the
+/// hosts edit and the krb5.conf write.
+fn at_the_binary(sys: &Sys, _: &testing::FakeRunner) {
+    std::fs::create_dir_all(sys.path(INSTALLED_BINARY)).unwrap();
+}
+
+/// Join fails at `systemctl restart sssd`, its last step before lgp.toml.
+fn at_sssd(sys: &Sys, fake: &testing::FakeRunner) {
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    fake.respond("systemctl restart sssd", 1, "");
+}
+
+/// adcli writes the computer account's keytab; SSSD was not enabled before.
+fn adcli_writes_the_keytab(sys: &Sys, fake: &testing::FakeRunner) {
+    let path = sys.path("/etc/krb5.keytab");
+    fake.on_run("adcli join", move || std::fs::write(&path, computer_keytab()).unwrap());
+    fake.respond("systemctl is-enabled", 1, "");
+}
+
+fn leave_text(sys: &Sys, args: &LeaveArgs) -> (Result<()>, String) {
+    let mut out = Vec::new();
+    let left = leave(sys, args, &mut out);
+    (left, String::from_utf8(out).unwrap())
+}
+
+/// Leave after the failed join puts /etc/hosts and krb5.conf back exactly, removes
+/// sssd.conf, join's record and join-before.json; a second leave says "not joined".
+fn assert_undone(sys: &Sys, out: &str) {
+    assert!(out.starts_with("This computer is not joined to a domain: putting back what a failed `lgp join` changed\n"), "{out}");
+    assert!(out.contains("\n==> Restoring Kerberos, SSSD and NSS configuration\n"), "{out}");
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+    assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
+    assert!(!sys.exists("/etc/sssd/sssd.conf"), "join created sssd.conf");
+    assert!(!sys.exists(PENDING_BEFORE), "join-before.json was kept");
+    assert!(!sys.exists(state::STATE_FILE), "join's record was kept");
+    let again = format!("{:#}", leave(sys, &REVERT, &mut std::io::sink()).unwrap_err());
+    assert_eq!(again, NOT_JOINED);
+}
+
+/// The reproduction (run #659), failing at the binary install: leave undoes it.
+#[test]
+fn leave_after_a_join_failed_installing_the_binary_puts_hosts_and_krb5_back() {
+    let (_d, sys, fake) = joinable();
+    let err = failed_join(&sys, at_the_binary, &fake);
+    assert!(err.contains("cannot install /usr/sbin/lgp"), "{err}");
+    assert_ne!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS, "the failed join edited /etc/hosts");
+    assert_ne!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5, "the failed join wrote krb5.conf");
+    assert!(sys.exists(PENDING_BEFORE) && Config::load(&sys).unwrap().is_none());
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert!(out.contains("    /etc/hosts: put back `127.0.1.1 lgp-ubu24 lgp-ubu24`\n"), "{out}");
+    assert!(out.ends_with("Put back what the failed join changed.\n"), "{out}");
+    assert!(!out.contains("warning"), "{out}");
+    assert_undone(&sys, &out);
+}
+
+/// The reproduction (run #659), failing at `systemctl restart sssd`: leave undoes
+/// it, and SSSD, enabled before join, is restarted with the computer's own config.
+#[test]
+fn leave_after_a_join_failed_restarting_sssd_puts_hosts_and_krb5_back() {
+    let (_d, sys, fake) = joinable();
+    let err = failed_join(&sys, at_sssd, &fake);
+    assert!(err.contains("systemctl restart sssd"), "{err}");
+    let joined = fake.commands().len();
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert_undone(&sys, &out);
+    let ran = &fake.commands()[joined..];
+    assert!(!ran.iter().any(|c| c.starts_with("systemctl disable --now sssd")), "{ran:?}");
+    assert!(ran.iter().any(|c| c == "systemctl restart sssd"), "{ran:?}");
+    assert!(!sys.exists(PAM_ENV_FILE), "join's pam_env placeholder was kept");
+}
+
+/// The failed attempt wrote the keytab and SSSD was not enabled before: leave
+/// removes the keytab, disables SSSD, and warns that the computer account may
+/// still be in the domain, with the commands that delete it (exit 0).
+#[test]
+fn leave_after_a_join_that_wrote_the_keytab_warns_the_account_may_be_in_the_domain() {
+    let (_d, sys, fake) = joinable();
+    adcli_writes_the_keytab(&sys, &fake);
+    failed_join(&sys, at_sssd, &fake);
+    assert!(sys.exists("/etc/krb5.keytab"));
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the keytab the failed join wrote");
+    assert!(fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
+    assert!(
+        out.contains(
+            "    warning: the failed join wrote /etc/krb5.keytab, so its computer account LGP-UBU24 may still be in corp.example.com, and without lgp.toml \
+             leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows\n"
+        ),
+        "{out}"
+    );
+    assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
+    assert_undone(&sys, &out);
+}
+
+/// `-U` after such a join: leave cannot delete the account (no lgp.toml), so it
+/// gives the same warning and fails (exit 1), after it has undone the join
+/// locally (#70's rule). No password is asked for, and no adcli runs.
+#[test]
+fn leave_u_after_a_join_that_wrote_the_keytab_undoes_it_and_fails() {
+    let (_d, sys, fake) = joinable();
+    adcli_writes_the_keytab(&sys, &fake);
+    failed_join(&sys, at_sssd, &fake);
+    let joined = fake.commands().len();
+    let (left, out) = leave_text(&sys, &DELETE);
+    let err = format!("{:#}", left.unwrap_err());
+    assert_eq!(
+        err,
+        "the computer account LGP-UBU24 was not deleted from corp.example.com: lgp leave cannot delete it after a failed join; delete it by hand (see the warning above)"
+    );
+    assert!(out.contains("`adcli delete-computer --domain=corp.example.com LGP-UBU24`"), "{out}");
+    assert!(!fake.commands()[joined..].iter().any(|c| c.starts_with("adcli")), "{:?}", fake.commands());
+    assert!(!sys.exists("/etc/krb5.keytab"));
+    assert_undone(&sys, &out);
+}
+
+/// A keytab the computer had before join is its own: leave keeps it and warns of
+/// no computer account.
+#[test]
+fn leave_after_a_failed_join_keeps_a_keytab_from_before_it() {
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", b"the admin's keytab", 0o600).unwrap();
+    failed_join(&sys, at_sssd, &fake);
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert_eq!(std::fs::read(sys.path("/etc/krb5.keytab")).unwrap(), b"the admin's keytab");
+    assert!(!out.contains("warning"), "{out}");
+    assert_undone(&sys, &out);
+}
+
+/// A join that failed at adcli (a wrong password) wrote no keytab and no file of
+/// its own: leave removes its record, and `-U` says it deleted no account, exit 0.
+/// SSSD was in use before: with the domain not known, no cache database goes.
+#[test]
+fn leave_u_after_a_join_failed_at_adcli_deletes_nothing_and_succeeds() {
+    let (_d, sys, fake) = joinable();
+    fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("adcli could not join the domain"), "{err}");
+    sys.write_file("/var/lib/sss/db/cache_other.test.ldb", b"", 0o600).unwrap();
+    let (left, out) = leave_text(&sys, &DELETE);
+    left.unwrap();
+    assert!(
+        out.contains("    warning: -U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join wrote no keytab of its own, so it most likely created none\n"),
+        "{out}"
+    );
+    assert!(sys.exists("/var/lib/sss/db/cache_other.test.ldb"), "leave removed a cache of the SSSD in use before join");
+    assert!(!sys.exists(state::STATE_FILE) && !sys.exists(PENDING_BEFORE));
+    assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
+}
+
+/// Rocky (authselect): leave selects the profile from before the failed join again.
+#[test]
+fn leave_after_a_failed_join_selects_the_authselect_profile_from_before_it() {
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", ROCKY.as_bytes(), 0o644).unwrap();
+    install(&sys, "authselect");
+    fake.respond("authselect list", 0, "- minimal\t Local users only for minimal installations\n- sssd\t Enable SSSD\n- custom/lgp\t Enable SSSD\n");
+    fake.respond("authselect current", 0, "sssd with-fingerprint\n");
+    let f = fake.clone();
+    fake.on_run("authselect select custom/lgp", move || f.respond("authselect current", 0, "custom/lgp with-mkhomedir\n"));
+    failed_join(&sys, at_sssd, &fake);
+    assert!(fake.ran("authselect select custom/lgp"), "the failed join got past authselect");
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    let selects: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("authselect select")).collect();
+    assert_eq!(selects.last().map(String::as_str), Some("authselect select sssd with-fingerprint --force"), "{selects:?}");
+    assert!(!out.contains("warning"), "{out}");
+    assert_undone(&sys, &out);
+}
+
+/// Ubuntu (pam-auth-update): leave takes lgp's profile out of PAM and removes it.
+#[test]
+fn leave_after_a_failed_join_takes_lgp_out_of_pam_auth_update() {
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+    failed_join(&sys, at_sssd, &fake);
+    assert!(fake.ran("pam-auth-update --enable sss mkhomedir lgp") && sys.exists(units::DEBIAN_PAM_PROFILE_PATH));
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert!(fake.ran("pam-auth-update --remove lgp"), "{:?}", fake.commands());
+    assert!(!sys.exists(units::DEBIAN_PAM_PROFILE_PATH), "join's pam-auth-update profile was kept");
+    assert_undone(&sys, &out);
+}
+
+/// No lgp.toml and no join record: "not joined", as before, and nothing runs.
+#[test]
+fn leave_without_lgp_toml_or_a_join_record_is_not_joined() {
+    let (_d, sys, fake) = joinable();
+    let err = format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err());
+    assert_eq!(err, NOT_JOINED);
+    assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+}
+
+/// Local Group Policy's state stays: only join's record leaves state.json.
+#[test]
+fn leave_after_a_failed_join_keeps_local_group_policy_state() {
+    let (_d, sys, fake) = joinable();
+    failed_join(&sys, at_the_binary, &fake);
+    let mut st = State::load(&sys).unwrap();
+    st.cse.insert("scripts".into(), serde_json::json!({"local": true}));
+    st.save(&sys).unwrap();
+    leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
+    let st = State::load(&sys).unwrap();
+    assert!(!st.cse.contains_key(OWNER) && st.cse.contains_key("scripts"), "{:?}", st.cse);
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+}
+
+/// A file that cannot be put back fails leave and keeps join's record, so that
+/// another leave can finish.
+#[test]
+fn a_leave_that_cannot_put_a_file_back_keeps_the_record() {
+    let (_d, sys, fake) = joinable();
+    failed_join(&sys, at_the_binary, &fake);
+    std::fs::remove_file(sys.path("/etc/krb5.conf")).unwrap();
+    std::fs::create_dir(sys.path("/etc/krb5.conf")).unwrap();
+    assert!(leave(&sys, &REVERT, &mut std::io::sink()).is_err());
+    assert!(State::load(&sys).unwrap().cse.contains_key(OWNER), "the record is gone, so leave cannot run again");
+    std::fs::remove_dir(sys.path("/etc/krb5.conf")).unwrap();
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert_undone(&sys, &out);
+}
+
+#[test]
+fn keytab_principals_reads_adclis_entries_and_skips_holes() {
+    let principals = keytab_principals(&computer_keytab());
+    assert_eq!(
+        principals,
+        [(vec!["LGP-UBU24$".to_owned()], "CORP.EXAMPLE.COM".to_owned()), (vec!["host".to_owned(), "lgp-ubu24.corp.example.com".to_owned()], "CORP.EXAMPLE.COM".to_owned())]
+    );
+    assert!(keytab_principals(b"").is_empty());
+    assert!(keytab_principals(b"the admin's keytab").is_empty());
+    // Format 0x0501 (native byte order) is not read; a cut entry ends the list.
+    assert!(keytab_principals(&[5, 1, 0, 0, 0, 1]).is_empty());
+    let mut cut = computer_keytab();
+    cut.truncate(cut.len() - 3);
+    assert_eq!(keytab_principals(&cut).len(), 1);
+}
