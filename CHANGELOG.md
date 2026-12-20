@@ -117,10 +117,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an `lgp leave` run while `lgp join` was between `adcli join` and writing
   `/etc/lgp/lgp.toml` took the failed-join path: it removed the keytab and `sssd.conf`
   and put `krb5.conf` and `/etc/hosts` back, and join then said "Joined". `lgp join` and
-  `lgp leave` now each hold a join lock, `/run/lgp-join.lock`, for their whole run, and
-  the refresh lock only while they change lgp's state and join's files (not while they
-  ask for the password or install packages, so a logon is not held up; join releases it before it starts
-  `lgp.service`). A leave run during a join says it waits, then leaves the joined
+  `lgp leave` now each hold a join lock, `/run/lgp-join.lock`, for their whole run.
+  Neither holds the refresh lock while it asks for the password or installs packages,
+  so a logon is not held up: join holds it while it changes lgp's state and join's files
+  (and releases it before it starts `lgp.service`), leave from just before it stops
+  `lgp.service` until lgp's PAM hook is removed. A leave run during a join says it waits, then leaves the joined
   computer as any leave does (or undoes the join, if it failed); a second join waits,
   then says the computer is already joined.
 - **`lgp leave` undoes a failed join** ([#84](https://github.com/ssan9876/lgp/issues/84)):

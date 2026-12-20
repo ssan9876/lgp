@@ -149,10 +149,12 @@ naming `pam-auth-update`, `authselect current` or `pam-config -q`.
 or a refresh in progress. When a join or leave still holds `/run/lgp-join.lock` after a
 second, it says ``Waiting for another `lgp join` or `lgp leave` to finish (/run/lgp-join.lock)``. `lgp join` and `lgp leave` each hold
 that lock for their whole run (join through the start of `lgp.service` and its last
-line), and the refresh lock only while they change lgp's state and join's files, not
-while they ask for the password or install packages, so a logon is not held up by them;
-join releases the refresh lock before it starts `lgp.service`, whose first refresh takes
-it. A join started during a join or leave waits for it too (and then says the computer
+line). Neither holds the refresh lock while it asks for the password or installs
+packages, so a logon is not held up by them. Join holds it while it changes lgp's state
+and join's files, and releases it before it starts `lgp.service`, whose first refresh
+takes it. Leave of a joined computer holds it from just before it stops `lgp.service`
+until lgp's PAM hook is removed; leave of a failed join holds it while it puts back what
+the join changed. A join started during a join or leave waits for it too (and then says the computer
 is already joined, if it is), and waits for a refresh in progress before it changes
 lgp's state or join's files. So a leave run while a join is still going
 starts only once the join has finished: it leaves a successful join as any joined
