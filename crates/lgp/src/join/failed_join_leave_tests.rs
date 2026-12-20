@@ -518,14 +518,27 @@ fn joined_within<T>(thread: std::thread::JoinHandle<T>, secs: u64, what: &str) -
     thread.join().unwrap()
 }
 
-/// Whether another lgp could take the join lock and the refresh lock now (without waiting).
+/// Whether another lgp could take the join lock and the refresh lock now. Each
+/// is tried for a moment, not once (bug #6): a child another test forks holds
+/// a copy of a probe's descriptor, and so the lock, until it execs.
 fn locks_free(sys: &Sys) -> (bool, bool) {
     use std::os::fd::AsRawFd;
-    let join = std::fs::OpenOptions::new().write(true).open(sys.path(crate::engine::JOIN_LOCK)).is_ok_and(|file| {
-        // SAFETY: flock on a file descriptor owned here; closing it releases the lock.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-    }) || !sys.exists(crate::engine::JOIN_LOCK);
-    (join, crate::engine::lock_within(sys, Some(std::time::Duration::ZERO)).is_ok())
+    let moment = std::time::Duration::from_millis(100);
+    let join = !sys.exists(crate::engine::JOIN_LOCK)
+        || std::fs::OpenOptions::new().write(true).open(sys.path(crate::engine::JOIN_LOCK)).is_ok_and(|file| {
+            let start = std::time::Instant::now();
+            loop {
+                // SAFETY: flock on a file descriptor owned here; closing it releases the lock.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return true;
+                }
+                if start.elapsed() >= moment {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+    (join, crate::engine::lock_within(sys, Some(moment)).is_ok())
 }
 
 /// Join's output, readable by a hook while join writes it.
@@ -579,6 +592,13 @@ fn leave_at(at: &'static str, root: &std::path::Path, fake: &testing::FakeRunner
     started
 }
 
+/// Runs join, writing to `out`, on a thread with a Sys of the same root, so that
+/// a deadlock (a lock taken out of order) fails the test instead of hanging it.
+fn join_on_a_thread(root: &std::path::Path, fake: &testing::FakeRunner, mut out: impl Write + Send + 'static) -> Result<()> {
+    let joiner = Sys::new(root.to_path_buf(), false, Box::new(fake.clone()));
+    joined_within(std::thread::spawn(move || join(&joiner, &args(), &mut out)), 60, "join")
+}
+
 /// Issue #142 (run #719, and the review of its first fix): a second `lgp leave`
 /// run during `lgp join` undid it as a failed join, or ran in the gap after join
 /// released the refresh lock and before it started lgp.service. Runs join with a
@@ -599,7 +619,7 @@ fn leave_during_join(at: &'static str) -> bool {
         a.lock().unwrap().get_or_insert_with(|| j.text());
     });
 
-    join(&sys, &args(), &mut joining.clone()).unwrap();
+    join_on_a_thread(d.path(), &fake, joining.clone()).unwrap();
     let (recorded, thread) = started.lock().unwrap().take().unwrap_or_else(|| panic!("join ran no `{at}`"));
     let (left, out) = joined_within(thread, 60, "the leave waiting for join");
     let joined = joining.text();
@@ -642,7 +662,8 @@ fn a_leave_run_before_join_has_recorded_anything_waits_for_it() {
 fn a_leave_run_during_a_join_that_fails_waits_then_undoes_it() {
     let (d, sys, fake) = joinable();
     let started = leave_at("systemctl enable sssd", d.path(), &fake);
-    let err = failed_join(&sys, at_sssd, &fake);
+    at_sssd(&sys, &fake);
+    let err = format!("{:#}", join_on_a_thread(d.path(), &fake, std::io::sink()).unwrap_err());
     assert!(err.contains("systemctl restart sssd"), "{err}");
     let (_, thread) = started.lock().unwrap().take().expect("the leave was started");
     let (left, out) = joined_within(thread, 60, "the leave waiting for join");
@@ -668,13 +689,9 @@ fn join_holds_the_join_lock_throughout_and_the_refresh_lock_until_lgp_service_st
         let (join, refresh) = locks_free(&Sys::new(r.clone(), false, Box::new(f.clone())));
         s.lock().unwrap().push((cmd, join, refresh));
     });
-    let thread = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let joined = join(&sys, &args(), &mut out);
-        (joined, String::from_utf8(out).unwrap())
-    });
-    let (joined, out) = joined_within(thread, 60, "join");
-    joined.unwrap();
+    let out = SharedOut::default();
+    join_on_a_thread(d.path(), &fake, out.clone()).unwrap();
+    let out = out.text();
     assert!(out.contains("Joined corp.example.com as LGP-UBU24$."), "{out}");
     let seen = seen.lock().unwrap().clone();
     let reload = seen.iter().position(|(c, ..)| c == "systemctl daemon-reload").expect("join ran `systemctl daemon-reload`");
@@ -685,6 +702,5 @@ fn join_holds_the_join_lock_throughout_and_the_refresh_lock_until_lgp_service_st
     for cmd in ["adcli info", "adcli join", "systemctl start lgp.service"] {
         assert!(seen.iter().any(|(c, ..)| c.starts_with(cmd)), "join ran no `{cmd}`: {seen:?}");
     }
-    let after = Sys::new(d.path().to_path_buf(), false, Box::new(fake.clone()));
-    assert_eq!(locks_free(&after), (true, true), "join kept a lock");
+    assert_eq!(locks_free(&sys), (true, true), "join kept a lock");
 }
