@@ -236,7 +236,8 @@ fn drain_detached(fd: std::os::fd::OwnedFd) {
             match libc::fork() {
                 -1 => Err(std::io::Error::last_os_error()),
                 0 => Ok(()),
-                _ => libc::_exit(0),
+                // The intermediate, which only lgp waits for.
+                _ => libc::_exit(crate::exit::Exit::Success.code()),
             }
         });
     }
