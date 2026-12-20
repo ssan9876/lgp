@@ -131,6 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `values`, `lgp result -v` and the HTML report showed the element's default, such as
   SELinux mode `enforcing`, though the extension ignored the value with a warning and
   applied nothing. They now show the stored value.
+- **A failed sync no longer rewrites a released file the release left alone** (#169): when
+  lgp stopped managing a file whose backup was missing, it left the file as it was but
+  reported "removed", and if a later step of the same sync failed, it rewrote the file,
+  giving it a new inode and mode 0644. It now reports "left P as it is: its backup is
+  missing", or "P was already gone" for a file with no original that is gone already, and
+  a failed sync puts back only the files the release restored or removed.
 - **Files, Shortcuts and Folders preferences: a refused change leaves no removal record**: when a
   path or folder rule refused a write or a mode change after lgp had looked at the file,
   the item was skipped but what lgp would have changed was still recorded, so removing
