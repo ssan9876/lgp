@@ -42,12 +42,12 @@ or `minimal` on authselect 1.2, RHEL 9) and says so in a warning; to use another
 ```
 
 SSSD is the computer's own only when `/etc/sssd/sssd.conf`, or a `*.conf` drop-in in
-`/etc/sssd/conf.d/` other than lgp's own (`90-lgp-ntauth.conf`, `90-lgp-logon.conf`), existed before the first
-join attempt: then `lgp leave` keeps it
-enabled with its other domains, its `sss` entries in nsswitch.conf and its `sss` PAM
-profile as they were; without one (installing lgp's package, or SSSD by hand, enables
-SSSD and adds `sss` to NSS and PAM but configures nothing), leave disables SSSD, clears
-its caches and takes `sss` out of NSS and PAM, also after a failed join.
+`/etc/sssd/conf.d/` other than lgp's own (`90-lgp-*`), existed before the first join
+attempt: then `lgp leave` keeps it enabled with its other domains, its `sss` entries
+in nsswitch.conf and its `sss` PAM profile as they were; without one (installing
+lgp's package, or SSSD by hand, enables SSSD and adds `sss` to NSS and PAM but
+configures nothing), leave disables SSSD, clears its caches and takes `sss` out of
+NSS and PAM, also after a failed join.
 
 `lgp join --dc <DC>` finds the domain and creates the computer account through that
 domain controller, like `Add-Computer -Server` on Windows. It covers the join and its

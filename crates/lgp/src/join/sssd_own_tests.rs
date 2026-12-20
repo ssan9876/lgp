@@ -118,7 +118,7 @@ fn join_before_records_sssd_only_with_a_configuration() {
         sys.write_file("/etc/sssd/conf.d/README", b"drop-ins go here\n", 0o644).unwrap();
         sys.write_file("/etc/sssd/conf.d/.10-site.conf", b"[sssd]\n", 0o600).unwrap();
         // lgp's own drop-ins, which Local Group Policy can write before join.
-        for own in LGP_SSSD_DROP_INS {
+        for own in [crate::cse::certs::NTAUTH_CONF, crate::cse::logon::FILE] {
             sys.write_file(own, b"[pam]\n", 0o600).unwrap();
         }
         // The fake's `systemctl is-enabled` succeeds: the install enabled SSSD.
@@ -145,11 +145,22 @@ fn join_before_records_sssd_only_with_a_configuration() {
     }
 }
 
+/// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`LGP_DROP_IN_PREFIX`],
+/// which [`sssd_set_up`] does not take for the computer's SSSD setup.
+#[test]
+fn lgps_sssd_drop_ins_carry_its_prefix() {
+    for own in [crate::cse::certs::NTAUTH_CONF, crate::cse::logon::FILE] {
+        let name = own.strip_prefix("/etc/sssd/conf.d/").unwrap_or_else(|| panic!("{own} is not in /etc/sssd/conf.d"));
+        assert!(name.starts_with(LGP_DROP_IN_PREFIX) && name.ends_with(".conf"), "{own}");
+    }
+}
+
 /// The review's probe (REV-join-sssd-1): a join on `os_release` after lgp's
 /// package install (and `setup`) fails at `adcli join` (a wrong password), so
-/// it records no PAM setup of its own; then `lgp leave` undoes the failed join.
+/// it records no PAM setup of its own; `before_leave` runs, then `lgp leave`
+/// undoes the failed join.
 /// Returns the commands leave ran.
-fn package_install_failed_join_leave(os_release: &str, setup: fn(&Sys)) -> (tempfile::TempDir, Sys, Vec<String>) {
+fn package_install_failed_join_leave(os_release: &str, setup: fn(&Sys), before_leave: impl Fn(&Sys)) -> (tempfile::TempDir, Sys, Vec<String>) {
     let (d, sys, fake) = joinable();
     std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
     sys.write_file("/etc/os-release", os_release.as_bytes(), 0o644).unwrap();
@@ -162,6 +173,7 @@ fn package_install_failed_join_leave(os_release: &str, setup: fn(&Sys)) -> (temp
     assert!(err.contains("adcli could not join the domain"), "{err}");
     let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
     assert!(js.pam.is_empty(), "{js:?}");
+    before_leave(&sys);
     let joined = fake.commands().len();
     let revert = LeaveArgs { user: None, password_stdin: false, keep_policy: false };
     leave(&sys, &revert, &mut std::io::sink()).unwrap();
@@ -173,13 +185,19 @@ fn package_install_failed_join_leave(os_release: &str, setup: fn(&Sys)) -> (temp
 /// package install turned on, as it takes `sss` out of NSS and disables SSSD.
 #[test]
 fn leave_after_a_failed_join_turns_off_the_packages_sss_pam_profile_on_ubuntu() {
-    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, |_| ());
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, |_| (), |_| ());
     assert!(left.iter().any(|c| c == "pam-auth-update --disable sss"), "{left:?}");
     assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
     assert_eq!(sss_databases(&sys), Vec::<String>::new());
 
+    // An admin turned mkhomedir on after the failed attempt: leave keeps it.
+    let admins_mkhomedir = |sys: &Sys| sys.write_file("/etc/pam.d/common-session", b"session\toptional\tpam_mkhomedir.so\n", 0o644).unwrap();
+    let (_d, _sys, left) = package_install_failed_join_leave(UBUNTU, |_| (), admins_mkhomedir);
+    assert!(left.iter().any(|c| c == "pam-auth-update --disable sss"), "{left:?}");
+    assert!(!left.iter().any(|c| c.contains("mkhomedir")), "{left:?}");
+
     // Control: with the computer's own sssd.conf, its `sss` profile stays.
-    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, own_sssd_conf);
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, own_sssd_conf, |_| ());
     assert!(!left.iter().any(|c| c.starts_with("pam-auth-update --disable")), "{left:?}");
     assert_eq!(sss_databases(&sys), PACKAGE_SSS);
 }
@@ -188,7 +206,7 @@ fn leave_after_a_failed_join_turns_off_the_packages_sss_pam_profile_on_ubuntu() 
 /// the failed join selected nothing), and still disables SSSD.
 #[test]
 fn leave_after_a_failed_join_on_rocky_runs_no_pam_auth_update() {
-    let (_d, _sys, left) = package_install_failed_join_leave(ROCKY, |_| ());
+    let (_d, _sys, left) = package_install_failed_join_leave(ROCKY, |_| (), |_| ());
     assert!(!left.iter().any(|c| c.starts_with("pam-auth-update")), "{left:?}");
     assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
 }

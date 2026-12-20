@@ -504,9 +504,10 @@ fn added_profiles(before: Option<&Before>) -> Vec<&'static str> {
 }
 
 /// After a join attempt that failed before [`configure`] (no `how` recorded), on
-/// Debian and Ubuntu: the pam-auth-update profiles on now that `before` says were
-/// not, which the SSSD packages turned on (libpam-sss enables `sss` when it is
-/// installed, lgp's .deb included), are turned off again.
+/// Debian and Ubuntu: the `sss` profile, when it is on now and `before` says it
+/// was not, is turned off again: libpam-sss turned it on when it was installed
+/// (lgp's .deb included). No package and no such attempt turns `mkhomedir` on, so
+/// an admin's `mkhomedir` stays.
 pub fn disable_package_profiles(sys: &Sys, family: Family, before: Option<&Before>, warnings: &mut Vec<String>) {
     if family != Family::Debian {
         return;
@@ -518,7 +519,7 @@ pub fn disable_package_profiles(sys: &Sys, family: Family, before: Option<&Befor
             return;
         }
     };
-    let added: Vec<&str> = added_profiles(before).into_iter().filter(|p| on.iter().any(|o| o == p)).collect();
+    let added: Vec<&str> = added_profiles(before).into_iter().filter(|p| *p == "sss" && on.iter().any(|o| o == p)).collect();
     if added.is_empty() {
         return;
     }
