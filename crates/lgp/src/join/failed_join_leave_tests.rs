@@ -19,8 +19,9 @@ const LGP_SERVICE_ENABLED: &str = "systemctl is-enabled --quiet lgp.service";
 /// leave's refusal of a successful join's record, for `why`.
 fn joined(why: &str) -> String {
     format!(
-        "this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join ({why}); \
-         put /etc/lgp/lgp.toml back and run `lgp leave`"
+        "/etc/lgp/lgp.toml is missing, but join's record is from a successful join ({why}), not a failed one, so leave would strand its \
+         Group Policy: put /etc/lgp/lgp.toml back (it needs domain, realm and computer_account) and run `lgp leave`, or run `lgp join <domain>` \
+         again, then `lgp leave`"
     )
 }
 const ACCOUNT_WARNING: &str = "    warning: the failed join's computer account LGP-UBU24 may still be in corp.example.com, and without lgp.toml leave cannot \
@@ -347,13 +348,13 @@ fn leave_after_a_successful_join_without_lgp_toml_refuses() {
 
 /// The review's probe: a successful join applied a GPO and a domain record, beside
 /// Local Group Policy; lgp.toml was removed by hand, then join run again failed,
-/// writing join-before.json again. Each kind of evidence of the domain's policy
+/// writing join-before.json again. Each kind of evidence of the successful join
 /// makes leave refuse, also when the computer result does not tell: damaged, a
-/// newer lgp's (#135), or missing. With none, leave undoes the failed join.
+/// newer lgp's (#135). Records alone are none (see the --keep-policy test).
 #[test]
 fn leave_with_domain_policy_and_no_lgp_toml_refuses() {
     type Evidence = fn(&Sys, &testing::FakeRunner);
-    let cases: [(&str, Evidence, &str); 6] = [
+    let cases: [(&str, Evidence, &str); 5] = [
         ("a result with a GPO", |sys, _| sys.write_file(MACHINE_RESULT, domain_result().as_bytes(), 0o644).unwrap(), "the last computer result applied a GPO"),
         ("a damaged result", |sys, _| sys.write_file(MACHINE_RESULT, b"{\"scope\": ", 0o644).unwrap(), "the last computer result does not read"),
         ("a newer result", |sys, _| sys.write_file(MACHINE_RESULT, b"{\"schema_version\": 99}", 0o644).unwrap(), "the last computer result does not read"),
@@ -363,11 +364,6 @@ fn leave_with_domain_policy_and_no_lgp_toml_refuses() {
             "GPOs are cached in /var/cache/lgp/gpo",
         ),
         ("lgp.service enabled", |_, fake| fake.respond(LGP_SERVICE_ENABLED, 0, ""), "lgp.service is enabled"),
-        (
-            "records without Local Group Policy",
-            |sys, _| sys.remove_file("/etc/lgp/local/Machine/Registry.pol").unwrap(),
-            "policy is recorded with no Local Group Policy it could come from",
-        ),
     ];
     for (what, evidence, why) in cases {
         let (_d, sys, fake) = joinable();
@@ -378,14 +374,36 @@ fn leave_with_domain_policy_and_no_lgp_toml_refuses() {
         eprintln!("{what}");
         assert_refused(&sys, &fake, why);
     }
-    // Control: Local Group Policy's record alone, and the result of a local refresh missing.
+    // Control: a record, with no Local Group Policy, and no computer result.
     let (_d, sys, fake) = joinable();
     failed_join(&sys, at_sssd, &fake);
-    sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
     with_policy_record(&sys);
     assert!(!sys.exists(MACHINE_RESULT));
     leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
     assert!(!State::load(&sys).unwrap().cse.contains_key(OWNER));
+}
+
+/// The review's case: a join, a domain record, `lgp leave --keep-policy` (which
+/// keeps the record on purpose), then a join that fails at `systemctl restart
+/// sssd`. leave undoes the failed join and keeps the kept record.
+#[test]
+fn leave_after_keep_policy_then_a_failed_join_undoes_it_and_keeps_the_record() {
+    let (_d, sys, fake) = joinable();
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    join(&sys, &args(), &mut std::io::sink()).unwrap();
+    with_policy_record(&sys);
+    leave(&sys, &LeaveArgs { keep_policy: true, ..REVERT }, &mut std::io::sink()).unwrap();
+    assert!(Config::load(&sys).unwrap().is_none() && State::load(&sys).unwrap().cse.contains_key("scripts"));
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+    let err = failed_join(&sys, at_sssd, &fake);
+    assert!(err.contains("systemctl restart sssd"), "{err}");
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    let st = State::load(&sys).unwrap();
+    assert!(!st.cse.contains_key(OWNER) && st.cse.contains_key("scripts"), "{:?}", st.cse);
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+    assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
+    assert!(!sys.exists(PENDING_BEFORE), "{out}");
 }
 
 /// leave holds the refresh lock while it puts back what the failed join changed.

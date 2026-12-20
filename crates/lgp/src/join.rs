@@ -1094,9 +1094,9 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
 
 /// `lgp leave` without lgp.toml. Join's record without it is a failed join's
 /// ([`record_before_join`]) when [`PENDING_BEFORE`], which a successful join
-/// removes, is still there, and no domain's Group Policy shows
+/// removes, is still there, and no successful join's Group Policy shows
 /// ([`domain_policy_applied`]); any other record (lgp.toml removed by hand from
-/// a joined computer) is refused, as is no record: not joined, as before. Under
+/// a joined computer) is refused, and no record is not joined, as before. Under
 /// the refresh lock, as leave, leave puts back what the record says the attempt
 /// changed, through leave's own steps: PAM and NSS, SSSD, join's files and the
 /// /etc/hosts line, the keytab; then removes the record and [`PENDING_BEFORE`].
@@ -1116,10 +1116,11 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     let _lock = crate::engine::lock(sys)?;
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
-    let successful = if sys.exists(PENDING_BEFORE) { domain_policy_applied(sys, &st) } else { Some(format!("{PENDING_BEFORE} is gone")) };
+    let successful = if sys.exists(PENDING_BEFORE) { domain_policy_applied(sys) } else { Some(format!("{PENDING_BEFORE} is gone")) };
     if let Some(why) = successful {
         bail!(
-            "this computer is not joined to a domain: {} is missing, but join's record is from a successful join ({why}); put {0} back and run `lgp leave`",
+            "{} is missing, but join's record is from a successful join ({why}), not a failed one, so leave would strand its Group Policy: \
+             put {0} back (it needs domain, realm and computer_account) and run `lgp leave`, or run `lgp join <domain>` again, then `lgp leave`",
             crate::config::CONFIG_PATH
         );
     }
@@ -1193,8 +1194,8 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
 /// Fail-safe: a computer result that does not read (damaged, or a newer lgp's)
 /// may have applied a GPO. A failed join never caches a GPO or enables
 /// lgp.service (the package does not either), and a leave removes and disables
-/// both; nor does it record policy, which needs Local Group Policy to come from.
-fn domain_policy_applied(sys: &Sys, st: &State) -> Option<String> {
+/// both. Policy records are no sign: `lgp leave --keep-policy` keeps a domain's.
+fn domain_policy_applied(sys: &Sys) -> Option<String> {
     match crate::rsop::load(sys, "machine") {
         Ok(Some(r)) if r.applied.iter().any(|g| g.guid != "Local") => return Some("the last computer result applied a GPO".into()),
         Ok(_) => {}
@@ -1205,13 +1206,8 @@ fn domain_policy_applied(sys: &Sys, st: &State) -> Option<String> {
         return Some(format!("GPOs are cached in {cache}"));
     }
     // No systemctl to ask: no unit enabled.
-    if sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "lgp.service"])).is_ok_and(|o| o.ok()) {
-        return Some("lgp.service is enabled".into());
-    }
-    let policy =
-        st.files.values().any(|m| m.owner != OWNER) || st.cse.iter().any(|(k, v)| k != OWNER && !crate::cse::gpp::is_runonce_key(k) && state::holds_records(v));
-    let local = ["Machine", "User"].iter().any(|s| sys.exists(format!("{}/{s}/Registry.pol", crate::config::LOCAL_POLICY_DIR)));
-    (policy && !local).then(|| "policy is recorded with no Local Group Policy it could come from".into())
+    let enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "lgp.service"])).is_ok_and(|o| o.ok());
+    enabled.then(|| "lgp.service is enabled".into())
 }
 
 /// The computer account (without its `$`) and the realm of a failed join. The

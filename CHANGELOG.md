@@ -124,9 +124,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attempt made it; then it removes the record and `/var/lib/lgp/join-before.json`, so
   a second leave says "not joined" again. It holds the refresh lock meanwhile, and
   reverts no Group Policy: a failed join has applied none. Only a failed join's record
-  is undone: with no `join-before.json` (a successful join removes it), or with domain
-  Group Policy showing (a computer result that applied a GPO or does not read, cached
-  GPOs, an enabled `lgp.service`), leave changes nothing and says to put `lgp.toml` back. It
+  is undone: with no `join-before.json` (a successful join removes it), or with signs of
+  a successful join (a computer result that applied a GPO or does not read, cached
+  GPOs, an enabled `lgp.service`), leave changes nothing and says to put `lgp.toml`
+  back or to join again and then leave. It
   cannot delete the computer account without `lgp.toml`: when the attempt got past
   `adcli join` or wrote the keytab, a warning names the account with the commands that
   delete it by hand, and `lgp leave -U` then exits 1. A record that does not say how join

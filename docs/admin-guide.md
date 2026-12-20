@@ -146,15 +146,18 @@ wrote the record), leave says `PAM may be partly set up by join: check it with .
 naming `pam-auth-update`, `authselect current` or `pam-config -q`.
 
 A successful join removes `join-before.json`. So when `lgp.toml` is missing but join's
-record has no `join-before.json` beside it, or domain Group Policy shows, leave changes
-nothing and fails, saying why. Domain Group Policy shows when the last computer result
-(`/var/lib/lgp/rsop/machine.json`) applied a GPO or does not read (damaged, or written
-by a newer lgp), when GPOs are cached in `/var/cache/lgp/gpo`, when `lgp.service` is
-enabled (only a successful join enables it), or when policy is recorded with no Local
-Group Policy it could come from:
+record is a successful join's, leave changes nothing and fails, saying why: there is no
+`join-before.json`, the last computer result (`/var/lib/lgp/rsop/machine.json`)
+applied a GPO or does not read (damaged, or written by a newer lgp), GPOs are cached
+in `/var/cache/lgp/gpo`, or `lgp.service` is enabled (only a successful join enables
+it). Policy that `lgp leave --keep-policy` kept does not count: a failed join after
+such a leave is undone, and the kept policy stays. To leave, put `lgp.toml` back (it
+needs `domain`, `realm` and `computer_account`; see
+[COMPATIBILITY.md](COMPATIBILITY.md#5-files-and-paths)), or run `lgp join <domain>`
+again, then `lgp leave`:
 
 ```text
-lgp: this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join (lgp.service is enabled); put /etc/lgp/lgp.toml back and run `lgp leave`
+lgp: /etc/lgp/lgp.toml is missing, but join's record is from a successful join (lgp.service is enabled), not a failed one, so leave would strand its Group Policy: put /etc/lgp/lgp.toml back (it needs domain, realm and computer_account) and run `lgp leave`, or run `lgp join <domain>` again, then `lgp leave`
 ```
 
 leave cannot delete the computer account without `lgp.toml`. When the failed attempt
