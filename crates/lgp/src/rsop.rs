@@ -1,10 +1,10 @@
 //! Resultant Set of Policy: what the last refresh did, saved as JSON and
 //! shown by `lgp result` (the `gpresult` of lgp).
 
-use crate::config::STATE_DIR;
 use crate::cse::{CseResult, CseStatus};
 use crate::link::LinkInfo;
 use crate::source::Principal;
+use crate::state_paths::{rsop_file, RSOP_DIR};
 use crate::sys::Sys;
 use anyhow::{anyhow, Context, Result};
 use lgp_core::defs::{PolicyState, PolicySummary};
@@ -158,10 +158,6 @@ pub fn key_for(principal: &Principal) -> String {
     }
 }
 
-fn path(key: &str) -> String {
-    format!("{STATE_DIR}/rsop/{key}.json")
-}
-
 fn newer(version: u64) -> String {
     format!("it was written by a newer lgp (schema_version {version}; this lgp reads up to {SCHEMA_VERSION}): upgrade lgp, or refresh to replace it")
 }
@@ -190,14 +186,14 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     struct Version {
         schema_version: Option<u64>,
     }
-    let Some(b) = sys.read_opt(path(key))? else { return Ok(None) };
+    let Some(b) = sys.read_opt(rsop_file(key))? else { return Ok(None) };
     // Checked first, so that a newer result is not reported as corrupt.
     if let Ok(Version { schema_version: Some(v) }) = serde_json::from_slice(&b) {
         if v > u64::from(SCHEMA_VERSION) {
-            return Err(NewerResult { path: path(key), found: v }.into());
+            return Err(NewerResult { path: rsop_file(key), found: v }.into());
         }
     }
-    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", path(key)))?))
+    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", rsop_file(key)))?))
 }
 
 /// The one result `lgp result` cannot do without: `user`'s with `--user`, the
@@ -231,7 +227,7 @@ pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
 
 /// The keys of every stored RSOP ("machine", "user-jdoe", ...), unsorted.
 pub fn keys(sys: &Sys) -> Result<Vec<String>> {
-    let dir = sys.path(format!("{STATE_DIR}/rsop"));
+    let dir = sys.path(RSOP_DIR);
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -248,7 +244,7 @@ pub fn keys(sys: &Sys) -> Result<Vec<String>> {
 }
 
 pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
-    sys.write_file(path(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
+    sys.write_file(rsop_file(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
 pub fn render(r: &Rsop, verbose: bool) -> String {
@@ -433,6 +429,7 @@ pub fn state_label(s: PolicyState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_paths::STATE_DIR;
 
     /// An RSOP saved by lgp 0.1.0-alpha.5, before slow link detection: no
     /// `link`, and no slow-link settings in `native`. It still loads, with the

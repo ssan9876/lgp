@@ -16,7 +16,7 @@
 //! - Where the close hook cannot read lgp's files (RHEL with SELinux enforcing:
 //!   the login program runs the close hook in its own domain, `sshd_t` for ssh,
 //!   `local_login_t` at the console, `xdm_t` for GDM, which may not read
-//!   `/run/lgp` or `/var/lib/lgp`), it exits quietly. The lgp daemon watches the
+//!   `/run/lgp` or lgp's state folder), it exits quietly. The lgp daemon watches the
 //!   recorded sessions, and once logind has ended one (its record is gone, or
 //!   it is closing) and the close hook has not claimed it within a few
 //!   seconds, claims it and runs the logoff scripts right after the session.
@@ -276,7 +276,7 @@ pub fn sweep(sys: &Sys, user: &str, uid: u32, except: Option<&str>, wait: Durati
 /// The logoff work of a claimed session: logoff scripts, then the drives if no
 /// session is left.
 pub fn logoff(sys: &Sys, id: &str, s: &Session, wait: Duration) {
-    if let Err(e) = scripts::run_phase(sys, &scripts::user_dir(&s.user), "Logoff", Some(&s.user), 60) {
+    if let Err(e) = scripts::run_phase(sys, &crate::state_paths::user_scripts(&s.user), "Logoff", Some(&s.user), 60) {
         log::warn!("{}: logoff scripts: {e:#}", s.user);
     }
     if let Err(e) = sys.remove_file(closing_path(id)) {
@@ -299,7 +299,7 @@ pub fn close(sys: &Sys, user: &UserInfo, id: Option<&str>) -> Result<()> {
         Ok(Claim::NotRecorded) => {
             // A session lgp did not record (no logind): its logoff scripts run here;
             // drives it mapped stay until reboot.
-            if let Err(e) = scripts::run_phase(sys, &scripts::user_dir(&user.name), "Logoff", Some(&user.name), 60) {
+            if let Err(e) = scripts::run_phase(sys, &crate::state_paths::user_scripts(&user.name), "Logoff", Some(&user.name), 60) {
                 if denied(&e) {
                     log::debug!("{}: cannot read the logoff scripts here: {e:#}", user.name);
                 } else {

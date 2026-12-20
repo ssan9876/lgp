@@ -119,7 +119,7 @@ fn assert_undone(sys: &Sys, out: &str) {
     assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
     assert!(!sys.exists("/etc/sssd/sssd.conf"), "join created sssd.conf");
     assert!(!sys.exists(PENDING_BEFORE), "join-before.json was kept");
-    assert!(!sys.exists(state::STATE_FILE), "join's record was kept");
+    assert!(!sys.exists(STATE_FILE), "join's record was kept");
     let again = format!("{:#}", leave(sys, &REVERT, &mut std::io::sink()).unwrap_err());
     assert_eq!(again, NOT_JOINED);
 }
@@ -247,7 +247,7 @@ fn leave_u_after_a_join_failed_at_adcli_deletes_nothing_and_succeeds() {
         "{out}"
     );
     assert!(sys.exists("/var/lib/sss/db/cache_other.test.ldb"), "leave removed a cache of the SSSD in use before join");
-    assert!(!sys.exists(state::STATE_FILE) && !sys.exists(PENDING_BEFORE));
+    assert!(!sys.exists(STATE_FILE) && !sys.exists(PENDING_BEFORE));
     assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
 }
 
