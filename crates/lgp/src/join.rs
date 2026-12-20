@@ -485,6 +485,9 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         save_record(sys, &mut st, &js)
     })?;
     js.pam = how;
+    // pam-auth-update and pam-config have run: a leave after a failure below
+    // (the record without lgp.toml) takes SSSD and lgp out of PAM again.
+    save_record(sys, &mut st, &js)?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
 
@@ -502,8 +505,6 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         network_timeout_secs: NETWORK_TIMEOUT_SECS,
     }
     .save(sys)?;
-    // How PAM was set up, for a leave after a failure below.
-    save_record(sys, &mut st, &js)?;
     // lgp's own lines last, with lgp.toml written: a join that fails before here
     // leaves them out, and one that fails while writing them can be left (leave
     // needs lgp.toml), with the files recorded before the first write.
@@ -691,8 +692,8 @@ fn join_files(sys: &Sys, st: &State, distro: &Distro, sssd: &str, krb5: &str) ->
 /// Stops SSSD and deletes its caches. nss_sss reads the memory cache in
 /// /var/lib/sss/mc itself, so without this `id` keeps answering for domain
 /// users after leave. When SSSD was in use before join, only this domain's
-/// databases go.
-fn clear_sssd(sys: &Sys, domain: &str, all: bool, warnings: &mut Vec<String>) {
+/// databases go (none when the domain is not known).
+fn clear_sssd(sys: &Sys, domain: Option<&str>, all: bool, warnings: &mut Vec<String>) {
     if sys.have("sss_cache") {
         let _ = sys.exec(Cmd::new("sss_cache").arg("-E"));
     }
@@ -700,12 +701,12 @@ fn clear_sssd(sys: &Sys, domain: &str, all: bool, warnings: &mut Vec<String>) {
     if sys.dry_run {
         return;
     }
-    let domain = domain.to_ascii_lowercase();
+    let domain = domain.map(str::to_ascii_lowercase);
     for (dir, every) in [("/var/lib/sss/mc", true), ("/var/lib/sss/db", all)] {
         let Ok(entries) = std::fs::read_dir(sys.path(dir)) else { continue };
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if e.file_type().is_ok_and(|t| t.is_file()) && (every || name.contains(&domain)) {
+            if e.file_type().is_ok_and(|t| t.is_file()) && (every || domain.as_deref().is_some_and(|d| name.contains(d))) {
                 if let Err(err) = std::fs::remove_file(e.path()) {
                     warnings.push(format!("cannot remove {dir}/{name}: {err}"));
                 }
@@ -828,9 +829,12 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// time ([`discover::adcli`]). When it could not be deleted, the
 /// local leave still finishes (lgp.toml is not kept for a retry, which would
 /// make lgp think the computer is still joined), a warning says how to delete
-/// it by hand, and leave fails (exit 1).
+/// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
+/// failed join ([`leave_failed_join`]).
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
-    let cfg = Config::require(sys)?;
+    let Some(cfg) = Config::load(sys)? else {
+        return leave_failed_join(sys, args, out);
+    };
     readable_record(sys)?;
     let password = match &args.user {
         Some(u) => Some(read_password(&format!("Password for {}@{}: ", login_name(u), cfg.realm), args.password_stdin)?),
@@ -879,11 +883,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
     let mut warnings = Vec::new();
-    step(out, "Removing SSSD and the lgp hook from PAM");
-    // Leave must get to the end even when a step fails: report it instead.
-    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &js.pam_files, &mut warnings) {
-        warnings.push(format!("PAM was not restored: {e:#}"));
-    }
+    restore_pam(sys, &js, &mut warnings, out);
     drop(lock);
 
     // The computer account `-U` asked to delete, when it could not be: the
@@ -955,28 +955,9 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     }
 
     step(out, "Stopping SSSD and clearing its caches");
-    clear_sssd(sys, &cfg.domain, !js.sssd_was_enabled, &mut warnings);
+    clear_sssd(sys, Some(&cfg.domain), !js.sssd_was_enabled, &mut warnings);
 
-    step(out, "Restoring Kerberos, SSSD and NSS configuration");
-    let mut changes = Vec::new();
-    state::sync_files(sys, &mut st, OWNER, &[], &mut changes, None)?;
-    if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), &mut warnings) {
-        warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
-    }
-    if let Some(edit) = js.hosts.take() {
-        match hosts::put_back(sys, &edit) {
-            Ok(true) => {
-                say!(out, "    {HOSTS}: put back `{}`", edit.original);
-            }
-            Ok(false) => warnings.push(format!("{HOSTS}: the line lgp join wrote (`{}`) was changed since, so it was left as it is", edit.written)),
-            Err(e) => {
-                warnings.push(format!("{HOSTS} was not restored: {e:#}"));
-                js.hosts = Some(edit);
-            }
-        }
-        // A leave run again (policy left to revert) does not try it twice.
-        st.cse_set(OWNER, &js);
-    }
+    restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
     // what another `lgp leave` needs to finish the job: the state with join's own
@@ -1002,19 +983,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     } else {
         State::delete(sys)?;
     }
-    if !js.keytab_existed {
-        sys.remove_file("/etc/krb5.keytab")?;
-    }
-    // A join's hand-off its first refresh did not take (the service never started).
-    if let Err(e) = sys.remove_file(crate::ad::join_dc::JOIN_DC) {
-        warnings.push(format!("{e:#}"));
-    }
-    let _ = sys.exec(Cmd::new("systemctl").arg("daemon-reload"));
-    if js.sssd_was_enabled {
-        let _ = sys.exec(Cmd::new("systemctl").args(["restart", "sssd"]));
-    } else {
-        let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "sssd"]));
-    }
+    restore_keytab_and_sssd(sys, &js, &mut warnings)?;
     if !retry {
         sys.remove_file(crate::config::CONFIG_PATH)?;
     }
@@ -1058,9 +1027,256 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
 /// -U` cannot.
 fn not_deleted_warning(domain: &str, name: &str, error: &str) -> String {
     let why = error.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-    format!(
-        "could not delete the computer account {name} ({why}); delete it by hand: `adcli delete-computer --domain={domain} {name}`, or `Remove-ADComputer {name}` on Windows"
-    )
+    format!("could not delete the computer account {name} ({why}); delete it by hand: {}", delete_by_hand(domain, name))
+}
+
+/// The commands that delete the computer account `name` from `domain` by hand.
+fn delete_by_hand(domain: &str, name: &str) -> String {
+    format!("`adcli delete-computer --domain={domain} {name}`, or `Remove-ADComputer {name}` on Windows")
+}
+
+/// Leave's PAM step: SSSD and lgp's hook out of PAM, as join's record says
+/// (the authselect profile from before join selected again). Leave must get to
+/// the end even when it fails: a warning says so.
+fn restore_pam(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>, out: &mut dyn Write) {
+    step(out, "Removing SSSD and the lgp hook from PAM");
+    if let Err(e) = pam_setup::restore(sys, &js.pam, js.before.as_ref(), &js.pam_files, warnings) {
+        warnings.push(format!("PAM was not restored: {e:#}"));
+    }
+}
+
+/// Leave's step for the files join changed: its files back as their backups
+/// were (krb5.conf, sssd.conf, the units), `sss` out of nsswitch.conf, and the
+/// /etc/hosts line put back. The line leaves the record in `st` once put back,
+/// so that a leave run again does not put it back over a later edit.
+fn restore_join_files(sys: &Sys, st: &mut State, js: &mut JoinState, warnings: &mut Vec<String>, out: &mut dyn Write) -> Result<()> {
+    step(out, "Restoring Kerberos, SSSD and NSS configuration");
+    let mut changes = Vec::new();
+    state::sync_files(sys, st, OWNER, &[], &mut changes, None)?;
+    if let Err(e) = pam_setup::restore_nsswitch(sys, js.before.as_ref(), warnings) {
+        warnings.push(format!("/etc/nsswitch.conf was not restored: {e:#}"));
+    }
+    if let Some(edit) = js.hosts.take() {
+        match hosts::put_back(sys, &edit) {
+            Ok(true) => {
+                say!(out, "    {HOSTS}: put back `{}`", edit.original);
+            }
+            Ok(false) => warnings.push(format!("{HOSTS}: the line lgp join wrote (`{}`) was changed since, so it was left as it is", edit.written)),
+            Err(e) => {
+                warnings.push(format!("{HOSTS} was not restored: {e:#}"));
+                js.hosts = Some(edit);
+            }
+        }
+        // A leave run again (policy left to revert) does not try it twice.
+        st.cse_set(OWNER, js);
+    }
+    Ok(())
+}
+
+/// Leave's last steps on the system: the keytab removed when join made it,
+/// join's hand-off to its first refresh removed (the service never started),
+/// systemd reloaded, and SSSD restarted or disabled as it was before join.
+fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>) -> Result<()> {
+    if !js.keytab_existed {
+        sys.remove_file("/etc/krb5.keytab")?;
+    }
+    if let Err(e) = sys.remove_file(crate::ad::join_dc::JOIN_DC) {
+        warnings.push(format!("{e:#}"));
+    }
+    let _ = sys.exec(Cmd::new("systemctl").arg("daemon-reload"));
+    if js.sssd_was_enabled {
+        let _ = sys.exec(Cmd::new("systemctl").args(["restart", "sssd"]));
+    } else {
+        let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "sssd"]));
+    }
+    Ok(())
+}
+
+/// `lgp leave` without lgp.toml. Join's record without it is a failed join's
+/// ([`record_before_join`]) when [`PENDING_BEFORE`], which a successful join
+/// removes, is still there, and no successful join's Group Policy shows
+/// ([`domain_policy_applied`]); any other record (lgp.toml removed by hand from
+/// a joined computer) is refused, and no record is not joined, as before. Under
+/// the refresh lock, as leave, leave puts back what the record says the attempt
+/// changed, through leave's own steps: PAM and NSS, SSSD, join's files and the
+/// /etc/hosts line, the keytab; then removes the record and [`PENDING_BEFORE`].
+/// A failed join applied no Group Policy (its first refresh starts after
+/// lgp.toml is written), so none is reverted, and the state of Local Group
+/// Policy stays. The computer account is not deleted: without lgp.toml there is
+/// no domain configuration to reach a domain controller with. When the attempt
+/// got past `adcli join` (join's files are recorded only after it) or wrote the
+/// keytab, the account may be in the domain: a warning names it, from the
+/// keytab, and how to delete it by hand; with `-U`, which asked for that
+/// delete, leave then fails (exit 1), after the local undo.
+fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
+    if !State::load(sys)?.cse.contains_key(OWNER) {
+        return Config::require(sys).map(drop);
+    }
+    // No refresh runs while join's changes are put back (a logon's PAM hook, Local Group Policy).
+    let _lock = crate::engine::lock(sys)?;
+    let mut st = State::load(sys)?;
+    let mut js: JoinState = st.cse_get(OWNER)?;
+    let successful = if sys.exists(PENDING_BEFORE) { domain_policy_applied(sys) } else { Some(format!("{PENDING_BEFORE} is gone")) };
+    if let Some(why) = successful {
+        bail!(
+            "{} is missing, but join's record is from a successful join ({why}), not a failed one, so leave would strand its Group Policy: \
+             put {0} back (it needs domain, realm and computer_account) and run `lgp leave`, or run `lgp join <domain>` again, then `lgp leave`",
+            crate::config::CONFIG_PATH
+        );
+    }
+    say!(out, "This computer is not joined to a domain: putting back what a failed `lgp join` changed");
+    // Read before the keytab and join's files are gone.
+    let made_keytab = !js.keytab_existed && sys.exists("/etc/krb5.keytab");
+    let account_may_exist = made_keytab || st.files.values().any(|m| m.owner == OWNER);
+    let (name, realm) = failed_join_account(sys, &st, made_keytab);
+    let domain = realm.map(|r| r.to_ascii_lowercase());
+    // Join writes its pam_env placeholder just before it sets up PAM. A record
+    // without `pam` after that does not say what PAM setup did: it failed part
+    // way (pam-config), or an older lgp recorded it only with lgp.toml.
+    let pam_unknown = js.pam.is_empty() && sys.exists(PAM_ENV_FILE) && !st.files.contains_key(PAM_ENV_FILE);
+    let mut warnings = Vec::new();
+    restore_pam(sys, &js, &mut warnings, out);
+    if pam_unknown {
+        let how = match Distro::detect(sys).family {
+            Family::Debian => "`pam-auth-update`",
+            Family::RedHat => "`authselect current`",
+            Family::Suse => "`pam-config -q`",
+            _ => "the files in /etc/pam.d",
+        };
+        warnings.push(format!("PAM may be partly set up by join: check it with {how}"));
+    }
+    step(out, "Stopping SSSD and clearing its caches");
+    clear_sssd(sys, domain.as_deref(), !js.sssd_was_enabled, &mut warnings);
+    restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
+    st.cse.remove(OWNER);
+    // Join's placeholder for pam_env, unless Local Group Policy's Environment policy manages it.
+    if !st.files.contains_key(PAM_ENV_FILE) {
+        sys.remove_file(PAM_ENV_FILE)?;
+    }
+    if st.files.is_empty() && st.cse.is_empty() {
+        State::delete(sys)?;
+    } else {
+        st.save(sys)?;
+    }
+    sys.remove_file(PENDING_BEFORE)?;
+    restore_keytab_and_sssd(sys, &js, &mut warnings)?;
+    if !sys.dry_run {
+        // Only when empty: /etc/lgp/local (Local Group Policy) and its state stay.
+        let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
+        let _ = std::fs::remove_dir(sys.path(STATE_DIR));
+    }
+    let (domain, name) = (domain.as_deref().unwrap_or("<domain>"), name.as_deref().unwrap_or("<computer name>"));
+    if account_may_exist {
+        warnings.push(format!(
+            "the failed join's computer account {name} may still be in {domain}, and without lgp.toml leave cannot delete it; delete it by hand: {}",
+            delete_by_hand(domain, name)
+        ));
+    } else if args.user.is_some() {
+        warnings.push(
+            "-U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join stopped at `adcli join` or before, so it most likely made none"
+                .into(),
+        );
+    }
+    for w in &warnings {
+        say!(out, "    warning: {w}");
+    }
+    let except = if pam_unknown { ", except perhaps PAM (see the warning above)" } else { "" };
+    let account = if account_may_exist { ", but its computer account may still be in the domain" } else { "" };
+    say!(out, "Put back what the failed join changed{except}{account}.");
+    if account_may_exist && args.user.is_some() {
+        bail!("the computer account {name} was not deleted from {domain}: lgp leave cannot delete it after a failed join; delete it by hand (see the warning above)");
+    }
+    Ok(())
+}
+
+/// What shows Group Policy from a domain on a computer without lgp.toml, if
+/// anything: a successful join, whose policy a failed-join leave would strand.
+/// Fail-safe: a computer result that does not read (damaged, or a newer lgp's)
+/// may have applied a GPO. A failed join never caches a GPO or enables
+/// lgp.service (the package does not either), and a leave removes and disables
+/// both. Policy records are no sign: `lgp leave --keep-policy` keeps a domain's.
+fn domain_policy_applied(sys: &Sys) -> Option<String> {
+    match crate::rsop::load(sys, "machine") {
+        Ok(Some(r)) if r.applied.iter().any(|g| g.guid != "Local") => return Some("the last computer result applied a GPO".into()),
+        Ok(_) => {}
+        Err(e) => return Some(format!("the last computer result does not read, so it may have applied a GPO: {e:#}")),
+    }
+    let cache = format!("{CACHE_DIR}/gpo");
+    if std::fs::read_dir(sys.path(&cache)).is_ok_and(|mut d| d.next().is_some()) {
+        return Some(format!("GPOs are cached in {cache}"));
+    }
+    // No systemctl to ask: no unit enabled.
+    let enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "lgp.service"])).is_ok_and(|o| o.ok());
+    enabled.then(|| "lgp.service is enabled".into())
+}
+
+/// The computer account (without its `$`) and the realm of a failed join. The
+/// realm is that of the krb5.conf join wrote (join's in `st`), else, when the
+/// attempt wrote the keytab (`made_keytab`), the keytab's; the account is the
+/// keytab's last `NAME$` principal of that realm. A keytab from before join
+/// gives no realm of its own: it may be another domain's.
+fn failed_join_account(sys: &Sys, st: &State, made_keytab: bool) -> (Option<String>, Option<String>) {
+    let joins = st.files.get("/etc/krb5.conf").is_some_and(|m| m.owner == OWNER);
+    let text = if joins { sys.read_string_opt("/etc/krb5.conf").ok().flatten() } else { None };
+    let conf_realm = text
+        .and_then(|t| {
+            t.lines().find_map(|l| l.trim().strip_prefix("default_realm").and_then(|v| v.trim_start().strip_prefix('=')).map(|r| r.trim().to_owned()))
+        })
+        .filter(|r| !r.is_empty());
+    let principals = sys.read_opt("/etc/krb5.keytab").ok().flatten().map(|b| keytab_principals(&b)).unwrap_or_default();
+    let accounts: Vec<(String, String)> = principals
+        .into_iter()
+        .filter_map(|(components, realm)| match components.as_slice() {
+            [name] if name.ends_with('$') && name.len() > 1 => Some((name.trim_end_matches('$').to_owned(), realm)),
+            _ => None,
+        })
+        .collect();
+    let account = match &conf_realm {
+        Some(r) => accounts.iter().rev().find(|(_, a)| a.eq_ignore_ascii_case(r)),
+        None if made_keytab => accounts.last(),
+        None => None,
+    };
+    let realm = conf_realm.clone().or_else(|| account.map(|(_, r)| r.clone()));
+    (account.map(|(n, _)| n.clone()), realm)
+}
+
+/// The principals of an MIT keytab (format 0x0502, big-endian), as their name
+/// components and realm, in order. What does not read (another format, a cut
+/// entry) ends the list there.
+fn keytab_principals(bytes: &[u8]) -> Vec<(Vec<String>, String)> {
+    fn u16_at(at: &mut &[u8]) -> Option<usize> {
+        let (n, rest) = at.split_first_chunk::<2>()?;
+        *at = rest;
+        Some(u16::from_be_bytes(*n).into())
+    }
+    fn counted(at: &mut &[u8]) -> Option<String> {
+        let len = u16_at(at)?;
+        let (s, rest) = at.split_at_checked(len)?;
+        *at = rest;
+        Some(String::from_utf8_lossy(s).into_owned())
+    }
+    // An entry: its component count, the realm, the components, then the key (not read).
+    fn principal(mut at: &[u8]) -> Option<(Vec<String>, String)> {
+        let count = u16_at(&mut at)?;
+        let realm = counted(&mut at)?;
+        let components = (0..count).map(|_| counted(&mut at)).collect::<Option<Vec<_>>>()?;
+        Some((components, realm))
+    }
+    let mut out = Vec::new();
+    let Some(mut rest) = bytes.strip_prefix(&[5, 2]) else { return out };
+    while let Some((size, after)) = rest.split_first_chunk::<4>() {
+        let size = i32::from_be_bytes(*size);
+        let Some((entry, after)) = after.split_at_checked(size.unsigned_abs() as usize) else { break };
+        rest = after;
+        // A negative size is a hole left by a removed entry.
+        if size > 0 {
+            match principal(entry) {
+                Some(p) => out.push(p),
+                None => break,
+            }
+        }
+    }
+    out
 }
 
 /// `lgp join example.test -U Administrator --password-stdin --no-install`,
@@ -1084,6 +1300,8 @@ fn example_test_join_args(dc: Option<&str>) -> JoinArgs {
 mod authselect_retry_tests;
 #[cfg(test)]
 mod dc_pin_tests;
+#[cfg(test)]
+mod failed_join_leave_tests;
 #[cfg(test)]
 mod silent_dc_tests;
 

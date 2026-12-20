@@ -129,6 +129,51 @@ Once leave has finished, another `lgp leave -U` cannot retry the delete: the com
 is no longer joined. If leave kept `lgp.toml` because policy is left to revert, the
 next `lgp leave -U` tries the delete again.
 
+### Undoing a failed join
+
+A join that fails before it writes `/etc/lgp/lgp.toml` (a binary it cannot install,
+SSSD that does not restart, a wrong password) leaves what it changed so far, its
+record of it in `/var/lib/lgp/state.json`, and `/var/lib/lgp/join-before.json`. `lgp
+leave` then puts that back as a leave does, holding the refresh lock: PAM and NSS
+(with the authselect profile from before join), the `/etc/hosts` line, `krb5.conf`,
+`sssd.conf` and lgp's units, SSSD enabled or not as before join, and
+`/etc/krb5.keytab` when the failed attempt made it. It reverts no Group Policy (a join
+applies none before `lgp.toml` is written) and keeps Local Group Policy. It then
+removes the record and `join-before.json`; another `lgp leave` says the computer is
+not joined, as it does when no join was tried. When the record does not say how join
+set up PAM (PAM setup failed part way, as `pam-config -a` can on SUSE, or an older lgp
+wrote the record), leave says `PAM may be partly set up by join: check it with ...`,
+naming `pam-auth-update`, `authselect current` or `pam-config -q`.
+
+A successful join removes `join-before.json`. So when `lgp.toml` is missing but join's
+record is a successful join's, leave changes nothing and fails, saying why: there is no
+`join-before.json`, the last computer result (`/var/lib/lgp/rsop/machine.json`)
+applied a GPO or does not read (damaged, or written by a newer lgp), GPOs are cached
+in `/var/cache/lgp/gpo`, or `lgp.service` is enabled (only a successful join enables
+it). Policy that `lgp leave --keep-policy` kept does not count: a failed join after
+such a leave is undone, and the kept policy stays. To leave, put `lgp.toml` back (it
+needs `domain`, `realm` and `computer_account`; see
+[COMPATIBILITY.md](COMPATIBILITY.md#5-files-and-paths)), or run `lgp join <domain>`
+again, then `lgp leave`:
+
+```text
+lgp: /etc/lgp/lgp.toml is missing, but join's record is from a successful join (lgp.service is enabled), not a failed one, so leave would strand its Group Policy: put /etc/lgp/lgp.toml back (it needs domain, realm and computer_account) and run `lgp leave`, or run `lgp join <domain>` again, then `lgp leave`
+```
+
+leave cannot delete the computer account without `lgp.toml`. When the failed attempt
+got past `adcli join` (join records its files only after it) or wrote the keytab, the
+account may be in the domain, so leave names it, from the keytab, with the commands
+that delete it by hand:
+
+```text
+    warning: the failed join's computer account UBU01 may still be in corp.example.com, and without lgp.toml leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
+Put back what the failed join changed, but its computer account may still be in the domain.
+```
+
+It exits 0, or 1 with `-U` (the delete it asked for was not done), after it has put
+everything back. With `-U`, after a join that stopped at `adcli join` or before, it
+says it deleted no account and exits 0.
+
 ## The HTML report
 
 `lgp result --html report.html` writes the same result as one self-contained HTML file
