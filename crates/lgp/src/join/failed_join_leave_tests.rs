@@ -297,7 +297,10 @@ fn keytab_principals_reads_adclis_entries_and_skips_holes() {
     let principals = keytab_principals(&computer_keytab());
     assert_eq!(
         principals,
-        [(vec!["LGP-UBU24$".to_owned()], "CORP.EXAMPLE.COM".to_owned()), (vec!["host".to_owned(), "lgp-ubu24.corp.example.com".to_owned()], "CORP.EXAMPLE.COM".to_owned())]
+        [
+            (vec!["LGP-UBU24$".to_owned()], "CORP.EXAMPLE.COM".to_owned()),
+            (vec!["host".to_owned(), "lgp-ubu24.corp.example.com".to_owned()], "CORP.EXAMPLE.COM".to_owned())
+        ]
     );
     assert!(keytab_principals(b"").is_empty());
     assert!(keytab_principals(b"the admin's keytab").is_empty());
