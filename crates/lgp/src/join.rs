@@ -59,8 +59,9 @@ fn migrate_pending_before(from: u32, mut value: serde_json::Value) -> Result<ser
 struct BeforeJoin {
     #[serde(flatten)]
     pam_nss: Before,
-    /// Measured before the package install: on Debian and Ubuntu sssd-common's
-    /// postinst enables sssd.service when it is first installed.
+    /// Measured before join's own package install: on Debian and Ubuntu
+    /// sssd-common's postinst enables sssd.service when it is first installed.
+    /// False without an SSSD configuration ([`sssd_set_up`]), enabled or not.
     sssd_was_enabled: bool,
     keytab_existed: bool,
 }
@@ -68,6 +69,30 @@ struct BeforeJoin {
 fn sssd_enabled(sys: &Sys) -> Result<bool> {
     Ok(sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok())
 }
+
+/// Whether the computer had SSSD set up for its own use: `/etc/sssd/sssd.conf`,
+/// or a drop-in SSSD reads from `/etc/sssd/conf.d/` (`*.conf`, not hidden), other
+/// than lgp's own ([`LGP_DROP_IN_PREFIX`]). The SSSD packages write neither, but
+/// enable sssd.service (sssd-common's postinst on Debian and Ubuntu, the preset
+/// on the RHEL family) and add `sss` to NSS and PAM when they are installed, and
+/// lgp's own .deb and .rpm install them before join runs: without a
+/// configuration, those are the packages', not the computer's.
+fn sssd_set_up(sys: &Sys) -> bool {
+    sys.exists("/etc/sssd/sssd.conf")
+        || std::fs::read_dir(sys.path("/etc/sssd/conf.d")).is_ok_and(|d| {
+            d.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".conf") && !name.starts_with('.') && !name.starts_with(LGP_DROP_IN_PREFIX)
+            })
+        })
+}
+
+/// The prefix of every drop-in lgp's own policies write to /etc/sssd/conf.d/
+/// ([`crate::cse::certs::NTAUTH_CONF`], [`crate::cse::logon::FILE`]): Local Group
+/// Policy can write them before join (and `lgp leave --keep-policy` can leave
+/// them), and they are not the computer's SSSD setup ([`sssd_set_up`]). Every
+/// lgp drop-in there must use it.
+const LGP_DROP_IN_PREFIX: &str = "90-lgp-";
 
 #[derive(clap::Args, Debug)]
 pub struct JoinArgs {
@@ -281,7 +306,9 @@ pub fn login_name(user: &str) -> &str {
 
 /// PAM, NSS, SSSD and the keytab before join installed anything. The SSSD
 /// packages turn on `sss` in PAM and NSS when they are installed, and on Debian
-/// and Ubuntu enable SSSD, so a join that failed after installing them (wrong
+/// and Ubuntu enable SSSD; without an SSSD configuration ([`sssd_set_up`]: lgp's
+/// .deb or .rpm installed them first) those are recorded as not the computer's
+/// own. A join that failed after installing them (wrong
 /// password, unreachable DC) leaves those changes; the next attempt must not
 /// record them as the computer's own, or leave would keep them. The first
 /// attempt's record is kept until a join succeeds. A record that does not read
@@ -306,8 +333,14 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
         }
         return Ok(before);
     }
-    let before =
-        BeforeJoin { pam_nss: pam_setup::record_before(sys, family)?, sssd_was_enabled: sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab") };
+    let mut pam_nss = pam_setup::record_before(sys, family)?;
+    let set_up = sssd_set_up(sys);
+    if !set_up {
+        // The SSSD packages' own `sss` entries and PAM profile, not the computer's: leave removes them.
+        pam_nss.nsswitch_sss.clear();
+        pam_nss.pam_profiles.retain(|p| p != "sss");
+    }
+    let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab") };
     if !sys.dry_run {
         sys.write_file(PENDING_BEFORE, &state::versioned_json(PENDING_BEFORE_FORMAT, &before)?, 0o600)?;
     }
@@ -1178,10 +1211,15 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     // without `pam` after that does not say what PAM setup did: it failed part
     // way (pam-config), or an older lgp recorded it only with lgp.toml.
     let pam_unknown = js.pam.is_empty() && sys.exists(PAM_ENV_FILE) && !st.files.contains_key(PAM_ENV_FILE);
+    let family = Distro::detect(sys).family;
     let mut warnings = Vec::new();
     restore_pam(sys, &js, &mut warnings, out);
+    if js.pam.is_empty() {
+        // Join set up no PAM, but the package install may have (REV-join-sssd-1).
+        pam_setup::disable_package_profiles(sys, family, js.before.as_ref(), &mut warnings);
+    }
     if pam_unknown {
-        let how = match Distro::detect(sys).family {
+        let how = match family {
             Family::Debian => "`pam-auth-update`",
             Family::RedHat => "`authselect current`",
             Family::Suse => "`pam-config -q`",
@@ -1348,6 +1386,8 @@ mod dc_pin_tests;
 mod failed_join_leave_tests;
 #[cfg(test)]
 mod silent_dc_tests;
+#[cfg(test)]
+mod sssd_own_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1694,8 +1734,10 @@ mod tests {
         fake.respond("systemctl is-enabled", 0, "");
         sys.write_file("/etc/krb5.keytab", b"computer account key", 0o600).unwrap();
         assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), first);
-        // After a successful join the record is gone and the next join starts fresh.
+        // After a successful join the record is gone and the next join starts
+        // fresh, here with an SSSD set up (its sssd.conf).
         sys.remove_file(PENDING_BEFORE).unwrap();
+        own_sssd_conf(&sys);
         let next = before_first_attempt(&sys, Family::Debian).unwrap();
         assert_eq!(next.pam_nss.nsswitch_sss, ["passwd", "group"]);
         assert_eq!((next.sssd_was_enabled, next.keytab_existed), (true, true));
@@ -1981,7 +2023,7 @@ mod tests {
     }
 
     /// A cloud VM named lgp-ubu24 with the tools join needs; `adcli info` finds dc1.
-    fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+    pub(super) fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
         let (d, sys, fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
         sys.write_file("/proc/sys/kernel/hostname", b"lgp-ubu24\n", 0o644).unwrap();
@@ -1992,7 +2034,7 @@ mod tests {
         (d, sys, fake)
     }
 
-    fn join_args() -> JoinArgs {
+    pub(super) fn join_args() -> JoinArgs {
         JoinArgs {
             domain: "corp.example.com".into(),
             user: "Administrator".into(),
@@ -2028,6 +2070,7 @@ mod tests {
     fn join_and_leave_run_to_the_end_when_stdout_is_gone() {
         let (_d, sys, fake) = joinable();
         std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        own_sssd_conf(&sys);
         let mut gone = ReaderGone(0);
         join(&sys, &join_args(), &mut gone).unwrap();
         assert!(gone.0 > 5, "join stopped printing after {} writes", gone.0);
@@ -2037,7 +2080,7 @@ mod tests {
         let mut gone = ReaderGone(0);
         leave(&sys, &REVERT, &mut gone).unwrap();
         assert!(gone.0 >= 5, "leave stopped printing after {} writes", gone.0);
-        // SSSD was enabled before join (the fake's `systemctl is-enabled`): leave's last command restarts it.
+        // SSSD was set up and enabled before join (the fake's `systemctl is-enabled`): leave's last command restarts it.
         assert_eq!(fake.commands().last().map(String::as_str), Some("systemctl restart sssd"), "leave stopped before its last step");
         assert!(Config::load(&sys).unwrap().is_none(), "leave kept lgp.toml");
     }
@@ -2324,31 +2367,34 @@ mod tests {
     fn a_keytab_and_sssd_from_before_the_first_attempt_stay_after_a_retry_and_leave() {
         let (_d, sys, fake) = joinable();
         sys.write_file("/etc/krb5.keytab", b"the admin's keytab", 0o600).unwrap();
+        own_sssd_conf(&sys);
         fake.respond("systemctl is-enabled", 0, "");
         failed_join_then_retry_then_leave(&sys);
         assert!(sys.exists("/etc/krb5.keytab"), "leave removed a keytab the computer had before join");
         assert!(!fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
     }
 
-    const ROCKY: &str = "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
-    const OTHER_DOMAIN_CACHE: &str = "/var/lib/sss/db/cache_other.test.ldb";
+    pub(super) const ROCKY: &str = "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
+    pub(super) const OTHER_DOMAIN_CACHE: &str = "/var/lib/sss/db/cache_other.test.ldb";
 
     /// The commands join and leave ran, and those of leave alone.
-    struct Ran {
-        all: Vec<String>,
-        leave: Vec<String>,
+    pub(super) struct Ran {
+        pub(super) all: Vec<String>,
+        pub(super) leave: Vec<String>,
     }
 
     /// REV-join-retry-1 (issue #82): `lgp join` on `os_release` installs the
-    /// packages (with `installer`), SSSD enabled before or not (`sssd_before`);
-    /// with `install_enables_sssd` the install enables SSSD, as sssd-common's
-    /// postinst does on Debian and Ubuntu. The first `adcli join` fails after
-    /// writing the keytab, `before_retry` runs, the retry succeeds, then leave.
-    /// SSSD has a cache of another domain. Returns join's record as leave found it.
-    fn install_failed_join_retry_leave(
+    /// packages (with `installer`), SSSD enabled before or not (`sssd_before`),
+    /// with the files `setup` writes; with `install_enables_sssd` the install
+    /// enables SSSD, as sssd-common's postinst does on Debian and Ubuntu. The
+    /// first `adcli join` fails after writing the keytab, `before_retry` runs,
+    /// the retry succeeds, then leave. SSSD has a cache of another domain.
+    /// Returns join's record as leave found it.
+    pub(super) fn install_failed_join_retry_leave(
         os_release: &str,
         installer: &str,
         sssd_before: bool,
+        setup: impl Fn(&Sys),
         install_enables_sssd: bool,
         before_retry: impl Fn(&Sys),
     ) -> (tempfile::TempDir, Sys, Ran, JoinState) {
@@ -2357,6 +2403,7 @@ mod tests {
         install(&sys, "authselect");
         sys.write_file("/etc/os-release", os_release.as_bytes(), 0o644).unwrap();
         sys.write_file(OTHER_DOMAIN_CACHE, b"", 0o600).unwrap();
+        setup(&sys);
         fake.respond("systemctl is-enabled", if sssd_before { 0 } else { 1 }, "");
         if install_enables_sssd {
             let f = fake.clone();
@@ -2385,7 +2432,7 @@ mod tests {
     /// disables it, clears every domain's cache and removes the keytab.
     #[test]
     fn ubuntu_join_does_not_take_the_sssd_its_install_enabled_for_the_computers_own() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", false, true, |_| ());
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", false, |_| (), true, |_| ());
         assert_sssd_and_keytab_not_the_computers_own(&sys, &ran, &js);
     }
 
@@ -2395,7 +2442,8 @@ mod tests {
     /// join record must still win.
     #[test]
     fn a_retry_without_join_before_keeps_the_failed_attempts_record_of_sssd_and_the_keytab() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", false, true, |sys| sys.remove_file(PENDING_BEFORE).unwrap());
+        let (_d, sys, ran, js) =
+            install_failed_join_retry_leave(UBUNTU, "apt-get install", false, |_| (), true, |sys| sys.remove_file(PENDING_BEFORE).unwrap());
         assert_sssd_and_keytab_not_the_computers_own(&sys, &ran, &js);
     }
 
@@ -2407,11 +2455,17 @@ mod tests {
         assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the keytab the failed attempt wrote");
     }
 
-    /// REV-join-retry-1 control: on Ubuntu with SSSD enabled before the join,
-    /// leave restarts it and keeps the other domains' caches, as before.
+    /// The computer's own SSSD configuration (REV-join-sssd-1: SSSD is the
+    /// computer's own only with one).
+    pub(super) fn own_sssd_conf(sys: &Sys) {
+        sys.write_file("/etc/sssd/sssd.conf", b"[sssd]\ndomains = other.test\n", 0o600).unwrap();
+    }
+
+    /// REV-join-retry-1 control: on Ubuntu with SSSD set up and enabled before
+    /// the join, leave restarts it and keeps the other domains' caches, as before.
     #[test]
     fn ubuntu_join_keeps_an_sssd_enabled_before_it() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", true, true, |_| ());
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", true, own_sssd_conf, true, |_| ());
         assert!(js.sssd_was_enabled && !js.keytab_existed, "{js:?}");
         assert!(!ran.leave.iter().any(|c| c == "systemctl disable --now sssd"), "{:?}", ran.leave);
         assert_eq!(ran.leave.last().map(String::as_str), Some("systemctl restart sssd"));
@@ -2422,7 +2476,7 @@ mod tests {
     /// on install; the dnf path is unchanged and leave disables SSSD.
     #[test]
     fn rocky_join_installs_with_dnf_and_leave_disables_sssd() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(ROCKY, "dnf install", false, false, |_| ());
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(ROCKY, "dnf install", false, |_| (), false, |_| ());
         assert_eq!((js.sssd_was_enabled, js.keytab_existed), (false, false));
         let dnf = format!("dnf install -y -q {}", required_packages(Family::RedHat).join(" "));
         assert_eq!(ran.all.iter().filter(|c| **c == dnf).count(), 2, "{:?}", ran.all);
@@ -2578,7 +2632,7 @@ mod tests {
         assert!(!sys.exists(STATE_DIR));
     }
 
-    const UBUNTU: &str = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n";
+    pub(super) const UBUNTU: &str = "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n";
 
     /// A joined computer on `os_release` where CSE `owner` manages `file`, and
     /// the files in `installed` (a service's binary) exist.

@@ -58,16 +58,20 @@ pub fn record_before(sys: &Sys, family: Family) -> Result<Before> {
         .filter(|(db, rest)| SSS_DATABASES.contains(&db.trim()) && rest.split_whitespace().any(|w| w == "sss"))
         .map(|(db, _)| db.trim().to_owned())
         .collect();
-    let mut pam_profiles = Vec::new();
-    if matches!(family, Family::Debian | Family::Suse) {
-        for (profile, file, module) in DEBIAN_PROFILES {
-            let text = sys.read_string_opt(file)?.unwrap_or_default();
-            if active_lines(&text).any(|l| l.contains(module)) {
-                pam_profiles.push((*profile).to_owned());
-            }
+    let pam_profiles = if matches!(family, Family::Debian | Family::Suse) { profiles_on(sys)? } else { Vec::new() };
+    Ok(Before { nsswitch_sss, pam_profiles })
+}
+
+/// What of [`DEBIAN_PROFILES`] is on in the common-* files now.
+fn profiles_on(sys: &Sys) -> Result<Vec<String>> {
+    let mut on = Vec::new();
+    for (profile, file, module) in DEBIAN_PROFILES {
+        let text = sys.read_string_opt(file)?.unwrap_or_default();
+        if active_lines(&text).any(|l| l.contains(module)) {
+            on.push((*profile).to_owned());
         }
     }
-    Ok(Before { nsswitch_sss, pam_profiles })
+    Ok(on)
 }
 
 /// On authselect systems PAM and nsswitch.conf belong to the selected profile
@@ -496,6 +500,35 @@ fn added_profiles(before: Option<&Before>) -> Vec<&'static str> {
     match before {
         Some(b) => DEBIAN_PROFILES.iter().map(|p| p.0).filter(|p| !b.pam_profiles.iter().any(|x| x == p)).collect(),
         None => Vec::new(),
+    }
+}
+
+/// After a join attempt that failed before [`configure`] (no `how` recorded), on
+/// Debian and Ubuntu: the `sss` profile, when it is on now and `before` says it
+/// was not, is turned off again: libpam-sss turned it on when it was installed
+/// (lgp's .deb included). No package and no such attempt turns `mkhomedir` on, so
+/// an admin's `mkhomedir` stays.
+pub fn disable_package_profiles(sys: &Sys, family: Family, before: Option<&Before>, warnings: &mut Vec<String>) {
+    if family != Family::Debian {
+        return;
+    }
+    let on = match profiles_on(sys) {
+        Ok(on) => on,
+        Err(e) => {
+            warnings.push(format!("PAM was not restored: {e:#}"));
+            return;
+        }
+    };
+    let added: Vec<&str> = added_profiles(before).into_iter().filter(|p| *p == "sss" && on.iter().any(|o| o == p)).collect();
+    if added.is_empty() {
+        return;
+    }
+    let cmd = Cmd::new("pam-auth-update").arg("--disable").args(added);
+    let shown = cmd.display();
+    match sys.exec(cmd.env("DEBIAN_FRONTEND", "noninteractive")) {
+        Ok(out) if out.ok() => {}
+        Ok(out) => warnings.push(format!("`{shown}` failed, so PAM may still use SSSD: {}", out.error_text())),
+        Err(e) => warnings.push(format!("`{shown}` failed, so PAM may still use SSSD: {e:#}")),
     }
 }
 
