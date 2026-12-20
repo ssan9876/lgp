@@ -126,7 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the item was skipped but what lgp would have changed was still recorded, so removing
   the item later deleted, restored or reset the mode of a file or folder lgp never
   changed. A refused change now records nothing (and keeps no backup); an error partway
-  through a write still keeps its record, so removal cleans up after it.
+  through a write still keeps its record, so removal cleans up after it. Folders a
+  read-only Folder item created are recorded even when setting their mode then fails,
+  so removing the item deletes them.
 - **Files and Shortcuts preferences: temporary names are unique per write**: a write
   went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
   `.lgp-tmp` for a long name) and first removed any file that had that name, so a file

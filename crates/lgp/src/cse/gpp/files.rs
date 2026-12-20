@@ -140,11 +140,11 @@ thread_local! {
 /// (and backup) is dropped: removing the item must not undo what lgp did not
 /// do. Any other error keeps the record, since a write may have stopped
 /// partway and removing the item cleans up after it.
-fn unrecord_refused<T>(ctx: &CseCtx, record: &mut FileRecord, pushed: usize, r: Result<T>) -> Result<T> {
+fn unrecord_refused<T>(sys: &Sys, record: &mut FileRecord, pushed: usize, r: Result<T>) -> Result<T> {
     if r.as_ref().is_err_and(|e| refusal(e).is_some()) {
         for w in record.files.drain(pushed..) {
             if let Some(b) = w.backup {
-                let _ = ctx.sys.remove_file(b);
+                let _ = sys.remove_file(b);
             }
         }
     }
@@ -206,14 +206,14 @@ pub(crate) fn put_file(
                 });
             }
             let owner = if fs.user.is_none() { Some((meta.uid, meta.gid)) } else { None };
-            unrecord_refused(ctx, record, pushed, fs.write(&resolved, bytes, mode, owner))?;
+            unrecord_refused(ctx.sys, record, pushed, fs.write(&resolved, bytes, mode, owner))?;
             ctx.changes.push(format!("replaced {resolved}"));
         }
         (Some(bytes), None) => {
             if track && !known {
                 record.files.push(Written { path: resolved.clone(), created: true, ..Default::default() });
             }
-            let dirs = unrecord_refused(ctx, record, pushed, fs.write(&resolved, bytes, mode_for(new_mode, read_only), None))?;
+            let dirs = unrecord_refused(ctx.sys, record, pushed, fs.write(&resolved, bytes, mode_for(new_mode, read_only), None))?;
             if track {
                 record.dirs.extend(dirs);
                 let dir = fs.dir_id(split(&resolved)?.0)?;
@@ -230,7 +230,7 @@ pub(crate) fn put_file(
                     let dir = fs.dir_id(split(&resolved)?.0)?;
                     record.files.push(Written { path: resolved.clone(), created: false, backup: None, mode: Some(meta.mode), owner: None, dir });
                 }
-                unrecord_refused(ctx, record, pushed, fs.chmod(&resolved, mode))?;
+                unrecord_refused(ctx.sys, record, pushed, fs.chmod(&resolved, mode))?;
                 ctx.changes.push(format!("set the mode of {resolved} to {mode:o}"));
             }
         }
@@ -1224,6 +1224,41 @@ mod tests {
         let files = recorded_files(&h);
         assert_eq!(files.len(), 1, "{files:?}");
         assert!(files[0].created && files[0].path == "/srv/app.conf", "{files:?}");
+    }
+
+    /// A refusal is found under the context the file operations add on the
+    /// way up: what this call recorded goes with its backup, and an earlier
+    /// record stays. Another error under the same context keeps both.
+    #[test]
+    fn a_refusal_under_context_still_drops_this_calls_record() {
+        let h = Harness::new();
+        let earlier = Written { path: "/srv/a".into(), created: true, ..Default::default() };
+        let this_call = |h: &Harness| {
+            let backup = save_backup(&h.sys, "/srv/b", b"old").unwrap();
+            assert_eq!(h.file(&backup).as_deref(), Some("old"));
+            (Written { path: "/srv/b".into(), backup: Some(backup.clone()), mode: Some(0o644), ..Default::default() }, backup)
+        };
+        let refused = || anyhow::Error::new(crate::cse::gpp::fsops::Refusal { why: "refused: test".into(), other_links: false });
+
+        for layers in [1, 2] {
+            let (w, backup) = this_call(&h);
+            let mut record = FileRecord { target: "/srv".into(), files: vec![earlier.clone(), w], dirs: vec![] };
+            let mut e = refused().context("cannot write /srv/b");
+            if layers == 2 {
+                e = e.context("outer");
+            }
+            let r: Result<()> = Err(e);
+            assert!(unrecord_refused(&h.sys, &mut record, 1, r).is_err());
+            assert_eq!(record.files, vec![earlier.clone()], "{layers} layer(s) of context");
+            assert!(h.file(&backup).is_none(), "the backup goes too");
+        }
+
+        let (w, backup) = this_call(&h);
+        let mut record = FileRecord { target: "/srv".into(), files: vec![earlier.clone(), w.clone()], dirs: vec![] };
+        let r: Result<()> = Err(anyhow::anyhow!("no space left on device").context("cannot write /srv/b"));
+        assert!(unrecord_refused(&h.sys, &mut record, 1, r).is_err());
+        assert_eq!(record.files, vec![earlier, w]);
+        assert_eq!(h.file(&backup).as_deref(), Some("old"));
     }
 
     #[test]

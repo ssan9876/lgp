@@ -66,12 +66,13 @@ impl FoldersHandler {
         match fs.meta(&resolved)? {
             None => {
                 let created = fs.mkdirs(&resolved, 0o755)?;
-                if ro {
-                    fs.chmod(&resolved, 0o555)?;
-                }
-                ctx.changes.push(format!("created {resolved}"));
+                // Recorded before the mode is set: if that fails, removing the item still deletes them.
                 if track {
                     record.created.extend(created.into_iter().filter(|c| !record.created.contains(c)).collect::<Vec<_>>());
+                }
+                ctx.changes.push(format!("created {resolved}"));
+                if ro {
+                    fs.chmod(&resolved, 0o555)?;
                 }
             }
             Some(m) if m.kind == Kind::Dir => {
@@ -436,6 +437,30 @@ mod tests {
         assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
         assert_eq!(mode(&h, "/srv/drop/sub"), 0o700, "lgp never changed it");
         assert!(r.changes.is_empty(), "{:?}", r.changes);
+    }
+
+    /// A read-only folder created in a folder other users can write to: the
+    /// mode change is refused after the folder was made, and the folder is
+    /// still recorded, so removing the item deletes it.
+    #[test]
+    fn folders_created_before_a_failed_mode_change_are_recorded() {
+        let mut h = Harness::new();
+        std::fs::create_dir_all(h.sys.path("/srv/drop")).unwrap();
+        std::fs::set_permissions(h.sys.path("/srv/drop"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &folders_xml(&[folder("1", "/srv/drop/new/sub", "C", RP, r#"readOnly="1" archive="0" hidden="0""#)]));
+        let r = h.run(&Folders);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(h.sys.path("/srv/drop/new/sub").is_dir());
+        let st: crate::cse::gpp::Records<FolderRecord> = h.state.cse_get("gpp-folders").unwrap();
+        let created: Vec<String> = st.items.values().flat_map(|r| r.record.created.clone()).collect();
+        assert_eq!(created, vec!["/srv/drop/new".to_string(), "/srv/drop/new/sub".into()]);
+
+        std::fs::set_permissions(h.sys.path("/srv/drop"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        h.gpo_dirs.clear();
+        let r = h.run(&Folders);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert!(!h.sys.path("/srv/drop/new").exists(), "the folders it created are gone");
+        assert!(h.sys.path("/srv/drop").is_dir());
     }
 
     #[test]
