@@ -118,6 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edited before it waits for the regular refresh. The lab's change-watch test
   ([LAB row 99](docs/LAB.md)) waits for that line instead of a fixed time, which a check
   that also refreshed the computer could exceed.
+- **The minimum Rust version rule is settled** (#88): a minor release may raise the
+  minimum Rust version, with a CHANGELOG entry naming the new one; a patch release never
+  raises it ([docs/COMPATIBILITY.md, Semver rules](docs/COMPATIBILITY.md#semver-rules)).
+  The semver table listed it as both major and minor. ROADMAP.md now says 1.85, as
+  `Cargo.toml` does.
 
 ### Fixed
 
