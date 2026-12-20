@@ -1298,11 +1298,14 @@ mod tests {
             std::fs::write(sys.path(p), "original\n").unwrap();
         }
         let mut st = State::default();
-        let all: Vec<_> =
-            ["/etc/motd", "/etc/issue", "/etc/new.conf", "/etc/gone.conf", "/etc/keep.conf"].iter().map(|p| DesiredFile::new(*p, "policy\n", 0o644)).collect();
+        let all: Vec<_> = ["/etc/motd", "/etc/issue", "/etc/new.conf", "/etc/gone/gone.conf", "/etc/keep.conf"]
+            .iter()
+            .map(|p| DesiredFile::new(*p, "policy\n", 0o644))
+            .collect();
         sync_files(&sys, &mut st, "messages", &all, &mut Vec::new(), None).unwrap();
         std::fs::remove_file(sys.path(backup_file("/etc/issue"))).unwrap();
-        std::fs::remove_file(sys.path("/etc/gone.conf")).unwrap();
+        // In a folder lgp made: a dry run must not remove it, though it is empty.
+        std::fs::remove_file(sys.path("/etc/gone/gone.conf")).unwrap();
         let keep = &all[4..];
 
         sys.dry_run = true;
@@ -1310,14 +1313,16 @@ mod tests {
         sync_files(&sys, &mut st.clone(), "messages", keep, &mut dry, None).unwrap();
         sys.dry_run = false;
         let expected =
-            ["/etc/gone.conf was already gone", "left /etc/issue as it is: its backup is missing", "restored original /etc/motd", "removed /etc/new.conf"];
+            ["/etc/gone/gone.conf was already gone", "left /etc/issue as it is: its backup is missing", "restored original /etc/motd", "removed /etc/new.conf"];
         assert_eq!(dry, expected);
         assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n", "nothing written");
         assert!(sys.path("/etc/new.conf").exists() && sys.path(backup_file("/etc/motd")).exists());
+        assert!(sys.path("/etc/gone").is_dir(), "a dry run removes no folder");
 
         let mut real = Vec::new();
         sync_files(&sys, &mut st, "messages", keep, &mut real, None).unwrap();
         assert_eq!(real, expected);
+        assert!(!sys.path("/etc/gone").exists(), "the real run removes the empty folder lgp made");
     }
 
     /// REV-rollback-touched-1 review: a file whose backup is missing may hold,
