@@ -1506,9 +1506,23 @@ mod tests {
     /// part that tells writes apart, and differ from one write to the next.
     #[test]
     fn temporary_names_are_unique_and_fit_in_name_max() {
-        for name in ["f".to_string(), "a".repeat(200), "b".repeat(255), "é".repeat(127)] {
+        // With this unique part 214 bytes of the name fit: "x" + "é"... and both
+        // 4-byte names put that cut inside a character, "é"... on a boundary.
+        let names = [
+            "f".to_string(),
+            "a".repeat(200),
+            "b".repeat(255),
+            "é".repeat(127),
+            format!("x{}", "é".repeat(127)),
+            "𝄞".repeat(63),
+            format!("x{}", "𝄞".repeat(63)),
+        ];
+        for name in names {
             let t = temp_name(&name, "4294967295-18446744073709551615");
             assert!(t.len() <= NAME_MAX, "{} bytes", t.len());
+            if name.len() > 214 {
+                assert!(t.len() > NAME_MAX - 4, "cut at the last boundary that fits: {} bytes", t.len());
+            }
             assert!(t.starts_with('.') && t.ends_with(".lgp-tmp.4294967295-18446744073709551615"), "{t}");
             assert!(name.starts_with(t[1..].split(".lgp-tmp.").next().unwrap()), "a prefix of the name: {t}");
         }
