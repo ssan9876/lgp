@@ -528,10 +528,14 @@ fn apply_files(
     }
     for p in previously {
         if !desired.iter().any(|d| &d.path == p) {
-            let restored = release(sys, state, p, &mut progress.released_backups)?;
-            progress.touched.insert(p.clone());
+            let released = release(sys, state, p, &mut progress.released_backups)?;
+            // Only a release that wrote is put back (#169): rewriting a file
+            // it left would give it a new inode and the snapshot's mode.
+            if released.wrote() {
+                progress.touched.insert(p.clone());
+            }
             changed = true;
-            progress.changes.push(if restored { format!("restored original {p}") } else { format!("removed {p}") });
+            progress.changes.push(released.describe(p));
         }
     }
     Ok(changed)
@@ -571,20 +575,53 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
     Ok(true)
 }
 
+/// What releasing a file did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Released {
+    /// The original was written back from its backup.
+    Restored,
+    /// There was no original: lgp deleted the file.
+    Removed,
+    /// Nothing was written: the backup is missing (the file stays as it is),
+    /// or there was no original and the file is already gone.
+    Left { backup_missing: bool },
+}
+
+impl Released {
+    /// Whether the release wrote `path`: only then does a failed sync put it back.
+    fn wrote(self) -> bool {
+        !matches!(self, Released::Left { .. })
+    }
+
+    /// The change line for `path`.
+    fn describe(self, path: &str) -> String {
+        match self {
+            Released::Restored => format!("restored original {path}"),
+            Released::Removed => format!("removed {path}"),
+            Released::Left { backup_missing: true } => format!("left {path} as it is: its backup is missing"),
+            Released::Left { backup_missing: false } => format!("{path} was already gone"),
+        }
+    }
+}
+
 /// Stops managing `path`: restores the original if there was one, otherwise
-/// deletes the file. Returns whether an original was restored; its backup
-/// goes into `restored_from`, for the caller to delete once it holds.
-fn release(sys: &Sys, state: &mut State, path: &str, restored_from: &mut Vec<String>) -> Result<bool> {
-    let Some(m) = state.files.remove(path) else { return Ok(false) };
+/// deletes the file. A restored original's backup goes into `restored_from`,
+/// for the caller to delete once it holds. In a dry run nothing is written,
+/// and the outcome is what would be: Restored if there is a backup.
+fn release(sys: &Sys, state: &mut State, path: &str, restored_from: &mut Vec<String>) -> Result<Released> {
+    let Some(m) = state.files.remove(path) else { return Ok(Released::Left { backup_missing: false }) };
     let made = state.made_dirs.remove(path).unwrap_or_default();
     if sys.dry_run {
-        return Ok(m.backup.is_some());
+        return Ok(if m.backup.is_some() { Released::Restored } else { Released::Removed });
     }
-    let restored = restore(sys, path, m, restored_from)?;
-    if !restored {
+    let released = restore(sys, path, m, restored_from)?;
+    // Only a file with no original can sit in folders lgp made: removed now,
+    // or gone already, which may leave those folders empty. A file whose
+    // backup is missing was there before lgp.
+    if matches!(released, Released::Removed | Released::Left { backup_missing: false }) {
         remove_made_dirs(sys, state, &made);
     }
-    Ok(restored)
+    Ok(released)
 }
 
 /// Removes the directories lgp created for a released file (`made`, deepest
@@ -611,28 +648,25 @@ fn remove_made_dirs(sys: &Sys, state: &mut State, made: &[String]) {
     }
 }
 
-fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String>) -> Result<bool> {
+fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String>) -> Result<Released> {
     let real = sys.path(path);
     match m.backup {
         Some(b) => match read_managed(sys, &b)? {
             Some(f) => {
                 write_atomic(&real, &f.content, restorable(f.mode))?;
                 restored_from.push(b);
-                Ok(true)
+                Ok(Released::Restored)
             }
             None => {
                 log::warn!("backup of {path} is missing; leaving the current file");
-                Ok(false)
+                Ok(Released::Left { backup_missing: true })
             }
         },
-        None => {
-            match std::fs::remove_file(&real) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("cannot remove {}", real.display())),
-            }
-            Ok(false)
-        }
+        None => match std::fs::remove_file(&real) {
+            Ok(()) => Ok(Released::Removed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Released::Left { backup_missing: false }),
+            Err(e) => Err(e).with_context(|| format!("cannot remove {}", real.display())),
+        },
     }
 }
 
@@ -1109,7 +1143,8 @@ mod tests {
     /// REV-rollback-modes-1 and release-backup-lost: a sync that releases a file
     /// (its original restored) and then fails puts that file back as the
     /// snapshot had it, and keeps the backup its record names again, so a later
-    /// release still restores the admin's original.
+    /// release still restores the admin's original. (REV-rollback-touched-1
+    /// AC4: a Restored release is still touched and put back.)
     #[test]
     fn a_failed_sync_puts_back_a_released_file_and_keeps_its_backup() {
         use std::os::unix::fs::MetadataExt;
@@ -1135,6 +1170,117 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "original\n");
         assert!(!saved.exists());
         assert!(!st.files.contains_key("/etc/motd"));
+    }
+
+    /// Syncs `/etc/motd` (an original, backed up) and `/etc/issue`, then
+    /// deletes the backup of `/etc/motd` and sets its mode to 0664: a
+    /// release of it finds no backup and must leave it as it is.
+    fn motd_with_its_backup_missing(sys: &Sys, st: &mut State) -> [DesiredFile; 2] {
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/motd"), "original\n").unwrap();
+        let both = [DesiredFile::new("/etc/motd", "policy\n", 0o644), DesiredFile::new("/etc/issue", "x\n", 0o644)];
+        sync_files(sys, st, "messages", &both, &mut Vec::new(), None).unwrap();
+        std::fs::remove_file(sys.path(backup_file("/etc/motd"))).unwrap();
+        std::fs::set_permissions(sys.path("/etc/motd"), std::fs::Permissions::from_mode(0o664)).unwrap();
+        both
+    }
+
+    /// REV-rollback-touched-1 AC1 (#169): a release whose backup is missing
+    /// writes nothing, so a later failure in the same sync does not rewrite
+    /// the file: same inode, mode and content.
+    #[test]
+    fn rollback_touched_ac1_a_failed_sync_leaves_a_release_with_its_backup_missing_as_it_was() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, sys, _) = testing::sys();
+        let mut st = State::default();
+        let both = motd_with_its_backup_missing(&sys, &mut st);
+        let motd = sys.path("/etc/motd");
+        let before = std::fs::metadata(&motd).unwrap();
+
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        let err = sync_files(&sys, &mut st, "messages", &both[1..], &mut Vec::new(), Some(&fail)).unwrap_err();
+        assert!(format!("{err:#}").contains("a later step failed"), "{err:#}");
+        let after = std::fs::metadata(&motd).unwrap();
+        let id = |m: &std::fs::Metadata| (m.ino(), m.mode() & 0o7777);
+        assert_eq!(id(&after), id(&before), "the release wrote nothing, so nothing is put back");
+        assert_eq!(std::fs::read_to_string(&motd).unwrap(), "policy\n");
+        assert!(st.files.contains_key("/etc/motd"), "the failed sync gives the record back");
+    }
+
+    /// REV-rollback-touched-1 AC2 (#169): the same release, holding, says it
+    /// left the file because its backup is missing, never "removed", and the
+    /// file is still there. A dry run says what a real one would do.
+    #[test]
+    fn rollback_touched_ac2_a_release_with_its_backup_missing_says_left_not_removed() {
+        let (_d, mut sys, _) = testing::sys();
+        let mut st = State::default();
+        let both = motd_with_its_backup_missing(&sys, &mut st);
+
+        sys.dry_run = true;
+        let mut dry = Vec::new();
+        sync_files(&sys, &mut st.clone(), "messages", &both[1..], &mut dry, None).unwrap();
+        assert_eq!(dry, ["restored original /etc/motd"], "a dry run reads no backup: there is one on record");
+        sys.dry_run = false;
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &both[1..], &mut changes, None).unwrap();
+        assert_eq!(changes, ["left /etc/motd as it is: its backup is missing"]);
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n", "still there");
+        assert!(!st.files.contains_key("/etc/motd"), "no longer managed");
+    }
+
+    /// REV-rollback-touched-1 AC3 (#169): a file with no original that is
+    /// already gone is not "removed" and not touched, its empty folders lgp
+    /// made still go, and a failed sync creates nothing at its path.
+    #[test]
+    fn rollback_touched_ac3_a_release_of_a_file_already_gone_is_not_touched() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        let mut st = State::default();
+        let both = [DesiredFile::new("/etc/app/new.conf", "lgp's\n", 0o644), DesiredFile::new("/etc/issue", "x\n", 0o644)];
+        sync_files(&sys, &mut st, "messages", &both, &mut Vec::new(), None).unwrap();
+        std::fs::remove_file(sys.path("/etc/app/new.conf")).unwrap();
+
+        // Not touched, as apply_files reports it.
+        let previously = st.owned_by("messages");
+        let snapshot: Snapshot = previously.iter().map(|p| (p.clone(), read_managed(&sys, p).unwrap())).collect();
+        let mut progress = Progress::default();
+        apply_files(&sys, &mut st.clone(), "messages", &both[1..], &previously, &snapshot, &mut progress).unwrap();
+        assert!(progress.touched.is_empty(), "{:?}", progress.touched);
+        assert_eq!(progress.changes, ["/etc/app/new.conf was already gone"]);
+        assert!(!sys.path("/etc/app").exists(), "the empty folder lgp made is removed");
+
+        // A failed sync creates nothing there.
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        assert!(sync_files(&sys, &mut st, "messages", &both[1..], &mut Vec::new(), Some(&fail)).is_err());
+        assert!(std::fs::symlink_metadata(sys.path("/etc/app/new.conf")).is_err());
+
+        // Holding: no "removed" line.
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &both[1..], &mut changes, None).unwrap();
+        assert_eq!(changes, ["/etc/app/new.conf was already gone"]);
+        assert!(st.files.keys().eq(["/etc/issue"]));
+    }
+
+    /// REV-rollback-touched-1 AC4 (#169): a Removed release (no original, lgp
+    /// deleted the file) is still touched: a failed sync puts it back.
+    #[test]
+    fn rollback_touched_ac4_a_failed_sync_puts_back_a_removed_file() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        let mut st = State::default();
+        let both = [DesiredFile::new("/etc/new.conf", "lgp's\n", 0o600), DesiredFile::new("/etc/issue", "x\n", 0o644)];
+        sync_files(&sys, &mut st, "messages", &both, &mut Vec::new(), None).unwrap();
+
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        assert!(sync_files(&sys, &mut st, "messages", &both[1..], &mut Vec::new(), Some(&fail)).is_err());
+        assert_eq!(std::fs::read_to_string(sys.path("/etc/new.conf")).unwrap(), "lgp's\n", "put back");
+        assert!(st.files.contains_key("/etc/new.conf"));
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &both[1..], &mut changes, None).unwrap();
+        assert_eq!(changes, ["removed /etc/new.conf"]);
+        assert!(!sys.path("/etc/new.conf").exists());
     }
 
     /// REV-rollback-modes-1 review: a file the failed sync made and cannot
