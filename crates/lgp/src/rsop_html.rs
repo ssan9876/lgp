@@ -507,6 +507,7 @@ mod tests {
             name: "Message of the day".into(),
             state: PolicyState::Enabled,
             values: vec![("Message".into(), "Authorized use only".into())],
+            values_by_name: Default::default(),
             winning_gpo: "Domain MOTD".into(),
         }];
         r.native.loopback_mode = Some(2);

@@ -114,8 +114,13 @@ The 46 policies as of 0.1.0-alpha.8:
 `Invoke-LgpUpdate.ps1 -Gpo` ([section 6](#6-invoke-lgpupdateps1)); no lgp setting reads it,
 and no policy may take that name.
 
-The display names, explain texts, labels, element ranges and defaults are text, not
-storage: a minor release may reword them ([Not stable](#not-stable)).
+The display names, explain texts and labels are text, not storage: a patch release may
+reword them ([Not stable](#not-stable)). Rewording one is not a contract change, because
+`lgp result --json` keys each value by its value name in `values_by_name`
+([section 4](#4-machine-readable-output)), never by its label. Element ranges and
+defaults are not text: lgp applies a default when a GPO stores no value, so it shows in
+`values_by_name`. The [semver table](#semver-rules) says which release may change them
+(widen a range: minor; narrow a range or change a default: major).
 
 ## 2. Windows settings lgp reads
 
@@ -239,7 +244,7 @@ or null):
 | `applied` | array | In order of application: `guid`, `name`, `som` (DN of the linked container), `enforced` (bool), `version` (number) |
 | `denied` | array | `guid`, `name`, `som`, `reason`: `{"reason": "<kind>"}` or, for `wmi_filter`, `{"reason": "wmi_filter", "detail": "<why>"}`; kinds `link_disabled`, `inheritance_blocked`, `inaccessible`, `scope_disabled`, `empty`, `security_filtering`, `wmi_filter` |
 | `extensions` | array | Per client-side extension: `id`, `name`, `status` (`ok`, `not_applicable`, `error`), `changes` (strings), `warnings` (strings), `detail` (string or null), `items` (omitted; preference items: `gpo`, `kind`, `name`, `outcome` (`applied`, `skipped`, `failed`, `removed`), `detail` (omitted)) |
-| `settings` | array | Linux policies in effect: `id`, `category`, `name`, `state` (`NotConfigured`, `Enabled`, `Disabled`), `values` (array of `[label, value]` pairs), `winning_gpo` |
+| `settings` | array | Linux policies in effect: `id`, `category`, `name`, `state` (`NotConfigured`, `Enabled`, `Disabled`), `values` (array of `[label, value]` pairs, for people), `values_by_name` (object, for scripts: see below), `winning_gpo` |
 | `native` | object | Windows settings lgp honors: `refresh_minutes`, `refresh_offset_minutes`, `loopback_mode` (1 Merge, 2 Replace) (number or null each), `background_refresh_disabled` (bool); omitted when empty: `user_refresh_minutes`, `user_refresh_offset_minutes`, `user_refresh_disabled`, `slow_link_wwan`, `slow_link_allowed`, `change_watch_minutes`, `change_watch_disabled` |
 | `errors` | array of strings | Errors of the refresh |
 | `dry_run` | bool | Always false in a saved result: `lgp update --dry-run` saves nothing |
@@ -257,6 +262,23 @@ stable; the ids are, as `state.json` records each extension's state under its id
 
 The strings inside `changes`, `warnings`, `detail`, `errors` and `denied[].reason.detail`
 are messages for people: their wording is not stable.
+
+Scripts read a policy's values from `settings[].values_by_name`. Its keys are the
+elements' value names (`<policy>_<element>`, such as `SshPermitRootLogin_Mode`), frozen in
+[section 1](#1-linux-policies-admxadml), and its values are typed: a boolean element is a
+JSON bool, a decimal element a number, a text element a string, an enum element its
+stored value (such as `"prohibit-password"`), a list element or multi-line text an array
+of strings, and an explicit-value list an object of value name to value (names and
+values trimmed; of two entries whose names are equal once trimmed, the last one in
+the natural order of the untrimmed names wins, whatever their order in Registry.pol,
+as the sysctl extension applies them; natural order compares runs of digits as numbers,
+so `Item2` comes before `Item10`). It is empty
+(`{}`) when the policy is not Enabled. A result saved by a release before it existed
+prints it empty until the next refresh. `settings[].values` shows the same values for
+people: its labels, like `settings[].name` and `settings[].category`, are display text
+whose wording a patch release may change, and its strings join a list's items with
+`", "` and multi-line text's lines with `" | "`, so an item that contains either cannot be
+told apart.
 
 ## 5. Files and paths
 
@@ -492,7 +514,7 @@ patch-level change only if it fixes a bug against this document.
 
 | Surface | Patch (1.0.x) | Minor (1.x.0) | Major |
 |---|---|---|---|
-| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range |
+| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels (in `lgp result --json` they are display text; scripts key on `values_by_name`) | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range; change an element's default |
 | Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
 | Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
 | `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value. Each raises `schema_version` and changes the schema in `docs/schema/`. |
@@ -520,6 +542,9 @@ These may change in any release, without a major version:
 * Log and journal lines (`journalctl -u lgp`), their wording and levels.
 * Error messages, including the `lgp: ` messages on standard error and the strings in
   the JSON's `changes`, `warnings`, `detail` and `errors`.
+* The display text in the JSON's settings: `settings[].name`, `settings[].category`,
+  and the labels and joined strings of `settings[].values` (scripts read
+  `settings[].values_by_name`).
 * The order of extensions and of their changes.
 * The hidden `--root` flag and `Invoke-LgpUpdate.ps1 -SshPath`, which exist for tests.
 * The internal JSON of `state.json`, `join-before.json` and `scripts/*/manifest.json`, the

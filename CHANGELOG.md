@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`values_by_name` in `lgp result --json`**: each `settings[]` entry now also has
+  `values_by_name`, the policy's values keyed by their frozen value name (such as
+  `SshPermitRootLogin_Mode`) and typed: bool, number, string, array of strings (lists and
+  multi-line text, no longer joined) or an object (explicit-value lists). Scripts should
+  read it instead of `values`, whose labels are display text a patch release may reword
+  ([docs/COMPATIBILITY.md, section 4](docs/COMPATIBILITY.md#4-machine-readable-output)).
+  `values` is unchanged. A result saved before the upgrade shows `values_by_name` empty
+  (`{}`) until the next refresh.
 - **Policy reference**: [docs/policies.md](docs/policies.md) lists every Linux policy with
   its GPMC path, class, options (type, range, default), registry key and value names, and
   what it does. It is generated from `policies/linux.yaml`, and a test fails when it is out
@@ -195,8 +203,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file that was checked.
 - **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
   with the processes in its group, and lgp no longer waits for its output past the
-  limit: once a command has ended, its output is read for at most 2 seconds more (a
-  program it left running in the background keeps running). Each of a command's stdout
+  limit: once a command has ended, its output is read for at most 2 seconds more. A
+  program it left running in the background keeps running, also when it writes to the
+  output it was given: what it writes after the 2 seconds is discarded (a detached
+  `cat` reads it to /dev/null until the program closes it). Each of a command's stdout
   and stderr keeps at most 16 MiB; a command whose output went past that counts as
   failed. Ctrl-C (SIGINT) and SIGTERM that lgp gets while a command runs are passed on
   to the command, so it stops with lgp rather than carrying on alone.
