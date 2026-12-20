@@ -20,8 +20,8 @@ fn a_program_a_startup_script_leaves_writing_outlives_lgp() {
     );
     std::fs::write(&script, body).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manifest = r#"{"phases": {"Startup": [{"path": "/var/lib/lgp/scripts/machine/Startup/001-agent.sh", "parameters": "", "gpo": "Test", "shebang": true}]}}"#;
-    std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    let item = r#"{"path": "/var/lib/lgp/scripts/machine/Startup/001-agent.sh", "parameters": "", "gpo": "Test", "shebang": true}"#;
+    std::fs::write(dir.join("manifest.json"), format!(r#"{{"phases": {{"Startup": [{item}]}}}}"#)).unwrap();
 
     let t0 = Instant::now();
     let out = Command::new(env!("CARGO_BIN_EXE_lgp"))
