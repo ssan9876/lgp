@@ -569,6 +569,31 @@ mod tests {
         assert!(html.ends_with("</html>\n"));
     }
 
+    /// REV-result-value-names-1 AC5 (issue #172): an enum value the policy does
+    /// not define shows as stored in the HTML report and in `lgp result -v`,
+    /// both built from the summaries a refresh saves.
+    #[test]
+    fn enum_stored_ac5_reports_show_an_unknown_enum_value_as_stored() {
+        use lgp_core::defs::{Definitions, Settings};
+        use lgp_core::gpo::Scope;
+        use lgp_core::registry::{PolicyRegistry, Source};
+        use lgp_core::regpol::{PolEntry, RegValue};
+        let d = Definitions::builtin();
+        let key = d.policy_key(d.policy("SelinuxMode").unwrap());
+        let mut reg = PolicyRegistry::new();
+        reg.apply(
+            &[PolEntry::new(&key, "SelinuxMode", &RegValue::Dword(1)), PolEntry::new(&key, "SelinuxMode_Mode", &RegValue::String("disabled".into()))],
+            &Source::new("{1}", "Linux Base"),
+        );
+        let mut r = fixture();
+        r.settings = Settings::new(d, &reg).summaries(Scope::Machine);
+        let html = render_html(&present(vec![r.clone()]), &host());
+        assert!(html.contains("<li>SELinux mode: <span class=\"pre\">disabled</span></li>"), "{html}");
+        let text = crate::rsop::render(&r, true);
+        assert!(text.contains("\n      SELinux mode: disabled\n"), "{text}");
+        assert!(!html.contains("enforcing") && !text.contains("enforcing"), "the default item is not shown");
+    }
+
     #[test]
     fn offline_and_empty_results_say_so() {
         let mut r = bare("machine", "local");

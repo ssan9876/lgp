@@ -389,13 +389,16 @@ impl<'a> PolicyView<'a> {
             .collect()
     }
 
-    /// An element's value, typed as the element is.
+    /// An element's value, typed as the element is. An enum element shows what
+    /// the GPO stores, even a value that is none of its items (issue #172): the
+    /// extensions ignore such a value with a warning, so showing the default
+    /// item's would report a setting that was never applied.
     fn typed(&self, e: &Element) -> SettingValue {
         let id = e.id();
         match e {
             Element::Boolean { .. } => SettingValue::Bool(self.bool(id)),
             Element::Decimal { .. } => SettingValue::Number(self.decimal(id)),
-            Element::Text { .. } | Element::Enum { .. } => SettingValue::Text(self.text(id)),
+            Element::Text { .. } | Element::Enum { .. } => SettingValue::Text(self.choice(id).unwrap_or_else(|stored| stored)),
             Element::MultiText { .. } => SettingValue::List(self.lines(id)),
             Element::List { explicit_value: true, .. } => SettingValue::Named(self.pairs(id).into_iter().collect()),
             Element::List { .. } => SettingValue::List(self.list(id)),
@@ -416,7 +419,7 @@ impl<'a> PolicyView<'a> {
                     (SettingValue::Text(t), _) => t.clone(),
                     (SettingValue::List(lines), Element::MultiText { .. }) => lines.join(" | "),
                     (SettingValue::List(items), _) => items.join(", "),
-                    // In registry order, as `values` has always shown them.
+                    // In natural order of the value names (`pairs()`), as `values` has always shown them.
                     (SettingValue::Named(_), _) => self.pairs(e.id()).iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "),
                 };
                 values.push((label, shown));
@@ -529,6 +532,30 @@ mod tests {
         assert_eq!(s.policy("SudoAdmins").list("Groups"), vec!["Domain Admins", "Linux Admins"]);
         assert!(!s.policy("SudoAdmins").bool("NoPassword"));
         assert_eq!(s.summaries(Scope::Machine).len(), 2);
+    }
+
+    /// REV-result-value-names-1 (issue #172): an enum element's summary value.
+    /// AC3: nothing stored shows the default item. AC4: a known item shows as
+    /// stored. And a value that is none of the items shows as stored too.
+    #[test]
+    fn enum_stored_ac3_ac4_summary_shows_the_default_or_the_stored_value() {
+        let d = Definitions::builtin();
+        let p = d.policy("SshPermitRootLogin").unwrap();
+        let Element::Enum { items, default, .. } = &p.elements[0] else { panic!("Mode is an enum") };
+        let shown = |mode: Option<&str>| {
+            let mut entries = vec![PolEntry::new(d.policy_key(p), "SshPermitRootLogin", &RegValue::Dword(1))];
+            entries.extend(mode.map(|m| PolEntry::new(d.policy_key(p), "SshPermitRootLogin_Mode", &RegValue::String(m.into()))));
+            let mut reg = PolicyRegistry::new();
+            reg.apply(&entries, &Source::new("{G}", "Linux Baseline"));
+            let sum = Settings::new(d, &reg).policy("SshPermitRootLogin").summary();
+            let SettingValue::Text(by_name) = &sum.values_by_name["SshPermitRootLogin_Mode"] else { panic!("{sum:?}") };
+            assert_eq!(sum.values, [("Root login".to_owned(), by_name.clone())], "`values` and `values_by_name` agree");
+            by_name.clone()
+        };
+        assert_eq!(shown(None), items[*default].value, "AC3: nothing stored shows the default");
+        assert_eq!(shown(Some("yes")), "yes", "AC4: a known item shows as stored");
+        assert_ne!(items[*default].value, "yes", "the AC4 case must differ from the default");
+        assert_eq!(shown(Some("bogus")), "bogus", "an unknown value shows as stored");
     }
 
     /// The value names policies/frozen.txt freezes for `policy`'s elements.

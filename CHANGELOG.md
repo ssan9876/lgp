@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp result` shows an enum value the policy does not define as stored** (#172): when
+  Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
+  `values`, `lgp result -v` and the HTML report showed the element's default, such as
+  SELinux mode `enforcing`, though the extension ignored the value with a warning and
+  applied nothing. They now show the stored value.
 - **A failed sync no longer rewrites a released file the release left alone** (#169): when
   lgp stopped managing a file whose backup was missing, it left the file as it was but
   reported "removed", and if a later step of the same sync failed, it rewrote the file,
