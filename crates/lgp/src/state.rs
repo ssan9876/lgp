@@ -10,7 +10,7 @@
 //! migrated when it is read ([`migrate_state`]), a newer one is refused, and a
 //! CSE record that does not read is an error, never a default ([`State::cse_get`]).
 
-use crate::state_paths::{self, backup_file, kept_file, BACKUP_DIR, KEPT_DIR, STATE_FILE};
+use crate::state_paths::{self, backup_file, kept_full, kept_names, STATE_FILE};
 use crate::sys::{write_atomic, Sys};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -202,13 +202,12 @@ impl State {
     }
 
     /// Deletes the state file and the backup directory if it is empty (`lgp leave`
-    /// once every managed file has been released). Honors dry-run. [`KEPT_DIR`]
-    /// goes only when empty too: its copies are the admin's to read and remove.
+    /// once every managed file has been released). Honors dry-run. The kept
+    /// folder goes only when empty too: its copies are the admin's to read and remove.
     pub fn delete(sys: &Sys) -> Result<()> {
         sys.remove_file(STATE_FILE)?;
         if !sys.dry_run {
-            let _ = std::fs::remove_dir(sys.path(BACKUP_DIR));
-            let _ = std::fs::remove_dir(sys.path(KEPT_DIR));
+            state_paths::remove_backup_dirs_if_empty(sys);
         }
         Ok(())
     }
@@ -439,32 +438,16 @@ pub fn sync_files(
     }
 }
 
-/// The names a copy of `path` may take in [`KEPT_DIR`], in order, once the
-/// folder is there: root's alone (0700, what it holds may be a user's file) and
-/// a folder, not a link to one.
-fn kept_names(sys: &Sys, path: &str) -> Result<impl Iterator<Item = String>> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = sys.path(KEPT_DIR);
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    if !std::fs::symlink_metadata(&dir).with_context(|| format!("cannot stat {}", dir.display()))?.is_dir() {
-        bail!("{} is not a folder", dir.display());
-    }
-    let path = path.to_string();
-    Ok((0..1000).map(move |i| kept_file(&path, i)))
-}
-
 /// Saves `f`, what a failed sync read at `path` and could not write back, in
-/// [`KEPT_DIR`] at a name nothing there has yet, so that no later sync replaces
+/// the kept folder ([`kept_names`]) at a name nothing there has yet, so that no later sync replaces
 /// it with lgp's content. Returns that name.
 fn keep_copy(sys: &Sys, path: &str, f: &Found) -> Result<String> {
-    let name = kept_names(sys, path)?
-        .find(|n| std::fs::symlink_metadata(sys.path(n)).is_err())
-        .ok_or_else(|| anyhow!("{KEPT_DIR} already holds 1000 copies of {path}"))?;
+    let name = kept_names(sys, path)?.find(|n| std::fs::symlink_metadata(sys.path(n)).is_err()).ok_or_else(|| kept_full(path))?;
     write_atomic(&sys.path(&name), &f.content, restorable(f.mode))?;
     Ok(name)
 }
 
-/// Moves `backup`, which a failed sync took of `path`, into [`KEPT_DIR`]: once
+/// Moves `backup`, which a failed sync took of `path`, into the kept folder: once
 /// the sync is undone `path` is not managed, so the next sync backs up lgp's
 /// content at `backup`. A hard link, which takes no room on a full disk where
 /// [`keep_copy`] fails, and never replaces what has a name already nor follows
@@ -480,7 +463,7 @@ fn set_aside(sys: &Sys, path: &str, backup: &str) -> Result<String> {
             Err(e) => return Err(e).with_context(|| format!("cannot link {backup} to {aside}")),
         }
     }
-    bail!("{KEPT_DIR} already holds 1000 copies of {path}")
+    Err(kept_full(path))
 }
 
 /// Puts the files a failed sync changed (`touched`) back as `snapshot` read
@@ -656,6 +639,10 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folders state_paths keeps to itself, spelled out for the tests.
+    const BACKUP_DIR: &str = "/var/lib/lgp/backup";
+    const KEPT_DIR: &str = "/var/lib/lgp/kept";
     use crate::sys::testing;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;

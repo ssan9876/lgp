@@ -11,7 +11,7 @@ use crate::engine::Engine;
 use crate::hosts::{self, HOSTS};
 use crate::pam_setup::{self, Before};
 use crate::state::{self, DesiredFile, State};
-use crate::state_paths::{self, MACHINE_CCACHE, PENDING_BEFORE, RSOP_DIR, SCRIPTS_DIR, STATE_FILE, WATCH_CCACHE};
+use crate::state_paths::{self, MACHINE_CCACHE, PENDING_BEFORE, STATE_FILE, WATCH_CCACHE};
 use crate::sys::{Cmd, CmdOut, Sys};
 use crate::units;
 use anyhow::{bail, Context, Result};
@@ -1021,8 +1021,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.dry_run {
         // Only when empty: /etc/lgp/local (Local Group Policy) stays.
         let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
-        let _ = std::fs::remove_dir_all(sys.path(RSOP_DIR));
-        let _ = std::fs::remove_dir_all(sys.path(SCRIPTS_DIR));
+        state_paths::remove_rsop_and_scripts(sys);
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
         for ccache in [MACHINE_CCACHE, WATCH_CCACHE] {
             let _ = std::fs::remove_file(sys.path(ccache));

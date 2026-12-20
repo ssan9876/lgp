@@ -4,7 +4,7 @@
 use crate::cse::{CseResult, CseStatus};
 use crate::link::LinkInfo;
 use crate::source::Principal;
-use crate::state_paths::{rsop_file, RSOP_DIR};
+use crate::state_paths::{self, rsop_file};
 use crate::sys::Sys;
 use anyhow::{anyhow, Context, Result};
 use lgp_core::defs::{PolicyState, PolicySummary};
@@ -227,20 +227,7 @@ pub fn load_all(sys: &Sys) -> Result<Vec<Rsop>> {
 
 /// The keys of every stored RSOP ("machine", "user-jdoe", ...), unsorted.
 pub fn keys(sys: &Sys) -> Result<Vec<String>> {
-    let dir = sys.path(RSOP_DIR);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("cannot list {}", dir.display())),
-    };
-    let mut out = Vec::new();
-    for entry in entries {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(key) = name.strip_suffix(".json") {
-            out.push(key.to_owned());
-        }
-    }
-    Ok(out)
+    state_paths::rsop_keys(sys)
 }
 
 pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {

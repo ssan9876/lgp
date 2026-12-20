@@ -574,7 +574,8 @@ mod tests {
     use crate::cse::gpp::{ItemOutcome, Records};
     use crate::cse::testing::Harness;
     use crate::cse::CseStatus;
-    use crate::state_paths::GPP_BACKUP_DIR;
+    /// The folder state_paths keeps to itself, spelled out for the tests.
+    const GPP_BACKUP_DIR: &str = "/var/lib/lgp/backup/gpp";
     use std::os::unix::fs::MetadataExt;
 
     fn file(uid: &str, from: &str, to: &str, action: &str, extra: &str, props: &str) -> String {
