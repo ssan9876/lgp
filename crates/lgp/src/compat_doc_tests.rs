@@ -553,8 +553,9 @@ fn hive_and_key_mismatches(root: &str, policies: &[Policy], doc: &str) -> Vec<St
 }
 
 /// The comparison sees a wrong hive, a wrong key, a key that is a prefix of
-/// the right one (or the other way round), a class with no hive and a wrong
-/// registry root, and passes the right rows (issue #86).
+/// the right one (or the other way round), the right hive or key with more
+/// text in its cell or only in another cell, a class with no hive, a policy
+/// with no row and a wrong registry root, and passes the right rows (issue #86).
 #[test]
 fn compat_doc_policy_hive_and_key_compare_exactly() {
     let policy = |id: &str, class, key: &str| Policy {
@@ -574,6 +575,12 @@ fn compat_doc_policy_hive_and_key_compare_exactly() {
         policy("PrefixKey", PolicyClass::Machine, "SSHD"),
         policy("LongerKey", PolicyClass::Machine, "SSH"),
         policy("BothClass", PolicyClass::Both, "SSH"),
+        // Right text in the wrong place, or with more around it: an exact cell compare fails these.
+        policy("ExtraKey", PolicyClass::Machine, "SSH"),
+        policy("KeyElsewhere", PolicyClass::Machine, "SSH"),
+        policy("ExtraHive", PolicyClass::Machine, "SSH"),
+        policy("HiveElsewhere", PolicyClass::Machine, "SSH"),
+        policy("NoRow", PolicyClass::Machine, "SSH"),
     ];
     let doc = r"
 | Policy id | Hive | Category | Key under `Software\Policies\LinuxGP` | Element value names (type) |
@@ -585,6 +592,10 @@ fn compat_doc_policy_hive_and_key_compare_exactly() {
 | `PrefixKey` | HKLM | Linux > SSH Server | `SSH` | none |
 | `LongerKey` | HKLM | Linux > SSH Server | `SSHD` | none |
 | `BothClass` | HKLM | Linux > SSH Server | `SSH` | none |
+| `ExtraKey` | HKLM | Linux > SSH Server | `SSH` (was `Ssh`) | none |
+| `KeyElsewhere` | HKLM | Linux > `SSH` | `Kernel` | none |
+| `ExtraHive` | HKLM (was HKCU) | Linux > SSH Server | `SSH` | none |
+| `HiveElsewhere` | HKCU | Linux > HKLM | `SSH` | none |
 ";
     assert_eq!(
         hive_and_key_mismatches(r"Software\Policies\LinuxGP", &policies, doc),
@@ -594,6 +605,11 @@ fn compat_doc_policy_hive_and_key_compare_exactly() {
             "PrefixKey: Key is `SSH` in the doc, but the definition's key is `SSHD`",
             "LongerKey: Key is `SSHD` in the doc, but the definition's key is `SSH`",
             "BothClass: class Both has no single hive; the table has a Hive cell only for Machine (HKLM) and User (HKCU)",
+            "ExtraKey: Key is `SSH` (was `Ssh`) in the doc, but the definition's key is `SSH`",
+            "KeyElsewhere: Key is `Kernel` in the doc, but the definition's key is `SSH`",
+            "ExtraHive: Hive is HKLM (was HKCU) in the doc, but the definition's class Machine is HKLM",
+            "HiveElsewhere: Hive is HKCU in the doc, but the definition's class Machine is HKLM",
+            "NoRow: no row",
         ]
     );
     let other_root = hive_and_key_mismatches(r"Software\Policies\Other", &policies[..2], doc);
