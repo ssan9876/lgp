@@ -901,7 +901,9 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// local leave still finishes (lgp.toml is not kept for a retry, which would
 /// make lgp think the computer is still joined), a warning says how to delete
 /// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
-/// failed join ([`leave_failed_join`]).
+/// failed join ([`leave_failed_join`]). A join or leave in progress is waited
+/// for first (the join lock, #142); the refresh lock is taken only after the
+/// password is read.
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     // A join or leave in progress is waited for, all of it (#142): lgp.toml and
     // join's record are read under the join lock (only join and leave create or
