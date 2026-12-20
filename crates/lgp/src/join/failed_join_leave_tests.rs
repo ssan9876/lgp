@@ -795,10 +795,7 @@ fn a_join_run_during_join_waits_for_it_then_says_already_joined() {
     let joined = read(&sys);
     let ran = fake.commands().len();
     let (second, out) = left_within(started.lock().unwrap().take().expect("the second join was started"));
-    assert_eq!(
-        format!("{:#}", second.unwrap_err()),
-        "this computer is already joined to corp.example.com as LGP-UBU24$; run `lgp leave` first"
-    );
+    assert_eq!(format!("{:#}", second.unwrap_err()), "this computer is already joined to corp.example.com as LGP-UBU24$; run `lgp leave` first");
     assert_eq!(out, WAITING);
     assert_eq!(read(&sys), joined, "the second join changed the computer");
     assert_eq!(fake.commands().len(), ran, "the second join ran {:?}", &fake.commands()[ran..]);
