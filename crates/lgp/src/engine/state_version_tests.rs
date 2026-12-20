@@ -6,7 +6,7 @@
 use super::tests::motd;
 use super::*;
 use crate::cse::CseStatus;
-use crate::state::STATE_FILE;
+use crate::state_paths::STATE_FILE;
 use crate::sys::testing;
 
 const ALPHA8: &[u8] = include_bytes!("../../tests/fixtures/state/alpha8-state.json");

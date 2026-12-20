@@ -34,6 +34,7 @@ use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::config::Config;
 use crate::cse::{Cse, CseCtx, Outcome};
+use crate::state_paths::gpp_backup;
 use crate::sys::{write_atomic, Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
@@ -44,8 +45,6 @@ use std::os::unix::fs::PermissionsExt;
 pub const FILE: &str = "Files/Files.xml";
 /// Where a source is downloaded to (emptied before and after each item).
 pub const DOWNLOAD_DIR: &str = "/var/cache/lgp/gpp-files";
-/// Copies of the files removePolicy items replaced.
-pub const BACKUP_DIR: &str = "/var/lib/lgp/backup/gpp";
 
 /// A file a removePolicy item wrote, and what was there before.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,10 +93,10 @@ fn save_backup(sys: &Sys, path: &str, content: &[u8]) -> Result<String> {
         let cut = (0..=180).rev().find(|i| base.is_char_boundary(*i)).unwrap_or(0);
         base.truncate(cut);
     }
-    let mut name = format!("{BACKUP_DIR}/{base}");
+    let mut name = gpp_backup(&base, 0);
     let mut i = 1;
     while sys.exists(&name) {
-        name = format!("{BACKUP_DIR}/{base}~{i}");
+        name = gpp_backup(&base, i);
         i += 1;
     }
     if !sys.dry_run {
@@ -575,6 +574,8 @@ mod tests {
     use crate::cse::gpp::{ItemOutcome, Records};
     use crate::cse::testing::Harness;
     use crate::cse::CseStatus;
+    /// The folder state_paths keeps to itself, spelled out for the tests.
+    const GPP_BACKUP_DIR: &str = "/var/lib/lgp/backup/gpp";
     use std::os::unix::fs::MetadataExt;
 
     fn file(uid: &str, from: &str, to: &str, action: &str, extra: &str, props: &str) -> String {
@@ -883,7 +884,7 @@ mod tests {
         let r = h.run(&Files);
         assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
         assert!(r.items[0].detail.as_deref().unwrap().contains("larger than 16 MiB"), "{:?}", r.items);
-        assert!(!h.sys.path(BACKUP_DIR).exists());
+        assert!(!h.sys.path(GPP_BACKUP_DIR).exists());
         assert_eq!(std::fs::metadata(h.sys.path("/srv/big.img")).unwrap().len(), super::MAX_FILE + 1);
     }
 
@@ -1010,7 +1011,7 @@ mod tests {
         let r = h.run(&Files);
         assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
         assert_eq!((h.file("/tmp/app.conf").as_deref(), mode(&h, "/tmp/app.conf")), (Some("from gpo"), 0o440));
-        let backup_dir = h.sys.path(BACKUP_DIR);
+        let backup_dir = h.sys.path(GPP_BACKUP_DIR);
         let backups = || std::fs::read_dir(&backup_dir).map(|d| d.count()).unwrap_or(0);
         assert_eq!(backups(), 1, "the original is backed up");
         std::fs::hard_link(h.sys.path("/tmp/app.conf"), h.sys.path("/srv/other")).unwrap();

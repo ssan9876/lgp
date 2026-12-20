@@ -24,6 +24,7 @@ mod rsop_html;
 mod sessions;
 mod source;
 mod state;
+mod state_paths;
 mod sys;
 mod units;
 
@@ -271,16 +272,16 @@ fn run(cli: Cli) -> Result<Exit> {
             require_root(&cli)?;
             match (phase, user) {
                 (Phase::Startup, _) => {
-                    cse::scripts::run_phase(&sys, &cse::scripts::machine_dir(), "Startup", None, 600)?;
+                    cse::scripts::run_phase(&sys, &state_paths::machine_scripts(), "Startup", None, 600)?;
                 }
                 (Phase::Shutdown, _) => {
-                    cse::scripts::run_phase(&sys, &cse::scripts::machine_dir(), "Shutdown", None, 600)?;
+                    cse::scripts::run_phase(&sys, &state_paths::machine_scripts(), "Shutdown", None, 600)?;
                 }
                 (Phase::Logon, Some(u)) => {
-                    cse::scripts::run_phase(&sys, &cse::scripts::user_dir(u), "Logon", Some(u), 600)?;
+                    cse::scripts::run_phase(&sys, &state_paths::user_scripts(u), "Logon", Some(u), 600)?;
                 }
                 (Phase::Logoff, Some(u)) => {
-                    cse::scripts::run_phase(&sys, &cse::scripts::user_dir(u), "Logoff", Some(u), 600)?;
+                    cse::scripts::run_phase(&sys, &state_paths::user_scripts(u), "Logoff", Some(u), 600)?;
                 }
                 _ => bail!("logon and logoff scripts need --user"),
             }
@@ -546,7 +547,7 @@ mod tests {
         let out = dir.path().join("all.html");
         rsop::save(&sys, "machine", &saved_rsop("LINUX01$", "machine")).unwrap();
         rsop::save(&sys, "user-jdoe", &saved_rsop("jdoe", "user")).unwrap();
-        sys.write_file(format!("{}/rsop/user-broken.json", config::STATE_DIR), b"{", 0o644).unwrap();
+        sys.write_file(format!("{}/rsop/user-broken.json", state_paths::STATE_DIR), b"{", 0o644).unwrap();
         let argv = result_argv(dir.path(), &["--html", out.to_str().unwrap(), "--all-users"]);
         assert_eq!(run(Cli::try_parse_from(argv).unwrap()).unwrap(), Exit::Success);
         let html = std::fs::read_to_string(&out).unwrap();

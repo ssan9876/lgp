@@ -8,8 +8,9 @@ pub mod ldif;
 pub mod preferred;
 pub mod sysvol;
 
-use crate::config::{Config, STATE_DIR};
+use crate::config::Config;
 use crate::source::{Directory, PkiStore, PolicySource, Principal, Snapshot};
+use crate::state_paths::{self, MACHINE_CCACHE, WATCH_CCACHE};
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use ldap::{Ldap, Scope as LScope};
@@ -96,14 +97,8 @@ fn gpo_from(e: &ldif::Entry) -> Gpo {
     }
 }
 
-/// The refreshes' credential cache.
-const MACHINE_CCACHE: &str = "machine.ccache";
-/// The change watch's own credential cache, so that a poll never rewrites the
-/// cache a refresh is reading with (and needs no refresh lock).
-pub const WATCH_CCACHE: &str = "watch.ccache";
-
 fn ccache_name(sys: &Sys, file: &str) -> String {
-    format!("FILE:{}", sys.path(format!("{STATE_DIR}/{file}")).display())
+    format!("FILE:{}", sys.path(file).display())
 }
 
 /// Gets a TGT for the computer account from the host keytab into lgp's own
@@ -113,7 +108,7 @@ pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
 }
 
 fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
-    sys.create_dir_all(STATE_DIR)?;
+    state_paths::create_dir(sys)?;
     let ccache = ccache_name(sys, file);
     let out = sys.query(Cmd::new("kinit").args(["-k", "-t", &cfg.keytab, "-c", &ccache, &cfg.machine_principal()]).timeout_secs(30))?;
     if !out.ok() {
@@ -128,7 +123,7 @@ fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
         );
     }
     // kinit makes the cache 0600; make sure of it (it holds the computer's TGT).
-    let path = sys.path(format!("{STATE_DIR}/{file}"));
+    let path = sys.path(file);
     if path.exists() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("cannot protect {}", path.display()))?;
@@ -154,7 +149,7 @@ pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result
 /// The watch's new ticket after the domain refused the one in [`WATCH_CCACHE`]:
 /// the cache goes first, so that a failed kinit leaves no refused ticket to reuse.
 pub fn new_watch_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
-    let path = sys.path(format!("{STATE_DIR}/{WATCH_CCACHE}"));
+    let path = sys.path(WATCH_CCACHE);
     if let Err(e) = std::fs::remove_file(&path) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(e).with_context(|| format!("cannot remove {}", path.display()));

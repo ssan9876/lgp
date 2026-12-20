@@ -1,4 +1,4 @@
-//! Persistent agent state (`/var/lib/lgp/state.json`) and managed files.
+//! Persistent agent state ([`STATE_FILE`]) and managed files.
 //!
 //! Every file a CSE writes is recorded with its owner and, if a file already
 //! existed there, a backup of the original. When a policy stops applying the
@@ -10,16 +10,13 @@
 //! migrated when it is read ([`migrate_state`]), a newer one is refused, and a
 //! CSE record that does not read is an error, never a default ([`State::cse_get`]).
 
-use crate::config::STATE_DIR;
+use crate::state_paths::{self, backup_file, kept_full, kept_names, STATE_FILE};
 use crate::sys::{write_atomic, Sys};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-
-pub const STATE_FILE: &str = "/var/lib/lgp/state.json";
-const BACKUP_DIR: &str = "/var/lib/lgp/backup";
 
 /// The format of `state.json` this lgp writes. A file without a format is 0 (every
 /// 0.1.0 alpha). Changing what the file holds in a way an older lgp would misread
@@ -63,7 +60,7 @@ impl std::fmt::Display for NewerFormat {
 
 impl std::error::Error for NewerFormat {}
 
-/// Reads a versioned JSON record under `/var/lib/lgp` (`path` names it in errors):
+/// Reads a versioned JSON record in lgp's state folder (`path` names it in errors):
 /// a record without a `format` field is format 0; one newer than `current` is
 /// refused, so that an older lgp never rewrites what it cannot read (a downgrade
 /// stops; installing the newer lgp again continues); an older one goes through
@@ -163,7 +160,7 @@ impl State {
         if sys.dry_run {
             return Ok(());
         }
-        sys.create_dir_all(STATE_DIR)?;
+        state_paths::create_dir(sys)?;
         write_atomic(&sys.path(STATE_FILE), &versioned_json(STATE_FORMAT, self)?, 0o600)
     }
 
@@ -205,13 +202,12 @@ impl State {
     }
 
     /// Deletes the state file and the backup directory if it is empty (`lgp leave`
-    /// once every managed file has been released). Honors dry-run. [`KEPT_DIR`]
-    /// goes only when empty too: its copies are the admin's to read and remove.
+    /// once every managed file has been released). Honors dry-run. The kept
+    /// folder goes only when empty too: its copies are the admin's to read and remove.
     pub fn delete(sys: &Sys) -> Result<()> {
         sys.remove_file(STATE_FILE)?;
         if !sys.dry_run {
-            let _ = std::fs::remove_dir(sys.path(BACKUP_DIR));
-            let _ = std::fs::remove_dir(sys.path(KEPT_DIR));
+            state_paths::remove_backup_dirs_if_empty(sys);
         }
         Ok(())
     }
@@ -348,10 +344,6 @@ fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
     Ok(Some(Found { content, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid() }))
 }
 
-fn backup_path(path: &str) -> String {
-    format!("{BACKUP_DIR}/{}", path.trim_start_matches('/').replace('/', "%"))
-}
-
 /// Makes the files owned by `owner` exactly `desired`: writes what changed,
 /// removes or restores what is no longer wanted, then runs `validate`. If any
 /// step fails, every touched file is put back as it was read (see [`put_back`]).
@@ -446,39 +438,16 @@ pub fn sync_files(
     }
 }
 
-/// Where the content of a file a failed sync could not put back is kept: a
-/// folder of its own, because a sync writes backups at whatever name
-/// [`backup_path`] makes of a managed path, so any name in the backup folder
-/// may one day be a backup and be replaced. Nothing but [`keep_copy`] and
-/// [`set_aside`] writes here, and both take only a name nothing has yet.
-const KEPT_DIR: &str = "/var/lib/lgp/kept";
-
-/// The names a copy of `path` may take in [`KEPT_DIR`], in order, once the
-/// folder is there: root's alone (0700, what it holds may be a user's file) and
-/// a folder, not a link to one.
-fn kept_names(sys: &Sys, path: &str) -> Result<impl Iterator<Item = String>> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = sys.path(KEPT_DIR);
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    if !std::fs::symlink_metadata(&dir).with_context(|| format!("cannot stat {}", dir.display()))?.is_dir() {
-        bail!("{} is not a folder", dir.display());
-    }
-    let base = format!("{KEPT_DIR}/{}", path.trim_start_matches('/').replace('/', "%"));
-    Ok((0..1000).map(move |i| if i == 0 { base.clone() } else { format!("{base}.{i}") }))
-}
-
 /// Saves `f`, what a failed sync read at `path` and could not write back, in
-/// [`KEPT_DIR`] at a name nothing there has yet, so that no later sync replaces
+/// the kept folder ([`kept_names`]) at a name nothing there has yet, so that no later sync replaces
 /// it with lgp's content. Returns that name.
 fn keep_copy(sys: &Sys, path: &str, f: &Found) -> Result<String> {
-    let name = kept_names(sys, path)?
-        .find(|n| std::fs::symlink_metadata(sys.path(n)).is_err())
-        .ok_or_else(|| anyhow!("{KEPT_DIR} already holds 1000 copies of {path}"))?;
+    let name = kept_names(sys, path)?.find(|n| std::fs::symlink_metadata(sys.path(n)).is_err()).ok_or_else(|| kept_full(path))?;
     write_atomic(&sys.path(&name), &f.content, restorable(f.mode))?;
     Ok(name)
 }
 
-/// Moves `backup`, which a failed sync took of `path`, into [`KEPT_DIR`]: once
+/// Moves `backup`, which a failed sync took of `path`, into the kept folder: once
 /// the sync is undone `path` is not managed, so the next sync backs up lgp's
 /// content at `backup`. A hard link, which takes no room on a full disk where
 /// [`keep_copy`] fails, and never replaces what has a name already nor follows
@@ -494,7 +463,7 @@ fn set_aside(sys: &Sys, path: &str, backup: &str) -> Result<String> {
             Err(e) => return Err(e).with_context(|| format!("cannot link {backup} to {aside}")),
         }
     }
-    bail!("{KEPT_DIR} already holds 1000 copies of {path}")
+    Err(kept_full(path))
 }
 
 /// Puts the files a failed sync changed (`touched`) back as `snapshot` read
@@ -573,7 +542,7 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
     if !state.files.contains_key(&d.path) {
         let backup = match current {
             Some(f) => {
-                let b = backup_path(&d.path);
+                let b = backup_file(&d.path);
                 if !sys.dry_run {
                     write_atomic(&sys.path(&b), &f.content, restorable(f.mode))?;
                 }
@@ -670,6 +639,10 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folders state_paths keeps to itself, spelled out for the tests.
+    const BACKUP_DIR: &str = "/var/lib/lgp/backup";
+    const KEPT_DIR: &str = "/var/lib/lgp/kept";
     use crate::sys::testing;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
@@ -1107,13 +1080,13 @@ mod tests {
         let aside = format!("{kept}.2");
         assert!(err.contains(&format!("is in {aside}")), "{err}");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
-        assert!(!sys.path(backup_path("/etc/b.conf")).exists(), "moved, not copied");
+        assert!(!sys.path(backup_file("/etc/b.conf")).exists(), "moved, not copied");
         assert_eq!(std::fs::metadata(sys.path(KEPT_DIR)).unwrap().mode() & 0o7777, 0o700);
 
         // The next sync that holds backs up what is there now; the copy set aside stays.
         std::fs::remove_dir_all(sys.path("/etc/.b.conf.lgp-tmp")).unwrap();
         sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
-        assert_eq!(std::fs::read_to_string(sys.path(backup_path("/etc/b.conf"))).unwrap(), "third\n");
+        assert_eq!(std::fs::read_to_string(sys.path(backup_file("/etc/b.conf"))).unwrap(), "third\n");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
 
         // No managed path's backup lands on a kept copy (re-review: the set-aside
@@ -1123,7 +1096,7 @@ mod tests {
             std::fs::write(sys.path(&d.path), "another\n").unwrap();
         }
         sync_files(&sys, &mut st, "other", &more, &mut Vec::new(), None).unwrap();
-        assert_eq!(std::fs::read_to_string(sys.path(backup_path("/etc/b.conf.kept.1"))).unwrap(), "another\n");
+        assert_eq!(std::fs::read_to_string(sys.path(backup_file("/etc/b.conf.kept.1"))).unwrap(), "another\n");
         assert_eq!(std::fs::read_to_string(sys.path(&kept)).unwrap(), "admin's\n");
         assert_eq!(std::fs::read_to_string(sys.path(format!("{kept}.1"))).unwrap(), "policy\n");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
@@ -1146,7 +1119,7 @@ mod tests {
         let mut st = State::default();
         let both = [DesiredFile::new("/etc/motd", "policy\n", 0o644), DesiredFile::new("/etc/issue", "x\n", 0o644)];
         sync_files(&sys, &mut st, "messages", &both, &mut Vec::new(), None).unwrap();
-        let saved = sys.path(backup_path("/etc/motd"));
+        let saved = sys.path(backup_file("/etc/motd"));
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original\n");
 
         let fail = || -> Result<()> { bail!("a later step failed") };
@@ -1154,7 +1127,7 @@ mod tests {
         let m = std::fs::metadata(sys.path("/etc/motd")).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n", "put back as the snapshot had it");
         assert_eq!(m.mode() & 0o7777, 0o644);
-        assert_eq!(st.files["/etc/motd"].backup.as_deref(), Some(backup_path("/etc/motd").as_str()));
+        assert_eq!(st.files["/etc/motd"].backup.as_deref(), Some(backup_file("/etc/motd").as_str()));
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original\n", "the backup its record names is still there");
 
         // A later release restores the original, and only then drops the backup.
@@ -1202,7 +1175,7 @@ mod tests {
             let mut st = State::default();
             let mut ch = Vec::new();
             sync_files(&sys, &mut st, "messages", &[DesiredFile::new("/etc/motd", "policy\n", 0o644)], &mut ch, None).unwrap();
-            let saved = sys.path(backup_path("/etc/motd"));
+            let saved = sys.path(backup_file("/etc/motd"));
             assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o7777, back, "{mode:o}: the backup");
             sync_files(&sys, &mut st, "messages", &[], &mut ch, None).unwrap();
             assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "original\n");

@@ -1426,8 +1426,8 @@ mod tests {
         assert!(!cached(&sys, &unlinked), "the unlinked GPO is still cached");
 
         // An RSOP that cannot be read stops pruning: it might have referred to anything.
-        std::fs::write(sys.path(format!("{}/rsop/user-broken.json", crate::config::STATE_DIR)), b"{").unwrap();
-        std::fs::remove_file(sys.path(format!("{}/rsop/user-jdoe.json", crate::config::STATE_DIR))).unwrap();
+        std::fs::write(sys.path(format!("{}/rsop/user-broken.json", crate::state_paths::STATE_DIR)), b"{").unwrap();
+        std::fs::remove_file(sys.path(format!("{}/rsop/user-jdoe.json", crate::state_paths::STATE_DIR))).unwrap();
         assert!(prune_gpo_cache(&sys).is_empty());
         assert!(cached(&sys, &user));
     }

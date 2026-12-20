@@ -118,7 +118,7 @@ fn upgrade_join_setup(sys: &Sys) {
         log::error!(
             "{u}. `lgp leave` and `lgp join` stop on it too: install the lgp version that wrote it, or a newer one; \
              if none did, {} is damaged: put back a copy from before",
-            crate::state::STATE_FILE
+            crate::state_paths::STATE_FILE
         );
     } else {
         log::warn!("cannot bring the join setup up to this version (run `lgp leave` and `lgp join` if logins lack it): {e:#}");
@@ -374,7 +374,7 @@ const WATCH_REDISCOVER: Duration = Duration::from_secs(60 * 60);
 
 /// [`poll`] on the domain, with the computer's credentials (read only). It
 /// takes no refresh lock, so a slow domain controller never keeps a logon
-/// waiting: it has its own ticket cache ([`crate::ad::WATCH_CCACHE`]), reused
+/// waiting: it has its own ticket cache ([`crate::state_paths::WATCH_CCACHE`]), reused
 /// while valid, and writes nothing a refresh reads. It reads from the domain
 /// controller and site of the last computer refresh (so that both read the
 /// same SOMs) unless one is configured (a preferred one: asked first, the one
@@ -1487,7 +1487,7 @@ pub(crate) mod tests {
 
         let (_d, sys, fake) = testing::sys();
         let computer = polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
-        sys.write_file(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE), b"stale", 0o600).unwrap();
+        sys.write_file(crate::state_paths::WATCH_CCACHE, b"stale", 0o600).unwrap();
         fake.respond("adcli info --domain-controller=dc1.corp.example.com", 1, "");
         let at9 = computer.replace("ldap://dc1.", "ldap://dc9.");
         fake.respond(&at9, 254, SKEW);
@@ -1845,7 +1845,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let newer = br#"{"format": 2, "files": {}, "cse": {}}"#;
-        sys.write_file(crate::state::STATE_FILE, newer, 0o600).unwrap();
+        sys.write_file(crate::state_paths::STATE_FILE, newer, 0o600).unwrap();
         let lines = logged(|| upgrade_join_setup(&sys));
         let errors = at(&lines, log::Level::Error);
         assert_eq!(errors.len(), 1, "{lines:?}");
@@ -1855,19 +1855,19 @@ pub(crate) mod tests {
             errors[0]
         );
         assert!(lines.iter().all(|(_, m)| !m.contains("lgp leave")), "{lines:?}");
-        assert_eq!(sys.read_opt(crate::state::STATE_FILE).unwrap().unwrap(), newer);
+        assert_eq!(sys.read_opt(crate::state_paths::STATE_FILE).unwrap().unwrap(), newer);
 
         // Join's own record does not read: leave and join stop on it too.
         let unreadable = br#"{"format": 1, "files": {}, "cse": {"join": {"pam": ["a", "newer", "shape"]}}}"#;
-        sys.write_file(crate::state::STATE_FILE, unreadable, 0o600).unwrap();
+        sys.write_file(crate::state_paths::STATE_FILE, unreadable, 0o600).unwrap();
         let lines = logged(|| upgrade_join_setup(&sys));
         let errors = at(&lines, log::Level::Error);
         assert_eq!(errors.len(), 1, "{lines:?}");
         assert!(errors[0].contains("cannot read the record \"join\"") && errors[0].contains("install the lgp version that wrote it"), "{}", errors[0]);
         assert!(!errors[0].contains("run `lgp leave`"), "{}", errors[0]);
-        assert_eq!(sys.read_opt(crate::state::STATE_FILE).unwrap().unwrap(), unreadable);
+        assert_eq!(sys.read_opt(crate::state_paths::STATE_FILE).unwrap().unwrap(), unreadable);
 
-        sys.write_file(crate::state::STATE_FILE, b"{", 0o600).unwrap();
+        sys.write_file(crate::state_paths::STATE_FILE, b"{", 0o600).unwrap();
         let lines = logged(|| upgrade_join_setup(&sys));
         let warnings = at(&lines, log::Level::Warn);
         assert!(warnings.len() == 1 && warnings[0].contains("run `lgp leave` and `lgp join`") && warnings[0].contains("corrupt"), "{lines:?}");
@@ -1921,8 +1921,8 @@ pub(crate) mod tests {
     fn a_refused_ticket_is_replaced_and_the_check_retried_at_once() {
         let (_d, sys, fake) = testing::sys();
         let computer = polled_domain(&sys, &fake, "");
-        let ccache = sys.path(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE));
-        sys.write_file(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE), b"stale ticket", 0o600).unwrap();
+        let ccache = sys.path(crate::state_paths::WATCH_CCACHE);
+        sys.write_file(crate::state_paths::WATCH_CCACHE, b"stale ticket", 0o600).unwrap();
         fake.respond(&computer, 254, SKEW);
         let gone_at_kinit = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (seen, f, path, search) = (gone_at_kinit.clone(), fake.clone(), ccache.clone(), computer.clone());
@@ -2060,8 +2060,8 @@ pub(crate) mod tests {
     fn other_errors_keep_the_ticket_and_a_retry_is_made_once() {
         let (_d, sys, fake) = testing::sys();
         let computer = polled_domain(&sys, &fake, "");
-        let ccache = sys.path(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE));
-        sys.write_file(format!("{}/{}", crate::config::STATE_DIR, crate::ad::WATCH_CCACHE), b"ticket", 0o600).unwrap();
+        let ccache = sys.path(crate::state_paths::WATCH_CCACHE);
+        sys.write_file(crate::state_paths::WATCH_CCACHE, b"ticket", 0o600).unwrap();
         let shared = Mutex::new(Watched::default());
         let none = BTreeMap::new();
         fake.respond(&computer, 255, NO_SERVER);
