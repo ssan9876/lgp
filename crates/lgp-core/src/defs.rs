@@ -654,11 +654,11 @@ mod tests {
         let list_key = d.list_key(p, &p.elements[0]);
         // Each case is written in Registry.pol order; the natural order of the
         // untrimmed names is " vm.swappiness" < "vm.swappiness" < "vm.swappiness ".
-        let cases: [(&[(&str, &str)], &str, &str); 2] = [
+        let cases = [
             // Registry.pol and natural order agree: the trailing-space name is last.
-            (&[("vm.swappiness", "10"), ("vm.swappiness ", " 60 ")], "vm.swappiness=10, vm.swappiness=60", "60"),
+            ([("vm.swappiness", "10"), ("vm.swappiness ", " 60 ")], "vm.swappiness=10, vm.swappiness=60", "60"),
             // They disagree: " vm.swappiness" is written last but sorts first, so 10 wins.
-            (&[("vm.swappiness", "10"), (" vm.swappiness", "60")], "vm.swappiness=60, vm.swappiness=10", "10"),
+            ([("vm.swappiness", "10"), (" vm.swappiness", "60")], "vm.swappiness=60, vm.swappiness=10", "10"),
         ];
         for (entries, shown, winner) in cases {
             let mut reg = PolicyRegistry::new();
