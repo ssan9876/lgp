@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp result` shows an enum value the policy does not define as stored** (#172): when
+  Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
+  `values`, `lgp result -v` and the HTML report showed the element's default, such as
+  SELinux mode `enforcing`, though the extension ignored the value with a warning and
+  applied nothing. They now show the stored value.
 - **Files, Shortcuts and Folders preferences: a refused change leaves no removal record**: when a
   path or folder rule refused a write or a mode change after lgp had looked at the file,
   the item was skipped but what lgp would have changed was still recorded, so removing
