@@ -1,0 +1,12 @@
+{
+  "format": 2,
+  "nsswitch_sss": [
+    "netgroup"
+  ],
+  "pam_profiles": [
+    "unix",
+    "mkhomedir"
+  ],
+  "sssd_was_enabled": true,
+  "keytab_existed": true
+}
