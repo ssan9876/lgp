@@ -68,12 +68,16 @@ pub fn nss_name(sys: &Sys, database: &str, name: &str) -> Option<String> {
 }
 
 /// How SSSD treats names, from every file SSSD reads its configuration from
-/// ([`sssd_config::config_files`], AC4), the last `case_sensitive` winning.
+/// ([`sssd_config::config_files`], AC4), lgp's own drop-ins included, the last
+/// `case_sensitive` winning. Without a configuration of the computer's own
+/// (lgp's drop-ins alone: [`sssd_config::configured`]) there is no SSSD domain,
+/// and names are local.
 fn sssd_case(sys: &Sys) -> Case {
-    let texts: Vec<String> = sssd_config::config_files(sys).iter().filter_map(|f| sys.read_string_opt(f).ok().flatten()).collect();
-    if texts.is_empty() {
+    let files = sssd_config::config_files(sys);
+    if !sssd_config::configured(&files) {
         return Case::NoSssd;
     }
+    let texts: Vec<String> = files.iter().filter_map(|f| sys.read_string_opt(f).ok().flatten()).collect();
     let mut case = Case::Lower;
     for line in texts.iter().flat_map(|t| t.lines()) {
         let Some((key, value)) = line.split_once('=') else { continue };
@@ -123,7 +127,9 @@ mod tests {
 
     /// AC4 (issue #168): the case comes from every file SSSD reads
     /// ([`sssd_config::config_files`]): a drop-in alone counts, lgp's own
-    /// drop-ins are read, and a hidden file or a folder is not.
+    /// drop-ins are read once the computer has a configuration of its own, and
+    /// a hidden file or a folder is not. lgp's drop-ins alone are no SSSD
+    /// domain: names stay as typed (the review of #168).
     #[test]
     fn ac4_sssd_case_reads_the_files_sssd_reads() {
         let (_d, sys, _fake) = testing::sys();
@@ -132,8 +138,14 @@ mod tests {
         std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/20-folder.conf")).unwrap();
         assert_eq!(sssd_case(&sys), Case::NoSssd);
         put("/etc/sssd/conf.d/90-lgp-logon.conf", "[domain/corp]\nad_access_filter = (cn=x)\n");
+        put("/etc/sssd/conf.d/90-lgp-ntauth.conf", "[pam]\npam_cert_db_path = /etc/sssd/pki/lgp-ntauth.pem\n");
+        assert_eq!(sssd_case(&sys), Case::NoSssd, "lgp's drop-ins alone");
+        put("/etc/sssd/conf.d/50-site.conf", "[domain/corp]\nid_provider = ad\n");
         assert_eq!(sssd_case(&sys), Case::Lower);
+        put("/etc/sssd/conf.d/90-lgp-logon.conf", "[domain/corp]\ncase_sensitive = true\n");
+        assert_eq!(sssd_case(&sys), Case::Kept, "lgp's drop-in is read beside the computer's");
         put("/etc/sssd/conf.d/50-site.conf", "[domain/corp]\ncase_sensitive = true\n");
-        assert_eq!(sssd_case(&sys), Case::Kept);
+        put("/etc/sssd/conf.d/90-lgp-logon.conf", "[domain/corp]\nad_access_filter = (cn=x)\n");
+        assert_eq!(sssd_case(&sys), Case::Kept, "a drop-in alone");
     }
 }

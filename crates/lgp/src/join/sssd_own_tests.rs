@@ -174,18 +174,24 @@ fn ac4_sssd_set_up_by_the_files_sssd_reads() {
         sys.write_file(file, b"[sssd]\n", 0o600).unwrap();
         assert_eq!(sssd_set_up(&sys), set_up, "{file}");
     }
-    let (_d, sys, _fake) = testing::sys();
+    let (_d, sys, fake) = testing::sys();
     std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/50-folder.conf")).unwrap();
     assert!(!sssd_set_up(&sys), "a folder named *.conf");
+    // A drop-in SSSD 2.9 skips for its mode is no configuration there; SSSD 2.12 reads it.
+    sys.write_file("/etc/sssd/conf.d/50-site.conf", b"[sssd]\n", 0o644).unwrap();
+    fake.respond("sssd --version", 0, "2.9.9\n");
+    assert!(!sssd_set_up(&sys), "a drop-in SSSD 2.9 skips");
+    fake.respond("sssd --version", 0, "2.12.0\n");
+    assert!(sssd_set_up(&sys), "a drop-in SSSD 2.12 reads");
 }
 
-/// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`LGP_DROP_IN_PREFIX`],
+/// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`crate::sssd_config::LGP_DROP_IN_PREFIX`],
 /// which [`sssd_set_up`] does not take for the computer's SSSD setup.
 #[test]
 fn lgps_sssd_drop_ins_carry_its_prefix() {
     for own in [crate::cse::certs::NTAUTH_CONF, crate::cse::logon::FILE] {
         let name = own.strip_prefix("/etc/sssd/conf.d/").unwrap_or_else(|| panic!("{own} is not in /etc/sssd/conf.d"));
-        assert!(name.starts_with(LGP_DROP_IN_PREFIX) && name.ends_with(".conf"), "{own}");
+        assert!(name.starts_with(crate::sssd_config::LGP_DROP_IN_PREFIX) && name.ends_with(".conf"), "{own}");
     }
 }
 

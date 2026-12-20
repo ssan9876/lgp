@@ -288,10 +288,11 @@ fn read_store(ctx: &mut CseCtx, store: PkiStore, last: &[String], what: &str) ->
 /// AC4), other than lgp's [`NTAUTH_CONF`], that sets `pam_cert_db_path` in
 /// `[pam]`, if one does.
 fn admin_cert_db_path(sys: &Sys) -> Option<String> {
-    sssd_config::config_files(sys).into_iter().filter(|f| f != NTAUTH_CONF).find(|f| {
+    let file = sssd_config::config_files(sys).into_iter().filter(|f| f != std::path::Path::new(NTAUTH_CONF)).find(|f| {
         let text = sys.read_string_opt(f).ok().flatten().unwrap_or_default();
         Ini::parse(&text).sections.iter().any(|(s, kv)| s.eq_ignore_ascii_case("pam") && kv.iter().any(|(k, _)| k.eq_ignore_ascii_case("pam_cert_db_path")))
-    })
+    })?;
+    Some(file.display().to_string())
 }
 
 pub struct TrustedRoots;

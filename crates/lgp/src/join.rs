@@ -71,22 +71,15 @@ fn sssd_enabled(sys: &Sys) -> Result<bool> {
 
 /// Whether the computer had SSSD set up for its own use: a file SSSD reads its
 /// configuration from ([`sssd_config::config_files`]: sssd.conf or a drop-in),
-/// other than lgp's own drop-ins ([`LGP_DROP_IN_PREFIX`]). The SSSD packages
-/// write none, but enable sssd.service (sssd-common's postinst on Debian and
-/// Ubuntu, the preset on the RHEL family) and on some families add `sss` to NSS
-/// and PAM when they are installed ([`sssd_packages_add`]), and lgp's own .deb
-/// and .rpm install them before join runs: without a configuration, those are
-/// the packages', not the computer's.
+/// other than lgp's own drop-ins ([`sssd_config::configured`]). The SSSD
+/// packages write none, but enable sssd.service (sssd-common's postinst on
+/// Debian and Ubuntu, the preset on the RHEL family) and on some families add
+/// `sss` to NSS and PAM when they are installed ([`sssd_packages_add`]), and
+/// lgp's own .deb and .rpm install them before join runs: without a
+/// configuration, those are the packages', not the computer's.
 fn sssd_set_up(sys: &Sys) -> bool {
-    sssd_config::config_files(sys).iter().any(|f| !f.rsplit('/').next().unwrap_or(f).starts_with(LGP_DROP_IN_PREFIX))
+    sssd_config::configured(&sssd_config::config_files(sys))
 }
-
-/// The prefix of every drop-in lgp's own policies write to /etc/sssd/conf.d/
-/// ([`crate::cse::certs::NTAUTH_CONF`], [`crate::cse::logon::FILE`]): Local Group
-/// Policy can write them before join (and `lgp leave --keep-policy` can leave
-/// them), and they are not the computer's SSSD setup ([`sssd_set_up`]). Every
-/// lgp drop-in there must use it.
-const LGP_DROP_IN_PREFIX: &str = "90-lgp-";
 
 #[derive(clap::Args, Debug)]
 pub struct JoinArgs {
