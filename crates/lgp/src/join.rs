@@ -71,7 +71,8 @@ fn sssd_enabled(sys: &Sys) -> Result<bool> {
 }
 
 /// Whether the computer had SSSD set up for its own use: `/etc/sssd/sssd.conf`,
-/// or a drop-in SSSD reads from `/etc/sssd/conf.d/` (`*.conf`, not hidden). The
+/// or a drop-in SSSD reads from `/etc/sssd/conf.d/` (`*.conf`, not hidden), other
+/// than lgp's own ([`LGP_SSSD_DROP_INS`]). The
 /// SSSD packages write neither, but enable sssd.service (sssd-common's postinst
 /// on Debian and Ubuntu, the preset on the RHEL family) and add `sss` to NSS and
 /// PAM when they are installed, and lgp's own .deb and .rpm install them before
@@ -81,10 +82,15 @@ fn sssd_set_up(sys: &Sys) -> bool {
         || std::fs::read_dir(sys.path("/etc/sssd/conf.d")).is_ok_and(|d| {
             d.flatten().any(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                name.ends_with(".conf") && !name.starts_with('.')
+                name.ends_with(".conf") && !name.starts_with('.') && !LGP_SSSD_DROP_INS.contains(&format!("/etc/sssd/conf.d/{name}").as_str())
             })
         })
 }
+
+/// The drop-ins lgp's own policies write to /etc/sssd/conf.d/, which Local Group
+/// Policy can write before join (or `lgp leave --keep-policy` leave): not the
+/// computer's SSSD setup ([`sssd_set_up`]).
+const LGP_SSSD_DROP_INS: [&str; 2] = [crate::cse::certs::NTAUTH_CONF, crate::cse::logon::FILE];
 
 #[derive(clap::Args, Debug)]
 pub struct JoinArgs {
@@ -1159,10 +1165,15 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     // without `pam` after that does not say what PAM setup did: it failed part
     // way (pam-config), or an older lgp recorded it only with lgp.toml.
     let pam_unknown = js.pam.is_empty() && sys.exists(PAM_ENV_FILE) && !st.files.contains_key(PAM_ENV_FILE);
+    let family = Distro::detect(sys).family;
     let mut warnings = Vec::new();
     restore_pam(sys, &js, &mut warnings, out);
+    if js.pam.is_empty() {
+        // Join set up no PAM, but the package install may have (REV-join-sssd-1).
+        pam_setup::disable_package_profiles(sys, family, js.before.as_ref(), &mut warnings);
+    }
     if pam_unknown {
-        let how = match Distro::detect(sys).family {
+        let how = match family {
             Family::Debian => "`pam-auth-update`",
             Family::RedHat => "`authselect current`",
             Family::Suse => "`pam-config -q`",
@@ -1966,7 +1977,7 @@ mod tests {
     }
 
     /// A cloud VM named lgp-ubu24 with the tools join needs; `adcli info` finds dc1.
-    fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
+    pub(super) fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
         let (d, sys, fake) = testing::sys();
         sys.write_file(HOSTS, CLOUD_HOSTS.as_bytes(), 0o644).unwrap();
         sys.write_file("/proc/sys/kernel/hostname", b"lgp-ubu24\n", 0o644).unwrap();
@@ -1977,7 +1988,7 @@ mod tests {
         (d, sys, fake)
     }
 
-    fn join_args() -> JoinArgs {
+    pub(super) fn join_args() -> JoinArgs {
         JoinArgs {
             domain: "corp.example.com".into(),
             user: "Administrator".into(),

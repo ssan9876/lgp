@@ -171,10 +171,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Ubuntu, the systemd preset on the RHEL family) and adds `sss` to nsswitch.conf (and on
   Debian and Ubuntu the `sss` PAM profile) before `lgp join` runs, so join recorded all
   of it as the computer's own and leave kept it. SSSD now counts as the computer's own
-  only when `/etc/sssd/sssd.conf`, or a `*.conf` drop-in in `/etc/sssd/conf.d/`, existed
-  before the first join attempt; without one, join records SSSD as not enabled and no
-  `sss` entries or `sss` profile, and leave disables SSSD, clears its caches and removes
-  them. This holds also for an SSSD installed by hand but never configured. A computer
+  only when `/etc/sssd/sssd.conf`, or a `*.conf` drop-in in `/etc/sssd/conf.d/` other
+  than lgp's own (`90-lgp-ntauth.conf`, `90-lgp-logon.conf`, which Local Group Policy
+  can write before join), existed before the first join attempt; without one, join
+  records SSSD as not enabled and no `sss` entries or `sss` profile, and leave disables
+  SSSD, clears its caches and removes them. A leave after a failed join on Debian and
+  Ubuntu now also turns off the `sss` PAM profile the package install turned on (it
+  removed `sss` from NSS only). This holds also for an SSSD installed by hand but never configured. A computer
   joined before this fix keeps its old record, and what it says, until it leaves.
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),

@@ -4,7 +4,7 @@
 //! and Ubuntu to PAM) before `lgp join` measures the computer (runs #742, #743).
 //! SSSD counts as the computer's own only with a configuration from before the
 //! first attempt: /etc/sssd/sssd.conf, or a `*.conf` drop-in in /etc/sssd/conf.d/.
-use super::tests::{install_failed_join_retry_leave, own_sssd_conf, Ran, OTHER_DOMAIN_CACHE, ROCKY, UBUNTU};
+use super::tests::{install_failed_join_retry_leave, join_args, joinable, own_sssd_conf, Ran, OTHER_DOMAIN_CACHE, ROCKY, UBUNTU};
 use super::*;
 use crate::sys::testing;
 
@@ -106,7 +106,8 @@ fn rocky_sssd_enabled_by_the_preset_without_a_configuration_is_the_packages() {
 
 /// join-before.json as the first attempt writes it: without a configuration
 /// SSSD is not asked about and the package's `sss` is left out; files in conf.d
-/// SSSD does not read (not `*.conf`, or hidden) are no configuration. A retry
+/// SSSD does not read (not `*.conf`, or hidden), and lgp's own drop-ins, are no
+/// configuration. A retry
 /// reads the file back, not the system.
 #[test]
 fn join_before_records_sssd_only_with_a_configuration() {
@@ -116,6 +117,10 @@ fn join_before_records_sssd_only_with_a_configuration() {
         sys.write_file("/etc/pam.d/common-session", b"session\toptional\tpam_mkhomedir.so\n", 0o644).unwrap();
         sys.write_file("/etc/sssd/conf.d/README", b"drop-ins go here\n", 0o644).unwrap();
         sys.write_file("/etc/sssd/conf.d/.10-site.conf", b"[sssd]\n", 0o600).unwrap();
+        // lgp's own drop-ins, which Local Group Policy can write before join.
+        for own in LGP_SSSD_DROP_INS {
+            sys.write_file(own, b"[pam]\n", 0o600).unwrap();
+        }
         // The fake's `systemctl is-enabled` succeeds: the install enabled SSSD.
         let before = before_first_attempt(&sys, family).unwrap();
         let pam_nss = Before { nsswitch_sss: vec![], pam_profiles: profiles.clone() };
@@ -138,4 +143,52 @@ fn join_before_records_sssd_only_with_a_configuration() {
         let pam_nss = Before { nsswitch_sss: PACKAGE_SSS.map(String::from).to_vec(), pam_profiles: own };
         assert_eq!(before_first_attempt(&sys, family).unwrap(), BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false }, "{family:?}");
     }
+}
+
+/// The review's probe (REV-join-sssd-1): a join on `os_release` after lgp's
+/// package install (and `setup`) fails at `adcli join` (a wrong password), so
+/// it records no PAM setup of its own; then `lgp leave` undoes the failed join.
+/// Returns the commands leave ran.
+fn package_install_failed_join_leave(os_release: &str, setup: fn(&Sys)) -> (tempfile::TempDir, Sys, Vec<String>) {
+    let (d, sys, fake) = joinable();
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    sys.write_file("/etc/os-release", os_release.as_bytes(), 0o644).unwrap();
+    after_the_package(&sys);
+    setup(&sys);
+    // Only a successful join enables it (the fake's default answer is "enabled").
+    fake.respond("systemctl is-enabled --quiet lgp.service", 1, "");
+    fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
+    let err = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("adcli could not join the domain"), "{err}");
+    let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
+    assert!(js.pam.is_empty(), "{js:?}");
+    let joined = fake.commands().len();
+    let revert = LeaveArgs { user: None, password_stdin: false, keep_policy: false };
+    leave(&sys, &revert, &mut std::io::sink()).unwrap();
+    let left = fake.commands().split_off(joined);
+    (d, sys, left)
+}
+
+/// On Ubuntu, leave after that failed join turns off the `sss` PAM profile the
+/// package install turned on, as it takes `sss` out of NSS and disables SSSD.
+#[test]
+fn leave_after_a_failed_join_turns_off_the_packages_sss_pam_profile_on_ubuntu() {
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, |_| ());
+    assert!(left.iter().any(|c| c == "pam-auth-update --disable sss"), "{left:?}");
+    assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
+    assert_eq!(sss_databases(&sys), Vec::<String>::new());
+
+    // Control: with the computer's own sssd.conf, its `sss` profile stays.
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, own_sssd_conf);
+    assert!(!left.iter().any(|c| c.starts_with("pam-auth-update --disable")), "{left:?}");
+    assert_eq!(sss_databases(&sys), PACKAGE_SSS);
+}
+
+/// On Rocky the same leave runs no pam-auth-update (PAM is authselect's, and
+/// the failed join selected nothing), and still disables SSSD.
+#[test]
+fn leave_after_a_failed_join_on_rocky_runs_no_pam_auth_update() {
+    let (_d, _sys, left) = package_install_failed_join_leave(ROCKY, |_| ());
+    assert!(!left.iter().any(|c| c.starts_with("pam-auth-update")), "{left:?}");
+    assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
 }
