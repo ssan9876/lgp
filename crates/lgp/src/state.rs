@@ -380,7 +380,8 @@ pub fn sync_files(
     let dirs_before = state.made_dirs.clone();
 
     let mut local = Vec::new();
-    let result = apply_files(sys, state, owner, desired, &previously, &snapshot, &mut local).and_then(|changed| {
+    let mut touched = BTreeSet::new();
+    let result = apply_files(sys, state, owner, desired, &previously, &snapshot, &mut local, &mut touched).and_then(|changed| {
         if changed {
             if let Some(v) = validate {
                 v()?;
@@ -395,12 +396,28 @@ pub fn sync_files(
             Ok(changed)
         }
         Err(e) => {
+            let mut not_put_back = Vec::new();
             if !sys.dry_run {
-                put_back(sys, &snapshot);
-                // Drop backups taken during this failed attempt.
+                let mut keep = BTreeSet::new();
+                for (p, why) in put_back(sys, &snapshot, &touched) {
+                    // Only a file the snapshot read can fail to be written back.
+                    let Some(Some(f)) = snapshot.get(&p) else { continue };
+                    let taken = state.files.get(&p).filter(|_| !files_before.contains_key(&p)).and_then(|m| m.backup.clone());
+                    let kept = match (keep_copy(sys, &p, f), taken) {
+                        (Ok(k), _) => format!("its content before this sync is in {k}"),
+                        (Err(_), Some(b)) => {
+                            keep.insert(b.clone());
+                            format!("its content before this sync is in {b}")
+                        }
+                        (Err(k), None) => format!("its content before this sync could not be kept: {k:#}"),
+                    };
+                    not_put_back.push(format!("{p} ({why:#}; {kept})"));
+                }
+                // Drop backups taken during this failed attempt, but one that
+                // holds what a file not put back had.
                 for (p, m) in &state.files {
                     if !files_before.contains_key(p) {
-                        if let Some(b) = &m.backup {
+                        if let Some(b) = m.backup.as_ref().filter(|b| !keep.contains(*b)) {
                             let _ = std::fs::remove_file(sys.path(b));
                         }
                     }
@@ -408,30 +425,59 @@ pub fn sync_files(
             }
             state.files = files_before;
             state.made_dirs = dirs_before;
-            Err(e)
+            if not_put_back.is_empty() {
+                Err(e)
+            } else {
+                Err(e.context(format!("could not put back, after a failed sync, {}", not_put_back.join(", "))))
+            }
         }
     }
 }
 
-/// Puts the files of a failed sync back as `snapshot` read them, best effort:
-/// content as it was, but the mode through [`restorable`]. A file someone other
-/// than lgp's user owned (a user's environment file is theirs) goes back with
-/// that owner, given before it takes its name, or, when it cannot be, is removed:
-/// lgp never makes someone's file its own.
-fn put_back(sys: &Sys, snapshot: &Snapshot) {
-    for (p, found) in snapshot {
+/// Where the content of a file a failed sync could not put back is kept.
+const KEPT_DIR: &str = "/var/lib/lgp/kept";
+
+/// Saves `f`, what a failed sync read at `path` and could not write back, under
+/// [`KEPT_DIR`] at a name no file there has yet (a sync never writes there, so
+/// a later one cannot replace it with lgp's content). Returns that name.
+fn keep_copy(sys: &Sys, path: &str, f: &Found) -> Result<String> {
+    let base = format!("{KEPT_DIR}/{}", path.trim_start_matches('/').replace('/', "%"));
+    let name = (0..1000)
+        .map(|i| if i == 0 { base.clone() } else { format!("{base}.{i}") })
+        .find(|n| std::fs::symlink_metadata(sys.path(n)).is_err())
+        .ok_or_else(|| anyhow!("{base} and 999 others like it exist"))?;
+    write_atomic(&sys.path(&name), &f.content, restorable(f.mode))?;
+    Ok(name)
+}
+
+/// Puts the files a failed sync changed (`touched`) back as `snapshot` read
+/// them, best effort: content as it was, but the mode through [`restorable`]:
+/// lgp wrote them. A file the sync did not change is left as it is. A file
+/// someone other than lgp's user owned (a user's environment file is theirs)
+/// goes back with that owner, given before it takes its name. A file that
+/// cannot be written back (lgp is not root and cannot give the owner, a full
+/// disk) is left as the sync made it, never removed: returned, with why.
+fn put_back(sys: &Sys, snapshot: &Snapshot, touched: &BTreeSet<String>) -> Vec<(String, anyhow::Error)> {
+    let mut failed = Vec::new();
+    for p in touched {
+        let Some(found) = snapshot.get(p) else { continue };
         let real = sys.path(p);
         let Some(f) = found else {
             let _ = std::fs::remove_file(&real);
             continue;
         };
         let owner = Some((f.uid, f.gid)).filter(|&o| o != running_as());
-        if crate::sys::write_atomic_as(&real, &f.content, restorable(f.mode), owner).is_err() && owner.is_some() {
-            let _ = std::fs::remove_file(&real);
+        if let Err(e) = crate::sys::write_atomic_as(&real, &f.content, restorable(f.mode), owner) {
+            failed.push((p.clone(), e));
         }
     }
+    failed
 }
 
+/// `touched` is filled as each change lands, not returned at the end: a
+/// failure part way must still say which files to put back, and only those
+/// (a file it did not change keeps its mode, owner and inode).
+#[allow(clippy::too_many_arguments)]
 fn apply_files(
     sys: &Sys,
     state: &mut State,
@@ -440,10 +486,12 @@ fn apply_files(
     previously: &[String],
     snapshot: &Snapshot,
     changes: &mut Vec<String>,
+    touched: &mut BTreeSet<String>,
 ) -> Result<bool> {
     let mut changed = false;
     for d in desired {
         if write_managed(sys, state, owner, d, snapshot.get(&d.path).and_then(Option::as_ref))? {
+            touched.insert(d.path.clone());
             changed = true;
             changes.push(format!("wrote {}", d.path));
         }
@@ -451,6 +499,7 @@ fn apply_files(
     for p in previously {
         if !desired.iter().any(|d| &d.path == p) {
             let restored = release(sys, state, p)?;
+            touched.insert(p.clone());
             changed = true;
             changes.push(if restored { format!("restored original {p}") } else { format!("removed {p}") });
         }
@@ -812,11 +861,11 @@ mod tests {
         assert_eq!(st.owned_by("ssh"), vec!["/etc/a".to_string()]);
     }
 
-    /// rollback-modes: a sync that fails after reading the files puts each one
-    /// back with its content, never with set-uid, set-gid or sticky bits, and a
-    /// file another user owns (their environment file, given to them) comes back
-    /// with that owner, never as lgp's own (removal, when the owner cannot be
-    /// given, is a_file_is_put_back_with_its_owner_or_removed). (Unprivileged, the
+    /// rollback-modes: a sync that fails after writing a file puts it back with
+    /// its content, never with set-uid, set-gid or sticky bits, and a file
+    /// another user owns (their environment file, given to them) comes back with
+    /// that owner, never as lgp's own (when the owner cannot be given, see
+    /// a_file_is_put_back_with_its_owner_or_left_and_kept). (Unprivileged, the
     /// kernel drops the set-uid bit when the file is written, so 0o6777 also
     /// checks the bits it keeps; as root it keeps them all.)
     #[test]
@@ -849,36 +898,154 @@ mod tests {
         }
     }
 
-    /// rollback-modes: a file whose owner cannot be given back (lgp is not root)
-    /// is removed rather than put back as lgp's own; as root it keeps its owner.
+    /// rollback-modes, #144: a file whose owner cannot be given back (lgp is not
+    /// root) is not put back as lgp's own, nor removed: it is left as the sync
+    /// wrote it and named; as root it comes back with its owner.
     #[test]
-    fn a_file_is_put_back_with_its_owner_or_removed() {
+    fn a_file_is_put_back_with_its_owner_or_left_and_kept() {
         use std::os::unix::fs::MetadataExt;
         let (_d, sys, _) = testing::sys();
         let path = "/etc/lgp/user-environment/65534.sh";
         let real = sys.path(path);
+        let touched = BTreeSet::from([path.to_owned()]);
         write_atomic(&real, b"lgp's\n", 0o600).unwrap();
         let theirs = Found { content: b"theirs\n".to_vec(), mode: 0o4755, uid: 65534, gid: 65534 };
-        put_back(&sys, &Snapshot::from([(path.to_owned(), Some(theirs))]));
+        let failed = put_back(&sys, &Snapshot::from([(path.to_owned(), Some(theirs))]), &touched);
         if running_as().0 == 0 {
+            assert!(failed.is_empty(), "{failed:?}");
             let m = std::fs::symlink_metadata(&real).unwrap();
             assert_eq!((m.uid(), m.gid(), m.mode() & 0o7777), (65534, 65534, 0o755));
             assert_eq!(std::fs::read(&real).unwrap(), b"theirs\n");
         } else {
-            assert!(!real.exists(), "not made lgp's own");
+            assert_eq!(failed.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), [path]);
+            assert_eq!(std::fs::read(&real).unwrap(), b"lgp's\n", "left as it was, not removed");
         }
         assert!(std::fs::read_dir(real.parent().unwrap()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("lgp-tmp")));
 
         // lgp's own file comes back as it was, the mode masked.
         let (uid, gid) = running_as();
         let own = Found { content: b"mine\n".to_vec(), mode: 0o1666, uid, gid };
-        put_back(&sys, &Snapshot::from([(path.to_owned(), Some(own))]));
+        assert!(put_back(&sys, &Snapshot::from([(path.to_owned(), Some(own))]), &touched).is_empty());
         assert_eq!(std::fs::read(&real).unwrap(), b"mine\n");
         assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o7777, 0o644);
 
         // Read once: content, mode and owner of the same file.
         let f = read_managed(&sys, path).unwrap().unwrap();
         assert_eq!((f.content.as_slice(), f.mode, f.uid, f.gid), (&b"mine\n"[..], 0o644, uid, gid));
+    }
+
+    /// Makes the next write of `path` fail: a directory with something in it
+    /// at the temp name `write_atomic` cannot remove.
+    fn block_write(sys: &Sys, path: &str) {
+        let p = sys.path(path);
+        let tmp = p.parent().unwrap().join(format!(".{}.lgp-tmp", p.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(tmp.join("x")).unwrap();
+    }
+
+    /// A group the test's user is in besides its own, if it has one: a file
+    /// in that group is one lgp's user can make but does not own as itself.
+    fn other_group() -> Option<u32> {
+        // SAFETY: a null buffer of size 0 asks only for the count.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(n).ok()?];
+        // SAFETY: `groups` holds `n` entries.
+        let n = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
+        groups.truncate(usize::try_from(n).ok()?);
+        groups.into_iter().find(|&g| g != running_as().1)
+    }
+
+    /// REV-rollback-modes-1 (#143): a sync that fails before it writes a file
+    /// leaves that file exactly as it was: its mode (group write, sticky, and as
+    /// root set-gid and set-uid, which an unprivileged write clears anyway, so
+    /// only root tries them), its group, its content and its inode.
+    #[test]
+    fn a_failed_sync_leaves_a_file_it_did_not_write_as_it_was() {
+        use std::os::unix::fs::MetadataExt;
+        let root = running_as().0 == 0;
+        let modes: &[u32] = if root { &[0o664, 0o1777, 0o2755, 0o4755] } else { &[0o664, 0o1777] };
+        for &mode in modes {
+            for group in [None, other_group()].into_iter().collect::<BTreeSet<_>>() {
+                let (_d, sys, _) = testing::sys();
+                std::fs::create_dir_all(sys.path("/etc")).unwrap();
+                let b = sys.path("/etc/b.conf");
+                std::fs::write(&b, "admin's\n").unwrap();
+                if let Some(g) = group {
+                    std::os::unix::fs::lchown(&b, None, Some(g)).unwrap();
+                }
+                std::fs::set_permissions(&b, std::fs::Permissions::from_mode(mode)).unwrap();
+                let before = std::fs::metadata(&b).unwrap();
+                block_write(&sys, "/etc/a.conf");
+
+                let mut st = State::default();
+                let want = [DesiredFile::new("/etc/a.conf", "a\n", 0o644), DesiredFile::new("/etc/b.conf", "policy\n", 0o644)];
+                let err = sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap_err();
+                assert!(!format!("{err:#}").contains("put back"), "{mode:o} {group:?}: nothing to put back: {err:#}");
+                let after = std::fs::metadata(&b).unwrap();
+                let id = |m: &std::fs::Metadata| (m.ino(), m.mode() & 0o7777, m.uid(), m.gid());
+                assert_eq!(id(&after), id(&before), "{mode:o} {group:?}: same inode, mode and owner");
+                assert_eq!(std::fs::read_to_string(&b).unwrap(), "admin's\n");
+                assert!(st.files.is_empty());
+                assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).into_iter().flatten().next().is_none(), "no backup left");
+            }
+        }
+    }
+
+    /// REV-rollback-modes-3 (#144): a file the failed sync wrote and cannot put
+    /// back (its write fails) is not removed: it stays as the sync wrote it, the
+    /// error names it and where its content from before is, and that copy holds
+    /// it. As root the file is another user's (the case #144 removed); without
+    /// root, in another group of the test's user when it has one.
+    #[test]
+    fn a_file_that_cannot_be_put_back_is_kept_and_named() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        let b = sys.path("/etc/b.conf");
+        std::fs::write(&b, "admin's\n").unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o640)).unwrap();
+        if running_as().0 == 0 {
+            std::os::unix::fs::lchown(&b, Some(65534), Some(65534)).unwrap();
+        } else if let Some(g) = other_group() {
+            std::os::unix::fs::lchown(&b, None, Some(g)).unwrap();
+        }
+
+        let mut st = State::default();
+        let want = [DesiredFile::new("/etc/b.conf", "policy\n", 0o644)];
+        let fail = || -> Result<()> {
+            block_write(&sys, "/etc/b.conf");
+            bail!("a later step failed")
+        };
+        let err = format!("{:#}", sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), Some(&fail)).unwrap_err());
+        let kept = format!("{KEPT_DIR}/etc%b.conf");
+        assert!(err.contains("/etc/b.conf") && err.contains(&kept) && err.contains("a later step failed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "policy\n", "left as the sync wrote it, not removed");
+        assert_eq!(std::fs::read_to_string(sys.path(&kept)).unwrap(), "admin's\n");
+        assert_eq!(std::fs::metadata(sys.path(&kept)).unwrap().mode() & 0o7777, 0o640);
+        assert!(st.files.is_empty());
+        assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none(), "the attempt's backup dropped: the copy is kept");
+
+        // A second failure keeps its own copy: the first is never replaced.
+        std::fs::remove_dir_all(sys.path("/etc/.b.conf.lgp-tmp")).unwrap();
+        let err = format!(
+            "{:#}",
+            sync_files(&sys, &mut st, "messages", &[DesiredFile::new("/etc/b.conf", "other\n", 0o644)], &mut Vec::new(), Some(&fail)).unwrap_err()
+        );
+        assert!(err.contains(&format!("{kept}.1")), "{err}");
+        assert_eq!(std::fs::read_to_string(sys.path(&kept)).unwrap(), "admin's\n");
+        assert_eq!(std::fs::read_to_string(sys.path(format!("{kept}.1"))).unwrap(), "policy\n");
+
+        // When no copy can be made either, the backup this attempt took is kept and named.
+        std::fs::remove_dir_all(sys.path("/etc/.b.conf.lgp-tmp")).unwrap();
+        let fail_both = || -> Result<()> {
+            block_write(&sys, "/etc/b.conf");
+            block_write(&sys, &format!("{kept}.2"));
+            bail!("a later step failed")
+        };
+        let want = [DesiredFile::new("/etc/b.conf", "third\n", 0o644)];
+        let err = format!("{:#}", sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), Some(&fail_both)).unwrap_err());
+        let saved = backup_path("/etc/b.conf");
+        assert!(err.contains(&format!("is in {saved}")), "{err}");
+        assert_eq!(std::fs::read_to_string(sys.path(&saved)).unwrap(), "other\n");
     }
 
     /// rollback-modes: an original lgp saved and restores comes back without

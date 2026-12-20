@@ -235,9 +235,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the files it was changing. It no longer restores set-uid, set-gid or sticky bits or
   group and other write permission, from those files or from the originals it saved, and
   a file another user owns (a user's environment variable file) comes back with that
-  owner, or is removed, rather than recreated as root. What is put back comes from the
+  owner rather than recreated as root. What is put back comes from the
   same read that decides the write, and a link at a managed path is followed only when
   root made it.
+  Only the files the failed step had already written are put back: one it never wrote
+  keeps its mode, owner and inode. A file that cannot be written back is left as it is,
+  never removed, and the error names it and where its earlier content was saved
+  (`/var/lib/lgp/kept`).
 - **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed
   (nothing provides `authselect`; `krb5-workstation` and `openldap-clients` have other
   names there). Its dependencies now name both families' packages with rpm's rich
