@@ -847,3 +847,43 @@ fn a_join_run_during_join_waits_for_it_then_says_already_joined() {
     assert_eq!(read(&sys), joined, "the second join changed the computer");
     assert_eq!(fake.commands().len(), ran, "the second join ran {:?}", &fake.commands()[ran..]);
 }
+
+/// Leave of a failed join holds the refresh lock for all it puts back: while a
+/// refresh holds the lock, it runs no command (`pam-auth-update`, `systemctl`)
+/// and changes no file, and every command it then runs (its check of lgp.service,
+/// taking lgp out of PAM, stopping SSSD) runs with the lock held.
+#[test]
+fn leave_after_a_failed_join_puts_nothing_back_without_the_refresh_lock() {
+    type Seen = std::sync::Mutex<Vec<(String, bool)>>;
+    let (d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+    failed_join(&sys, at_sssd, &fake);
+    let files = [units::DEBIAN_PAM_PROFILE_PATH, HOSTS, "/etc/krb5.conf", "/etc/sssd/sssd.conf", state::STATE_FILE, PENDING_BEFORE];
+    let read = |sys: &Sys| files.map(|p| sys.read_opt(p).unwrap());
+    let failed = read(&sys);
+    let ran = fake.commands().len();
+    let seen = std::sync::Arc::<Seen>::default();
+    let (r, f, s) = (d.path().to_path_buf(), fake.clone(), seen.clone());
+    fake.on_run("", move || {
+        let cmd = f.commands().last().cloned().unwrap_or_default();
+        let (_, refresh) = locks_free(&Sys::new(r.clone(), false, Box::new(f.clone())));
+        s.lock().unwrap().push((cmd, refresh));
+    });
+
+    let refresh = crate::engine::lock(&sys).unwrap();
+    let other = Sys::new(d.path().to_path_buf(), false, Box::new(fake.clone()));
+    let leaving = std::thread::spawn(move || leave(&other, &REVERT, &mut std::io::sink()));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!leaving.is_finished(), "leave ran without the refresh lock");
+    assert_eq!(fake.commands().len(), ran, "leave ran commands without the refresh lock: {:?}", &fake.commands()[ran..]);
+    assert_eq!(read(&sys), failed, "leave changed files without the refresh lock");
+    drop(refresh);
+    joined_within(leaving, 60, "leave").unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|(c, _)| c.starts_with("pam-auth-update --remove lgp")), "{seen:?}");
+    for (cmd, refresh_free) in &seen {
+        assert!(!refresh_free, "leave ran `{cmd}` without the refresh lock");
+    }
+    assert_ne!(read(&sys), failed, "leave put nothing back");
+}
