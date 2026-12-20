@@ -296,6 +296,22 @@ fn ac2_unknown_mode_changes_nothing() {
     assert!(h.fake.commands().is_empty());
 }
 
+/// REV-result-value-names-1 AC1 (issue #172): a mode the policy does not define
+/// is ignored with a warning, and the result shows it as stored, not as the
+/// default "enforcing" that was never applied.
+#[test]
+fn enum_stored_ac1_an_unknown_mode_is_reported_as_stored() {
+    let mut h = rocky(false, ROCKY_CONFIG);
+    h.enable("SelinuxMode", &[("Mode", Val::Str("disabled"))]);
+    let r = h.run(&MacMode);
+    assert!(r.warnings[0].contains("unknown mode \"disabled\""), "{r:?}");
+    assert!(h.fake.commands().is_empty(), "{:?}", h.fake.commands());
+    let s = lgp_core::defs::Settings::new(lgp_core::defs::Definitions::builtin(), &h.reg);
+    let sum = s.policy("SelinuxMode").summary();
+    assert_eq!(sum.values_by_name["SelinuxMode_Mode"], lgp_core::defs::SettingValue::Text("disabled".into()));
+    assert_eq!(sum.values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["disabled"]);
+}
+
 // ------------------------------------------------------------------ AppArmor
 
 /// AC3: [usr.sbin.cupsd] creates the force-complain symlink and reloads that profile
