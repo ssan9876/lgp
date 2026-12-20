@@ -368,8 +368,15 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 
 /// Joins this computer to `args.domain`, printing its progress on `out`.
 /// `args.dc` serves the join and its first refresh only ([`crate::ad::join_dc`]);
-/// it is never written to lgp.toml.
+/// it is never written to lgp.toml. Under the refresh lock from before it
+/// judges whether the computer is joined or a failed attempt's record is there
+/// until lgp.toml is written and [`PENDING_BEFORE`] removed: a leave run
+/// meanwhile waits, then finds lgp.toml and leaves normally (#142). Nothing
+/// under the lock takes it again (flock is per open file: that would wait
+/// forever); it is released before lgp.service starts, whose first refresh
+/// (`lgp update`) takes it.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
+    let lock = crate::engine::lock(sys)?;
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
     }
@@ -524,6 +531,9 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
     }
+    // The computer is joined: a leave waiting for the lock finds lgp.toml. Before
+    // lgp.service starts, whose ExecStartPre (`lgp update`) takes the lock.
+    drop(lock);
 
     // The first refresh (another process, below) reads from the domain
     // controller the account was just created on: the others may not have it yet.
@@ -1097,7 +1107,8 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
 /// removes, is still there, and no successful join's Group Policy shows
 /// ([`domain_policy_applied`]); any other record (lgp.toml removed by hand from
 /// a joined computer) is refused, and no record is not joined, as before. Under
-/// the refresh lock, as leave, leave puts back what the record says the attempt
+/// the refresh lock, as leave (a join in progress holds it, and once it has
+/// written lgp.toml this is a normal [`leave`]), leave puts back what the record says the attempt
 /// changed, through leave's own steps: PAM and NSS, SSSD, join's files and the
 /// /etc/hosts line, the keytab; then removes the record and [`PENDING_BEFORE`].
 /// A failed join applied no Group Policy (its first refresh starts after
@@ -1113,7 +1124,12 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
         return Config::require(sys).map(drop);
     }
     // No refresh runs while join's changes are put back (a logon's PAM hook, Local Group Policy).
-    let _lock = crate::engine::lock(sys)?;
+    let lock = crate::engine::lock(sys)?;
+    // After the lock: a join in progress held it, and now it has written lgp.toml (#142).
+    if Config::load(sys)?.is_some() {
+        drop(lock);
+        return leave(sys, args, out);
+    }
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
     let successful = if sys.exists(PENDING_BEFORE) { domain_policy_applied(sys) } else { Some(format!("{PENDING_BEFORE} is gone")) };

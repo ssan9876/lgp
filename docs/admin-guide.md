@@ -145,6 +145,13 @@ set up PAM (PAM setup failed part way, as `pam-config -a` can on SUSE, or an old
 wrote the record), leave says `PAM may be partly set up by join: check it with ...`,
 naming `pam-auth-update`, `authselect current` or `pam-config -q`.
 
+`lgp leave` waits for a join or refresh in progress. `lgp join` holds the refresh lock
+from its start until it has written `lgp.toml`, and releases it before it starts
+`lgp.service` (whose first refresh takes it); a join started during a refresh waits
+for it. So a leave run while a join is still going finds `lgp.toml` once the join has
+it, and leaves the computer as any joined one: it never undoes a join in progress as a
+failed one.
+
 A successful join removes `join-before.json`. So when `lgp.toml` is missing but join's
 record is a successful join's, leave changes nothing and fails, saying why: there is no
 `join-before.json`, the last computer result (`/var/lib/lgp/rsop/machine.json`)

@@ -504,3 +504,125 @@ fn keytab_principals_reads_adclis_entries_and_skips_holes() {
     cut.truncate(cut.len() - 3);
     assert_eq!(keytab_principals(&cut).len(), 1);
 }
+
+/// Waits up to `secs` for `thread` to end; panics, naming `what`, when it does not.
+fn joined_within<T>(thread: std::thread::JoinHandle<T>, secs: u64, what: &str) -> T {
+    let start = std::time::Instant::now();
+    while !thread.is_finished() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(secs), "{what} did not end within {secs} seconds");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    thread.join().unwrap()
+}
+
+/// Whether another lgp could take the refresh lock now (without waiting).
+fn lock_is_free(root: &std::path::Path, fake: &testing::FakeRunner) -> bool {
+    let other = Sys::new(root.to_path_buf(), false, Box::new(fake.clone()));
+    crate::engine::lock_within(&other, Some(std::time::Duration::ZERO)).is_ok()
+}
+
+type Left = std::thread::JoinHandle<(Result<()>, String)>;
+
+/// Starts `lgp leave` as another process would, on a thread, and checks that it
+/// waits (join holds the refresh lock).
+fn start_waiting_leave(root: &std::path::Path, fake: &testing::FakeRunner) -> Left {
+    let other = Sys::new(root.to_path_buf(), false, Box::new(fake.clone()));
+    let thread = std::thread::spawn(move || leave_text(&other, &REVERT));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!thread.is_finished(), "leave ran while join was in progress: {:?}", thread.join().unwrap().1);
+    thread
+}
+
+/// Issue #142 (run #719): a second `lgp leave` process run while join was between
+/// `adcli join` and lgp.toml (here at `systemctl enable sssd`) undid the attempt
+/// as a failed join's (keytab and sssd.conf removed, krb5.conf and /etc/hosts put
+/// back), and join then said "Joined". Join holds the refresh lock until lgp.toml
+/// is written: the leave waits, then finds the computer joined and leaves it as
+/// any joined computer, never through the failed-join path.
+#[test]
+fn a_leave_run_during_join_waits_for_it_then_leaves_normally() {
+    use std::sync::{Arc, Mutex};
+    let (d, sys, fake) = joinable();
+    adcli_writes_the_keytab(&sys, &fake);
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    let root = d.path().to_path_buf();
+    let leaving: Arc<Mutex<Option<Left>>> = Arc::default();
+    let left: Arc<Mutex<Option<(Result<()>, String)>>> = Arc::default();
+    // What the leave found once it had the lock (its first command, on a joined computer).
+    let found: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
+
+    let (r, f, l) = (root.clone(), fake.clone(), leaving.clone());
+    let once = std::sync::Once::new();
+    fake.on_run("systemctl enable sssd", move || {
+        once.call_once(|| *l.lock().unwrap() = Some(start_waiting_leave(&r, &f)));
+    });
+    let (r, f, seen) = (root.clone(), fake.clone(), found.clone());
+    fake.on_run("systemctl stop lgp.service", move || {
+        let s = Sys::new(r.clone(), false, Box::new(f.clone()));
+        *seen.lock().unwrap() = vec![
+            ("lgp.toml", s.exists(crate::config::CONFIG_PATH)),
+            ("the keytab", s.exists("/etc/krb5.keytab")),
+            ("sssd.conf", s.exists("/etc/sssd/sssd.conf")),
+            ("join's krb5.conf", std::fs::read_to_string(s.path("/etc/krb5.conf")).unwrap() != OWN_KRB5),
+            ("the hosts line", std::fs::read_to_string(s.path(HOSTS)).unwrap().contains("lgp-ubu24.corp.example.com")),
+            ("no join-before.json", !s.exists(PENDING_BEFORE)),
+        ];
+    });
+    // The leave waiting since `systemctl enable sssd` has the lock by now, and
+    // ends: join released it before lgp.service starts.
+    let (l, done) = (leaving.clone(), left.clone());
+    fake.on_run("systemctl start lgp.service", move || {
+        let thread = l.lock().unwrap().take().expect("the leave was started");
+        *done.lock().unwrap() = Some(joined_within(thread, 60, "the leave waiting for join"));
+    });
+
+    let mut out = Vec::new();
+    join(&sys, &args(), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("Joined corp.example.com as LGP-UBU24$."), "{out}");
+    let found = found.lock().unwrap().clone();
+    assert_eq!(found.len(), 6, "the leave did not run a normal leave");
+    for (what, there) in found {
+        assert!(there, "the leave took the lock before join had finished: {what} missing");
+    }
+    let (result, left_out) = left.lock().unwrap().take().expect("the leave ended");
+    result.unwrap();
+    assert!(!left_out.contains("failed `lgp join`"), "{left_out}");
+    assert!(left_out.contains("==> Reverting Group Policy settings\n"), "{left_out}");
+    // Left, as a joined computer: nothing of join's is kept.
+    assert!(Config::load(&sys).unwrap().is_none());
+    assert!(!sys.exists("/etc/krb5.keytab") && !sys.exists("/etc/sssd/sssd.conf"), "{left_out}");
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+    assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
+    assert!(!sys.exists(PENDING_BEFORE) && !State::load(&sys).unwrap().cse.contains_key(OWNER));
+    assert_eq!(format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err()), NOT_JOINED);
+}
+
+/// Join holds the refresh lock while it changes the computer and releases it
+/// before `systemctl start lgp.service`, whose ExecStartPre (`lgp update`) takes
+/// it: held there, the start would wait for join and join for the start.
+#[test]
+fn join_releases_the_refresh_lock_before_lgp_service_starts() {
+    use std::sync::{Arc, Mutex};
+    let (d, sys, fake) = joinable();
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    let root = d.path().to_path_buf();
+    let free: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
+    for at in ["adcli join", "systemctl restart sssd", "systemctl daemon-reload", "systemctl start lgp.service"] {
+        let (r, f, free) = (root.clone(), fake.clone(), free.clone());
+        fake.on_run(at, move || free.lock().unwrap().push((at, lock_is_free(&r, &f))));
+    }
+    let thread = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let joined = join(&sys, &args(), &mut out);
+        (joined, String::from_utf8(out).unwrap())
+    });
+    let (joined, out) = joined_within(thread, 60, "join");
+    joined.unwrap();
+    assert!(out.contains("Joined corp.example.com as LGP-UBU24$."), "{out}");
+    assert_eq!(
+        *free.lock().unwrap(),
+        [("adcli join", false), ("systemctl restart sssd", false), ("systemctl daemon-reload", true), ("systemctl start lgp.service", true)]
+    );
+    assert!(lock_is_free(&root, &fake), "join kept the refresh lock");
+}

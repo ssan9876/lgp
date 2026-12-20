@@ -113,6 +113,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A leave during a join no longer undoes it** ([#142](https://github.com/ssan9876/lgp/issues/142)):
+  an `lgp leave` run while `lgp join` was between `adcli join` and writing
+  `/etc/lgp/lgp.toml` took the failed-join path: it removed the keytab and `sssd.conf`
+  and put `krb5.conf` and `/etc/hosts` back, and join then said "Joined". join now
+  holds the refresh lock until it has written `lgp.toml` (it releases it before it
+  starts `lgp.service`), so the leave waits, then leaves the joined computer as any
+  leave does.
 - **`lgp leave` undoes a failed join** ([#84](https://github.com/ssan9876/lgp/issues/84)):
   a join that failed before it wrote `/etc/lgp/lgp.toml` (for example at the binary
   install, or at `systemctl restart sssd`) left `/etc/hosts`, `/etc/krb5.conf`, SSSD and
