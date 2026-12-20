@@ -360,6 +360,7 @@ such a file.
 | `/var/cache/lgp/gpo/{GUID}/` | Each applied GPO's SYSVOL folder, downloaded once per version (`.lgp-version` marks the version); a GPO of another domain of the forest in `{GUID}@DOMAIN/` |
 | `/var/cache/lgp/gpp-files/` | Files preferences' downloads, emptied after each item |
 | `/run/lgp-refresh.lock` | The refresh lock (`flock`). `/run/lgp.lock`, the lock of lgp 0.1.0-alpha.8 and earlier, is taken too, so an older lgp still running during an upgrade waits |
+| `/run/lgp-join.lock` | The join lock (`flock`, made as the refresh lock: 0600, root's, never deleted): `lgp join` and `lgp leave` each hold it for their whole run, before the refresh lock; no refresh takes it |
 | `/run/lgp/` | `sessions/`, `logon-pending/`, `drives/`, `verify/`, `preferred-dc.json` (the preferred domain controller's last failure), `join-dc` (0600: the domain controller `lgp join --dc` used, taken and removed by the first computer refresh; ignored and removed when older than 10 minutes or about another domain; removed by `lgp leave`): runtime state, gone at reboot |
 
 The cache may be deleted at any time: the next refresh downloads again. The layout of

@@ -153,6 +153,22 @@ set up PAM (PAM setup failed part way, as `pam-config -a` can on SUSE, or an old
 wrote the record), leave says `PAM may be partly set up by join: check it with ...`,
 naming `pam-auth-update`, `authselect current` or `pam-config -q`.
 
+`lgp leave`, of a joined computer or of a failed join, waits for a join, another leave
+or a refresh in progress. When a join or leave still holds `/run/lgp-join.lock` after a
+second, it says ``Waiting for another `lgp join` or `lgp leave` to finish (/run/lgp-join.lock)``. `lgp join` and `lgp leave` each hold
+that lock for their whole run (join through the start of `lgp.service` and its last
+line). Neither holds the refresh lock while it asks for the password or installs
+packages, so a logon is not held up by them. Join holds it while it changes lgp's state
+and join's files, and releases it before it starts `lgp.service`, whose first refresh
+takes it. Leave of a joined computer holds it from just before it stops `lgp.service`
+until lgp's PAM hook is removed; leave of a failed join holds it while it puts back what
+the join changed. A join started during a join or leave waits for it too (and then says the computer
+is already joined, if it is), and waits for a refresh in progress before it changes
+lgp's state or join's files. So a leave run while a join is still going
+starts only once the join has finished: it leaves a successful join as any joined
+computer (`lgp.service` disabled, nothing of join's kept), and undoes a failed one as
+above; it never takes a join in progress for a failed one, or for no join.
+
 A successful join removes `join-before.json`. So when `lgp.toml` is missing but join's
 record is a successful join's, leave changes nothing and fails, saying why: there is no
 `join-before.json`, the last computer result (`/var/lib/lgp/rsop/machine.json`)

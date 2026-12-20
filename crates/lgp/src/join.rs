@@ -161,6 +161,14 @@ macro_rules! say {
     };
 }
 
+/// Takes the join lock ([`crate::engine::JOIN_LOCK`]) for a join or leave,
+/// saying on `out` that it waits when another join or leave holds it.
+fn join_lock(sys: &Sys, out: &mut dyn Write) -> Result<crate::engine::JoinLock> {
+    crate::engine::join_lock(sys, &mut || {
+        say!(out, "Waiting for another `lgp join` or `lgp leave` to finish ({})", crate::engine::JOIN_LOCK);
+    })
+}
+
 fn step(out: &mut dyn Write, msg: &str) {
     say!(out, "==> {msg}");
 }
@@ -389,7 +397,20 @@ fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
     Ok(JoinState { keytab_existed: before.keytab_existed, sssd_was_enabled: before.sssd_was_enabled, before: Some(before.pam_nss), ..Default::default() })
 }
 
+/// Tests: what reading the password does instead, on this thread (a prompt
+/// that blocks until the test lets it go).
+#[cfg(test)]
+type PasswordRead = Box<dyn Fn() -> Result<String>>;
+#[cfg(test)]
+thread_local! {
+    static READ_PASSWORD: std::cell::RefCell<Option<PasswordRead>> = const { std::cell::RefCell::new(None) };
+}
+
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
+    #[cfg(test)]
+    if let Some(read) = READ_PASSWORD.with(|r| r.borrow().as_ref().map(|read| read())) {
+        return read;
+    }
     if from_stdin {
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line)?;
@@ -401,8 +422,20 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 
 /// Joins this computer to `args.domain`, printing its progress on `out`.
 /// `args.dc` serves the join and its first refresh only ([`crate::ad::join_dc`]);
-/// it is never written to lgp.toml.
+/// it is never written to lgp.toml. Under the join lock for its whole run, from
+/// before it judges whether the computer is joined or a failed attempt's record
+/// is there: a leave or another join run meanwhile waits for it (#142); only join
+/// and leave create or remove lgp.toml and join's record. Under the refresh lock
+/// as well from when it loads the state to change it (after the password prompt
+/// and the package install, so a logon is not held up by them) until lgp.toml is
+/// written and [`PENDING_BEFORE`] removed. Before that it changes nothing a
+/// refresh reads or writes: it reads files written whole (lgp.toml, the state)
+/// and writes only [`PENDING_BEFORE`], which refreshes never read. Nothing under
+/// the refresh lock takes it again (flock is per open file: that would wait
+/// forever); it is released before lgp.service starts, whose first refresh
+/// (`lgp update`) takes it.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
+    let _joining = join_lock(sys, out)?;
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
     }
@@ -454,6 +487,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
 
     let user = login_name(&args.user);
     let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
+    // From here join changes the state and the files a refresh reads.
+    let lock = crate::engine::lock(sys)?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
     save_record(sys, &mut st, &js)?;
@@ -557,6 +592,9 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
     }
+    // Before lgp.service starts, whose ExecStartPre (`lgp update`) takes the
+    // refresh lock. The join lock is held to the end: a leave waits for all of it.
+    drop(lock);
 
     // The first refresh (another process, below) reads from the domain
     // controller the account was just created on: the others may not have it yet.
@@ -863,17 +901,24 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// local leave still finishes (lgp.toml is not kept for a retry, which would
 /// make lgp think the computer is still joined), a warning says how to delete
 /// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
-/// failed join ([`leave_failed_join`]).
+/// failed join ([`leave_failed_join`]). A join or leave in progress is waited
+/// for first (the join lock, #142); the refresh lock is taken only after the
+/// password is read.
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
+    // A join or leave in progress is waited for, all of it (#142): lgp.toml and
+    // join's record are read under the join lock (only join and leave create or
+    // remove them), so a join half done is never taken for a failed one, nor for
+    // no join.
+    let _joining = join_lock(sys, out)?;
     let Some(cfg) = Config::load(sys)? else {
         return leave_failed_join(sys, args, out);
     };
     readable_record(sys)?;
+    // Before the refresh lock: a logon is not held up while the admin types.
     let password = match &args.user {
         Some(u) => Some(read_password(&format!("Password for {}@{}: ", login_name(u), cfg.realm), args.password_stdin)?),
         None => None,
     };
-
     // The refresh lock is held from before the daemon stops until lgp's PAM hook
     // is gone: no refresh (the daemon's background refresh of a logged-on user
     // waiting for the lock, a logon) can write policy back after the revert. The
@@ -1130,7 +1175,8 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
 /// removes, is still there, and no successful join's Group Policy shows
 /// ([`domain_policy_applied`]); any other record (lgp.toml removed by hand from
 /// a joined computer) is refused, and no record is not joined, as before. Under
-/// the refresh lock, as leave, leave puts back what the record says the attempt
+/// the join lock, which [`leave`] took before it read lgp.toml (a join in
+/// progress holds it), and the refresh lock, leave puts back what the record says the attempt
 /// changed, through leave's own steps: PAM and NSS, SSSD, join's files and the
 /// /etc/hosts line, the keytab; then removes the record and [`PENDING_BEFORE`].
 /// A failed join applied no Group Policy (its first refresh starts after
