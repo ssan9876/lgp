@@ -207,14 +207,21 @@ pub struct JoinLock {
 }
 
 /// Takes [`JOIN_LOCK`], waiting as long as another join or leave holds it;
-/// `waiting` is called once first when one does, to say so.
+/// `waiting` is called once when it is still held after a second, to say so. Not
+/// at once: a lock held only for a moment (by a child forked while its holder
+/// had it, until the child execs; bug #6) is not worth a line.
 pub fn join_lock(sys: &Sys, waiting: &mut dyn FnMut()) -> Result<JoinLock> {
     let p = sys.path(JOIN_LOCK);
     let file = open_lock(&p)?;
     let lock = |flags| flock(&file, flags).with_context(|| format!("cannot lock {}", p.display()));
-    if !lock(libc::LOCK_EX | libc::LOCK_NB)? {
-        waiting();
-        lock(libc::LOCK_EX)?;
+    let start = std::time::Instant::now();
+    while !lock(libc::LOCK_EX | libc::LOCK_NB)? {
+        if start.elapsed() >= std::time::Duration::from_secs(1) {
+            waiting();
+            lock(libc::LOCK_EX)?;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     Ok(JoinLock { _file: file })
 }

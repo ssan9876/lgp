@@ -146,8 +146,8 @@ wrote the record), leave says `PAM may be partly set up by join: check it with .
 naming `pam-auth-update`, `authselect current` or `pam-config -q`.
 
 `lgp leave`, of a joined computer or of a failed join, waits for a join, another leave
-or a refresh in progress. While a join or leave holds `/run/lgp-join.lock` it first says
-``Waiting for another `lgp join` or `lgp leave` to finish (/run/lgp-join.lock)``. `lgp join` and `lgp leave` each hold
+or a refresh in progress. When a join or leave still holds `/run/lgp-join.lock` after a
+second, it says ``Waiting for another `lgp join` or `lgp leave` to finish (/run/lgp-join.lock)``. `lgp join` and `lgp leave` each hold
 that lock for their whole run (join through the start of `lgp.service` and its last
 line), and the refresh lock while they change the computer; join releases the refresh
 lock before it starts `lgp.service`, whose first refresh takes it. A join started during

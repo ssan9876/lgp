@@ -562,20 +562,33 @@ impl Write for SharedOut {
     }
 }
 
-/// What a leave returned and printed.
-type LeaveText = (Result<()>, String);
-type Left = std::thread::JoinHandle<LeaveText>;
+/// A leave running on a thread, and what it has printed so far.
+type Left = (std::thread::JoinHandle<Result<()>>, SharedOut);
 /// A leave started during join: whether join's record was there then, and the leave.
 type Started = std::sync::Mutex<Option<(bool, Left)>>;
 
 /// Starts `lgp leave` as another process would, on a thread, and checks that it
-/// waits (join holds the join lock).
+/// waits (join holds the join lock) and says so, without doing anything else.
 fn start_waiting_leave(root: &std::path::Path, fake: &testing::FakeRunner) -> Left {
     let other = Sys::new(root.to_path_buf(), false, Box::new(fake.clone()));
-    let thread = std::thread::spawn(move || leave_text(&other, &REVERT));
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(!thread.is_finished(), "leave ran while join was in progress: {:?}", thread.join().unwrap().1);
-    thread
+    let out = SharedOut::default();
+    let mut o = out.clone();
+    let thread = std::thread::spawn(move || leave(&other, &REVERT, &mut o));
+    let start = std::time::Instant::now();
+    while !out.text().starts_with(WAITING) {
+        assert!(!thread.is_finished(), "leave ran while join was in progress: {}", out.text());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "leave did not say it waits: {}", out.text());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!thread.is_finished() && out.text() == WAITING, "leave ran while join was in progress: {}", out.text());
+    (thread, out)
+}
+
+/// Waits for a leave started by [`start_waiting_leave`]; returns its result and output.
+fn left_within((thread, out): Left) -> (Result<()>, String) {
+    let left = joined_within(thread, 60, "the leave waiting for join");
+    (left, out.text())
 }
 
 /// Starts a second `lgp leave` (as another process, on a thread) at join's
@@ -620,8 +633,8 @@ fn leave_during_join(at: &'static str) -> bool {
     });
 
     join_on_a_thread(d.path(), &fake, joining.clone()).unwrap();
-    let (recorded, thread) = started.lock().unwrap().take().unwrap_or_else(|| panic!("join ran no `{at}`"));
-    let (left, out) = joined_within(thread, 60, "the leave waiting for join");
+    let (recorded, leaving) = started.lock().unwrap().take().unwrap_or_else(|| panic!("join ran no `{at}`"));
+    let (left, out) = left_within(leaving);
     let joined = joining.text();
     assert!(joined.contains("\nJoined corp.example.com as LGP-UBU24$.\n"), "{joined}");
     assert_eq!(acted.lock().unwrap().as_deref(), Some(joined.as_str()), "the leave started at `{at}` acted before join had finished");
@@ -665,8 +678,8 @@ fn a_leave_run_during_a_join_that_fails_waits_then_undoes_it() {
     at_sssd(&sys, &fake);
     let err = format!("{:#}", join_on_a_thread(d.path(), &fake, std::io::sink()).unwrap_err());
     assert!(err.contains("systemctl restart sssd"), "{err}");
-    let (_, thread) = started.lock().unwrap().take().expect("the leave was started");
-    let (left, out) = joined_within(thread, 60, "the leave waiting for join");
+    let (_, leaving) = started.lock().unwrap().take().expect("the leave was started");
+    let (left, out) = left_within(leaving);
     left.unwrap();
     let out = out.strip_prefix(WAITING).unwrap_or_else(|| panic!("{out}"));
     assert_undone(&sys, out);
