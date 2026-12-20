@@ -113,6 +113,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` undoes a failed join** ([#84](https://github.com/ssan9876/lgp/issues/84)):
+  a join that failed before it wrote `/etc/lgp/lgp.toml` (for example at the binary
+  install, or at `systemctl restart sssd`) left `/etc/hosts`, `/etc/krb5.conf`, SSSD and
+  PAM as it had changed them, and `lgp leave` refused to run ("this computer is not
+  joined to a domain") until a later join succeeded. leave now puts back what join's
+  record of the failed attempt says it changed: PAM and NSS (the authselect profile
+  from before join included), the `/etc/hosts` line, `krb5.conf`, `sssd.conf` and the
+  units from their backups, SSSD enabled or not as before, and the keytab when the
+  attempt made it; then it removes the record and `/var/lib/lgp/join-before.json`, so
+  a second leave says "not joined" again. It holds the refresh lock meanwhile, and
+  reverts no Group Policy: a failed join has applied none. Only a failed join's record
+  is undone: with no `join-before.json` (a successful join removes it), or with signs of
+  a successful join (a computer result that applied a GPO or does not read, cached
+  GPOs, an enabled `lgp.service`), leave changes nothing and says to put `lgp.toml`
+  back or to join again and then leave. It
+  cannot delete the computer account without `lgp.toml`: when the attempt got past
+  `adcli join` or wrote the keytab, a warning names the account with the commands that
+  delete it by hand, and `lgp leave -U` then exits 1. A record that does not say how join
+  set up PAM (PAM setup failed part way, or an older lgp wrote it) gets a warning to
+  check PAM, with the command. On Debian and Ubuntu join also records
+  that it ran `pam-auth-update` as soon as it has, not only once `lgp.toml` is written,
+  so this leave takes SSSD and lgp out of PAM. With no record and no `lgp.toml`, leave
+  still says "not joined".
 - **`lgp leave` on RHEL-family computers gives back the authselect profile after a
   failed join and its retry** ([#83](https://github.com/ssan9876/lgp/issues/83)): a
   join that failed after it selected lgp's profile (`custom/lgp`), for example at
