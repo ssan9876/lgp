@@ -192,6 +192,40 @@ pub fn lock_within(sys: &Sys, timeout: Option<std::time::Duration>) -> Result<Re
     Ok(RefreshLock { _file: file, _old: None })
 }
 
+/// Serializes `lgp join` and `lgp leave` (#142): each holds it for its whole run
+/// (join through the start of lgp.service and its last line), so a leave never
+/// finds a join half done, nor a join a leave. Always taken before [`LOCK`],
+/// and never by a refresh (the daemon, `lgp update`, a logon): lgp.service's
+/// first refresh, which join starts while holding this, takes only [`LOCK`].
+/// Made and checked as [`LOCK`] is.
+pub const JOIN_LOCK: &str = "/run/lgp-join.lock";
+
+/// Held while a join or leave runs ([`JOIN_LOCK`]).
+#[derive(Debug)]
+pub struct JoinLock {
+    _file: std::fs::File,
+}
+
+/// Takes [`JOIN_LOCK`], waiting as long as another join or leave holds it;
+/// `waiting` is called once when it is still held after a second, to say so. Not
+/// at once: a lock held only for a moment (by a child forked while its holder
+/// had it, until the child execs; bug #6) is not worth a line.
+pub fn join_lock(sys: &Sys, waiting: &mut dyn FnMut()) -> Result<JoinLock> {
+    let p = sys.path(JOIN_LOCK);
+    let file = open_lock(&p)?;
+    let lock = |flags| flock(&file, flags).with_context(|| format!("cannot lock {}", p.display()));
+    let start = std::time::Instant::now();
+    while !lock(libc::LOCK_EX | libc::LOCK_NB)? {
+        if start.elapsed() >= std::time::Duration::from_secs(1) {
+            waiting();
+            lock(libc::LOCK_EX)?;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(JoinLock { _file: file })
+}
+
 /// `flock` with `flags`: `Ok(false)` when another holds it (`LOCK_NB`).
 fn flock(file: &std::fs::File, flags: i32) -> std::io::Result<bool> {
     // SAFETY: flock on a file descriptor we own for the lifetime of the guard.
@@ -206,7 +240,7 @@ fn flock(file: &std::fs::File, flags: i32) -> std::io::Result<bool> {
     }
 }
 
-/// Opens [`LOCK`], making it (0600, `O_EXCL|O_NOFOLLOW`) the first time. Its
+/// Opens [`LOCK`] (or [`JOIN_LOCK`]), making it (0600, `O_EXCL|O_NOFOLLOW`) the first time. Its
 /// folder must be one only root can write to, and the file root's and private:
 /// anything else is an error, never fixed by replacing the file, which another
 /// lgp may hold.
