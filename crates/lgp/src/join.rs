@@ -72,10 +72,11 @@ fn sssd_enabled(sys: &Sys) -> Result<bool> {
 
 /// Whether the computer had SSSD set up for its own use: `/etc/sssd/sssd.conf`,
 /// or a drop-in SSSD reads from `/etc/sssd/conf.d/` (`*.conf`, not hidden), other
-/// than lgp's own ([`LGP_DROP_IN_PREFIX`]). The SSSD packages write neither, but enable sssd.service (sssd-common's postinst
-/// on Debian and Ubuntu, the preset on the RHEL family) and add `sss` to NSS and
-/// PAM when they are installed, and lgp's own .deb and .rpm install them before
-/// join runs: without a configuration, those are the packages', not the computer's.
+/// than lgp's own ([`LGP_DROP_IN_PREFIX`]). The SSSD packages write neither, but
+/// enable sssd.service (sssd-common's postinst on Debian and Ubuntu, the preset
+/// on the RHEL family) and add `sss` to NSS and PAM when they are installed, and
+/// lgp's own .deb and .rpm install them before join runs: without a
+/// configuration, those are the packages', not the computer's.
 fn sssd_set_up(sys: &Sys) -> bool {
     sys.exists("/etc/sssd/sssd.conf")
         || std::fs::read_dir(sys.path("/etc/sssd/conf.d")).is_ok_and(|d| {
