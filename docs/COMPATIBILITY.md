@@ -114,10 +114,13 @@ The 46 policies as of 0.1.0-alpha.8:
 `Invoke-LgpUpdate.ps1 -Gpo` ([section 6](#6-invoke-lgpupdateps1)); no lgp setting reads it,
 and no policy may take that name.
 
-The display names, explain texts, labels, element ranges and defaults are text, not
-storage: a patch release may reword them ([Not stable](#not-stable)). Rewording one is
-not a contract change, because `lgp result --json` keys each value by its value name in
-`values_by_name` ([section 4](#4-machine-readable-output)), never by its label.
+The display names, explain texts and labels are text, not storage: a patch release may
+reword them ([Not stable](#not-stable)). Rewording one is not a contract change, because
+`lgp result --json` keys each value by its value name in `values_by_name`
+([section 4](#4-machine-readable-output)), never by its label. Element ranges and
+defaults are not text: lgp applies a default when a GPO stores no value, so it shows in
+`values_by_name`. The [semver table](#semver-rules) says which release may change them
+(widen a range: minor; narrow a range or change a default: major).
 
 ## 2. Windows settings lgp reads
 
@@ -265,7 +268,9 @@ elements' value names (`<policy>_<element>`, such as `SshPermitRootLogin_Mode`),
 [section 1](#1-linux-policies-admxadml), and its values are typed: a boolean element is a
 JSON bool, a decimal element a number, a text element a string, an enum element its
 stored value (such as `"prohibit-password"`), a list element or multi-line text an array
-of strings, and an explicit-value list an object of value name to value. It is empty
+of strings, and an explicit-value list an object of value name to value (names and
+values trimmed; of two entries whose names are equal once trimmed, the last one in
+registry order wins, as the sysctl extension applies them). It is empty
 (`{}`) when the policy is not Enabled. A result saved by a release before it existed
 prints it empty until the next refresh. `settings[].values` shows the same values for
 people: its labels, like `settings[].name` and `settings[].category`, are display text
@@ -506,7 +511,7 @@ patch-level change only if it fixes a bug against this document.
 
 | Surface | Patch (1.0.x) | Minor (1.x.0) | Major |
 |---|---|---|---|
-| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels (in `lgp result --json` they are display text; scripts key on `values_by_name`) | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range |
+| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels (in `lgp result --json` they are display text; scripts key on `values_by_name`) | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range; change an element's default |
 | Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
 | Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
 | `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value. Each raises `schema_version` and changes the schema in `docs/schema/`. |

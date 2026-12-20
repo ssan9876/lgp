@@ -642,6 +642,30 @@ mod tests {
         assert_eq!(after.values_by_name, BTreeMap::from([("SshPermitRootLogin_Mode".to_owned(), SettingValue::Text("prohibit-password".into()))]));
     }
 
+    /// REV-compat-3 review: in an explicit-value list, names are trimmed and of
+    /// two entries whose names are equal once trimmed the last in registry order
+    /// wins in `values_by_name` (as COMPATIBILITY.md section 4 says), while
+    /// `values` shows both.
+    #[test]
+    fn values_by_name_keeps_the_last_of_two_names_equal_once_trimmed() {
+        let d = Definitions::builtin();
+        let p = d.policy("SysctlSettings").unwrap();
+        let list_key = d.list_key(p, &p.elements[0]);
+        let mut reg = PolicyRegistry::new();
+        reg.apply(
+            &[
+                PolEntry::new(d.policy_key(p), "SysctlSettings", &RegValue::Dword(1)),
+                PolEntry::new(&list_key, "vm.swappiness", &RegValue::String("10".into())),
+                PolEntry::new(&list_key, "vm.swappiness ", &RegValue::String(" 60 ".into())),
+            ],
+            &Source::new("{G}", "Linux Baseline"),
+        );
+        let s = Settings::new(d, &reg).policy("SysctlSettings").summary();
+        assert_eq!(s.values, [("Kernel parameters".to_owned(), "vm.swappiness=10, vm.swappiness=60".to_owned())]);
+        let want = SettingValue::Named(BTreeMap::from([("vm.swappiness".to_owned(), "60".to_owned())]));
+        assert_eq!(s.values_by_name, BTreeMap::from([("SysctlSettings_Parameters".to_owned(), want)]));
+    }
+
     #[test]
     fn rejects_bad_definitions() {
         let y = "namespace: N\nprefix: p\nregistry_root: R\nrevision: '1.0'\ndisplay_name: D\ndescription: D\nsupported_on: S\n\

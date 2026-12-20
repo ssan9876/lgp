@@ -137,14 +137,29 @@ fn compat_doc_values_by_name_is_the_key_for_scripts_and_labels_are_patch_level()
     for field in ["`settings[].name`", "`settings[].category`", "`settings[].values`"] {
         assert!(not_stable.contains(field), "Not stable does not name {field}");
     }
-    let s1 = section("## 1. Linux policies (ADMX/ADML)");
-    assert!(s1.contains("a patch release may reword them"), "section 1 does not say a patch release may reword labels");
-    assert!(!s1.contains("a minor release may reword"), "section 1 still says a minor release rewords labels");
+    // The section 1 sentence that lets a patch release reword text names only
+    // what the semver table's Patch column does: ranges and defaults are not
+    // text (lgp applies a default, so it shows in `values_by_name`).
+    let s1 = section("## 1. Linux policies (ADMX/ADML)").split("\n\n").map(|p| p.replace('\n', " ")).collect::<Vec<_>>();
+    let patch = s1.iter().find(|p| p.contains("a patch release may reword them")).expect("section 1 says a patch release may reword labels");
+    let patch_sentence = &patch[..patch.find("a patch release may reword them").unwrap()];
+    assert!(patch_sentence.contains("labels"), "{patch}");
+    for not_text in ["range", "default"] {
+        assert!(!patch_sentence.contains(not_text), "section 1 lets a patch release change {not_text}s: {patch}");
+    }
+    assert!(!s1.iter().any(|p| p.contains("a minor release may reword")), "section 1 still says a minor release rewords labels");
     let rules = section("## Semver rules");
     let row = rules.lines().find(|l| l.starts_with("| Linux policies (ADMX) |")).expect("the ADMX semver row");
     let cells: Vec<&str> = row.split(" | ").collect();
     assert!(cells[1].contains("labels"), "the ADMX row's Patch column does not name labels: {row}");
+    for not_text in ["range", "default"] {
+        assert!(!cells[1].contains(not_text), "the ADMX row's Patch column names {not_text}s: {row}");
+    }
     assert!(!cells[2].contains("reword"), "the ADMX row's Minor column rewords too: {row}");
+    assert!(cells[2].contains("widen a decimal range") && cells[3].contains("narrow a range"), "the ADMX row does not place ranges: {row}");
+    assert!(cells[3].contains("change an element's default"), "the ADMX row does not place defaults: {row}");
+    // Section 4 says how names that are equal once trimmed fold.
+    assert!(json.replace('\n', " ").contains("the last one in registry order wins"), "section 4 does not say which duplicate name wins");
 }
 
 /// Every `.rs` file under `dir`.
