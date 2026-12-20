@@ -1092,31 +1092,55 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
     Ok(())
 }
 
-/// `lgp leave` without lgp.toml. Only a join that failed leaves join's record
-/// without it ([`record_before_join`]); with none, the computer is not joined,
-/// as before. Leave puts back what the record says the attempt changed, through
-/// leave's own steps: PAM and NSS, SSSD, join's files and the /etc/hosts line,
-/// the keytab; then removes the record and [`PENDING_BEFORE`]. A failed join
-/// applied no Group Policy (its first refresh starts after lgp.toml is
-/// written), so none is reverted, and the state of Local Group Policy stays.
-/// The computer account is not deleted: without lgp.toml there is no domain
-/// configuration to reach a domain controller with. When the attempt wrote the
-/// keytab, adcli created the account (or took over one of that name): a
-/// warning names it, from the keytab, and how to delete it by hand; with `-U`,
-/// which asked for that delete, leave then fails (exit 1), after the local undo.
+/// `lgp leave` without lgp.toml. Join's record without it is a failed join's
+/// ([`record_before_join`]) when [`PENDING_BEFORE`], which a successful join
+/// removes, is still there, and no domain's Group Policy shows
+/// ([`domain_policy_applied`]); any other record (lgp.toml removed by hand from
+/// a joined computer) is refused, as is no record: not joined, as before. Under
+/// the refresh lock, as leave, leave puts back what the record says the attempt
+/// changed, through leave's own steps: PAM and NSS, SSSD, join's files and the
+/// /etc/hosts line, the keytab; then removes the record and [`PENDING_BEFORE`].
+/// A failed join applied no Group Policy (its first refresh starts after
+/// lgp.toml is written), so none is reverted, and the state of Local Group
+/// Policy stays. The computer account is not deleted: without lgp.toml there is
+/// no domain configuration to reach a domain controller with. When the attempt
+/// got past `adcli join` (join's files are recorded only after it) or wrote the
+/// keytab, the account may be in the domain: a warning names it, from the
+/// keytab, and how to delete it by hand; with `-U`, which asked for that
+/// delete, leave then fails (exit 1), after the local undo.
 fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
-    let mut st = State::load(sys)?;
-    if !st.cse.contains_key(OWNER) {
+    if !State::load(sys)?.cse.contains_key(OWNER) {
         return Config::require(sys).map(drop);
     }
+    // No refresh runs while join's changes are put back (a logon's PAM hook, Local Group Policy).
+    let _lock = crate::engine::lock(sys)?;
+    let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
+    if !sys.exists(PENDING_BEFORE) || domain_policy_applied(sys, &st) {
+        bail!(
+            "this computer is not joined to a domain: {} is missing, but join's record is from a successful join; put {0} back and run `lgp leave`",
+            crate::config::CONFIG_PATH
+        );
+    }
     say!(out, "This computer is not joined to a domain: putting back what a failed `lgp join` changed");
-    // Read before the keytab and join's krb5.conf are gone.
+    // Read before the keytab and join's files are gone.
     let made_keytab = !js.keytab_existed && sys.exists("/etc/krb5.keytab");
+    let account_may_exist = made_keytab || st.files.values().any(|m| m.owner == OWNER);
     let (name, realm) = failed_join_account(sys, &st, made_keytab);
     let domain = realm.map(|r| r.to_ascii_lowercase());
+    // Join writes its pam_env placeholder just before it sets up PAM: a record
+    // without `pam` after that is an older lgp's, which recorded it only with lgp.toml.
+    let pam_unknown = js.pam.is_empty() && sys.exists(PAM_ENV_FILE) && !st.files.contains_key(PAM_ENV_FILE);
     let mut warnings = Vec::new();
     restore_pam(sys, &js, &mut warnings, out);
+    if pam_unknown {
+        let how = match Distro::detect(sys).family {
+            Family::Debian => "run `pam-auth-update` and turn off what join turned on (lgp, and SSSD unless the computer used it before)",
+            Family::RedHat => "check `authselect current`, and select the computer's profile with `authselect select <profile> --force`",
+            _ => "take pam_sss and lgp's lines out of /etc/pam.d",
+        };
+        warnings.push(format!("PAM was not put back: join's record (of an older lgp) does not say how join set it up; {how}"));
+    }
     step(out, "Stopping SSSD and clearing its caches");
     clear_sssd(sys, domain.as_deref(), !js.sssd_was_enabled, &mut warnings);
     restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
@@ -1138,43 +1162,68 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
         let _ = std::fs::remove_dir(sys.path(STATE_DIR));
     }
     let (domain, name) = (domain.as_deref().unwrap_or("<domain>"), name.as_deref().unwrap_or("<computer name>"));
-    if made_keytab {
+    if account_may_exist {
         warnings.push(format!(
-            "the failed join wrote /etc/krb5.keytab, so its computer account {name} may still be in {domain}, and without lgp.toml leave cannot delete it; delete it by hand: {}",
+            "the failed join's computer account {name} may still be in {domain}, and without lgp.toml leave cannot delete it; delete it by hand: {}",
             delete_by_hand(domain, name)
         ));
     } else if args.user.is_some() {
-        warnings.push("-U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join wrote no keytab of its own, so it most likely created none".into());
+        warnings.push(
+            "-U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join stopped at `adcli join` or before, so it most likely made none"
+                .into(),
+        );
     }
     for w in &warnings {
         say!(out, "    warning: {w}");
     }
-    if made_keytab {
-        say!(out, "Put back what the failed join changed, but its computer account may still be in the domain.");
-    } else {
-        say!(out, "Put back what the failed join changed.");
-    }
-    if made_keytab && args.user.is_some() {
+    let except = if pam_unknown { ", except PAM (see the warning above)" } else { "" };
+    let account = if account_may_exist { ", but its computer account may still be in the domain" } else { "" };
+    say!(out, "Put back what the failed join changed{except}{account}.");
+    if account_may_exist && args.user.is_some() {
         bail!("the computer account {name} was not deleted from {domain}: lgp leave cannot delete it after a failed join; delete it by hand (see the warning above)");
     }
     Ok(())
 }
 
-/// The computer account (without its `$`) and the realm of a failed join: from
-/// the keytab when the attempt wrote it (`made_keytab`: its `NAME$` principal),
-/// else the realm of the krb5.conf join wrote (join's in `st`), if any.
+/// Whether Group Policy from a domain shows on a computer without lgp.toml: the
+/// last computer result applied a GPO, or the state holds policy (a file or a
+/// record of an extension) with no Local Group Policy it could come from.
+fn domain_policy_applied(sys: &Sys, st: &State) -> bool {
+    let gpo = crate::rsop::load(sys, "machine").ok().flatten().is_some_and(|r| r.applied.iter().any(|g| g.guid != "Local"));
+    let policy =
+        st.files.values().any(|m| m.owner != OWNER) || st.cse.iter().any(|(k, v)| k != OWNER && !crate::cse::gpp::is_runonce_key(k) && state::holds_records(v));
+    let local = ["Machine", "User"].iter().any(|s| sys.exists(format!("{}/{s}/Registry.pol", crate::config::LOCAL_POLICY_DIR)));
+    gpo || (policy && !local)
+}
+
+/// The computer account (without its `$`) and the realm of a failed join. The
+/// realm is that of the krb5.conf join wrote (join's in `st`), else, when the
+/// attempt wrote the keytab (`made_keytab`), the keytab's; the account is the
+/// keytab's last `NAME$` principal of that realm. A keytab from before join
+/// gives no realm of its own: it may be another domain's.
 fn failed_join_account(sys: &Sys, st: &State, made_keytab: bool) -> (Option<String>, Option<String>) {
-    let principals = if made_keytab { sys.read_opt("/etc/krb5.keytab").ok().flatten().map(|b| keytab_principals(&b)).unwrap_or_default() } else { Vec::new() };
-    let account = principals.iter().find_map(|(components, realm)| match components.as_slice() {
-        [name] if name.ends_with('$') && name.len() > 1 => Some((name.trim_end_matches('$').to_owned(), realm.clone())),
-        _ => None,
-    });
-    let realm = account.as_ref().map(|(_, r)| r.clone()).or_else(|| principals.first().map(|(_, r)| r.clone())).or_else(|| {
-        let joins = st.files.get("/etc/krb5.conf").is_some_and(|m| m.owner == OWNER);
-        let text = if joins { sys.read_string_opt("/etc/krb5.conf").ok().flatten() } else { None };
-        text?.lines().find_map(|l| l.trim().strip_prefix("default_realm").and_then(|v| v.trim_start().strip_prefix('=')).map(|r| r.trim().to_owned()))
-    });
-    (account.map(|(name, _)| name), realm.filter(|r| !r.is_empty()))
+    let joins = st.files.get("/etc/krb5.conf").is_some_and(|m| m.owner == OWNER);
+    let text = if joins { sys.read_string_opt("/etc/krb5.conf").ok().flatten() } else { None };
+    let conf_realm = text
+        .and_then(|t| {
+            t.lines().find_map(|l| l.trim().strip_prefix("default_realm").and_then(|v| v.trim_start().strip_prefix('=')).map(|r| r.trim().to_owned()))
+        })
+        .filter(|r| !r.is_empty());
+    let principals = sys.read_opt("/etc/krb5.keytab").ok().flatten().map(|b| keytab_principals(&b)).unwrap_or_default();
+    let accounts: Vec<(String, String)> = principals
+        .into_iter()
+        .filter_map(|(components, realm)| match components.as_slice() {
+            [name] if name.ends_with('$') && name.len() > 1 => Some((name.trim_end_matches('$').to_owned(), realm)),
+            _ => None,
+        })
+        .collect();
+    let account = match &conf_realm {
+        Some(r) => accounts.iter().rev().find(|(_, a)| a.eq_ignore_ascii_case(r)),
+        None if made_keytab => accounts.last(),
+        None => None,
+    };
+    let realm = conf_realm.clone().or_else(|| account.map(|(_, r)| r.clone()));
+    (account.map(|(n, _)| n.clone()), realm)
 }
 
 /// The principals of an MIT keytab (format 0x0502, big-endian), as their name

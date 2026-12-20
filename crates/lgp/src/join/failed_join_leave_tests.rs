@@ -14,6 +14,10 @@ const OWN_KRB5: &str = "# the computer's own\n";
 const ROCKY: &str = "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
 const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n";
 const NOT_JOINED: &str = "this computer is not joined to a domain (run `lgp join <domain>` first)";
+const JOINED: &str = "this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join; \
+                      put /etc/lgp/lgp.toml back and run `lgp leave`";
+const ACCOUNT_WARNING: &str = "    warning: the failed join's computer account LGP-UBU24 may still be in corp.example.com, and without lgp.toml leave cannot \
+                               delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows\n";
 
 /// A cloud VM named lgp-ubu24 with its own krb5.conf and the tools join needs.
 fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
@@ -116,8 +120,12 @@ fn leave_after_a_join_failed_installing_the_binary_puts_hosts_and_krb5_back() {
     let (left, out) = leave_text(&sys, &REVERT);
     left.unwrap();
     assert!(out.contains("    /etc/hosts: put back `127.0.1.1 lgp-ubu24 lgp-ubu24`\n"), "{out}");
-    assert!(out.ends_with("Put back what the failed join changed.\n"), "{out}");
-    assert!(!out.contains("warning"), "{out}");
+    // Join's files are recorded only after `adcli join` succeeded: the account
+    // may be in the domain, though the fake adcli wrote no keytab.
+    let warning = ACCOUNT_WARNING.replace("LGP-UBU24", "<computer name>");
+    assert!(out.contains(&warning), "{out}");
+    assert_eq!(out.matches("warning").count(), 1, "{out}");
+    assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
     assert_undone(&sys, &out);
 }
 
@@ -151,13 +159,7 @@ fn leave_after_a_join_that_wrote_the_keytab_warns_the_account_may_be_in_the_doma
     left.unwrap();
     assert!(!sys.exists("/etc/krb5.keytab"), "leave kept the keytab the failed join wrote");
     assert!(fake.ran("systemctl disable --now sssd"), "{:?}", fake.commands());
-    assert!(
-        out.contains(
-            "    warning: the failed join wrote /etc/krb5.keytab, so its computer account LGP-UBU24 may still be in corp.example.com, and without lgp.toml \
-             leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows\n"
-        ),
-        "{out}"
-    );
+    assert!(out.contains(ACCOUNT_WARNING), "{out}");
     assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
     assert_undone(&sys, &out);
 }
@@ -183,18 +185,27 @@ fn leave_u_after_a_join_that_wrote_the_keytab_undoes_it_and_fails() {
     assert_undone(&sys, &out);
 }
 
-/// A keytab the computer had before join is its own: leave keeps it and warns of
-/// no computer account.
+/// A keytab the computer had before join (another domain's account) is its own:
+/// leave keeps it. `adcli join` succeeded and added this domain's account to it
+/// before join failed at `systemctl restart sssd`: the account is in the domain,
+/// so leave warns, naming this domain's account, not the other one; with `-U` it
+/// fails (exit 1).
 #[test]
-fn leave_after_a_failed_join_keeps_a_keytab_from_before_it() {
-    let (_d, sys, fake) = joinable();
-    sys.write_file("/etc/krb5.keytab", b"the admin's keytab", 0o600).unwrap();
-    failed_join(&sys, at_sssd, &fake);
-    let (left, out) = leave_text(&sys, &REVERT);
-    left.unwrap();
-    assert_eq!(std::fs::read(sys.path("/etc/krb5.keytab")).unwrap(), b"the admin's keytab");
-    assert!(!out.contains("warning"), "{out}");
-    assert_undone(&sys, &out);
+fn leave_after_a_failed_join_keeps_a_keytab_from_before_it_and_warns_of_the_account() {
+    for args in [&REVERT, &DELETE] {
+        let (_d, sys, fake) = joinable();
+        let theirs = keytab(&[(&["OLD$"], "OTHER.EXAMPLE")]);
+        sys.write_file("/etc/krb5.keytab", &theirs, 0o600).unwrap();
+        let path = sys.path("/etc/krb5.keytab");
+        let added = keytab(&[(&["OLD$"], "OTHER.EXAMPLE"), (&["LGP-UBU24$"], "CORP.EXAMPLE.COM")]);
+        fake.on_run("adcli join", move || std::fs::write(&path, &added).unwrap());
+        failed_join(&sys, at_sssd, &fake);
+        let (left, out) = leave_text(&sys, args);
+        assert!(sys.exists("/etc/krb5.keytab"), "leave removed a keytab the computer had before join");
+        assert!(out.contains(ACCOUNT_WARNING), "{out}");
+        assert_eq!(left.is_err(), args.user.is_some(), "{out}");
+        assert_undone(&sys, &out);
+    }
 }
 
 /// A join that failed at adcli (a wrong password) wrote no keytab and no file of
@@ -210,7 +221,10 @@ fn leave_u_after_a_join_failed_at_adcli_deletes_nothing_and_succeeds() {
     let (left, out) = leave_text(&sys, &DELETE);
     left.unwrap();
     assert!(
-        out.contains("    warning: -U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join wrote no keytab of its own, so it most likely created none\n"),
+        out.contains(
+            "    warning: -U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join stopped at `adcli join` or before, \
+             so it most likely made none\n"
+        ),
         "{out}"
     );
     assert!(sys.exists("/var/lib/sss/db/cache_other.test.ldb"), "leave removed a cache of the SSSD in use before join");
@@ -234,7 +248,7 @@ fn leave_after_a_failed_join_selects_the_authselect_profile_from_before_it() {
     left.unwrap();
     let selects: Vec<String> = fake.commands().into_iter().filter(|c| c.starts_with("authselect select")).collect();
     assert_eq!(selects.last().map(String::as_str), Some("authselect select sssd with-fingerprint --force"), "{selects:?}");
-    assert!(!out.contains("warning"), "{out}");
+    assert_eq!(out.matches("warning").count(), 1, "only the account's: {out}");
     assert_undone(&sys, &out);
 }
 
@@ -262,18 +276,119 @@ fn leave_without_lgp_toml_or_a_join_record_is_not_joined() {
     assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
 }
 
+/// A record of policy: Local Group Policy's when it has any, else a domain's.
+fn with_policy_record(sys: &Sys) {
+    let mut st = State::load(sys).unwrap();
+    st.cse.insert("scripts".into(), serde_json::json!({"machine": ["/etc/lgp/startup.sh"]}));
+    st.save(sys).unwrap();
+}
+
 /// Local Group Policy's state stays: only join's record leaves state.json.
 #[test]
 fn leave_after_a_failed_join_keeps_local_group_policy_state() {
     let (_d, sys, fake) = joinable();
     failed_join(&sys, at_the_binary, &fake);
-    let mut st = State::load(&sys).unwrap();
-    st.cse.insert("scripts".into(), serde_json::json!({"local": true}));
-    st.save(&sys).unwrap();
+    sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
+    with_policy_record(&sys);
     leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
     let st = State::load(&sys).unwrap();
     assert!(!st.cse.contains_key(OWNER) && st.cse.contains_key("scripts"), "{:?}", st.cse);
     assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+    assert!(sys.exists("/etc/lgp/local/Machine/Registry.pol"));
+}
+
+/// What a joined computer has when leave refuses: lgp.toml gone, everything else
+/// as join left it, and nothing run.
+fn assert_refused(sys: &Sys, fake: &testing::FakeRunner) {
+    let before = fake.commands().len();
+    let hosts = std::fs::read_to_string(sys.path(HOSTS)).unwrap();
+    let err = format!("{:#}", leave(sys, &REVERT, &mut std::io::sink()).unwrap_err());
+    assert_eq!(err, JOINED);
+    assert_eq!(fake.commands().len(), before, "{:?}", fake.commands());
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), hosts);
+    assert!(State::load(sys).unwrap().cse.contains_key(OWNER));
+}
+
+/// A successful join whose lgp.toml was removed by hand is not a failed join
+/// (join-before.json is gone): leave refuses and says to put lgp.toml back, and
+/// changes nothing (lgp.service, SSSD, the keytab, policy all stay for a leave).
+#[test]
+fn leave_after_a_successful_join_without_lgp_toml_refuses() {
+    let (_d, sys, fake) = joinable();
+    adcli_writes_the_keytab(&sys, &fake);
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    join(&sys, &args(), &mut std::io::sink()).unwrap();
+    assert!(!sys.exists(PENDING_BEFORE));
+    sys.remove_file(crate::config::CONFIG_PATH).unwrap();
+    assert_refused(&sys, &fake);
+    assert!(sys.exists("/etc/krb5.keytab"));
+}
+
+/// A failed join after a successful one (lgp.toml removed by hand, then join run
+/// again): join-before.json is there, but domain policy shows, as records with no
+/// Local Group Policy, or a computer result that applied a GPO: leave refuses.
+#[test]
+fn leave_with_domain_policy_and_no_lgp_toml_refuses() {
+    let (_d, sys, fake) = joinable();
+    failed_join(&sys, at_the_binary, &fake);
+    with_policy_record(&sys);
+    assert_refused(&sys, &fake);
+
+    let (_d, sys, fake) = joinable();
+    failed_join(&sys, at_the_binary, &fake);
+    let gpo = serde_json::json!({"guid": "{31B2F340-016D-11D2-945F-00C04FB984F9}", "name": "Default Domain Policy", "som": "DC=corp,DC=example,DC=com", "enforced": false, "version": 1});
+    let rsop = serde_json::json!({"scope": "machine", "principal": "LGP-UBU24$", "principal_dn": null, "time": "", "online": true, "dc": null, "site": null,
+        "applied": [gpo], "denied": [], "extensions": [], "settings": []});
+    sys.write_file(format!("{STATE_DIR}/rsop/machine.json"), rsop.to_string().as_bytes(), 0o644).unwrap();
+    assert!(crate::rsop::load(&sys, "machine").unwrap().is_some());
+    assert_refused(&sys, &fake);
+}
+
+/// leave holds the refresh lock while it puts back what the failed join changed.
+#[test]
+fn leave_after_a_failed_join_waits_for_the_refresh_lock() {
+    let (_d, sys, fake) = joinable();
+    failed_join(&sys, at_the_binary, &fake);
+    let lock = crate::engine::lock(&sys).unwrap();
+    std::thread::scope(|s| {
+        let left = s.spawn(|| leave(&sys, &REVERT, &mut std::io::sink()));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!left.is_finished(), "leave ran without the refresh lock");
+        assert!(std::fs::read_to_string(sys.path(HOSTS)).unwrap().contains("corp.example.com"), "leave changed /etc/hosts without the lock");
+        drop(lock);
+        left.join().unwrap().unwrap();
+    });
+    assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
+}
+
+/// A failed join's record written by an older lgp, which recorded how PAM was set
+/// up only with lgp.toml: leave says PAM was not put back and how to check it,
+/// and does not say it put everything back.
+#[test]
+fn leave_after_an_older_lgps_failed_join_says_pam_was_not_put_back() {
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+    failed_join(&sys, at_sssd, &fake);
+    let mut st = State::load(&sys).unwrap();
+    let mut js: JoinState = st.cse_get(OWNER).unwrap();
+    js.pam.clear();
+    st.cse_set(OWNER, &js);
+    st.save(&sys).unwrap();
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert!(
+        out.contains(
+            "    warning: PAM was not put back: join's record (of an older lgp) does not say how join set it up; run `pam-auth-update` and turn off \
+             what join turned on (lgp, and SSSD unless the computer used it before)\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("Put back what the failed join changed, except PAM (see the warning above), but its computer account may still be in the domain.\n"),
+        "{out}"
+    );
+    assert!(!fake.ran("pam-auth-update --remove"), "{:?}", fake.commands());
+    assert_undone(&sys, &out);
 }
 
 /// A file that cannot be put back fails leave and keeps join's record, so that

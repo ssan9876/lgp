@@ -122,10 +122,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from before join included), the `/etc/hosts` line, `krb5.conf`, `sssd.conf` and the
   units from their backups, SSSD enabled or not as before, and the keytab when the
   attempt made it; then it removes the record and `/var/lib/lgp/join-before.json`, so
-  a second leave says "not joined" again. It reverts no Group Policy: a failed join has
-  applied none. It cannot delete the computer account without `lgp.toml`: when the
-  attempt wrote the keytab, a warning names the account with the commands that delete
-  it by hand, and `lgp leave -U` then exits 1. On Debian and Ubuntu join also records
+  a second leave says "not joined" again. It holds the refresh lock meanwhile, and
+  reverts no Group Policy: a failed join has applied none. Only a failed join's record
+  is undone: with no `join-before.json` (a successful join removes it), or with domain
+  Group Policy showing, leave changes nothing and says to put `lgp.toml` back. It
+  cannot delete the computer account without `lgp.toml`: when the attempt got past
+  `adcli join` or wrote the keytab, a warning names the account with the commands that
+  delete it by hand, and `lgp leave -U` then exits 1. A record of an older lgp that does
+  not say how join set up PAM gets a warning that PAM was not put back. On Debian and Ubuntu join also records
   that it ran `pam-auth-update` as soon as it has, not only once `lgp.toml` is written,
   so this leave takes SSSD and lgp out of PAM. With no record and no `lgp.toml`, leave
   still says "not joined".

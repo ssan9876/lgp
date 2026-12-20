@@ -132,27 +132,39 @@ next `lgp leave -U` tries the delete again.
 ### Undoing a failed join
 
 A join that fails before it writes `/etc/lgp/lgp.toml` (a binary it cannot install,
-SSSD that does not restart, a wrong password) leaves what it changed so far, and its
-record of it in `/var/lib/lgp/state.json`. `lgp leave` then puts that back as a leave
-does: PAM and NSS (with the authselect profile from before join), the `/etc/hosts`
-line, `krb5.conf`, `sssd.conf` and lgp's units, SSSD enabled or not as before join, and
+SSSD that does not restart, a wrong password) leaves what it changed so far, its
+record of it in `/var/lib/lgp/state.json`, and `/var/lib/lgp/join-before.json`. `lgp
+leave` then puts that back as a leave does, holding the refresh lock: PAM and NSS
+(with the authselect profile from before join), the `/etc/hosts` line, `krb5.conf`,
+`sssd.conf` and lgp's units, SSSD enabled or not as before join, and
 `/etc/krb5.keytab` when the failed attempt made it. It reverts no Group Policy (a join
 applies none before `lgp.toml` is written) and keeps Local Group Policy. It then
-removes the record and `/var/lib/lgp/join-before.json`; another `lgp leave` says the
-computer is not joined, as it does when no join was tried.
+removes the record and `join-before.json`; another `lgp leave` says the computer is
+not joined, as it does when no join was tried. A record that an older lgp wrote may
+not say how join set up PAM: leave then says PAM was not put back, and how to check it.
 
-leave cannot delete the computer account without `lgp.toml`. When the failed attempt
-wrote the keytab, adcli had created the account (or taken over one of that name), so
-leave names it, from the keytab, with the commands that delete it by hand:
+A successful join removes `join-before.json`. So when `lgp.toml` is missing but join's
+record has no `join-before.json` beside it, or domain Group Policy shows (the last
+computer result applied a GPO, or policy is recorded with no Local Group Policy it
+could come from), leave changes nothing and fails:
 
 ```text
-    warning: the failed join wrote /etc/krb5.keytab, so its computer account UBU01 may still be in corp.example.com, and without lgp.toml leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
+lgp: this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join; put /etc/lgp/lgp.toml back and run `lgp leave`
+```
+
+leave cannot delete the computer account without `lgp.toml`. When the failed attempt
+got past `adcli join` (join records its files only after it) or wrote the keytab, the
+account may be in the domain, so leave names it, from the keytab, with the commands
+that delete it by hand:
+
+```text
+    warning: the failed join's computer account UBU01 may still be in corp.example.com, and without lgp.toml leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
 Put back what the failed join changed, but its computer account may still be in the domain.
 ```
 
 It exits 0, or 1 with `-U` (the delete it asked for was not done), after it has put
-everything back. With `-U` and no keytab of the failed attempt's, it says it deleted no
-account and exits 0.
+everything back. With `-U`, after a join that stopped at `adcli join` or before, it
+says it deleted no account and exits 0.
 
 ## The HTML report
 
