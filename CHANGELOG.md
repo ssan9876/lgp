@@ -217,8 +217,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file that was checked.
 - **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
   with the processes in its group, and lgp no longer waits for its output past the
-  limit: once a command has ended, its output is read for at most 2 seconds more (a
-  program it left running in the background keeps running). Each of a command's stdout
+  limit: once a command has ended, its output is read for at most 2 seconds more. A
+  program it left running in the background keeps running, also when it writes to the
+  output it was given: what it writes after the 2 seconds is discarded (a detached
+  `cat` reads it to /dev/null until the program closes it). Each of a command's stdout
   and stderr keeps at most 16 MiB; a command whose output went past that counts as
   failed. Ctrl-C (SIGINT) and SIGTERM that lgp gets while a command runs are passed on
   to the command, so it stops with lgp rather than carrying on alone.
@@ -257,9 +259,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the files it was changing. It no longer restores set-uid, set-gid or sticky bits or
   group and other write permission, from those files or from the originals it saved, and
   a file another user owns (a user's environment variable file) comes back with that
-  owner, or is removed, rather than recreated as root. What is put back comes from the
+  owner rather than recreated as root. What is put back comes from the
   same read that decides the write, and a link at a managed path is followed only when
   root made it.
+  Only the files the failed step had already written are put back: one it never wrote
+  keeps its mode, owner and inode. A file that cannot be written back is left as it is,
+  never removed, and the error names it and where its earlier content was saved
+  (`/var/lib/lgp/kept`); so is a new file it cannot remove. The backup of an original
+  that a step restored is deleted only once the whole step succeeds: before, a later
+  failure in the same step lost the original.
 - **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed
   (nothing provides `authselect`; `krb5-workstation` and `openldap-clients` have other
   names there). Its dependencies now name both families' packages with rpm's rich

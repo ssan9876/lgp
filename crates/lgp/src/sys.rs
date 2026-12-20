@@ -102,7 +102,10 @@ pub trait Runner: Send + Sync {
 /// command has ended its output is read for at most [`OUTPUT_GRACE`] more, so
 /// the runner returns even when a process it started (in or out of the group)
 /// still has the output open; the threads reading and writing its pipes then
-/// end within [`PIPE_POLL`]. Each of stdout and stderr keeps at most
+/// end within [`PIPE_POLL`]. A pipe still open is handed to a drainer
+/// ([`drain_detached`]) before the runner returns, so that process keeps
+/// running, also after lgp exits, and what it writes later is discarded. Each
+/// of stdout and stderr keeps at most
 /// [`OUTPUT_CAP`] bytes; a command whose output went past that counts as
 /// failed, so a cut output is never read as a whole one. SIGINT and SIGTERM
 /// that lgp gets while a command runs are passed on to the command's group,
@@ -204,28 +207,96 @@ enum Piece {
     Cut,
 }
 
+/// How many drainers ([`drain_detached`]) this process has started.
+static DRAINERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Hands `fd`, the read end of a pipe a process still writes to, to `cat`,
+/// which reads and discards until the last writer has closed the pipe, so the
+/// writer is not killed by SIGPIPE when lgp stops reading. The drainer runs in
+/// a session of its own, so neither a time limit's kill of a command's group
+/// nor the end of lgp stops it, and it is not lgp's child: an intermediate
+/// process forks it and exits at once and is reaped here, so a long-lived lgp
+/// keeps no zombie. `fd` moves into the drainer and lgp keeps no copy; when
+/// the drainer cannot be started, `fd` is closed (the writer's next write then
+/// fails, as before there were drainers).
+fn drain_detached(fd: std::os::fd::OwnedFd) {
+    drain_with(BIN_DIRS.iter().map(|d| Path::new(d).join("cat")).find(|p| p.is_file()), fd);
+}
+
+/// [`drain_detached`] with `cat` at `cat`. True if the drainer was started.
+fn drain_with(cat: Option<PathBuf>, fd: std::os::fd::OwnedFd) -> bool {
+    use std::os::unix::process::CommandExt;
+    let Some(cat) = cat else {
+        log::debug!("no cat to drain a command's output with; its pipe is closed");
+        return false;
+    };
+    let mut c = Command::new(cat);
+    c.env_clear().current_dir("/").stdin(Stdio::from(fd)).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid, fork and _exit are async-signal-safe, and the error is
+    // made from errno without allocating.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            match libc::fork() {
+                -1 => Err(std::io::Error::last_os_error()),
+                0 => Ok(()),
+                // The intermediate, which only lgp waits for.
+                _ => libc::_exit(crate::exit::Exit::Success.code()),
+            }
+        });
+    }
+    let spawned = c.spawn();
+    // The Command holds lgp's copy of the pipe end until it is dropped.
+    drop(c);
+    match spawned {
+        Ok(intermediate) => {
+            DRAINERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            reap_within(intermediate, REAP_WAIT);
+            true
+        }
+        Err(e) => {
+            log::debug!("cannot start a drainer for a command's output ({e}); its pipe is closed");
+            false
+        }
+    }
+}
+
 /// Reads `r` to its end on a thread, sending at most [`OUTPUT_CAP`] bytes; the
 /// rest is read and dropped, so the writer never blocks on a full pipe. The
-/// thread ends, closing its end of the pipe, within [`PIPE_POLL`] of
-/// `given_up` being set.
-fn read_capped<R>(mut r: R, given_up: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::sync::mpsc::Receiver<Piece>
+/// thread ends within [`PIPE_POLL`] of `given_up` being set; a pipe still open
+/// then (a process the command started holds it) goes to [`drain_detached`],
+/// so that process keeps running, and one at its end is closed. The runner
+/// joins the thread before it returns, so the handoff is done before lgp can
+/// exit (an exit would close the pipe under the writer).
+fn read_capped<R>(mut r: R, given_up: std::sync::Arc<std::sync::atomic::AtomicBool>) -> (std::sync::mpsc::Receiver<Piece>, std::thread::JoinHandle<()>)
 where
-    R: Read + std::os::fd::AsRawFd + Send + 'static,
+    R: Read + std::os::fd::AsRawFd + Into<std::os::fd::OwnedFd> + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
         let mut kept = 0usize;
         let mut cut = false;
+        // False once the output has ended. The loop is otherwise left when the
+        // runner has given up (the receiver is gone only after that too).
+        let mut open = true;
         while !given_up.load(std::sync::atomic::Ordering::SeqCst) {
             if !poll_fd(r.as_raw_fd(), libc::POLLIN) {
                 continue;
             }
             let n = match r.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    open = false;
+                    break;
+                }
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => {
+                    open = false;
+                    break;
+                }
             };
             let keep = n.min(OUTPUT_CAP - kept);
             if keep > 0 {
@@ -241,8 +312,12 @@ where
                 }
             }
         }
+        drop(tx);
+        if open {
+            drain_detached(r.into());
+        }
     });
-    rx
+    (rx, thread)
 }
 
 /// Writes `data` to the command's stdin on a thread, a pipe-buffer's worth at
@@ -344,8 +419,8 @@ impl Runner for RealRunner {
         if let (Some(data), Some(sin)) = (cmd.stdin.clone(), child.stdin.take()) {
             write_stdin(sin, data, given_up.clone());
         }
-        let to = read_capped(child.stdout.take().expect("piped"), given_up.clone());
-        let te = read_capped(child.stderr.take().expect("piped"), given_up.clone());
+        let (to, out_thread) = read_capped(child.stdout.take().expect("piped"), given_up.clone());
+        let (te, err_thread) = read_capped(child.stderr.take().expect("piped"), given_up.clone());
         let start = Instant::now();
         let status = loop {
             if let Some(st) = child.try_wait()? {
@@ -369,6 +444,9 @@ impl Runner for RealRunner {
         let out = collect(&to, deadline);
         let err = collect(&te, deadline);
         given_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Within PIPE_POLL, plus starting a drainer (REAP_WAIT at most).
+        let _ = out_thread.join();
+        let _ = err_thread.join();
         let stdout = String::from_utf8_lossy(&out.bytes).into_owned();
         let mut stderr = String::from_utf8_lossy(&err.bytes).into_owned();
         let mut code = match status {
@@ -738,6 +816,86 @@ mod tests {
         }
     }
 
+    /// Lines in the file `mark`, waiting up to `limit` for there to be `want`.
+    fn ticks(mark: &Path, want: usize, limit: Duration) -> usize {
+        let count = || std::fs::read_to_string(mark).unwrap_or_default().lines().count();
+        let t0 = Instant::now();
+        while count() < want && t0.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        count()
+    }
+
+    /// REV-user-cmd-1 (#145): a program a script leaves running with the output
+    /// open kept running only until its next write after the runner returned
+    /// (SIGPIPE: 4 of 10 ticks). Its pipes now go to a drainer, so it writes
+    /// to the end, and the runner still returns after the output grace.
+    #[test]
+    fn a_program_left_writing_keeps_running_after_the_runner_returns() {
+        let d = tempfile::tempdir().unwrap();
+        let mark = d.path().join("MARK");
+        let script = r#"(i=0; while [ $i -lt 6 ]; do echo tick $i >> "$MARK"; echo out $i; echo err $i >&2; i=$((i+1)); sleep 1; done) & exit 0"#;
+        let (out, took) = run_within(sh(script).env("MARK", mark.to_str().unwrap()), Duration::from_secs(15));
+        assert_eq!(out.code, 0, "{out:?}");
+        assert!(took < OUTPUT_GRACE + Duration::from_secs(3), "took {took:?}");
+        assert!(out.stdout.starts_with("out 0\n") && out.stderr.contains("output cut off"), "{out:?}");
+        assert_eq!(ticks(&mark, 6, Duration::from_secs(15)), 6, "the program died after the runner returned");
+    }
+
+    /// Past the time limit the command's group is still stopped, and a writer
+    /// that left the group (a session of its own) keeps running and writing to
+    /// its end; the runner does not wait for it.
+    #[test]
+    fn a_writer_outside_the_group_keeps_running_past_the_time_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let mark = d.path().join("MARK");
+        let script = r#"setsid sh -c 'i=0; while [ $i -lt 25 ]; do echo $i >> "$MARK"; echo out $i; i=$((i+1)); sleep 0.2; done' & echo $! >&2; sleep 60 & echo $! >&2; sleep 60"#;
+        let (out, took) = run_within(sh(script).env("MARK", mark.to_str().unwrap()).timeout_secs(1), Duration::from_secs(15));
+        assert_eq!(out.code, 124, "{out:?}");
+        assert!(took < Duration::from_secs(8), "took {took:?}");
+        let pids: Vec<i32> = out.stderr.lines().take(2).map(|l| l.trim().parse().expect("a pid")).collect();
+        assert!(wait_ended(pids[1]), "sleep {} in the command's group still runs", pids[1]);
+        assert!(!ended(pids[0]), "the writer outside the group was stopped");
+        assert_eq!(ticks(&mark, 25, Duration::from_secs(15)), 25, "the writer died after the runner returned");
+    }
+
+    /// A new pipe: its read end, and its write end as a file.
+    fn pipe() -> (std::os::fd::OwnedFd, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe(2) writes.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe(2) returned two open descriptors that nothing else owns.
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) }
+    }
+
+    /// A drainer reads its pipe to the end, so a writer gets past a full pipe;
+    /// when it cannot be started (no cat, or one that does not run) the pipe
+    /// end is closed, as before there were drainers, and nothing fails.
+    #[test]
+    fn a_drainer_reads_its_pipe_or_the_pipe_is_closed() {
+        for cat in [None, Some(PathBuf::from("/nonexistent/cat"))] {
+            let (r, mut w) = pipe();
+            assert!(!drain_with(cat.clone(), r), "{cat:?}");
+            // The failed drainer's process may hold the read end a moment longer.
+            let t0 = Instant::now();
+            let closed = loop {
+                match w.write(b"x") {
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break true,
+                    _ if t0.elapsed() > Duration::from_secs(5) => break false,
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            assert!(closed, "{cat:?}: the pipe was left open");
+        }
+        let (r, mut w) = pipe();
+        assert!(drain_with(BIN_DIRS.iter().map(|d| Path::new(d).join("cat")).find(|p| p.is_file()), r));
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Far past a pipe's buffer: gets through only if the drainer reads.
+        std::thread::spawn(move || tx.send(w.write_all(&vec![0u8; 4 << 20]).is_ok()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "the drainer does not read");
+    }
+
     /// Ordinary commands: output, exit code and stdin as before, no notes added.
     #[test]
     fn an_ordinary_command_gives_its_output_and_exit_code() {
@@ -810,9 +968,12 @@ mod tests {
         }
     }
 
-    /// The pipe threads of a run end soon after the runner returns, also when a
-    /// process outside the command's group keeps the pipes open, writing
-    /// nothing (sleep) or without end (yes); the latter then stops writing.
+    /// The pipe threads of a run end soon after the runner returns and lgp
+    /// keeps no end of the pipes, also when a process outside the command's
+    /// group keeps them open, writing nothing (sleep) or without end (yes).
+    /// Each such pipe goes to a drainer in a session of its own that is not
+    /// lgp's child, and the processes keep running. A command whose output
+    /// ended starts no drainer.
     #[test]
     fn pipe_threads_end_after_the_runner_returns() {
         let d = tempfile::tempdir().unwrap();
@@ -831,30 +992,85 @@ mod tests {
     #[test]
     #[ignore = "run alone by pipe_threads_end_after_the_runner_returns"]
     fn pipe_threads_alone() {
-        let count = |dir: &str| std::fs::read_dir(dir).unwrap().count();
-        let (threads, fds) = (count("/proc/self/task"), count("/proc/self/fd"));
-        let mut sleeps = Vec::new();
-        let mut yeses = Vec::new();
-        for _ in 0..3 {
-            for (script, pids) in [("setsid sleep 60 & echo $! >&2", &mut sleeps), ("setsid yes & echo $! >&2", &mut yeses)] {
-                let out = RealRunner.run(&sh(script).timeout_secs(30)).unwrap();
-                assert!(out.stderr.contains("output cut off"), "{}", out.stderr);
-                pids.push(out.stderr.lines().next().and_then(|l| l.trim().parse::<i32>().ok()).expect("the started process's pid"));
-            }
+        use std::sync::atomic::Ordering::SeqCst;
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        // What this process's fds name (pipe:[inode], files), so a pipe end
+        // kept shows even if another fd closed meanwhile.
+        let fds = || {
+            let mut v: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e| std::fs::read_link(e.ok()?.path()).ok()).collect();
+            v.sort();
+            v
+        };
+        let now = || (threads(), fds(), DRAINERS.load(SeqCst));
+        let (t0, f0, d0) = now();
+        let out = RealRunner.run(&sh("echo out; echo err >&2; exit 3").timeout_secs(30)).unwrap();
+        assert_eq!((out.code, out.stdout.as_str(), out.stderr.as_str()), (3, "out\n", "err\n"));
+        assert_eq!(DRAINERS.load(SeqCst), d0, "a command whose output ended started a drainer");
+        // With their drainers the yes processes never end: killed however the test ends.
+        let mut pids = KillOnDrop(Vec::new());
+        for run in 1..=6 {
+            let script = if run % 2 == 1 { "setsid sleep 60 & echo $! >&2" } else { "setsid yes & echo $! >&2" };
+            let out = RealRunner.run(&sh(script).timeout_secs(30)).unwrap();
+            pids.0.extend(out.stderr.lines().next().and_then(|l| l.trim().parse::<i32>().ok()));
+            assert_eq!(pids.0.len(), run, "the started process's pid: {}", out.stderr);
+            assert!(out.stderr.contains("output cut off"), "{}", out.stderr);
         }
-        let settled = Instant::now() + PIPE_POLL + Duration::from_secs(2);
-        while (count("/proc/self/task"), count("/proc/self/fd")) != (threads, fds) && Instant::now() < settled {
+        // Each run returned only once its open pipes were handed over (lgp may
+        // exit right after): stdout and stderr of each of the 6 runs, none for
+        // the ordinary command, and no pipe end left in lgp.
+        assert_eq!((fds(), DRAINERS.load(SeqCst)), (f0, d0 + 12), "fds or drainers when the runs returned");
+        let settled = Instant::now() + Duration::from_secs(2);
+        while threads() != t0 && Instant::now() < settled {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!((count("/proc/self/task"), count("/proc/self/fd")), (threads, fds), "threads and fds left after the runs");
-        for pid in &yeses {
-            assert!(wait_ended(*pid), "yes ({pid}) still writes");
+        assert_eq!(threads(), t0, "threads left after the runs");
+        let me = std::process::id() as i32;
+        // SAFETY: getsid only reads.
+        let my_session = unsafe { libc::getsid(0) };
+        assert_eq!(children_of(me), Vec::<i32>::new(), "lgp has children (a drainer, or one not reaped)");
+        for &pid in &pids.0 {
+            assert!(!ended(pid), "{pid}, outside the command's group, was stopped");
+            let drainer = reader_of(pid).unwrap_or_else(|| panic!("nothing reads the output of {pid}"));
+            let (ppid, session) = stat_ids(drainer).expect("the drainer runs");
+            assert!(ppid != me && session != my_session && session != drainer, "drainer {drainer}: parent {ppid}, session {session}");
         }
-        for pid in &sleeps {
-            assert!(!ended(*pid), "sleep ({pid}), outside the command's group, was stopped");
-            // SAFETY: only signals a sleep this test started.
-            unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+
+    /// Kills the processes when dropped, also when a test fails before it
+    /// could kill them itself.
+    struct KillOnDrop(Vec<i32>);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                // SAFETY: only signals processes the test started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
         }
+    }
+
+    /// The parent and session of process `pid`; None once it is gone.
+    fn stat_ids(pid: i32) -> Option<(i32, i32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After "pid (comm)": state ppid pgrp session ...
+        let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        Some((f.get(1)?.parse().ok()?, f.get(3)?.parse().ok()?))
+    }
+
+    fn pids() -> Vec<i32> {
+        std::fs::read_dir("/proc").unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
+    }
+
+    /// The processes whose parent is `pid`, zombies included.
+    fn children_of(pid: i32) -> Vec<i32> {
+        pids().into_iter().filter(|&p| stat_ids(p).is_some_and(|(ppid, _)| ppid == pid)).collect()
+    }
+
+    /// A process other than `writer` with the pipe `writer` writes its stdout
+    /// to as its stdin.
+    fn reader_of(writer: i32) -> Option<i32> {
+        let pipe = std::fs::read_link(format!("/proc/{writer}/fd/1")).ok()?;
+        pids().into_iter().find(|&p| p != writer && std::fs::read_link(format!("/proc/{p}/fd/0")).is_ok_and(|t| t == pipe))
     }
 
     /// Ctrl-C (SIGINT) that lgp gets while a command runs reaches the command,
