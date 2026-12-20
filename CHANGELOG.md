@@ -121,6 +121,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Files, Shortcuts and Folders preferences: a refused change leaves no removal record**: when a
+  path or folder rule refused a write or a mode change after lgp had looked at the file,
+  the item was skipped but what lgp would have changed was still recorded, so removing
+  the item later deleted, restored or reset the mode of a file or folder lgp never
+  changed. A refused change now records nothing (and keeps no backup); an error partway
+  through a write still keeps its record, so removal cleans up after it.
 - **A leave during a join no longer undoes it** ([#142](https://github.com/ssan9876/lgp/issues/142)):
   an `lgp leave` run while `lgp join` was between `adcli join` and writing
   `/etc/lgp/lgp.toml` took the failed-join path: it removed the keytab and `sssd.conf`

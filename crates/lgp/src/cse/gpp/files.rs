@@ -29,7 +29,7 @@
 //! owner) and restores a mode it changed. In User Configuration every file
 //! operation runs as the user.
 
-use super::fsops::{has_wildcard, other_links, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
+use super::fsops::{has_wildcard, other_links, refusal, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
 use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::config::Config;
@@ -128,9 +128,33 @@ fn mode_for(mode: u32, read_only: bool) -> u32 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: runs once in [`put_file`] after it looked at the file and before
+    /// it changes it (something else changes the file or folder meanwhile).
+    static BEFORE_CHANGE_FOR_TESTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Passes on the result of the change [`put_file`] recorded from
+/// `record.files[pushed..]`. A refused change was never made, so its record
+/// (and backup) is dropped: removing the item must not undo what lgp did not
+/// do. Any other error keeps the record, since a write may have stopped
+/// partway and removing the item cleans up after it.
+fn unrecord_refused<T>(ctx: &CseCtx, record: &mut FileRecord, pushed: usize, r: Result<T>) -> Result<T> {
+    if r.as_ref().is_err_and(|e| refusal(e).is_some()) {
+        for w in record.files.drain(pushed..) {
+            if let Some(b) = w.backup {
+                let _ = ctx.sys.remove_file(b);
+            }
+        }
+    }
+    r
+}
+
 /// Makes `path` hold `content` (or, with `None`, only sets its mode), and,
 /// with `track`, records what was there. `new_mode` is for a new file.
-/// `Ok(Some(why))`: refused by a path rule.
+/// `Ok(Some(why))`: refused by a path rule. A change the file operations
+/// refuse (an `Err` with a [`super::fsops::Refusal`]) leaves no record.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_file(
     ctx: &mut CseCtx,
@@ -157,6 +181,12 @@ pub(crate) fn put_file(
         Some(_) => return Ok(Some(format!("{resolved} exists and is not a regular file; it is left as it is"))),
     };
     let known = record.files.iter().any(|w| w.path == resolved);
+    // What this call records starts here (see `unrecord_refused`).
+    let pushed = record.files.len();
+    #[cfg(test)]
+    if let Some(f) = BEFORE_CHANGE_FOR_TESTS.with(|h| h.borrow_mut().take()) {
+        f();
+    }
     match (content, current) {
         (Some(bytes), Some((old, meta))) => {
             let mode = mode_for(meta.mode, read_only);
@@ -164,6 +194,7 @@ pub(crate) fn put_file(
                 return Ok(None);
             }
             if track && !known {
+                let dir = fs.dir_id(split(&resolved)?.0)?;
                 let backup = save_backup(ctx.sys, &resolved, &old)?;
                 record.files.push(Written {
                     path: resolved.clone(),
@@ -171,18 +202,18 @@ pub(crate) fn put_file(
                     backup: Some(backup),
                     mode: Some(meta.mode),
                     owner: Some((meta.uid, meta.gid)),
-                    dir: fs.dir_id(split(&resolved)?.0)?,
+                    dir,
                 });
             }
             let owner = if fs.user.is_none() { Some((meta.uid, meta.gid)) } else { None };
-            fs.write(&resolved, bytes, mode, owner)?;
+            unrecord_refused(ctx, record, pushed, fs.write(&resolved, bytes, mode, owner))?;
             ctx.changes.push(format!("replaced {resolved}"));
         }
         (Some(bytes), None) => {
             if track && !known {
                 record.files.push(Written { path: resolved.clone(), created: true, ..Default::default() });
             }
-            let dirs = fs.write(&resolved, bytes, mode_for(new_mode, read_only), None)?;
+            let dirs = unrecord_refused(ctx, record, pushed, fs.write(&resolved, bytes, mode_for(new_mode, read_only), None))?;
             if track {
                 record.dirs.extend(dirs);
                 let dir = fs.dir_id(split(&resolved)?.0)?;
@@ -199,7 +230,7 @@ pub(crate) fn put_file(
                     let dir = fs.dir_id(split(&resolved)?.0)?;
                     record.files.push(Written { path: resolved.clone(), created: false, backup: None, mode: Some(meta.mode), owner: None, dir });
                 }
-                fs.chmod(&resolved, mode)?;
+                unrecord_refused(ctx, record, pushed, fs.chmod(&resolved, mode))?;
                 ctx.changes.push(format!("set the mode of {resolved} to {mode:o}"));
             }
         }
@@ -1080,6 +1111,119 @@ mod tests {
         let r = h.run(&Files);
         assert!(r.items.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.items, r.warnings);
         assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+    }
+
+    fn chmod(h: &Harness, p: &str, mode: u32) {
+        std::fs::set_permissions(h.sys.path(p), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Runs `f` in the next [`put_file`], between its look at the file and its change.
+    fn before_change(f: impl FnOnce() + 'static) {
+        super::BEFORE_CHANGE_FOR_TESTS.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+    }
+
+    fn recorded_files(h: &Harness) -> Vec<Written> {
+        let st: Records<FileRecord> = h.state.cse_get("gpp-files").unwrap();
+        st.items.values().flat_map(|r| r.record.files.clone()).collect()
+    }
+
+    /// A file appeared in a folder other users can write to after lgp found
+    /// the name free: the write is refused, nothing is recorded, and removing
+    /// the item (once the folder is private) leaves that file, which lgp did not create.
+    #[test]
+    fn a_refused_new_file_leaves_no_record() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv/drop")).unwrap();
+        chmod(&h, "/srv/drop", 0o777);
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/drop/app.conf", "U", RP, "")]));
+        let appears = h.sys.path("/srv/drop/app.conf");
+        before_change(move || std::fs::write(appears, "not lgp's").unwrap());
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("lgp only creates new files there")), "{:?}", r.items);
+        assert_eq!(h.file("/srv/drop/app.conf").as_deref(), Some("not lgp's"));
+        assert_eq!(recorded_files(&h), vec![], "a refused change leaves no record");
+
+        chmod(&h, "/srv/drop", 0o755);
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(h.file("/srv/drop/app.conf").as_deref(), Some("not lgp's"));
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+    }
+
+    /// Replace read the file, then its folder became writable by others: the
+    /// write is refused, the backup goes, and removing the item leaves the
+    /// file's later content and mode.
+    #[test]
+    fn a_refused_replace_leaves_no_record_or_backup() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        h.put("/srv/d/app.conf", "original");
+        chmod(&h, "/srv/d/app.conf", 0o640);
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/d/app.conf", "R", RP, "")]));
+        let dir = h.sys.path("/srv/d");
+        before_change(move || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap());
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert_eq!((h.file("/srv/d/app.conf").as_deref(), mode(&h, "/srv/d/app.conf")), (Some("original"), 0o640));
+        assert_eq!(recorded_files(&h), vec![], "a refused change leaves no record");
+        assert_eq!(std::fs::read_dir(h.sys.path(BACKUP_DIR)).map(|d| d.count()).unwrap_or(0), 0, "nor a backup");
+
+        chmod(&h, "/srv/d", 0o755);
+        h.put("/srv/d/app.conf", "edited locally");
+        chmod(&h, "/srv/d/app.conf", 0o600);
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!((h.file("/srv/d/app.conf").as_deref(), mode(&h, "/srv/d/app.conf")), (Some("edited locally"), 0o600));
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+    }
+
+    /// Update of an existing file that has another link, in a sticky folder
+    /// others can write to: its mode is not changed, nothing is recorded, and
+    /// removing the item later leaves the mode the admin set meanwhile.
+    #[test]
+    fn a_refused_mode_change_leaves_no_record() {
+        let mut h = Harness::new();
+        std::fs::create_dir_all(h.sys.path("/tmp")).unwrap();
+        chmod(&h, "/tmp", 0o1777);
+        h.put("/tmp/app.conf", "local");
+        chmod(&h, "/tmp/app.conf", 0o644);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        std::fs::hard_link(h.sys.path("/tmp/app.conf"), h.sys.path("/srv/other")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/tmp/app.conf", "U", RP, "").replace(r#"readOnly="0""#, r#"readOnly="1""#)]));
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("/tmp/app.conf has other links")), "{:?}", r.items);
+        assert_eq!(mode(&h, "/tmp/app.conf"), 0o644);
+        assert_eq!(recorded_files(&h), vec![], "a refused change leaves no record");
+
+        std::fs::remove_file(h.sys.path("/srv/other")).unwrap();
+        chmod(&h, "/tmp/app.conf", 0o600);
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(mode(&h, "/tmp/app.conf"), 0o600, "lgp never changed it");
+        assert!(r.changes.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.changes, r.warnings);
+    }
+
+    /// An error that is not a refusal keeps what was recorded: the write may
+    /// have stopped partway, and removing the item is what cleans up after it.
+    #[test]
+    fn an_error_other_than_a_refusal_keeps_the_record() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/app.conf", "U", RP, "")]));
+        let appears = h.sys.path("/srv/app.conf");
+        before_change(move || std::fs::create_dir(appears).unwrap());
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        let files = recorded_files(&h);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].created && files[0].path == "/srv/app.conf", "{files:?}");
     }
 
     #[test]
