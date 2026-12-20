@@ -869,8 +869,8 @@ impl<'a> Fs<'a> {
     }
 
     /// Which folder `path` is now (device, inode), walking it without
-    /// following any link: `None` when it is missing, or a link or not a
-    /// folder is on the way. A record keeps it, so a removal can tell that the
+    /// following any link: `None` when it is missing (or its name is too long
+    /// to exist), or a link or not a folder is on the way. A record keeps it, so a removal can tell that the
     /// folder it wrote in was replaced (and its file went with it).
     pub fn dir_id(&self, path: &str) -> Result<Option<(u64, u64)>> {
         let path = path.to_owned();
