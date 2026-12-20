@@ -837,7 +837,7 @@ fn a_join_run_during_join_waits_for_it_then_says_already_joined() {
     });
     join_on_a_thread(d.path(), &fake, std::io::sink()).unwrap();
     // What the first join left, before the second one has the lock.
-    let files = ["/etc/lgp/lgp.toml", state::STATE_FILE, "/etc/krb5.conf", "/etc/sssd/sssd.conf", "/etc/krb5.keytab", HOSTS];
+    let files = ["/etc/lgp/lgp.toml", STATE_FILE, "/etc/krb5.conf", "/etc/sssd/sssd.conf", "/etc/krb5.keytab", HOSTS];
     let read = |sys: &Sys| files.map(|p| sys.read_opt(p).unwrap());
     let joined = read(&sys);
     let ran = fake.commands().len();
@@ -858,7 +858,7 @@ fn leave_after_a_failed_join_puts_nothing_back_without_the_refresh_lock() {
     let (d, sys, fake) = joinable();
     sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
     failed_join(&sys, at_sssd, &fake);
-    let files = [units::DEBIAN_PAM_PROFILE_PATH, HOSTS, "/etc/krb5.conf", "/etc/sssd/sssd.conf", state::STATE_FILE, PENDING_BEFORE];
+    let files = [units::DEBIAN_PAM_PROFILE_PATH, HOSTS, "/etc/krb5.conf", "/etc/sssd/sssd.conf", STATE_FILE, PENDING_BEFORE];
     let read = |sys: &Sys| files.map(|p| sys.read_opt(p).unwrap());
     let failed = read(&sys);
     let ran = fake.commands().len();
