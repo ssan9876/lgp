@@ -190,6 +190,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a failed join on Debian and Ubuntu now also turns off the `sss` PAM profile
   the package install turned on (it removed `sss` from NSS only). A computer joined
   before this fix keeps its old record, and what it says, until it leaves.
+- **Leave after a failed join no longer removes `sss` entries the distribution's own
+  nsswitch.conf already had** ([#168](https://github.com/ssan9876/lgp/issues/168)): on
+  the RHEL family glibc's nsswitch.conf lists `sss` (passwd, group, services, netgroup,
+  automount) before SSSD is installed, and the fix for #146 took those for the SSSD
+  packages' and removed them (`netgroup: sss` became `netgroup: files`). Without an SSSD
+  configuration, join now leaves out only what installing the SSSD packages adds on that
+  family, measured in containers: on Debian and Ubuntu `sss` on passwd, group, shadow,
+  services, netgroup and automount and the `sss` PAM profile; on the RHEL family, SUSE and
+  Arch nothing. A `join-before.json` of format 1 now records SSSD as enabled only with a
+  configuration, as a new one does. SSSD's configuration means the same files everywhere
+  lgp looks: `sssd.conf` and the drop-ins SSSD reads (`*.conf`, not hidden), so a drop-in
+  alone sets the group-name case and a hidden file is never read.
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
   docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with
