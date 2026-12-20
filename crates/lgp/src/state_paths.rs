@@ -9,7 +9,9 @@
 //!
 //! The checks are plain searches and a table, so deliberate evasion (`concat!`
 //! of the directory, `with_file_name` on a file's path, an element of
-//! [`GUARDED`]) gets past them; that is accepted and left to review.
+//! [`GUARDED`]) gets past them; that is accepted and left to review. So is a
+//! `pub struct` here that hands out a path only through a trait impl
+//! (`Default`, `Display`, `AsRef`). Macros and child modules are refused.
 //!
 //! `/etc/lgp` and `/run/lgp` are not here yet; the same pattern would fit them.
 
@@ -220,10 +222,20 @@ mod tests {
     /// The names of the public items (`pub` const, static, fn; any `pub(..)`;
     /// a fn after any of `const`, `async`, `unsafe`, `extern "..."`) that
     /// `source` declares outside its test modules. Panics if it defines a
-    /// macro there: one could declare items no line here shows.
+    /// macro or a child module there, inline or in a file: either could
+    /// declare items no line here shows, and a child module reads the private
+    /// folders.
     fn public_items(source: &str) -> Vec<String> {
         let code = crate::compat_doc_tests::non_test_code(source);
         assert!(!code.contains("macro_rules!"), "state_paths.rs must not define macros: every path item is written out, so the item check sees it");
+        for line in code.lines() {
+            let mut rest = line.trim_start();
+            while let Some(after) = rest.strip_prefix("#[").and_then(|r| r.split_once(']')).map(|(_, r)| r.trim_start()) {
+                rest = after;
+            }
+            let rest = rest.strip_prefix("pub").map_or(rest, |r| if r.starts_with('(') { r.split_once(')').map_or("", |(_, r)| r) } else { r });
+            assert!(!rest.trim_start().starts_with("mod "), "state_paths.rs must not declare modules but its tests: {}", line.trim());
+        }
         let mut out = Vec::new();
         for line in code.lines() {
             let Some(rest) = line.trim_start().strip_prefix("pub") else { continue };
@@ -246,6 +258,19 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Panics if `src` has a `state_paths/` folder, where files of child
+    /// modules of this one would go.
+    fn no_child_module_files(src: &std::path::Path) {
+        let dir = src.join("state_paths");
+        assert!(!dir.exists(), "state_paths.rs must not have child modules: remove {}", dir.display());
+    }
+
+    /// The message of the panic `f` makes, or `None` when it does not panic.
+    fn panic_message(f: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
+        let payload = std::panic::catch_unwind(f).err()?;
+        payload.downcast_ref::<&str>().map(|m| m.to_string()).or_else(|| payload.downcast_ref::<String>().cloned())
     }
 
     /// Whether `path` is what the [`DOCUMENTED`] `entry` names: the path
@@ -287,6 +312,7 @@ mod tests {
             ("MACHINE_CCACHE", MACHINE_CCACHE.into(), "/var/lib/lgp/machine.ccache"),
             ("WATCH_CCACHE", WATCH_CCACHE.into(), "/var/lib/lgp/watch.ccache"),
         ];
+        no_child_module_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
         for item in public_items(include_str!("state_paths.rs")) {
             let listed = built.iter().any(|(i, _, _)| *i == item) || BUILD_NO_PATH.contains(&item.as_str());
             assert!(listed, "state_paths::{item} is public but this test does not map it to a DOCUMENTED entry");
@@ -324,9 +350,22 @@ mod tests {
         assert!(public_items(include_str!("state_paths.rs")).contains(&"rsop_file".to_string()));
         // A macro could declare a public item no line shows: the module may not define one.
         let with_macro = "macro_rules! probe { () => { pub const PROBE_MACRO: &str = \"/var/lib/lgp/macro.json\"; } }\nprobe!();\n";
-        let refused = std::panic::catch_unwind(|| public_items(with_macro)).expect_err("a macro passed");
-        let message = refused.downcast_ref::<&str>().map(|m| m.to_string()).or_else(|| refused.downcast_ref::<String>().cloned()).unwrap_or_default();
+        let message = panic_message(|| drop(public_items(with_macro))).expect("a macro passed");
         assert!(message.contains("must not define macros"), "{message}");
+        // A child module can read the private folders: none is declared, inline
+        // or file-backed, plain or public, with an attribute or not, ...
+        for child in ["pub mod extra;\n", "mod extra;\n", "pub(crate) mod extra {\n    pub fn f() {}\n}\n", "#[path = \"x.rs\"] mod extra;\n"] {
+            let message = panic_message(|| drop(public_items(child))).unwrap_or_else(|| panic!("{child:?} passed"));
+            assert!(message.contains("must not declare modules"), "{message}");
+        }
+        assert_eq!(public_items("#[cfg(test)]\nmod tests {\n    pub fn t() {}\n}\n"), Vec::<String>::new());
+        // ... and no state_paths/ folder holds one.
+        let src = tempfile::tempdir().unwrap();
+        no_child_module_files(src.path());
+        std::fs::create_dir(src.path().join("state_paths")).unwrap();
+        std::fs::write(src.path().join("state_paths/extra.rs"), "pub fn summary_file() -> String { String::new() }\n").unwrap();
+        let message = panic_message(|| no_child_module_files(src.path())).expect("a state_paths/ folder passed");
+        assert!(message.contains("must not have child modules"), "{message}");
         // A wrong path does not pass as an entry.
         for (path, entry) in [
             ("/var/lib/lgp/rsop/machine.toml", "/var/lib/lgp/rsop/<key>.json"),
