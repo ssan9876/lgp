@@ -1623,6 +1623,23 @@ mod tests {
         assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).unwrap().file_type().is_symlink());
     }
 
+    /// backup-name-collision (plan): when every backup name is taken the sync
+    /// fails saying so, the file stays as it was and lgp does not manage it.
+    #[test]
+    fn backup_name_collision_with_no_free_name_the_file_is_left_unmanaged() {
+        let (_d, sys, _) = testing::sys();
+        originals(&sys, &["/etc/x"]);
+        for name in crate::state_paths::backup_names("/etc/x") {
+            originals(&sys, &[&name]);
+        }
+        let mut st = State::default();
+        let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
+        assert!(err.contains("no free name for a backup of /etc/x"), "{err}");
+        assert!(st.files.is_empty());
+        assert_eq!(holds(&sys, "/etc/x"), "original of /etc/x\n");
+        assert_eq!(holds(&sys, &backup_file("/etc/x")), format!("original of {}\n", backup_file("/etc/x")), "no backup replaced");
+    }
+
     /// backup-name-collision AC4: the state an older lgp wrote names its
     /// backups at the first name; they are read from the record and restored.
     #[test]
