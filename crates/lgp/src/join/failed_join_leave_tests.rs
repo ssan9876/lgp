@@ -42,6 +42,12 @@ fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
     (d, sys, fake)
 }
 
+/// SSSD set up by the computer's admin (REV-join-sssd-1: only then is an
+/// enabled SSSD the computer's own), through conf.d: join writes no file there.
+fn own_sssd_drop_in(sys: &Sys) {
+    sys.write_file("/etc/sssd/conf.d/10-site.conf", b"[sssd]\ndomains = other.test\n", 0o600).unwrap();
+}
+
 fn args() -> JoinArgs {
     JoinArgs { domain: "corp.example.com".into(), ..super::example_test_join_args(None) }
 }
@@ -140,10 +146,12 @@ fn leave_after_a_join_failed_installing_the_binary_puts_hosts_and_krb5_back() {
 }
 
 /// The reproduction (run #659), failing at `systemctl restart sssd`: leave undoes
-/// it, and SSSD, enabled before join, is restarted with the computer's own config.
+/// it, and SSSD, set up (a conf.d drop-in) and enabled before join, is restarted
+/// with the computer's own config.
 #[test]
 fn leave_after_a_join_failed_restarting_sssd_puts_hosts_and_krb5_back() {
     let (_d, sys, fake) = joinable();
+    own_sssd_drop_in(&sys);
     let err = failed_join(&sys, at_sssd, &fake);
     assert!(err.contains("systemctl restart sssd"), "{err}");
     let joined = fake.commands().len();
@@ -224,6 +232,7 @@ fn leave_after_a_failed_join_keeps_a_keytab_from_before_it_and_warns_of_the_acco
 #[test]
 fn leave_u_after_a_join_failed_at_adcli_deletes_nothing_and_succeeds() {
     let (_d, sys, fake) = joinable();
+    own_sssd_drop_in(&sys);
     fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
     let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
     assert!(err.contains("adcli could not join the domain"), "{err}");
