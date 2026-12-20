@@ -1170,7 +1170,7 @@ mod tests {
         assert_eq!(r.items[0].outcome, ItemOutcome::Skipped, "{:?}", r.items);
         assert_eq!((h.file("/srv/d/app.conf").as_deref(), mode(&h, "/srv/d/app.conf")), (Some("original"), 0o640));
         assert_eq!(recorded_files(&h), vec![], "a refused change leaves no record");
-        assert_eq!(std::fs::read_dir(h.sys.path(BACKUP_DIR)).map(|d| d.count()).unwrap_or(0), 0, "nor a backup");
+        assert_eq!(std::fs::read_dir(h.sys.path(GPP_BACKUP_DIR)).map(|d| d.count()).unwrap_or(0), 0, "nor a backup");
 
         chmod(&h, "/srv/d", 0o755);
         h.put("/srv/d/app.conf", "edited locally");
