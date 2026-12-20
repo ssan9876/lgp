@@ -38,16 +38,7 @@ fn joinable(os_release: &str, current: Option<&str>) -> (tempfile::TempDir, Sys,
 }
 
 fn args() -> JoinArgs {
-    JoinArgs {
-        domain: "corp.example.com".into(),
-        user: "Administrator".into(),
-        ou: None,
-        computer_name: None,
-        dc: None,
-        password_stdin: true,
-        no_install: true,
-        fully_qualified_names: false,
-    }
+    JoinArgs { domain: "corp.example.com".into(), ..super::example_test_join_args(None) }
 }
 
 fn selects(fake: &testing::FakeRunner) -> Vec<String> {
