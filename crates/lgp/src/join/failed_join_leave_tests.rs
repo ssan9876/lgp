@@ -505,6 +505,9 @@ fn keytab_principals_reads_adclis_entries_and_skips_holes() {
     assert_eq!(keytab_principals(&cut).len(), 1);
 }
 
+/// What leave prints first when a join or leave holds the join lock.
+const WAITING: &str = "Waiting for another `lgp join` or `lgp leave` to finish (/run/lgp-join.lock)\n";
+
 /// Waits up to `secs` for `thread` to end; panics, naming `what`, when it does not.
 fn joined_within<T>(thread: std::thread::JoinHandle<T>, secs: u64, what: &str) -> T {
     let start = std::time::Instant::now();
@@ -515,18 +518,45 @@ fn joined_within<T>(thread: std::thread::JoinHandle<T>, secs: u64, what: &str) -
     thread.join().unwrap()
 }
 
-/// Whether another lgp could take the refresh lock now (without waiting).
-fn lock_is_free(root: &std::path::Path, fake: &testing::FakeRunner) -> bool {
-    let other = Sys::new(root.to_path_buf(), false, Box::new(fake.clone()));
-    crate::engine::lock_within(&other, Some(std::time::Duration::ZERO)).is_ok()
+/// Whether another lgp could take the join lock and the refresh lock now (without waiting).
+fn locks_free(sys: &Sys) -> (bool, bool) {
+    use std::os::fd::AsRawFd;
+    let join = std::fs::OpenOptions::new().write(true).open(sys.path(crate::engine::JOIN_LOCK)).is_ok_and(|file| {
+        // SAFETY: flock on a file descriptor owned here; closing it releases the lock.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }) || !sys.exists(crate::engine::JOIN_LOCK);
+    (join, crate::engine::lock_within(sys, Some(std::time::Duration::ZERO)).is_ok())
+}
+
+/// Join's output, readable by a hook while join writes it.
+#[derive(Clone, Default)]
+struct SharedOut(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl SharedOut {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for SharedOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// What a leave returned and printed.
 type LeaveText = (Result<()>, String);
 type Left = std::thread::JoinHandle<LeaveText>;
+/// A leave started during join: whether join's record was there then, and the leave.
+type Started = std::sync::Mutex<Option<(bool, Left)>>;
 
 /// Starts `lgp leave` as another process would, on a thread, and checks that it
-/// waits (join holds the refresh lock).
+/// waits (join holds the join lock).
 fn start_waiting_leave(root: &std::path::Path, fake: &testing::FakeRunner) -> Left {
     let other = Sys::new(root.to_path_buf(), false, Box::new(fake.clone()));
     let thread = std::thread::spawn(move || leave_text(&other, &REVERT));
@@ -535,85 +565,109 @@ fn start_waiting_leave(root: &std::path::Path, fake: &testing::FakeRunner) -> Le
     thread
 }
 
-/// Issue #142 (run #719): a second `lgp leave` process run while join was between
-/// `adcli join` and lgp.toml (here at `systemctl enable sssd`) undid the attempt
-/// as a failed join's (keytab and sssd.conf removed, krb5.conf and /etc/hosts put
-/// back), and join then said "Joined". Join holds the refresh lock until lgp.toml
-/// is written: the leave waits, then finds the computer joined and leaves it as
-/// any joined computer, never through the failed-join path.
-#[test]
-fn a_leave_run_during_join_waits_for_it_then_leaves_normally() {
-    use std::sync::{Arc, Mutex};
+/// Starts a second `lgp leave` (as another process, on a thread) at join's
+/// command `at`, once. The returned slot holds it.
+fn leave_at(at: &'static str, root: &std::path::Path, fake: &testing::FakeRunner) -> std::sync::Arc<Started> {
+    let started = std::sync::Arc::<Started>::default();
+    let (r, f, s, once) = (root.to_path_buf(), fake.clone(), started.clone(), std::sync::Once::new());
+    fake.on_run(at, move || {
+        once.call_once(|| {
+            let recorded = State::load(&Sys::new(r.clone(), false, Box::new(f.clone()))).unwrap().cse.contains_key(OWNER);
+            *s.lock().unwrap() = Some((recorded, start_waiting_leave(&r, &f)));
+        });
+    });
+    started
+}
+
+/// Issue #142 (run #719, and the review of its first fix): a second `lgp leave`
+/// run during `lgp join` undid it as a failed join, or ran in the gap after join
+/// released the refresh lock and before it started lgp.service. Runs join with a
+/// leave started at join's command `at`, and checks that the leave waits for all
+/// of join (it acts only once join has printed its last line), then leaves the
+/// joined computer as any leave does: nothing of join's is kept and lgp.service
+/// ends disabled. Returns whether join's record was there when the leave started.
+fn leave_during_join(at: &'static str) -> bool {
     let (d, sys, fake) = joinable();
     adcli_writes_the_keytab(&sys, &fake);
     std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
-    let root = d.path().to_path_buf();
-    let leaving: Arc<Mutex<Option<Left>>> = Arc::default();
-    let left: Arc<Mutex<Option<LeaveText>>> = Arc::default();
-    // What the leave found once it had the lock (its first command, on a joined computer).
-    let found: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
-
-    let (r, f, l) = (root.clone(), fake.clone(), leaving.clone());
-    let once = std::sync::Once::new();
-    fake.on_run("systemctl enable sssd", move || {
-        once.call_once(|| *l.lock().unwrap() = Some(start_waiting_leave(&r, &f)));
-    });
-    let (r, f, seen) = (root.clone(), fake.clone(), found.clone());
+    let started = leave_at(at, d.path(), &fake);
+    let joining = SharedOut::default();
+    // Join's output when the leave ran its first command, holding both locks.
+    let acted = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (j, a) = (joining.clone(), acted.clone());
     fake.on_run("systemctl stop lgp.service", move || {
-        let s = Sys::new(r.clone(), false, Box::new(f.clone()));
-        *seen.lock().unwrap() = vec![
-            ("lgp.toml", s.exists(crate::config::CONFIG_PATH)),
-            ("the keytab", s.exists("/etc/krb5.keytab")),
-            ("sssd.conf", s.exists("/etc/sssd/sssd.conf")),
-            ("join's krb5.conf", std::fs::read_to_string(s.path("/etc/krb5.conf")).unwrap() != OWN_KRB5),
-            ("the hosts line", std::fs::read_to_string(s.path(HOSTS)).unwrap().contains("lgp-ubu24.corp.example.com")),
-            ("no join-before.json", !s.exists(PENDING_BEFORE)),
-        ];
-    });
-    // The leave waiting since `systemctl enable sssd` has the lock by now, and
-    // ends: join released it before lgp.service starts.
-    let (l, done) = (leaving.clone(), left.clone());
-    fake.on_run("systemctl start lgp.service", move || {
-        let thread = l.lock().unwrap().take().expect("the leave was started");
-        *done.lock().unwrap() = Some(joined_within(thread, 60, "the leave waiting for join"));
+        a.lock().unwrap().get_or_insert_with(|| j.text());
     });
 
-    let mut out = Vec::new();
-    join(&sys, &args(), &mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("Joined corp.example.com as LGP-UBU24$."), "{out}");
-    let found = found.lock().unwrap().clone();
-    assert_eq!(found.len(), 6, "the leave did not run a normal leave");
-    for (what, there) in found {
-        assert!(there, "the leave took the lock before join had finished: {what} missing");
-    }
-    let (result, left_out) = left.lock().unwrap().take().expect("the leave ended");
-    result.unwrap();
-    assert!(!left_out.contains("failed `lgp join`"), "{left_out}");
-    assert!(left_out.contains("==> Reverting Group Policy settings\n"), "{left_out}");
-    // Left, as a joined computer: nothing of join's is kept.
+    join(&sys, &args(), &mut joining.clone()).unwrap();
+    let (recorded, thread) = started.lock().unwrap().take().unwrap_or_else(|| panic!("join ran no `{at}`"));
+    let (left, out) = joined_within(thread, 60, "the leave waiting for join");
+    let joined = joining.text();
+    assert!(joined.contains("\nJoined corp.example.com as LGP-UBU24$.\n"), "{joined}");
+    assert_eq!(acted.lock().unwrap().as_deref(), Some(joined.as_str()), "the leave started at `{at}` acted before join had finished");
+    left.unwrap();
+    assert!(out.starts_with(WAITING), "{out}");
+    assert!(!out.contains("failed `lgp join`") && out.contains("\n==> Reverting Group Policy settings\n"), "{out}");
     assert!(Config::load(&sys).unwrap().is_none());
-    assert!(!sys.exists("/etc/krb5.keytab") && !sys.exists("/etc/sssd/sssd.conf"), "{left_out}");
+    assert!(!sys.exists("/etc/krb5.keytab") && !sys.exists("/etc/sssd/sssd.conf"), "{out}");
     assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), CLOUD_HOSTS);
     assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), OWN_KRB5);
     assert!(!sys.exists(PENDING_BEFORE) && !State::load(&sys).unwrap().cse.contains_key(OWNER));
+    let service = fake.commands().into_iter().rev().find(|c| c.contains("lgp.service"));
+    assert_eq!(service.as_deref(), Some("systemctl disable --now lgp.service lgp-scripts.service"), "at `{at}`");
     assert_eq!(format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err()), NOT_JOINED);
+    recorded
 }
 
-/// Join holds the refresh lock while it changes the computer and releases it
-/// before `systemctl start lgp.service`, whose ExecStartPre (`lgp update`) takes
-/// it: held there, the start would wait for join and join for the start.
+/// A leave started while join is between `adcli join` and lgp.toml (the
+/// reproduction: `systemctl enable sssd`), after it (`systemctl daemon-reload`, the
+/// gap the review found), or while lgp.service starts waits for all of join.
 #[test]
-fn join_releases_the_refresh_lock_before_lgp_service_starts() {
-    use std::sync::{Arc, Mutex};
+fn a_leave_run_during_join_waits_for_all_of_it_then_leaves_normally() {
+    for at in ["adcli join", "systemctl enable sssd", "systemctl daemon-reload", "systemctl start lgp.service"] {
+        assert!(leave_during_join(at), "join's record was not there at `{at}`");
+    }
+}
+
+/// A leave started before join recorded anything (`adcli info`, before the
+/// password) waits for join too, and does not say "not joined".
+#[test]
+fn a_leave_run_before_join_has_recorded_anything_waits_for_it() {
+    assert!(!leave_during_join("adcli info"), "join's record was there at `adcli info`");
+}
+
+/// A leave started during a join that then fails (at `systemctl restart sssd`)
+/// waits for it, then undoes the failed join.
+#[test]
+fn a_leave_run_during_a_join_that_fails_waits_then_undoes_it() {
+    let (d, sys, fake) = joinable();
+    let started = leave_at("systemctl enable sssd", d.path(), &fake);
+    let err = failed_join(&sys, at_sssd, &fake);
+    assert!(err.contains("systemctl restart sssd"), "{err}");
+    let (_, thread) = started.lock().unwrap().take().expect("the leave was started");
+    let (left, out) = joined_within(thread, 60, "the leave waiting for join");
+    left.unwrap();
+    let out = out.strip_prefix(WAITING).unwrap_or_else(|| panic!("{out}"));
+    assert_undone(&sys, out);
+}
+
+/// Join holds the join lock from its first command to its last, and the refresh
+/// lock from its first command until lgp.toml is written: it releases that before
+/// `systemctl daemon-reload` and `systemctl start lgp.service`, whose ExecStartPre
+/// (`lgp update`) takes it (held there, the start would wait for join and join for
+/// the start). Join is run on a thread, so a deadlock fails the test.
+#[test]
+fn join_holds_the_join_lock_throughout_and_the_refresh_lock_until_lgp_service_starts() {
+    type Seen = std::sync::Mutex<Vec<(String, bool, bool)>>;
     let (d, sys, fake) = joinable();
     std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
-    let root = d.path().to_path_buf();
-    let free: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
-    for at in ["adcli join", "systemctl restart sssd", "systemctl daemon-reload", "systemctl start lgp.service"] {
-        let (r, f, free) = (root.clone(), fake.clone(), free.clone());
-        fake.on_run(at, move || free.lock().unwrap().push((at, lock_is_free(&r, &f))));
-    }
+    let seen = std::sync::Arc::<Seen>::default();
+    let (r, f, s) = (d.path().to_path_buf(), fake.clone(), seen.clone());
+    fake.on_run("", move || {
+        let cmd = f.commands().last().cloned().unwrap_or_default();
+        let (join, refresh) = locks_free(&Sys::new(r.clone(), false, Box::new(f.clone())));
+        s.lock().unwrap().push((cmd, join, refresh));
+    });
     let thread = std::thread::spawn(move || {
         let mut out = Vec::new();
         let joined = join(&sys, &args(), &mut out);
@@ -622,9 +676,15 @@ fn join_releases_the_refresh_lock_before_lgp_service_starts() {
     let (joined, out) = joined_within(thread, 60, "join");
     joined.unwrap();
     assert!(out.contains("Joined corp.example.com as LGP-UBU24$."), "{out}");
-    assert_eq!(
-        *free.lock().unwrap(),
-        [("adcli join", false), ("systemctl restart sssd", false), ("systemctl daemon-reload", true), ("systemctl start lgp.service", true)]
-    );
-    assert!(lock_is_free(&root, &fake), "join kept the refresh lock");
+    let seen = seen.lock().unwrap().clone();
+    let reload = seen.iter().position(|(c, ..)| c == "systemctl daemon-reload").expect("join ran `systemctl daemon-reload`");
+    for (i, (cmd, join_free, refresh_free)) in seen.iter().enumerate() {
+        assert!(!join_free, "the join lock was free at `{cmd}`");
+        assert_eq!(*refresh_free, i >= reload, "the refresh lock at `{cmd}` (free: {refresh_free})");
+    }
+    for cmd in ["adcli info", "adcli join", "systemctl start lgp.service"] {
+        assert!(seen.iter().any(|(c, ..)| c.starts_with(cmd)), "join ran no `{cmd}`: {seen:?}");
+    }
+    let after = Sys::new(d.path().to_path_buf(), false, Box::new(fake.clone()));
+    assert_eq!(locks_free(&after), (true, true), "join kept a lock");
 }

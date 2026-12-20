@@ -136,6 +136,14 @@ macro_rules! say {
     };
 }
 
+/// Takes the join lock ([`crate::engine::JOIN_LOCK`]) for a join or leave,
+/// saying on `out` that it waits when another join or leave holds it.
+fn join_lock(sys: &Sys, out: &mut dyn Write) -> Result<crate::engine::JoinLock> {
+    crate::engine::join_lock(sys, &mut || {
+        say!(out, "Waiting for another `lgp join` or `lgp leave` to finish ({})", crate::engine::JOIN_LOCK);
+    })
+}
+
 fn step(out: &mut dyn Write, msg: &str) {
     say!(out, "==> {msg}");
 }
@@ -368,14 +376,15 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 
 /// Joins this computer to `args.domain`, printing its progress on `out`.
 /// `args.dc` serves the join and its first refresh only ([`crate::ad::join_dc`]);
-/// it is never written to lgp.toml. Under the refresh lock from before it
-/// judges whether the computer is joined or a failed attempt's record is there
-/// until lgp.toml is written and [`PENDING_BEFORE`] removed: a leave run
-/// meanwhile waits, then finds lgp.toml and leaves normally (#142). Nothing
-/// under the lock takes it again (flock is per open file: that would wait
-/// forever); it is released before lgp.service starts, whose first refresh
-/// (`lgp update`) takes it.
+/// it is never written to lgp.toml. Under the join lock for its whole run, so a
+/// leave run meanwhile waits for it, then leaves (#142); and under the refresh
+/// lock as well from before it judges whether the computer is joined or a failed
+/// attempt's record is there until lgp.toml is written and [`PENDING_BEFORE`]
+/// removed. Nothing under the refresh lock takes it again (flock is per open
+/// file: that would wait forever); it is released before lgp.service starts,
+/// whose first refresh (`lgp update`) takes it.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
+    let _joining = join_lock(sys, out)?;
     let lock = crate::engine::lock(sys)?;
     if let Some(cfg) = Config::load(sys)? {
         bail!("this computer is already joined to {} as {}; run `lgp leave` first", cfg.domain, cfg.computer_account);
@@ -531,8 +540,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.dry_run {
         let _ = sys.remove_file(PENDING_BEFORE);
     }
-    // The computer is joined: a leave waiting for the lock finds lgp.toml. Before
-    // lgp.service starts, whose ExecStartPre (`lgp update`) takes the lock.
+    // Before lgp.service starts, whose ExecStartPre (`lgp update`) takes the
+    // refresh lock. The join lock is held to the end: a leave waits for all of it.
     drop(lock);
 
     // The first refresh (another process, below) reads from the domain
@@ -842,6 +851,16 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
 /// failed join ([`leave_failed_join`]).
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
+    // A join or leave in progress is waited for, all of it (#142): lgp.toml and
+    // join's record are read under both locks, so a join half done is never
+    // taken for a failed one, nor for no join.
+    let _joining = join_lock(sys, out)?;
+    // The refresh lock is held from before the daemon stops until lgp's PAM hook
+    // is gone: no refresh (the daemon's background refresh of a logged-on user
+    // waiting for the lock, a logon) can write policy back after the revert. The
+    // daemon is stopped with the lock held, so it is not in a refresh; a refresh
+    // under way is waited for.
+    let lock = crate::engine::lock(sys)?;
     let Some(cfg) = Config::load(sys)? else {
         return leave_failed_join(sys, args, out);
     };
@@ -850,13 +869,6 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
         Some(u) => Some(read_password(&format!("Password for {}@{}: ", login_name(u), cfg.realm), args.password_stdin)?),
         None => None,
     };
-
-    // The refresh lock is held from before the daemon stops until lgp's PAM hook
-    // is gone: no refresh (the daemon's background refresh of a logged-on user
-    // waiting for the lock, a logon) can write policy back after the revert. The
-    // daemon is stopped with the lock held, so it is not in a refresh; a refresh
-    // under way is waited for.
-    let lock = crate::engine::lock(sys)?;
     // Under the lock, before anything stops: a drive record that does not read ends leave here.
     let drives = if args.keep_policy { Vec::new() } else { drive_records(sys)? };
     let _ = sys.exec(Cmd::new("systemctl").args(["stop", "lgp.service"]));
@@ -1107,8 +1119,9 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
 /// removes, is still there, and no successful join's Group Policy shows
 /// ([`domain_policy_applied`]); any other record (lgp.toml removed by hand from
 /// a joined computer) is refused, and no record is not joined, as before. Under
-/// the refresh lock, as leave (a join in progress holds it, and once it has
-/// written lgp.toml this is a normal [`leave`]), leave puts back what the record says the attempt
+/// the join and refresh locks, which [`leave`] took before it read lgp.toml (a
+/// join in progress holds them; no refresh runs meanwhile: a logon's PAM hook,
+/// Local Group Policy), leave puts back what the record says the attempt
 /// changed, through leave's own steps: PAM and NSS, SSSD, join's files and the
 /// /etc/hosts line, the keytab; then removes the record and [`PENDING_BEFORE`].
 /// A failed join applied no Group Policy (its first refresh starts after
@@ -1122,13 +1135,6 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
 fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     if !State::load(sys)?.cse.contains_key(OWNER) {
         return Config::require(sys).map(drop);
-    }
-    // No refresh runs while join's changes are put back (a logon's PAM hook, Local Group Policy).
-    let lock = crate::engine::lock(sys)?;
-    // After the lock: a join in progress held it, and now it has written lgp.toml (#142).
-    if Config::load(sys)?.is_some() {
-        drop(lock);
-        return leave(sys, args, out);
     }
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
