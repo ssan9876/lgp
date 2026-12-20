@@ -41,6 +41,13 @@ or `minimal` on authselect 1.2, RHEL 9) and says so in a warning; to use another
     warning: the authselect profile in use before join is not known (none was selected, or only lgp's own custom/lgp), so leave selected `minimal` (local users only); to use another, run `authselect select <profile> --force` (`authselect list` lists them)
 ```
 
+SSSD is the computer's own only when `/etc/sssd/sssd.conf`, or a `*.conf` drop-in in
+`/etc/sssd/conf.d/`, existed before the first join attempt: then `lgp leave` keeps it
+enabled with its other domains, its `sss` entries in nsswitch.conf and its `sss` PAM
+profile as they were; without one (installing lgp's package, or SSSD by hand, enables
+SSSD and adds `sss` to NSS and PAM but configures nothing), leave disables SSSD, clears
+its caches and takes `sss` out of NSS and PAM.
+
 `lgp join --dc <DC>` finds the domain and creates the computer account through that
 domain controller, like `Add-Computer -Server` on Windows. It covers the join and its
 first refresh only: the account is new, and the other domain controllers may not
