@@ -4,10 +4,11 @@
 use super::tests::{add_gpo, motd};
 use super::*;
 use crate::cse::packages::SOFTWARE_INSTALLATION_CSE;
-use crate::cse::scripts::{machine_dir, user_dir, SCRIPTS_CSE};
+use crate::cse::scripts::SCRIPTS_CSE;
 use crate::link::testing::link;
 use crate::source::testing::Fixture;
 use crate::source::Snapshot;
+use crate::state_paths::{machine_scripts, user_scripts};
 use crate::sys::testing::{self as systest, FakeRunner};
 use lgp_core::regpol::{PolEntry, RegValue};
 use lgp_core::resolve::{Som, SomKind};
@@ -130,7 +131,7 @@ fn a_slow_link_skips_software_and_scripts_and_keeps_what_they_did() {
     assert_eq!(status(&r, "scripts"), (CseStatus::NotApplicable, why));
     assert!(!sys.exists("/etc/motd"), "the other extensions run");
     assert!(!fake.ran("apt-get remove"), "no revert on a slow link");
-    assert!(sys.exists(STARTUP_SCRIPT) && sys.exists(format!("{}/manifest.json", machine_dir())));
+    assert!(sys.exists(STARTUP_SCRIPT) && sys.exists(format!("{}/manifest.json", machine_scripts())));
     let state_after = State::load(&sys).unwrap();
     assert!(state_before.cse.contains_key("packages"));
     assert_eq!(state_before.cse.get("packages"), state_after.cse.get("packages"));
@@ -186,7 +187,7 @@ fn allow_processing_across_a_slow_link_per_extension() {
     let src = domain(&sys, &[no_slow_link(SOFTWARE_INSTALLATION_CSE, 1)]);
     let engine = Engine::new(&sys, None);
     let (user, principal) = jdoe();
-    let logon_script = format!("{}/Logon/001-map.sh", user_dir("jdoe"));
+    let logon_script = format!("{}/Logon/001-map.sh", user_scripts("jdoe"));
 
     let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
     assert_eq!(skipped(&r), ["packages", "scripts"]);

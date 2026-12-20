@@ -3,7 +3,7 @@
 //! same components realmd uses, plus lgp's own service and PAM hook.
 
 use crate::ad::discover;
-use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY, STATE_DIR};
+use crate::config::{Config, CACHE_DIR, INSTALLED_BINARY};
 use crate::cse::environment::{self, PAM_ENV_FILE};
 use crate::cse::{CseResult, CseStatus, UserInfo};
 use crate::distro::{Distro, Family};
@@ -11,6 +11,7 @@ use crate::engine::Engine;
 use crate::hosts::{self, HOSTS};
 use crate::pam_setup::{self, Before};
 use crate::state::{self, DesiredFile, State};
+use crate::state_paths::{self, MACHINE_CCACHE, PENDING_BEFORE, STATE_FILE, WATCH_CCACHE};
 use crate::sys::{Cmd, CmdOut, Sys};
 use crate::units;
 use anyhow::{bail, Context, Result};
@@ -23,9 +24,6 @@ const OWNER: &str = "join";
 /// Join adds `sss` here, unless authselect does.
 const NSSWITCH: &str = "/etc/nsswitch.conf";
 
-/// PAM, NSS, SSSD and the keytab as they were before the first join attempt,
-/// kept until a join succeeds (see [`before_first_attempt`]).
-const PENDING_BEFORE: &str = "/var/lib/lgp/join-before.json";
 /// The format of [`PENDING_BEFORE`] this lgp writes (the alphas wrote none: format 0).
 pub(crate) const PENDING_BEFORE_FORMAT: u32 = 2;
 /// The fields format 2 added to [`PENDING_BEFORE`]: format 1 has no measurement
@@ -836,7 +834,7 @@ fn leftovers_warning(unfinished: &[String]) -> String {
         "policy was not fully reverted:\n      - {}\n    Fix what is named above (in GPMC, or on this computer), then run `lgp leave` again; \
          or run `lgp leave --keep-policy` to leave with it in place. Kept {} and {} so that `lgp leave` can finish it.",
         unfinished.join("\n      - "),
-        state::STATE_FILE,
+        STATE_FILE,
         crate::config::CONFIG_PATH
     )
 }
@@ -1068,14 +1066,13 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.dry_run {
         // Only when empty: /etc/lgp/local (Local Group Policy) stays.
         let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
-        let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/rsop")));
-        let _ = std::fs::remove_dir_all(sys.path(format!("{STATE_DIR}/scripts")));
+        state_paths::remove_rsop_and_scripts(sys);
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
-        for ccache in ["machine.ccache", "watch.ccache"] {
-            let _ = std::fs::remove_file(sys.path(format!("{STATE_DIR}/{ccache}")));
+        for ccache in [MACHINE_CCACHE, WATCH_CCACHE] {
+            let _ = std::fs::remove_file(sys.path(ccache));
         }
         // Only when nothing else is left in it (a kept state.json, a file of the admin's).
-        let _ = std::fs::remove_dir(sys.path(STATE_DIR));
+        state_paths::remove_dir_if_empty(sys);
     }
     for w in &warnings {
         say!(out, "    warning: {w}");
@@ -1247,7 +1244,7 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     if !sys.dry_run {
         // Only when empty: /etc/lgp/local (Local Group Policy) and its state stay.
         let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
-        let _ = std::fs::remove_dir(sys.path(STATE_DIR));
+        state_paths::remove_dir_if_empty(sys);
     }
     let (domain, name) = (domain.as_deref().unwrap_or("<domain>"), name.as_deref().unwrap_or("<computer name>"));
     if account_may_exist {
@@ -1394,6 +1391,7 @@ mod sssd_own_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_paths::STATE_DIR;
     use crate::sys::testing::{self, install};
 
     /// The lab on Arch Linux (cloud image 2026-12-15): `lgp join` stopped at
@@ -1839,7 +1837,7 @@ mod tests {
     #[test]
     fn state_version_ac1_join_reads_its_alpha8_record() {
         let (_d, sys, _fake) = testing::sys();
-        sys.write_file(state::STATE_FILE, include_bytes!("../tests/fixtures/state/alpha8-state.json"), 0o600).unwrap();
+        sys.write_file(STATE_FILE, include_bytes!("../tests/fixtures/state/alpha8-state.json"), 0o600).unwrap();
         let js = readable_record(&sys).unwrap();
         assert_eq!(js.pam, "debian");
         assert_eq!(js.before.unwrap().pam_profiles, ["unix"]);
@@ -1854,13 +1852,13 @@ mod tests {
     fn state_version_ac2_leave_and_join_refuse_a_newer_state() {
         let (_d, sys, fake) = testing::sys();
         joined_with_policy_state(&sys);
-        let current = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
+        let current = sys.read_opt(STATE_FILE).unwrap().unwrap();
         let newer = String::from_utf8(current).unwrap().replacen("\"format\": 1", "\"format\": 2", 1);
-        sys.write_file(state::STATE_FILE, newer.as_bytes(), 0o600).unwrap();
+        sys.write_file(STATE_FILE, newer.as_bytes(), 0o600).unwrap();
         for args in [&REVERT, &KEEP_POLICY] {
             let e = format!("{:#}", leave(&sys, args, &mut std::io::sink()).unwrap_err());
             assert!(e.contains("format 2") && e.contains("up to 1"), "{e}");
-            assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), newer.as_bytes());
+            assert_eq!(sys.read_opt(STATE_FILE).unwrap().unwrap(), newer.as_bytes());
         }
         assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
         assert_eq!(std::fs::read_to_string(sys.path("/etc/krb5.conf")).unwrap(), "joined\n");
@@ -1869,7 +1867,7 @@ mod tests {
         sys.remove_file(crate::config::CONFIG_PATH).unwrap();
         let e = format!("{:#}", join(&sys, &join_args(), &mut std::io::sink()).unwrap_err());
         assert!(e.contains("format 2"), "{e}");
-        assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), newer.as_bytes());
+        assert_eq!(sys.read_opt(STATE_FILE).unwrap().unwrap(), newer.as_bytes());
         assert!(!sys.exists(PENDING_BEFORE));
 
         // Join's own record unreadable: leave stops before anything too.
@@ -1877,10 +1875,10 @@ mod tests {
         let mut st = State::load(&sys).unwrap();
         st.cse.insert(OWNER.into(), serde_json::json!({"pam": ["a", "newer", "shape"]}));
         st.save(&sys).unwrap();
-        let saved = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
+        let saved = sys.read_opt(STATE_FILE).unwrap().unwrap();
         let e = format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err());
         assert!(e.contains("\"join\""), "{e}");
-        assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), saved);
+        assert_eq!(sys.read_opt(STATE_FILE).unwrap().unwrap(), saved);
         assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
     }
 
@@ -1896,12 +1894,12 @@ mod tests {
         st.save(&sys).unwrap();
         let drives = r#"{"user":"jdoe","uid":1500,"mounts":{"/media/jdoe/H":{"device":"//fs01/home/jdoe","session":"3"}}}"#;
         sys.write_file("/run/lgp/drives/jdoe.json", drives.as_bytes(), 0o600).unwrap();
-        let saved = sys.read_opt(state::STATE_FILE).unwrap().unwrap();
+        let saved = sys.read_opt(STATE_FILE).unwrap().unwrap();
         let e = format!("{:#}", leave(&sys, &REVERT, &mut std::io::sink()).unwrap_err());
         assert!(e.contains("\"gpp-drives:adoe\""), "{e}");
         assert!(fake.commands().is_empty(), "leave ran {:?}", fake.commands());
         assert!(sys.exists("/run/lgp/drives/jdoe.json"));
-        assert_eq!(sys.read_opt(state::STATE_FILE).unwrap().unwrap(), saved);
+        assert_eq!(sys.read_opt(STATE_FILE).unwrap().unwrap(), saved);
     }
 
     /// iface-state-version: a record its extension could not read is not reverted,
@@ -1917,7 +1915,7 @@ mod tests {
         st.cse.insert("journald".into(), unread.clone());
         st.save(&sys).unwrap();
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
-        assert!(sys.exists(state::STATE_FILE), "leave deleted the state with a record it could not read");
+        assert!(sys.exists(STATE_FILE), "leave deleted the state with a record it could not read");
         assert!(sys.exists(crate::config::CONFIG_PATH));
         assert_eq!(State::load(&sys).unwrap().cse["journald"], unread);
         let left = leftovers(&State::load(&sys).unwrap(), &BTreeSet::from(["journald".to_owned()]));
@@ -2527,7 +2525,7 @@ mod tests {
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         // Everything needed to try again is still there.
         let st = State::load(&sys).unwrap();
-        assert!(sys.exists(state::STATE_FILE), "state.json was deleted");
+        assert!(sys.exists(STATE_FILE), "state.json was deleted");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
         assert_eq!(st.cse_get::<JoinState>(OWNER).unwrap().pam, "manual", "join's record was dropped");
         assert!(st.owned_by("user-scripts:jdoe").is_empty(), "what could be reverted was reverted");
@@ -2610,7 +2608,7 @@ mod tests {
         fake.respond("update-ca-certificates", 1, "cannot write /etc/ssl/certs/ca-certificates.crt");
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(!sys.exists(&anchor));
-        assert!(sys.exists(state::STATE_FILE), "state.json was deleted while the bundle may still trust the root");
+        assert!(sys.exists(STATE_FILE), "state.json was deleted while the bundle may still trust the root");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted, so leave cannot run again");
         let left = leftovers(&State::load(&sys).unwrap(), &BTreeSet::new());
         assert!(left.iter().any(|l| l.starts_with("trusted-roots: ") && l.contains("run `sudo update-ca-certificates`")), "{left:?}");
@@ -2621,7 +2619,7 @@ mod tests {
         let before = runs();
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(runs(), before + 1, "the second leave retries the update tool");
-        assert!(sys.exists(state::STATE_FILE), "state.json was deleted on the second leave");
+        assert!(sys.exists(STATE_FILE), "state.json was deleted on the second leave");
         assert!(Config::load(&sys).unwrap().is_some(), "lgp.toml was deleted on the second leave");
         let st = State::load(&sys).unwrap();
         assert!(crate::cse::certs::pending_update(&st.cse["trusted-roots"]).is_some(), "the record was dropped");
@@ -2660,7 +2658,7 @@ mod tests {
         let (_d, sys, fake) = joined_with_file(UBUNTU, owner, file, installed);
         let runs = || fake.commands().iter().filter(|c| c.as_str() == failing).count();
         let kept = |when: &str| {
-            assert!(sys.exists(state::STATE_FILE), "{owner}: state.json was deleted on the {when} leave");
+            assert!(sys.exists(STATE_FILE), "{owner}: state.json was deleted on the {when} leave");
             assert!(Config::load(&sys).unwrap().is_some(), "{owner}: lgp.toml was deleted on the {when} leave, so leave cannot run again");
             let left = leftovers(&State::load(&sys).unwrap(), &BTreeSet::new());
             assert!(left.iter().any(|l| l.starts_with(&format!("{owner}: ")) && l.contains(named)), "{owner}: {left:?}");
@@ -2752,7 +2750,7 @@ mod tests {
 
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(fake.ran("systemctl enable --now dnf-automatic.timer"), "{:?}", fake.commands());
-        assert!(sys.exists(state::STATE_FILE) && Config::load(&sys).unwrap().is_some(), "leave dropped what it must retry");
+        assert!(sys.exists(STATE_FILE) && Config::load(&sys).unwrap().is_some(), "leave dropped what it must retry");
         let st = State::load(&sys).unwrap();
         assert_eq!(st.cse["updates"]["timer_was"], "enabled", "{:?}", st.cse["updates"]);
         let left = leftovers(&st, &BTreeSet::new());

@@ -267,235 +267,93 @@ fn closing_brace(code: &str) -> usize {
     panic!("no closing brace for an inline test module")
 }
 
-/// A plain file name such as `machine.ccache`.
-fn is_file_name(v: &str) -> bool {
-    v.contains('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-}
-
-/// Whether `expr` is the state directory: `STATE_DIR` or a path ending in `::STATE_DIR`.
-fn is_state_dir(expr: &str) -> bool {
-    let e = expr.trim();
-    e == "STATE_DIR" || e.ends_with("::STATE_DIR")
-}
-
-/// The body of the `"..."` literal `code` starts with, and the code after it.
-fn string_literal(code: &str) -> Option<(&str, &str)> {
-    if !code.starts_with('"') {
-        return None;
-    }
-    let end = token_end(code, 0).filter(|&e| e > 0 && code.as_bytes()[e] == b'"')?;
-    Some((&code[1..end], &code[end + 1..]))
-}
-
-/// The comma-separated arguments in `code` up to the `)` that closes the
-/// call, past nested brackets, strings, character literals and comments.
-fn call_args(code: &str) -> Vec<&str> {
-    let b = code.as_bytes();
-    let (mut args, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
-    while i < b.len() {
-        if let Some(end) = token_end(code, i) {
-            i = end + 1;
-            continue;
-        }
-        match b[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' if depth == 0 => break,
-            b')' | b']' | b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                args.push(&code[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    args.push(&code[start..i.min(code.len())]);
-    args
-}
-
-/// Adds `/var/lib/lgp/<tail>`, `tail` cut at the end of its string, its first
-/// placeholder, escape or whitespace.
-fn add_state_path(found: &mut BTreeSet<String>, tail: &str) {
-    let tail = tail[..tail.find(|c: char| "\"{\\".contains(c) || c.is_whitespace()).unwrap_or(tail.len())].trim_end_matches('/');
-    if !tail.is_empty() {
-        found.insert(format!("/var/lib/lgp/{tail}"));
-    }
-}
-
-/// Every path under `/var/lib/lgp` that one source file names outside its
-/// test modules: `"/var/lib/lgp/..."` literals; `{STATE_DIR}/...` in format
-/// strings; `format!("{}/...", STATE_DIR)`, where the placeholder before the
-/// `/` is positional (`{}`, `{1}`, `{:.*}`) and its argument is `STATE_DIR` or
-/// a path ending in `::STATE_DIR` (each up to the first placeholder, escape or
-/// whitespace);
-/// `Path::new(STATE_DIR)` or `PathBuf::from(STATE_DIR)` with `.join("...")`
-/// literals; and the file-name constants of a module that uses `STATE_DIR`.
-fn state_paths_in(source: &str) -> BTreeSet<String> {
-    let code = non_test_code(source);
-    let code = code.as_str();
-    let mut found = BTreeSet::new();
-    for marker in ["\"/var/lib/lgp/", "{STATE_DIR}/"] {
-        for (i, _) in code.match_indices(marker) {
-            add_state_path(&mut found, &code[i + marker.len()..]);
-        }
-    }
-    for (i, _) in code.match_indices("format!(") {
-        let Some((fmt, after)) = string_literal(code[i + "format!(".len()..].trim_start()) else { continue };
-        let args = after.trim_start().strip_prefix(',').map(call_args).unwrap_or_default();
-        let (mut next, mut rest) = (0, fmt);
-        while let Some(open) = rest.find('{') {
-            rest = &rest[open + 1..];
-            if let Some(r) = rest.strip_prefix('{') {
-                rest = r; // `{{` is a literal brace
-                continue;
-            }
-            let Some(close) = rest.find('}') else { break };
-            let (id, spec) = rest[..close].split_once(':').unwrap_or((&rest[..close], ""));
-            if spec.contains(".*") {
-                next += 1; // `.*` takes its precision from the next positional argument
-            }
-            // `{name}` names an argument and takes no positional one.
-            let index = if id.is_empty() {
-                next += 1;
-                Some(next - 1)
-            } else {
-                id.parse::<usize>().ok()
-            };
-            rest = &rest[close + 1..];
-            if let (Some(tail), Some(_)) = (rest.strip_prefix('/'), index.and_then(|n| args.get(n)).filter(|a| is_state_dir(a))) {
-                add_state_path(&mut found, tail);
-            }
-        }
-    }
-    for call in ["Path::new(", "PathBuf::from("] {
-        for (i, _) in code.match_indices(call) {
-            let rest = &code[i + call.len()..];
-            let Some(close) = rest.find(')').filter(|&c| is_state_dir(&rest[..c])) else { continue };
-            let (mut rest, mut path) = (&rest[close + 1..], String::new());
-            while let Some((part, after)) = rest.trim_start().strip_prefix(".join(").and_then(|r| string_literal(r.trim_start())) {
-                let Some(after) = after.trim_start().strip_prefix(')') else { break };
-                path = if path.is_empty() { part.to_string() } else { format!("{path}/{part}") };
-                rest = after;
-            }
-            add_state_path(&mut found, &path);
-        }
-    }
-    if code.contains("STATE_DIR") {
-        for line in code.lines() {
-            let l = line.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
-            let value = l.strip_prefix("const ").and_then(|r| r.split_once(": &str = \"")).map(|(_, v)| v.trim_end_matches("\";"));
-            if let Some(v) = value.filter(|v| is_file_name(v)) {
-                found.insert(format!("/var/lib/lgp/{v}"));
-            }
-        }
-    }
-    found
-}
-
-/// Every path under `/var/lib/lgp` that non-test code in this crate names (see [`state_paths_in`]).
-fn state_paths() -> BTreeSet<String> {
+/// The lines of non-test code under `src` (every `.rs` file there but
+/// `state_paths.rs` and `*tests.rs`, without `#[cfg(test)]` modules) that
+/// spell `/var/lib/lgp` or name `STATE_DIR`, as `file:line: text`.
+fn state_paths_outside_their_module(src: &Path) -> Vec<String> {
     let mut files = Vec::new();
-    rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-    let mut found = BTreeSet::new();
+    rust_files(src, &mut files);
+    files.sort();
+    let mut found = Vec::new();
     for file in files {
-        let name = file.file_name().unwrap().to_string_lossy();
-        // Test code, this file included, names paths that need not be in the document.
-        if name.ends_with("tests.rs") {
+        let name = file.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+        if name == "state_paths.rs" || name.ends_with("tests.rs") {
             continue;
         }
-        found.extend(state_paths_in(&std::fs::read_to_string(&file).unwrap()));
+        let code = non_test_code(&std::fs::read_to_string(&file).unwrap());
+        for (n, line) in code.lines().enumerate() {
+            if line.contains("/var/lib/lgp") || line.contains("STATE_DIR") {
+                found.push(format!("{name}:{}: {}", n + 1, line.trim()));
+            }
+        }
     }
     found
 }
 
-/// The scan finds each form a state path takes in non-test code, and leaves
-/// test modules, other directories and placeholder-only names alone (issue
-/// #85: `format!("{}/..", crate::config::STATE_DIR)` went unseen).
+/// Issue #159: every path under `/var/lib/lgp` is built in `state_paths.rs`,
+/// where [`crate::state_paths::DOCUMENTED`] lists it. A plain search, so no
+/// form of a macro, a join or a format string elsewhere escapes it.
 #[test]
-fn compat_doc_state_path_scan_finds_each_form() {
-    let source = r#"
-use crate::config::{CACHE_DIR, STATE_DIR};
-const RECORD: &str = "record.json";
-fn paths(sys: &Sys, key: &str) {
-    let _ = "/var/lib/lgp/literal.json";
-    let _ = format!("{STATE_DIR}/inline/{key}.json");
-    let _ = format!("{}/positional.json", STATE_DIR);
-    let _ = format!("{}/qualified.json", crate::config::STATE_DIR);
-    let _ = format!("{0}/indexed.json", STATE_DIR);
-    let _ = format!("{:?} {}/second.json", key, STATE_DIR);
-    let _ = format!("{1}/one.json", key, STATE_DIR);
-    let _ = format!("{key}/{}/named.json", STATE_DIR);
-    let _ = format!("{:.*} {}/precision.json", 2, 1.5, STATE_DIR);
-    let _ = format!("{}{}/paren.json", key.trim_end_matches(')'), STATE_DIR);
-    let _ = format!("{}{}/quote.json", key.trim_end_matches('"'), STATE_DIR);
-    let _ = format!("{}/spaced.json is missing\n", STATE_DIR);
-    let _ = format!("{}/escaped.json\n", STATE_DIR);
-    let _ = "/var/lib/lgp/trailing.json ";
-    let _ = sys.path(format!(
-        "{}/wrapped/{}.json",
-        crate::config::STATE_DIR,
-        key,
-    ));
-    let _ = Path::new(STATE_DIR).join("joined.json");
-    let _ = PathBuf::from(config::STATE_DIR)
-        .join("chain")
-        .join("link.json");
-    // Not state paths:
-    let _ = format!("{}/cache.json", CACHE_DIR);
-    let _ = format!("{}/mine.json", MY_STATE_DIR);
-    let _ = format!("{}/first.json {}", key, STATE_DIR);
-    let _ = format!("{0}/zero.json {1}", key, STATE_DIR);
-    let _ = format!("{}/{}", STATE_DIR, key);
-    let _ = Path::new(CACHE_DIR).join("cache.json");
-    let _ = Path::new(STATE_DIR);
-}
-#[cfg(test)]
-mod tests {
-    fn t() {
-        let _ = format!("{}/test-only.json", STATE_DIR);
-        let _ = "/var/lib/lgp/test-literal.json";
-    }
-}
-"#;
-    let expected = [
-        "literal.json",
-        "inline",
-        "positional.json",
-        "qualified.json",
-        "indexed.json",
-        "second.json",
-        "one.json",
-        "named.json",
-        "precision.json",
-        "paren.json",
-        "quote.json",
-        "spaced.json",
-        "escaped.json",
-        "trailing.json",
-        "wrapped",
-        "joined.json",
-        "chain/link.json",
-        "record.json",
-    ];
-    let expected: BTreeSet<String> = expected.iter().map(|p| format!("/var/lib/lgp/{p}")).collect();
-    assert_eq!(state_paths_in(source), expected);
+fn compat_doc_state_paths_are_built_in_one_place() {
+    let outside = state_paths_outside_their_module(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    assert!(
+        outside.is_empty(),
+        "build each path under /var/lib/lgp in state_paths.rs, with its DOCUMENTED entry, and use it from there:\n{}",
+        outside.join("\n")
+    );
 }
 
-/// Whether the document names `path` as a code span: `` `path` `` or `` `path/... ``.
-fn names_path(path: &str) -> bool {
-    let needle = format!("`{path}");
-    DOC.match_indices(&needle).any(|(i, _)| matches!(DOC[i + needle.len()..].chars().next(), Some('`' | '/')))
+/// The `/var/lib/lgp/...` paths `section` names as code spans that
+/// `documented` lacks, and the `documented` entries `section` does not name.
+fn state_path_mismatches(section: &str, documented: &[&str]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let named: BTreeSet<String> =
+        section.match_indices("`/var/lib/lgp/").map(|(i, _)| &section[i + 1..]).map(|rest| rest[..rest.find('`').unwrap_or(rest.len())].to_string()).collect();
+    let documented: BTreeSet<String> = documented.iter().map(|p| p.to_string()).collect();
+    (named.difference(&documented).cloned().collect(), documented.difference(&named).cloned().collect())
 }
 
+/// Section 5 and [`crate::state_paths::DOCUMENTED`] name the same paths under
+/// `/var/lib/lgp`, both ways.
 #[test]
 fn compat_doc_ac1_names_every_var_lib_lgp_path() {
-    let found = state_paths();
-    // The scan itself must keep finding these, or it would pass on nothing.
-    for known in ["state.json", "backup", "backup/gpp", "join-before.json", "rsop", "scripts/machine", "machine.ccache", "watch.ccache"] {
-        assert!(found.contains(&format!("/var/lib/lgp/{known}")), "the scan no longer finds /var/lib/lgp/{known}: {found:#?}");
-    }
-    let missing: Vec<&String> = found.iter().filter(|p| !names_path(p)).collect();
-    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 5 does not name: {missing:#?}");
+    let documented = crate::state_paths::DOCUMENTED;
+    assert_eq!(documented.iter().collect::<BTreeSet<_>>().len(), documented.len(), "DOCUMENTED names a path twice");
+    let (not_in_code, not_in_doc) = state_path_mismatches(section("## 5. Files and paths"), documented);
+    assert!(not_in_doc.is_empty(), "docs/COMPATIBILITY.md section 5 does not name: {not_in_doc:#?}");
+    assert!(not_in_code.is_empty(), "section 5 names paths state_paths.rs does not list in DOCUMENTED: {not_in_code:#?}");
+}
+
+/// Each check above fails on what it is there to catch.
+#[test]
+fn compat_doc_state_path_checks_fail_on_a_gap() {
+    let section = "| `/var/lib/lgp/state.json` | ... |\n| `/var/lib/lgp/rsop/<key>.json` | ... |\n";
+    let (extra, missing) = state_path_mismatches(section, &["/var/lib/lgp/state.json", "/var/lib/lgp/rsop/<key>.json"]);
+    assert!(extra.is_empty() && missing.is_empty(), "{extra:?} {missing:?}");
+    // A path added to DOCUMENTED but not to the document.
+    let (_, missing) = state_path_mismatches(section, &["/var/lib/lgp/state.json", "/var/lib/lgp/rsop/<key>.json", "/var/lib/lgp/new.json"]);
+    assert_eq!(missing, BTreeSet::from(["/var/lib/lgp/new.json".to_string()]));
+    // A path the document names that DOCUMENTED dropped.
+    let (extra, _) = state_path_mismatches(section, &["/var/lib/lgp/state.json"]);
+    assert_eq!(extra, BTreeSet::from(["/var/lib/lgp/rsop/<key>.json".to_string()]));
+    // Outside state_paths.rs, any spelling of the directory or of STATE_DIR is
+    // found, in a file deep in the tree too; test code and the module are not.
+    let dir = std::env::temp_dir().join(format!("lgp-state-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("cse/gpp")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("state_paths.rs", "pub const STATE_DIR: &str = \"/var/lib/lgp\";\n");
+    write("x_tests.rs", "fn t() { let _ = sys.path(STATE_DIR).join(\"t.json\"); }\n");
+    write(
+        "cse/gpp/new.rs",
+        "fn f(sys: &Sys) {\n    let _ = sys.path(crate::state_paths::STATE_DIR).join(\"a.json\");\n}\n#[cfg(test)]\nmod tests {\n    const T: &str = \"/var/lib/lgp/t.json\";\n}\n",
+    );
+    write("raw.rs", "// the record\nconst P: &str = r\"/var/lib/lgp/b.json\";\n");
+    let found = state_paths_outside_their_module(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        found,
+        ["cse/gpp/new.rs:2: let _ = sys.path(crate::state_paths::STATE_DIR).join(\"a.json\");", "raw.rs:2: const P: &str = r\"/var/lib/lgp/b.json\";",]
+    );
 }
 
 /// iface-state-version AC4: every file under /var/lib/lgp says whether it is
@@ -516,14 +374,14 @@ fn compat_doc_state_version_ac4_every_state_file_is_versioned_or_a_cache() {
 
 #[test]
 fn compat_doc_ac1_names_paths_units_and_pam_lines() {
-    use crate::{config, cse, state, units};
+    use crate::{config, cse, state_paths, units};
     for p in [
         config::CONFIG_PATH,
-        config::STATE_DIR,
+        state_paths::STATE_DIR,
         config::CACHE_DIR,
         config::LOCAL_POLICY_DIR,
         config::INSTALLED_BINARY,
-        state::STATE_FILE,
+        state_paths::STATE_FILE,
         cse::environment::PAM_ENV_FILE,
         units::DEBIAN_PAM_PROFILE_PATH,
         units::PAM_LINE,

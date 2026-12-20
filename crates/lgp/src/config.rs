@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_PATH: &str = "/etc/lgp/lgp.toml";
-pub const STATE_DIR: &str = "/var/lib/lgp";
 pub const CACHE_DIR: &str = "/var/cache/lgp";
 pub const LOCAL_POLICY_DIR: &str = "/etc/lgp/local";
 pub const INSTALLED_BINARY: &str = "/usr/sbin/lgp";

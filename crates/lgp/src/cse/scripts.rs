@@ -8,14 +8,15 @@
 //! starting with `#!`) run on Linux; Windows ones (`.bat`, `.ps1`, ...) are
 //! skipped, so one GPO can serve both.
 //!
-//! At refresh time the scripts are copied out of the SYSVOL cache into
-//! `/var/lib/lgp/scripts/...` with a manifest; `lgp scripts <phase>` runs them
-//! at boot, shutdown, logon and logoff.
+//! At refresh time the scripts are copied out of the SYSVOL cache into lgp's
+//! state folder ([`crate::state_paths::machine_scripts`],
+//! [`crate::state_paths::user_scripts`]) with a manifest; `lgp scripts <phase>`
+//! runs them at boot, shutdown, logon and logoff.
 
 use super::{Cse, CseCtx, GpoDir, Outcome, SlowLink};
 use crate::ad::sysvol::find_case_insensitive;
-use crate::config::STATE_DIR;
 use crate::state::DesiredFile;
+use crate::state_paths::{machine_scripts, manifest as manifest_path, user_scripts};
 use crate::sys::{Cmd, Sys};
 use anyhow::{Context, Result};
 use lgp_core::gpo::Scope;
@@ -40,15 +41,6 @@ pub struct ScriptItem {
     pub parameters: String,
     pub gpo: String,
     pub shebang: bool,
-}
-
-pub fn machine_dir() -> String {
-    format!("{STATE_DIR}/scripts/machine")
-}
-
-pub fn user_dir(user: &str) -> String {
-    let safe: String = user.chars().map(|c| if c.is_ascii_alphanumeric() || "._-@".contains(c) { c } else { '_' }).collect();
-    format!("{STATE_DIR}/scripts/user/{safe}")
 }
 
 fn is_linux_script(name: &str, content: &[u8]) -> bool {
@@ -102,7 +94,7 @@ fn collect(gpo_dirs: &[GpoDir], scope: Scope, phases: &[&str], dest: &str, warni
         }
     }
     if !manifest.phases.is_empty() {
-        files.push(DesiredFile::new(format!("{dest}/manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap_or_default(), 0o644));
+        files.push(DesiredFile::new(manifest_path(dest), serde_json::to_vec_pretty(&manifest).unwrap_or_default(), 0o644));
     }
     (files, manifest)
 }
@@ -136,9 +128,9 @@ impl Cse for MachineScripts {
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
         let phases = ["Startup", "Shutdown"];
-        let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &phases, &machine_dir(), &mut ctx.warnings);
+        let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &phases, &machine_scripts(), &mut ctx.warnings);
         ctx.sync_files(&files)?;
-        prune(ctx.sys, &machine_dir(), &phases);
+        prune(ctx.sys, &machine_scripts(), &phases);
         Ok(Outcome::Applied)
     }
 }
@@ -163,7 +155,7 @@ impl Cse for UserScripts {
         let Some(user) = ctx.user else {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
-        let dest = user_dir(&user.name);
+        let dest = user_scripts(&user.name);
         let phases = ["Logon", "Logoff"];
         let (files, _) = collect(ctx.gpo_dirs, Scope::User, &phases, &dest, &mut ctx.warnings);
         ctx.sync_files(&files)?;
@@ -173,7 +165,7 @@ impl Cse for UserScripts {
 }
 
 pub fn load_manifest(sys: &Sys, dir: &str) -> Result<Manifest> {
-    match sys.read_opt(format!("{dir}/manifest.json"))? {
+    match sys.read_opt(manifest_path(dir))? {
         None => Ok(Manifest::default()),
         Some(b) => serde_json::from_slice(&b).context("corrupt scripts manifest"),
     }
@@ -244,7 +236,7 @@ mod tests {
         );
         let r = h.run(&MachineScripts);
         assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
-        let m = load_manifest(&h.sys, &machine_dir()).unwrap();
+        let m = load_manifest(&h.sys, &machine_scripts()).unwrap();
         let startup = &m.phases["Startup"];
         assert_eq!(startup.len(), 2);
         assert_eq!(startup[0].parameters, "--quiet");
@@ -252,15 +244,15 @@ mod tests {
         assert_eq!(h.file(&startup[0].path).unwrap(), "#!/bin/bash\necho hi\n");
         assert!(!m.phases["Shutdown"][0].shebang);
 
-        run_phase(&h.sys, &machine_dir(), "Startup", None, 60).unwrap();
+        run_phase(&h.sys, &machine_scripts(), "Startup", None, 60).unwrap();
         assert!(h.fake.commands().iter().any(|c| c.ends_with("001-setup.sh --quiet")));
-        run_phase(&h.sys, &machine_dir(), "Shutdown", None, 60).unwrap();
+        run_phase(&h.sys, &machine_scripts(), "Shutdown", None, 60).unwrap();
         assert!(h.fake.commands().iter().any(|c| c.starts_with("/bin/sh ") && c.ends_with("bye.sh")));
 
         h.gpo_dirs.clear();
         h.run(&MachineScripts);
-        assert!(load_manifest(&h.sys, &machine_dir()).unwrap().phases.is_empty());
-        assert!(!h.sys.exists(machine_dir()), "empty script folders are removed");
+        assert!(load_manifest(&h.sys, &machine_scripts()).unwrap().phases.is_empty());
+        assert!(!h.sys.exists(machine_scripts()), "empty script folders are removed");
     }
 
     /// iface-state-version AC4: the manifest is a cache of the GPOs' scripts: a
@@ -270,13 +262,13 @@ mod tests {
         let mut h = Harness::new();
         gpo_with_scripts(&mut h, "Machine", "[Startup]\r\n0CmdLine=setup.sh\r\n0Parameters=\r\n", &[("Startup/setup.sh", "#!/bin/sh\ntrue\n")]);
         h.run(&MachineScripts);
-        let manifest = format!("{}/manifest.json", machine_dir());
+        let manifest = format!("{}/manifest.json", machine_scripts());
         std::fs::write(h.sys.path(&manifest), b"{\"phases\": ").unwrap();
-        assert!(run_phase(&h.sys, &machine_dir(), "Startup", None, 60).is_err());
+        assert!(run_phase(&h.sys, &machine_scripts(), "Startup", None, 60).is_err());
         let r = h.run(&MachineScripts);
         assert_eq!(r.status, crate::cse::CseStatus::Ok, "{r:?}");
-        assert_eq!(load_manifest(&h.sys, &machine_dir()).unwrap().phases["Startup"].len(), 1);
-        assert_eq!(run_phase(&h.sys, &machine_dir(), "Startup", None, 60).unwrap(), 1);
+        assert_eq!(load_manifest(&h.sys, &machine_scripts()).unwrap().phases["Startup"].len(), 1);
+        assert_eq!(run_phase(&h.sys, &machine_scripts(), "Startup", None, 60).unwrap(), 1);
     }
 
     #[test]
@@ -285,7 +277,7 @@ mod tests {
         gpo_with_scripts(&mut h, "User", "[Logon]\r\n0CmdLine=map.sh\r\n0Parameters=\r\n", &[("Logon/map.sh", "#!/bin/sh\ntrue\n")]);
         let u = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
         h.run_with(&UserScripts, None, Some(&u));
-        run_phase(&h.sys, &user_dir("jdoe"), "Logon", Some("jdoe"), 60).unwrap();
+        run_phase(&h.sys, &user_scripts("jdoe"), "Logon", Some("jdoe"), 60).unwrap();
         assert!(h.fake.commands().iter().any(|c| c.starts_with("runuser -u jdoe -- ") && c.ends_with("001-map.sh")));
     }
 }

@@ -9,7 +9,7 @@ use super::tests::{add_gpo, motd};
 use super::*;
 use crate::source::testing::Fixture;
 use crate::source::Snapshot;
-use crate::state::STATE_FILE;
+use crate::state_paths::STATE_FILE;
 use crate::sys::testing;
 use lgp_core::resolve::{Som, SomKind};
 use lgp_core::sid::{Sid, AUTHENTICATED_USERS};

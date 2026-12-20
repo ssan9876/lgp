@@ -295,14 +295,15 @@ told apart.
 ### State: /var/lib/lgp
 
 lgp's own records, read again by later releases. Mode 0600 for `state.json` and the
-credential caches.
+credential caches. Every path here is built in `state_paths.rs`, whose `DOCUMENTED` list
+a test holds to this table both ways.
 
 | Path | What | Format | Code |
 |---|---|---|---|
-| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state.rs` (`STATE_FILE`, `STATE_FORMAT`) |
+| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state_paths.rs` (`STATE_FILE`), `state.rs` (`STATE_FORMAT`) |
 | `/var/lib/lgp/backup/` | Originals of the files lgp replaced, restored when the policy stops applying | not parsed: copies of files, named in `state.json` | `state.rs` |
-| `/var/lib/lgp/backup/gpp` | Originals that Files preferences replaced | not parsed: copies of files, named in `state.json` | `cse/gpp/files.rs` |
-| `/var/lib/lgp/kept/` | The content a file had before a failed policy write that lgp could not put back, named in that write's error: a copy, or the write's backup moved there when no copy could be written. Each takes a name nothing there has yet, and no backup is written there. lgp never reads or removes them; `lgp leave` removes the folder only when it is empty | not parsed: copies of files, written only | `state.rs` (`KEPT_DIR`) |
+| `/var/lib/lgp/backup/gpp/` | Originals that Files preferences replaced | not parsed: copies of files, named in `state.json` | `cse/gpp/files.rs` |
+| `/var/lib/lgp/kept/` | The content a file had before a failed policy write that lgp could not put back, named in that write's error: a copy, or the write's backup moved there when no copy could be written. Each takes a name nothing there has yet, and no backup is written there. lgp never reads or removes them; `lgp leave` removes the folder only when it is empty | not parsed: copies of files, written only | `state_paths.rs` (`KEPT_DIR`), `state.rs` |
 | `/var/lib/lgp/join-before.json` | PAM, NSS, whether SSSD was enabled and whether `/etc/krb5.keytab` existed, as they were before the first `lgp join` attempt installed anything, kept until a join succeeds; without `/etc/sssd/sssd.conf` or a `*.conf` in `/etc/sssd/conf.d/` then, SSSD is recorded as not enabled, with no `sss` in NSS or PAM (files named `90-lgp-*` in `conf.d` are lgp's and do not count, so neither does an admin's file of that name) | versioned, `"format": 2` | `join.rs` (`PENDING_BEFORE_FORMAT`) |
 | `/var/lib/lgp/rsop/<key>.json` | The last result of each principal, for `lgp result` ([section 4](#4-machine-readable-output)). `<key>` is `machine` or `user-<name>` (lower case; characters other than letters, digits, `.`, `_` and `-` become `_`). | cache: each refresh writes it again | `rsop.rs` |
 | `/var/lib/lgp/scripts/machine/`, `/var/lib/lgp/scripts/user/<user>/` | The GPO scripts of each phase (`<Phase>/NNN-<name>`) and their `manifest.json` | cache: each refresh writes it again from the GPOs | `cse/scripts.rs` |

@@ -25,7 +25,7 @@ use crate::rsop::{self, NativeSettings, Rsop, SchemaVersion};
 use crate::source::testing::Fixture;
 use crate::source::{Principal, Snapshot};
 use crate::sys::{self, Sys};
-use crate::{config, Cli, Exit};
+use crate::{Cli, Exit};
 use clap::Parser;
 use lgp_core::defs::{Definitions, PolicyState, PolicySummary, SettingValue};
 use lgp_core::gplink::{GpLink, LINK_DISABLED};
@@ -311,7 +311,7 @@ fn ac3_result_json_from_the_harness_matches_the_schema_online_offline_user_and_a
     keys.sort();
     assert_eq!(keys, ["machine", "user-jdoe"]);
     for key in &keys {
-        let file = std::fs::read_to_string(sys.path(format!("{}/rsop/{key}.json", config::STATE_DIR))).unwrap();
+        let file = std::fs::read_to_string(sys.path(format!("{}/rsop/{key}.json", crate::state_paths::STATE_DIR))).unwrap();
         v.check(&format!("/var/lib/lgp/rsop/{key}.json"), &parse(key, &file));
         let printed = result_json(key.strip_prefix("user-"));
         assert_eq!(printed, file, "lgp result --json must print the saved file");
@@ -534,7 +534,7 @@ fn ac3_the_validator_rejects_a_renamed_removed_or_mistyped_field() {
 #[test]
 fn ac3_a_saved_result_prints_this_binarys_schema_version_and_a_newer_one_is_refused() {
     let (_d, sys, _fake) = sys::testing::sys();
-    let path = format!("{}/rsop/machine.json", config::STATE_DIR);
+    let path = format!("{}/rsop/machine.json", crate::state_paths::STATE_DIR);
     let save = |doc: &Value| sys.write_file(&path, serde_json::to_string(doc).unwrap().as_bytes(), 0o644).unwrap();
     let mut alpha8 = serde_json::to_value(every_field(Scope::Machine)).unwrap();
     alpha8.as_object_mut().unwrap().remove("schema_version");
@@ -566,7 +566,7 @@ fn a_result_saved_without_values_by_name_prints_it_empty() {
     for s in old["settings"].as_array_mut().unwrap() {
         s.as_object_mut().unwrap().remove("values_by_name").expect("the fixture sets values_by_name");
     }
-    let path = format!("{}/rsop/machine.json", config::STATE_DIR);
+    let path = format!("{}/rsop/machine.json", crate::state_paths::STATE_DIR);
     sys.write_file(&path, serde_json::to_string(&old).unwrap().as_bytes(), 0o644).unwrap();
     let text = crate::result_json(&sys, None).unwrap();
     assert!(text.contains("\"values_by_name\": {}"), "{text}");

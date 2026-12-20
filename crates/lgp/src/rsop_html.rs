@@ -848,7 +848,7 @@ mod tests {
         // --all-users is about the computer, so it still needs the computer's result.
         assert_eq!(collect(&sys, None, true).unwrap_err().to_string(), rsop::NOTHING_APPLIED);
 
-        let machine = format!("{}/rsop/machine.json", crate::config::STATE_DIR);
+        let machine = format!("{}/rsop/machine.json", crate::state_paths::STATE_DIR);
         sys.write_file(&machine, b"{", 0o644).unwrap();
         let c = collect(&sys, Some("jdoe"), false).unwrap();
         assert_eq!(c.rsops.len(), 1);
@@ -875,7 +875,7 @@ mod tests {
         assert!(!html.contains("<h2 id=\"errors\">") && !html.contains(UNREADABLE_COMPUTER), "{html}");
 
         // Unreadable: listed under Errors, and the section says it could not be read and points there.
-        let machine = format!("{}/rsop/machine.json", crate::config::STATE_DIR);
+        let machine = format!("{}/rsop/machine.json", crate::state_paths::STATE_DIR);
         sys.write_file(&machine, b"{", 0o644).unwrap();
         let html = report();
         let errors = html.find("<h2 id=\"errors\">Errors</h2>").expect("the Errors list");
@@ -918,7 +918,7 @@ mod tests {
         let (_d, sys, _fake) = testing::sys();
         rsop::save(&sys, "machine", &fixture()).unwrap();
         rsop::save(&sys, "user-jdoe", &bare("user", "jdoe")).unwrap();
-        let broken = format!("{}/rsop/user-broken.json", crate::config::STATE_DIR);
+        let broken = format!("{}/rsop/user-broken.json", crate::state_paths::STATE_DIR);
         sys.write_file(&broken, b"{", 0o644).unwrap();
 
         let c = collect(&sys, None, true).unwrap();
@@ -937,7 +937,7 @@ mod tests {
         // The cache pruner must never work from a partial list.
         assert!(format!("{:#}", rsop::load_all(&sys).unwrap_err()).contains("user-broken.json"));
 
-        sys.write_file(format!("{}/rsop/machine.json", crate::config::STATE_DIR), b"{", 0o644).unwrap();
+        sys.write_file(format!("{}/rsop/machine.json", crate::state_paths::STATE_DIR), b"{", 0o644).unwrap();
         assert!(format!("{:#}", collect(&sys, None, true).unwrap_err()).contains("machine.json"));
     }
 }

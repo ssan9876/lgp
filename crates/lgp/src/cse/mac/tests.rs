@@ -476,7 +476,7 @@ fn ac7_explain_texts_state_the_security_impact() {
 /// What state.json held on disk when a command starting with `prefix` ran.
 fn saved_when(h: &Harness, prefix: &str) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let (s, path) = (seen.clone(), h.sys.path(crate::state::STATE_FILE));
+    let (s, path) = (seen.clone(), h.sys.path(crate::state_paths::STATE_FILE));
     h.fake.on_run(prefix, move || *s.lock().unwrap() = Some(std::fs::read_to_string(&path).unwrap_or_default()));
     seen
 }

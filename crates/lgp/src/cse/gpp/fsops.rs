@@ -5,7 +5,8 @@
 //!   `/boot`, `/bin`, `/sbin`, `/lib*`, `/usr` (except `/usr/local`), `/root`,
 //!   `/etc/sudoers.d`, `/etc/pam.d`, `/etc/security`, `/etc/systemd`,
 //!   `/etc/sssd`, `/etc/selinux`, `/etc/apparmor*`, `/etc/cron*`,
-//!   `/var/spool/cron`, `/etc/lgp`, `/var/lib/lgp`, `/var/cache/lgp`; never
+//!   `/var/spool/cron`, `/etc/lgp`, lgp's state folder
+//!   ([`crate::state_paths::GUARDED`]), `/var/cache/lgp`; never
 //!   `/etc/passwd`, `shadow`, `group`, `gshadow`, `sudoers`, `krb5.keytab`,
 //!   `krb5.conf` or their siblings (`passwd-`, `shadow.lock`, `krb5.conf.d`...),
 //!   nor `/etc/ssh/sshd_config*`; never delete `/` or anything directly in it.
@@ -49,7 +50,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Folders lgp never writes or deletes in (nor the folder itself).
+/// Folders lgp never writes or deletes in (nor the folder itself), with
+/// [`crate::state_paths::GUARDED`].
 pub const NEVER_UNDER: &[&str] = &[
     "/proc",
     "/sys",
@@ -66,7 +68,6 @@ pub const NEVER_UNDER: &[&str] = &[
     "/etc/sssd",
     "/etc/selinux",
     "/etc/lgp",
-    "/var/lib/lgp",
     "/var/cache/lgp",
     "/var/spool/cron",
 ];
@@ -86,7 +87,7 @@ pub fn refused(path: &str, delete: bool) -> Option<String> {
         return Some(format!("refused: lgp never writes or deletes {path:?}"));
     }
     let under = |d: &str| path == d || path.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
-    if let Some(d) = NEVER_UNDER.iter().find(|d| under(d)) {
+    if let Some(d) = NEVER_UNDER.iter().chain(crate::state_paths::GUARDED).find(|d| under(d)) {
         return Some(format!("refused: {path} is under {d}, which lgp never writes or deletes in"));
     }
     if under("/usr") && !under("/usr/local") {
