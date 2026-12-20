@@ -10,7 +10,7 @@
 
 use crate::Cli;
 use clap::CommandFactory;
-use lgp_core::defs::{Definitions, Element};
+use lgp_core::defs::{Definitions, Element, Policy, PolicyClass};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -18,12 +18,15 @@ const DOC: &str = include_str!("../../../docs/COMPATIBILITY.md");
 const README: &str = include_str!("../../../README.md");
 const PS_SCRIPT: &str = include_str!("../../../tools/windows/Invoke-LgpUpdate.ps1");
 
+/// The table row of `doc` whose first cell is `` `first` ``.
+fn row_in<'a>(doc: &'a str, first: &str) -> Option<&'a str> {
+    let start = format!("| `{first}`");
+    doc.lines().find(|l| l.starts_with(&start) && l[start.len()..].starts_with([' ', '|']))
+}
+
 /// The table row whose first cell is `` `first` ``.
 fn row(first: &str) -> &'static str {
-    let start = format!("| `{first}`");
-    DOC.lines()
-        .find(|l| l.starts_with(&start) && l[start.len()..].starts_with([' ', '|']))
-        .unwrap_or_else(|| panic!("docs/COMPATIBILITY.md has no table row for `{first}`"))
+    row_in(DOC, first).unwrap_or_else(|| panic!("docs/COMPATIBILITY.md has no table row for `{first}`"))
 }
 
 /// The text of the section that starts with the heading `heading`, up to the next `## `.
@@ -40,7 +43,8 @@ fn arg_names(a: &clap::Arg) -> Vec<String> {
     let mut names = Vec::new();
     if let Some(l) = a.get_long() {
         let value = a.get_value_names().and_then(|v| v.first()).map_or_else(|| a.get_id().as_str().to_uppercase(), |v| v.to_string());
-        names.push(if a.get_action().takes_values() { format!("`--{l} <{value}>`") } else { format!("`--{l}") });
+        // The whole token, closing backtick included: `--dry` is not named by `--dry-run`.
+        names.push(if a.get_action().takes_values() { format!("`--{l} <{value}>`") } else { format!("`--{l}`") });
     }
     if let Some(s) = a.get_short() {
         names.push(format!("`-{s}`"));
@@ -52,15 +56,32 @@ fn arg_names(a: &clap::Arg) -> Vec<String> {
     names
 }
 
+/// The names (see [`arg_names`]) of `cmd`'s arguments that `row` does not name.
+fn unnamed_args(row: &str, cmd: &clap::Command) -> Vec<String> {
+    cmd.get_arguments().flat_map(arg_names).filter(|n| !row.contains(n.as_str())).collect()
+}
+
+/// A flag is named only by its whole token: a value-less `--dry` is not
+/// named by `` `--dry-run` ``, and a value flag needs its `<VALUE>` (issue #86).
+#[test]
+fn compat_doc_flag_match_is_the_whole_token() {
+    use clap::{Arg, ArgAction, Command};
+    let flag = |l: &'static str| Arg::new(l).long(l).action(ArgAction::SetTrue);
+    let value = |l: &'static str| Arg::new(l).long(l).action(ArgAction::Set);
+    let cmd = Command::new("update").args([flag("force"), flag("dry-run"), flag("dry"), value("user"), value("us"), value("out")]);
+    let row = "| `lgp update` | `--force`, `--user <USER>`, `--dry-run`, `--out` |";
+    assert_eq!(unnamed_args(row, &cmd), ["`--dry`", "`--us <US>`", "`--out <OUT>`"]);
+    let all = "| `lgp update` | `--force`, `--user <USER>`, `--dry-run`, `--dry`, `--us <US>`, `--out <OUT>` |";
+    assert_eq!(unnamed_args(all, &cmd), Vec::<String>::new());
+}
+
 #[test]
 fn compat_doc_ac1_names_every_subcommand_and_flag() {
     let cli = Cli::command();
     let mut missing = Vec::new();
     let mut check = |first: String, cmd: &clap::Command| {
         let r = row(&first);
-        for a in cmd.get_arguments() {
-            missing.extend(arg_names(a).into_iter().filter(|n| !r.contains(n.as_str())).map(|n| format!("{first}: {n}")));
-        }
+        missing.extend(unnamed_args(r, cmd).into_iter().map(|n| format!("{first}: {n}")));
     };
     check("lgp".into(), &cli);
     let subcommands: Vec<&str> = cli.get_subcommands().map(|s| s.get_name()).collect();
@@ -491,6 +512,100 @@ fn compat_doc_ac1_names_every_policy_element_and_enum_value() {
         }
     }
     assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 1 does not name: {missing:#?}");
+}
+
+/// Where each policy's section-1 row in `doc` differs from its definition:
+/// the Hive cell must be `HKLM` for class Machine and `HKCU` for class User
+/// (no other class has one hive), the Key cell `` `<key>` `` exactly as
+/// written, and the Key column's header must name `root`. A changed hive or
+/// key moves where GPOs store the setting, so the table must follow it.
+fn hive_and_key_mismatches(root: &str, policies: &[Policy], doc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let header = format!("| Key under `{root}` |");
+    if !doc.contains(&header) {
+        out.push(format!("the table header has no {header:?}"));
+    }
+    for p in policies {
+        let Some(r) = row_in(doc, &p.id) else {
+            out.push(format!("{}: no row", p.id));
+            continue;
+        };
+        let cells: Vec<&str> = r.split(" | ").collect();
+        let (Some(hive), Some(key)) = (cells.get(1), cells.get(3)) else {
+            out.push(format!("{}: the row has no Hive and Key cells: {r}", p.id));
+            continue;
+        };
+        match p.class {
+            PolicyClass::Machine | PolicyClass::User => {
+                let want = if p.class == PolicyClass::Machine { "HKLM" } else { "HKCU" };
+                if *hive != want {
+                    out.push(format!("{}: Hive is {hive} in the doc, but the definition's class {:?} is {want}", p.id, p.class));
+                }
+            }
+            other => out.push(format!("{}: class {other:?} has no single hive; the table has a Hive cell only for Machine (HKLM) and User (HKCU)", p.id)),
+        }
+        let want = format!("`{}`", p.key);
+        if *key != want {
+            out.push(format!("{}: Key is {key} in the doc, but the definition's key is {want}", p.id));
+        }
+    }
+    out
+}
+
+/// The comparison sees a wrong hive, a wrong key, a key that is a prefix of
+/// the right one (or the other way round), a class with no hive and a wrong
+/// registry root, and passes the right rows (issue #86).
+#[test]
+fn compat_doc_policy_hive_and_key_compare_exactly() {
+    let policy = |id: &str, class, key: &str| Policy {
+        id: id.into(),
+        category: "C".into(),
+        class,
+        key: key.into(),
+        name: "N".into(),
+        explain: "E".into(),
+        elements: Vec::new(),
+    };
+    let policies = [
+        policy("Right", PolicyClass::Machine, "SSH"),
+        policy("UserRight", PolicyClass::User, r"Desktop\GNOME"),
+        policy("WrongHive", PolicyClass::Machine, "SSH"),
+        policy("WrongKey", PolicyClass::User, "Environment"),
+        policy("PrefixKey", PolicyClass::Machine, "SSHD"),
+        policy("LongerKey", PolicyClass::Machine, "SSH"),
+        policy("BothClass", PolicyClass::Both, "SSH"),
+    ];
+    let doc = r"
+| Policy id | Hive | Category | Key under `Software\Policies\LinuxGP` | Element value names (type) |
+|---|---|---|---|---|
+| `Right` | HKLM | Linux > SSH Server | `SSH` | none |
+| `UserRight` | HKCU | Linux > Desktop (GNOME) | `Desktop\GNOME` | none |
+| `WrongHive` | HKCU | Linux > SSH Server | `SSH` | none |
+| `WrongKey` | HKCU | Linux > Environment | `Kernel` | none |
+| `PrefixKey` | HKLM | Linux > SSH Server | `SSH` | none |
+| `LongerKey` | HKLM | Linux > SSH Server | `SSHD` | none |
+| `BothClass` | HKLM | Linux > SSH Server | `SSH` | none |
+";
+    assert_eq!(
+        hive_and_key_mismatches(r"Software\Policies\LinuxGP", &policies, doc),
+        [
+            "WrongHive: Hive is HKCU in the doc, but the definition's class Machine is HKLM",
+            "WrongKey: Key is `Kernel` in the doc, but the definition's key is `Environment`",
+            "PrefixKey: Key is `SSH` in the doc, but the definition's key is `SSHD`",
+            "LongerKey: Key is `SSHD` in the doc, but the definition's key is `SSH`",
+            "BothClass: class Both has no single hive; the table has a Hive cell only for Machine (HKLM) and User (HKCU)",
+        ]
+    );
+    let other_root = hive_and_key_mismatches(r"Software\Policies\Other", &policies[..2], doc);
+    assert_eq!(other_root, [r#"the table header has no "| Key under `Software\\Policies\\Other` |""#]);
+}
+
+#[test]
+fn compat_doc_ac1_policy_hive_and_key_match_definitions() {
+    let d = Definitions::builtin();
+    let section1 = section("## 1. Linux policies (ADMX/ADML)");
+    let mismatches = hive_and_key_mismatches(&d.registry_root, &d.policies, section1);
+    assert!(mismatches.is_empty(), "docs/COMPATIBILITY.md section 1 differs from policies/linux.yaml: {mismatches:#?}");
 }
 
 #[test]
