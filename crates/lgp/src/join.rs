@@ -38,8 +38,9 @@ fn migrate_pending_before(from: u32, mut value: serde_json::Value) -> Result<ser
         // The alphas' file: format 1 holds the same fields.
         0 => Ok(value),
         // Format 1 measured PAM and NSS only: SSSD and the keytab are null here,
-        // and [`before_first_attempt`] fills them as the lgp that wrote the file
-        // measured them ([`measured_after_the_install`]), no worse than that lgp.
+        // and [`before_first_attempt`] fills them from the system now, after the
+        // older lgp's install, as that lgp measured them: no worse than it. An
+        // earlier attempt's join record still wins ([`record_before_join`]).
         1 => {
             if let Some(fields) = value.as_object_mut() {
                 for f in MEASURED_SINCE_FORMAT_2 {
@@ -280,11 +281,12 @@ pub fn login_name(user: &str) -> &str {
 fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
     if let Some(b) = sys.read_opt(PENDING_BEFORE)? {
         let mut value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
-        let migrated = MEASURED_SINCE_FORMAT_2.iter().any(|f| value.get(f).is_some_and(serde_json::Value::is_null));
+        // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
+        let migrated = written_format(&b) < 2;
         if migrated {
-            let (sssd_was_enabled, keytab_existed) = measured_after_the_install(sys)?;
-            value["sssd_was_enabled"] = sssd_was_enabled.into();
-            value["keytab_existed"] = keytab_existed.into();
+            for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_enabled(sys)?, sys.exists("/etc/krb5.keytab")]) {
+                value[field] = now.into();
+            }
         }
         let before: BeforeJoin = serde_json::from_value(value).with_context(|| {
             format!("corrupt {PENDING_BEFORE}: remove it to record PAM, NSS, SSSD and the keytab as they are now, if no join attempt changed them")
@@ -303,19 +305,10 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
     Ok(before)
 }
 
-/// SSSD and the keytab for a [`PENDING_BEFORE`] of format 1, which an older lgp
-/// wrote before it installed the packages but without them: as that lgp would
-/// have measured them on this attempt, after the install (on Debian and Ubuntu
-/// an SSSD the install enabled counts as the computer's own). That is the
-/// earlier attempt's join record if there is one (written before adcli ran),
-/// else the system now. (sssd_was_enabled, keytab_existed).
-fn measured_after_the_install(sys: &Sys) -> Result<(bool, bool)> {
-    let st = State::load(sys)?;
-    if st.cse.contains_key(OWNER) {
-        let earlier: JoinState = st.cse_get(OWNER)?;
-        return Ok((earlier.sssd_was_enabled, earlier.keytab_existed));
-    }
-    Ok((sssd_enabled(sys)?, sys.exists("/etc/krb5.keytab")))
+/// The format a [`PENDING_BEFORE`] that [`state::read_versioned`] has read was
+/// written at (0: none).
+fn written_format(bytes: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|v| v.get("format").and_then(serde_json::Value::as_u64)).unwrap_or(0)
 }
 
 /// Join's record, read before join or leave changes anything: a state of a newer
@@ -339,20 +332,25 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
 /// The keytab, SSSD and /etc/hosts line as they were before the first attempt,
 /// and the PAM files it added lgp's lines to. A failed attempt (or the package
 /// install) may have changed them all; measured again, leave would keep the
-/// computer account's key, SSSD and lgp's PAM lines as the computer's own. The
-/// keytab and SSSD come from `before`, measured before any package install; the
-/// /etc/hosts line and PAM files from an earlier attempt's record: only a failed
-/// attempt leaves join's record without lgp.toml, so its values win.
+/// computer account's key, SSSD and lgp's PAM lines as the computer's own. Only
+/// a failed attempt leaves join's record without lgp.toml, so its values win:
+/// its keytab and SSSD came from the first attempt's `before` (or, written by an
+/// older lgp, were measured before its adcli ran), and they hold also when
+/// [`PENDING_BEFORE`] was removed since (its "corrupt" error says to). Without
+/// one, the keytab and SSSD come from `before`, measured before any package install.
 fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
-    let earlier: JoinState = st.cse_get(OWNER)?;
-    Ok(JoinState {
-        keytab_existed: before.keytab_existed,
-        sssd_was_enabled: before.sssd_was_enabled,
-        before: Some(before.pam_nss),
-        hosts: earlier.hosts,
-        pam_files: earlier.pam_files,
-        ..Default::default()
-    })
+    if st.cse.contains_key(OWNER) {
+        let earlier: JoinState = st.cse_get(OWNER)?;
+        return Ok(JoinState {
+            keytab_existed: earlier.keytab_existed,
+            sssd_was_enabled: earlier.sssd_was_enabled,
+            before: Some(before.pam_nss),
+            hosts: earlier.hosts,
+            pam_files: earlier.pam_files,
+            ..Default::default()
+        });
+    }
+    Ok(JoinState { keytab_existed: before.keytab_existed, sssd_was_enabled: before.sssd_was_enabled, before: Some(before.pam_nss), ..Default::default() })
 }
 
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
@@ -1443,14 +1441,22 @@ mod tests {
         let js = record_before_join(&State::default(), before.clone()).unwrap();
         assert_eq!((js.keytab_existed, js.sssd_was_enabled), (false, false));
         assert_eq!(js.before, Some(before.pam_nss));
+
+        // join-before.json removed after a failed attempt and measured again: the
+        // failed attempt's join record still wins.
+        let mut st = State::default();
+        st.cse_set(OWNER, &js);
+        let again = BeforeJoin { sssd_was_enabled: true, keytab_existed: true, ..Default::default() };
+        let js = record_before_join(&st, again).unwrap();
+        assert_eq!((js.keytab_existed, js.sssd_was_enabled), (false, false));
     }
 
     /// REV-join-retry-1: a join-before.json of format 1 (an older lgp's failed
     /// attempt) is brought to format 2 (golden fixture): PAM and NSS as written,
     /// SSSD and the keytab as that lgp would have measured them now (from the
-    /// system, or from its join record when it wrote one), and the file is
-    /// written again at format 2 so that a later attempt keeps them. A format-2
-    /// record reads back as written.
+    /// system; its join record, when it wrote one, wins in join's record), and
+    /// the file is written again at format 2 so that a later attempt keeps
+    /// them. A format-2 record reads back as written.
     #[test]
     fn state_version_join_before_format_1_migrates_to_2() {
         let format1 = include_bytes!("../tests/fixtures/state/join-before-format1.json");
@@ -1474,8 +1480,10 @@ mod tests {
         sys.write_file("/etc/krb5.keytab", b"computer account key", 0o600).unwrap();
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { keytab_existed: false, sssd_was_enabled: true, ..Default::default() });
-        st.save(&sys).unwrap();
-        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false });
+        let before = before_first_attempt(&sys, Family::Debian).unwrap();
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: true });
+        let js = record_before_join(&st, before).unwrap();
+        assert_eq!((js.sssd_was_enabled, js.keytab_existed, js.before), (true, false, Some(pam_nss)));
     }
 
     /// iface-state-version AC4: join-before.json is versioned like state.json: the
@@ -1497,8 +1505,11 @@ mod tests {
         assert_eq!(written["format"], 2, "{written}");
         assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), first);
 
+        // A format-2 file without a field, or with a null one, is damaged, not
+        // a format 1 to measure again.
         let missing = r#"{"format":2,"nsswitch_sss":[],"pam_profiles":[]}"#;
-        for (text, says) in [(r#"{"format":3,"nsswitch_sss":[]}"#, "format 3"), ("{", "corrupt"), (missing, "sssd_was_enabled")] {
+        let null = r#"{"format":2,"nsswitch_sss":[],"pam_profiles":[],"sssd_was_enabled":null,"keytab_existed":false}"#;
+        for (text, says) in [(r#"{"format":3,"nsswitch_sss":[]}"#, "format 3"), ("{", "corrupt"), (missing, "sssd_was_enabled"), (null, "corrupt")] {
             sys.write_file(PENDING_BEFORE, text.as_bytes(), 0o600).unwrap();
             let e = format!("{:#}", before_first_attempt(&sys, Family::Debian).unwrap_err());
             assert!(e.contains(says) && e.contains(PENDING_BEFORE), "{e}");
@@ -2058,13 +2069,14 @@ mod tests {
     /// packages (with `installer`), SSSD enabled before or not (`sssd_before`);
     /// with `install_enables_sssd` the install enables SSSD, as sssd-common's
     /// postinst does on Debian and Ubuntu. The first `adcli join` fails after
-    /// writing the keytab, the retry succeeds, then leave. SSSD has a cache of
-    /// another domain. Returns join's record as leave found it.
+    /// writing the keytab, `before_retry` runs, the retry succeeds, then leave.
+    /// SSSD has a cache of another domain. Returns join's record as leave found it.
     fn install_failed_join_retry_leave(
         os_release: &str,
         installer: &str,
         sssd_before: bool,
         install_enables_sssd: bool,
+        before_retry: impl Fn(&Sys),
     ) -> (tempfile::TempDir, Sys, Ran, JoinState) {
         let (d, sys, fake) = joinable();
         std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
@@ -2082,6 +2094,7 @@ mod tests {
         let args = JoinArgs { no_install: false, ..join_args() };
         let err = format!("{:#}", join(&sys, &args, &mut std::io::sink()).unwrap_err());
         assert!(err.contains("adcli could not join the domain"), "{err}");
+        before_retry(&sys);
         fake.respond("adcli join", 0, "");
         join(&sys, &args, &mut std::io::sink()).unwrap();
         assert_eq!(fake.commands().iter().filter(|c| c.starts_with(installer)).count(), 2, "{:?}", fake.commands());
@@ -2098,7 +2111,21 @@ mod tests {
     /// disables it, clears every domain's cache and removes the keytab.
     #[test]
     fn ubuntu_join_does_not_take_the_sssd_its_install_enabled_for_the_computers_own() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", false, true);
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", false, true, |_| ());
+        assert_sssd_and_keytab_not_the_computers_own(&sys, &ran, &js);
+    }
+
+    /// REV-join-retry-1 review probe: the same with join-before.json removed
+    /// after the failed attempt (its "corrupt" error says to): the retry measures
+    /// SSSD and the keytab after the failed attempt, and the failed attempt's
+    /// join record must still win.
+    #[test]
+    fn a_retry_without_join_before_keeps_the_failed_attempts_record_of_sssd_and_the_keytab() {
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", false, true, |sys| sys.remove_file(PENDING_BEFORE).unwrap());
+        assert_sssd_and_keytab_not_the_computers_own(&sys, &ran, &js);
+    }
+
+    fn assert_sssd_and_keytab_not_the_computers_own(sys: &Sys, ran: &Ran, js: &JoinState) {
         assert_eq!((js.sssd_was_enabled, js.keytab_existed), (false, false));
         assert!(ran.leave.iter().any(|c| c == "systemctl disable --now sssd"), "{:?}", ran.leave);
         assert!(!ran.leave.iter().any(|c| c == "systemctl restart sssd"), "{:?}", ran.leave);
@@ -2110,7 +2137,7 @@ mod tests {
     /// leave restarts it and keeps the other domains' caches, as before.
     #[test]
     fn ubuntu_join_keeps_an_sssd_enabled_before_it() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", true, true);
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(UBUNTU, "apt-get install", true, true, |_| ());
         assert!(js.sssd_was_enabled && !js.keytab_existed, "{js:?}");
         assert!(!ran.leave.iter().any(|c| c == "systemctl disable --now sssd"), "{:?}", ran.leave);
         assert_eq!(ran.leave.last().map(String::as_str), Some("systemctl restart sssd"));
@@ -2121,7 +2148,7 @@ mod tests {
     /// on install; the dnf path is unchanged and leave disables SSSD.
     #[test]
     fn rocky_join_installs_with_dnf_and_leave_disables_sssd() {
-        let (_d, sys, ran, js) = install_failed_join_retry_leave(ROCKY, "dnf install", false, false);
+        let (_d, sys, ran, js) = install_failed_join_retry_leave(ROCKY, "dnf install", false, false, |_| ());
         assert_eq!((js.sssd_was_enabled, js.keytab_existed), (false, false));
         let dnf = format!("dnf install -y -q {}", required_packages(Family::RedHat).join(" "));
         assert_eq!(ran.all.iter().filter(|c| **c == dnf).count(), 2, "{:?}", ran.all);
