@@ -745,6 +745,44 @@ fn join_holds_the_join_lock_throughout_and_the_refresh_lock_while_it_changes_the
     assert_eq!(locks_free(&sys), (true, true), "join kept a lock");
 }
 
+/// Join loads the state under the refresh lock: a refresh that holds it while
+/// join asks for the password, and saves the state after that, keeps what it
+/// saved (join waits for it, then loads the state with it). Loaded before the
+/// lock, join would save its record over the refresh's write.
+#[test]
+fn join_loads_the_state_after_a_refresh_in_progress_has_saved_it() {
+    type Refresh = std::sync::Mutex<Option<std::thread::JoinHandle<()>>>;
+    let (d, sys, fake) = joinable();
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    let (r, f) = (d.path().to_path_buf(), fake.clone());
+    let refresh = std::sync::Arc::<Refresh>::default();
+    let started = refresh.clone();
+    let thread = std::thread::spawn(move || {
+        let joiner = Sys::new(r.clone(), false, Box::new(f.clone()));
+        READ_PASSWORD.with(|read| {
+            *read.borrow_mut() = Some(Box::new(move || {
+                // A refresh that has the lock now and saves the state a moment later.
+                let other = Sys::new(r.clone(), false, Box::new(f.clone()));
+                let held = crate::engine::lock(&other).unwrap();
+                *started.lock().unwrap() = Some(std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let mut st = State::load(&other).unwrap();
+                    st.cse_set("probe", &serde_json::json!({ "saved": "by a refresh" }));
+                    st.save(&other).unwrap();
+                    drop(held);
+                }));
+                Ok(String::new())
+            }))
+        });
+        join(&joiner, &args(), &mut std::io::sink())
+    });
+    joined_within(thread, 60, "join").unwrap();
+    joined_within(refresh.lock().unwrap().take().expect("join read the password"), 10, "the refresh");
+    let st = State::load(&sys).unwrap();
+    assert!(st.cse.contains_key("probe"), "join saved its record over the refresh's state: {:?}", st.cse.keys().collect::<Vec<_>>());
+    assert!(st.cse.contains_key(OWNER));
+}
+
 /// `lgp leave -U` reads the password under the join lock only: a logon's refresh
 /// is not held up while the admin types it, and no join can start meanwhile.
 #[test]
