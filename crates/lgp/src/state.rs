@@ -606,7 +606,8 @@ fn create_backup(real: &std::path::Path, f: &Found) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(real)?;
-    let written = file.set_permissions(std::fs::Permissions::from_mode(restorable(f.mode))).and_then(|()| file.write_all(&f.content)).and_then(|()| file.sync_all());
+    let written =
+        file.set_permissions(std::fs::Permissions::from_mode(restorable(f.mode))).and_then(|()| file.write_all(&f.content)).and_then(|()| file.sync_all());
     if written.is_err() {
         let _ = std::fs::remove_file(real);
     }
@@ -1566,7 +1567,11 @@ mod tests {
             let mut st = State::default();
             let both = [DesiredFile::new("/etc/a/b", "x\n", 0o644), DesiredFile::new("/etc/a%b", "y\n", 0o644)];
             sync_files(&sys, &mut st, "one", &both, &mut Vec::new(), None).unwrap();
-            assert_eq!((recorded(&st, "/etc/a/b"), recorded(&st, "/etc/a%b")), (backup_file("/etc/a/b"), format!("{}~1", backup_file("/etc/a/b"))), "dry run {dry_run}");
+            assert_eq!(
+                (recorded(&st, "/etc/a/b"), recorded(&st, "/etc/a%b")),
+                (backup_file("/etc/a/b"), format!("{}~1", backup_file("/etc/a/b"))),
+                "dry run {dry_run}"
+            );
         }
     }
 
