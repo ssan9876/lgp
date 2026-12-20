@@ -220,10 +220,15 @@ static DRAINERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// the drainer cannot be started, `fd` is closed (the writer's next write then
 /// fails, as before there were drainers).
 fn drain_detached(fd: std::os::fd::OwnedFd) {
+    drain_with(BIN_DIRS.iter().map(|d| Path::new(d).join("cat")).find(|p| p.is_file()), fd);
+}
+
+/// [`drain_detached`] with `cat` at `cat`. True if the drainer was started.
+fn drain_with(cat: Option<PathBuf>, fd: std::os::fd::OwnedFd) -> bool {
     use std::os::unix::process::CommandExt;
-    let Some(cat) = BIN_DIRS.iter().map(|d| Path::new(d).join("cat")).find(|p| p.is_file()) else {
+    let Some(cat) = cat else {
         log::debug!("no cat to drain a command's output with; its pipe is closed");
-        return;
+        return false;
     };
     let mut c = Command::new(cat);
     c.env_clear().current_dir("/").stdin(Stdio::from(fd)).stdout(Stdio::null()).stderr(Stdio::null());
@@ -249,8 +254,12 @@ fn drain_detached(fd: std::os::fd::OwnedFd) {
         Ok(intermediate) => {
             DRAINERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             reap_within(intermediate, REAP_WAIT);
+            true
         }
-        Err(e) => log::debug!("cannot start a drainer for a command's output ({e}); its pipe is closed"),
+        Err(e) => {
+            log::debug!("cannot start a drainer for a command's output ({e}); its pipe is closed");
+            false
+        }
     }
 }
 
@@ -848,6 +857,43 @@ mod tests {
         assert!(wait_ended(pids[1]), "sleep {} in the command's group still runs", pids[1]);
         assert!(!ended(pids[0]), "the writer outside the group was stopped");
         assert_eq!(ticks(&mark, 25, Duration::from_secs(15)), 25, "the writer died after the runner returned");
+    }
+
+    /// A new pipe: its read end, and its write end as a file.
+    fn pipe() -> (std::os::fd::OwnedFd, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe(2) writes.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe(2) returned two open descriptors that nothing else owns.
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) }
+    }
+
+    /// A drainer reads its pipe to the end, so a writer gets past a full pipe;
+    /// when it cannot be started (no cat, or one that does not run) the pipe
+    /// end is closed, as before there were drainers, and nothing fails.
+    #[test]
+    fn a_drainer_reads_its_pipe_or_the_pipe_is_closed() {
+        for cat in [None, Some(PathBuf::from("/nonexistent/cat"))] {
+            let (r, mut w) = pipe();
+            assert!(!drain_with(cat.clone(), r), "{cat:?}");
+            // The failed drainer's process may hold the read end a moment longer.
+            let t0 = Instant::now();
+            let closed = loop {
+                match w.write(b"x") {
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break true,
+                    _ if t0.elapsed() > Duration::from_secs(5) => break false,
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            assert!(closed, "{cat:?}: the pipe was left open");
+        }
+        let (r, mut w) = pipe();
+        assert!(drain_with(BIN_DIRS.iter().map(|d| Path::new(d).join("cat")).find(|p| p.is_file()), r));
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Far past a pipe's buffer: gets through only if the drainer reads.
+        std::thread::spawn(move || tx.send(w.write_all(&vec![0u8; 4 << 20]).is_ok()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "the drainer does not read");
     }
 
     /// Ordinary commands: output, exit code and stdin as before, no notes added.
