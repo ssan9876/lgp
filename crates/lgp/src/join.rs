@@ -112,8 +112,9 @@ pub struct LeaveArgs {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct JoinState {
-    /// How the PAM hook was installed: "debian", "authselect:<previous profile>",
-    /// "suse", "arch", or "manual".
+    /// How the PAM hook was installed: "debian", "authselect:<previous profile>"
+    /// (empty when not known: none was selected, or only lgp's own), "suse",
+    /// "arch", or "manual".
     pam: String,
     /// The PAM files lgp added its lines to ([`pam_setup::edit_stack`]: SUSE, Arch).
     pam_files: Vec<pam_setup::Edited>,
@@ -329,10 +330,12 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
     st.save(sys)
 }
 
-/// The keytab, SSSD and /etc/hosts line as they were before the first attempt,
-/// and the PAM files it added lgp's lines to. A failed attempt (or the package
-/// install) may have changed them all; measured again, leave would keep the
-/// computer account's key, SSSD and lgp's PAM lines as the computer's own. Only
+/// The keytab, SSSD, /etc/hosts line and authselect profile as they were before
+/// the first attempt, and the PAM files it added lgp's lines to. A failed attempt
+/// (or the package install) may have changed them all; measured again, leave
+/// would keep the computer account's key, SSSD and lgp's PAM lines as the
+/// computer's own, and select a local authselect profile instead of the
+/// computer's (`pam`, which [`pam_setup::configure`] keeps). Only
 /// a failed attempt leaves join's record without lgp.toml, so its values win:
 /// its keytab and SSSD came from the first attempt's `before` (or, written by an
 /// older lgp, were measured before its adcli ran), and they hold also when
@@ -346,8 +349,8 @@ fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
             sssd_was_enabled: earlier.sssd_was_enabled,
             before: Some(before.pam_nss),
             hosts: earlier.hosts,
+            pam: earlier.pam,
             pam_files: earlier.pam_files,
-            ..Default::default()
         });
     }
     Ok(JoinState { keytab_existed: before.keytab_existed, sssd_was_enabled: before.sssd_was_enabled, before: Some(before.pam_nss), ..Default::default() })
@@ -474,7 +477,14 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.exists(PAM_ENV_FILE) {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
     }
-    js.pam = pam_setup::configure(sys, &distro)?;
+    // Recorded before authselect selects lgp's profile: a failed attempt's record
+    // then holds the computer's profile for the retry.
+    let recorded = js.pam.clone();
+    let how = pam_setup::configure(sys, &distro, &recorded, &mut |how| {
+        js.pam = how.to_owned();
+        save_record(sys, &mut st, &js)
+    })?;
+    js.pam = how;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
 
@@ -1070,6 +1080,8 @@ fn example_test_join_args(dc: Option<&str>) -> JoinArgs {
     }
 }
 
+#[cfg(test)]
+mod authselect_retry_tests;
 #[cfg(test)]
 mod dc_pin_tests;
 #[cfg(test)]

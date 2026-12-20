@@ -370,19 +370,40 @@ pub fn debian_profile_presence(sys: &Sys, profile: &str) -> Result<Presence> {
     Ok(profile_presence(profile, &|f| texts.get(f).cloned().unwrap_or_default()))
 }
 
+/// The authselect profile before join as join records it (`authselect current
+/// --raw`, trimmed): lgp's own profile, with any features, is never the
+/// computer's (only an earlier, failed attempt selected it), so it is recorded as
+/// not known (empty), as when authselect had none selected.
+fn profile_before_join(raw: &str) -> &str {
+    let raw = raw.trim();
+    if raw.split_whitespace().next() == Some(LGP_AUTHSELECT_PROFILE) {
+        ""
+    } else {
+        raw
+    }
+}
+
 /// Enables SSSD, home directory creation and the lgp session hook in PAM, the
 /// way each distribution expects. Returns how it was done, for [`restore`]. On
 /// SUSE and Arch lgp's own lines come after, from [`edit_stack`], once join has
-/// recorded what it edits.
-pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
+/// recorded what it edits. `recorded` is how an earlier, failed attempt's record
+/// says it was done (empty when there is none): on authselect systems its profile
+/// wins over `authselect current`, which names lgp's own profile once that
+/// attempt selected it. `record` gets the result before authselect changes
+/// anything, for a failed attempt's record to hold it.
+pub fn configure(sys: &Sys, distro: &Distro, recorded: &str, record: &mut dyn FnMut(&str) -> Result<()>) -> Result<String> {
     match distro.family {
         Family::Debian => {
             let _ = sys.exec(Cmd::new("pam-auth-update").args(["--enable", "sss", "mkhomedir", "lgp"]));
             Ok("debian".into())
         }
         Family::RedHat if uses_authselect(sys, distro) => {
-            let previous = sys.query(Cmd::new("authselect").args(["current", "--raw"]))?;
-            let previous = if previous.ok() { previous.stdout.trim().to_owned() } else { String::new() };
+            let previous = match recorded.strip_prefix("authselect:") {
+                Some(previous) => previous.to_owned(),
+                None => authselect_current(sys)?.unwrap_or_default().join(" "),
+            };
+            let how = format!("authselect:{}", profile_before_join(&previous));
+            record(&how)?;
             let _ = sys.exec(Cmd::new("authselect").args(["create-profile", "lgp", "-b", "sssd", "--symlink-meta", "--symlink-nsswitch", "--symlink-dconf"]));
             if !sys.dry_run {
                 for f in ["system-auth", "password-auth"] {
@@ -395,7 +416,7 @@ pub fn configure(sys: &Sys, distro: &Distro) -> Result<String> {
             }
             sys.exec_ok(Cmd::new("authselect").args(["select", "custom/lgp", "with-mkhomedir", "--force"]))?;
             let _ = sys.exec(Cmd::new("systemctl").args(["enable", "--now", "oddjobd"]));
-            Ok(format!("authselect:{previous}"))
+            Ok(how)
         }
         // lgp's session lines: edit_stack, after join has recorded what it edits.
         Family::Suse => {
@@ -514,17 +535,30 @@ pub fn restore(sys: &Sys, how: &str, before: Option<&Before>, edited: &[Edited],
 }
 
 /// Selects the profile that was in use before join, or a local-only one
-/// when there was none (or it is gone), then deletes lgp's custom profile.
+/// when it is not known (none, or lgp's own) or gone, with a warning naming
+/// it; then deletes lgp's custom profile.
 fn restore_authselect(sys: &Sys, previous: &str, warnings: &mut Vec<String>) -> Result<()> {
     let list = sys.query(Cmd::new("authselect").arg("list"))?;
     let listed: Vec<&str> =
         if list.ok() { list.stdout.lines().filter_map(|l| l.trim().trim_start_matches('-').split_whitespace().next()).collect() } else { Vec::new() };
+    let previous = profile_before_join(previous);
     let mut words: Vec<&str> = previous.split_whitespace().collect();
-    if !words.first().is_some_and(|p| *p != "custom/lgp" && listed.contains(p)) {
+    let mut fallback = None;
+    if !words.first().is_some_and(|p| listed.contains(p)) {
         // authselect 1.2 (RHEL 9) has no `local` profile; `minimal` is its local-users-only one.
-        words = vec![if listed.contains(&"local") { "local" } else { "minimal" }];
+        let local = if listed.contains(&"local") { "local" } else { "minimal" };
+        let why = if previous.is_empty() {
+            format!("the authselect profile in use before join is not known (none was selected, or only lgp's own {LGP_AUTHSELECT_PROFILE})")
+        } else {
+            format!("the authselect profile in use before join, `{previous}`, is no longer available")
+        };
+        fallback = Some(format!(
+            "{why}, so leave selected `{local}` (local users only); to use another, run `authselect select <profile> --force` (`authselect list` lists them)"
+        ));
+        words = vec![local];
     }
     let out = sys.exec(Cmd::new("authselect").arg("select").args(words.iter().copied()).arg("--force"))?;
+    warnings.extend(fallback.filter(|_| out.ok()));
     if !out.ok() {
         warnings.push(format!(
             "`authselect select {} --force` failed, so PAM and NSS still use SSSD through custom/lgp; select a local profile yourself (see `authselect list`): {}",
@@ -598,7 +632,7 @@ mod tests {
                            session     optional                                     pam_sss.so\n";
         put(&sys, "/etc/authselect/custom/lgp/system-auth", system_auth);
         put(&sys, "/etc/authselect/custom/lgp/password-auth", system_auth);
-        assert_eq!(configure(&sys, &rocky).unwrap(), "authselect:");
+        assert_eq!(configure(&sys, &rocky, "", &mut |_| Ok(())).unwrap(), "authselect:");
         assert!(fake.ran("authselect select custom/lgp with-mkhomedir --force"));
         for f in ["system-auth", "password-auth"] {
             let text = std::fs::read_to_string(sys.path(format!("/etc/authselect/custom/lgp/{f}"))).unwrap();
@@ -795,7 +829,7 @@ session  required       pam_selinux.so open
         let (_d, sys, fake) = testing::sys();
         install(&sys, "pam-config");
         let leap = Distro::from_os_release("ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\nVERSION_ID=\"15.6\"");
-        assert_eq!(configure(&sys, &leap).unwrap(), "suse");
+        assert_eq!(configure(&sys, &leap, "", &mut |_| Ok(())).unwrap(), "suse");
         assert_eq!(fake.commands(), ["pam-config -a --sss --mkhomedir"]);
 
         put(&sys, "/etc/pam.d/common-session", "session optional pam_mkhomedir.so\n");
@@ -814,7 +848,7 @@ session  required       pam_selinux.so open
         restore(&sys, "suse", Some(&Before::default()), &[], &mut w).unwrap();
         assert!(w[0].contains("pam-config -d --sss --mkhomedir") && w[0].contains("boom"), "{w:?}");
         // A pam-config that fails at join (a common-* file that is no link) fails the join.
-        let err = format!("{:#}", configure(&sys, &leap).unwrap_err());
+        let err = format!("{:#}", configure(&sys, &leap, "", &mut |_| Ok(())).unwrap_err());
         assert!(err.contains("pam-config could not add SSSD to PAM") && err.contains("pam-config -a --sss --mkhomedir") && err.contains("boom"), "{err}");
     }
 
@@ -848,7 +882,7 @@ session  required       pam_selinux.so open
             Ok("join") => {
                 let distro = Distro::detect(&sys);
                 let before = record_before(&sys, distro.family).unwrap();
-                let how = configure(&sys, &distro).unwrap();
+                let how = configure(&sys, &distro, "", &mut |_| Ok(())).unwrap();
                 let save = |edited: &[Edited]| sys.write_file(RECORD, &serde_json::to_vec(&(&how, &before, edited))?, 0o600);
                 let out = edit_stack(&sys, &how, &[], &mut |e| save(e)).unwrap();
                 save(&out.edited).unwrap();
@@ -883,20 +917,61 @@ session  required       pam_selinux.so open
             0,
             "- minimal\t Local users only for minimal installations\n- sssd\t Enable SSSD\n- winbind\t Enable winbind\n- custom/lgp\t Enable SSSD\n",
         );
+        // Not known (none before join): the local profile, and a warning naming it and how to pick another.
         let mut w = Vec::new();
         restore(&sys, "authselect:", None, &[], &mut w).unwrap();
         assert!(fake.ran("authselect select minimal --force"), "{:?}", fake.commands());
-        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("not known") && w[0].contains("selected `minimal`") && w[0].contains("authselect select <profile> --force"), "{w:?}");
         assert!(!sys.exists(AUTHSELECT_PROFILE_DIR));
 
-        // A previous profile that still exists is restored as it was.
+        // lgp's own profile (recorded by a retry before issue #83) is not known either.
+        let mut w = Vec::new();
+        restore(&sys, "authselect:custom/lgp with-mkhomedir", None, &[], &mut w).unwrap();
+        assert!(!fake.ran("authselect select custom/lgp"), "{:?}", fake.commands());
+        assert!(w.len() == 1 && w[0].contains("not known") && w[0].contains("selected `minimal`"), "{w:?}");
+
+        // A previous profile that still exists is restored as it was, without a warning.
+        let mut w = Vec::new();
         restore(&sys, "authselect:sssd with-mkhomedir", None, &[], &mut w).unwrap();
         assert!(fake.ran("authselect select sssd with-mkhomedir --force"));
+        assert!(w.is_empty(), "{w:?}");
         // authselect 1.3+ has `local`; a profile that is gone falls back to it.
         fake.respond("authselect list", 0, "- local\t Local users only\n- sssd\t Enable SSSD\n");
         restore(&sys, "authselect:nis", None, &[], &mut w).unwrap();
         assert!(fake.ran("authselect select local --force"));
-        assert!(w.is_empty(), "{w:?}");
+        assert!(w.len() == 1 && w[0].contains("`nis`, is no longer available") && w[0].contains("selected `local`"), "{w:?}");
+    }
+
+    /// Issue #83: join records the profile before join, never lgp's own; an earlier,
+    /// failed attempt's record wins over `authselect current`, and is recorded
+    /// before authselect changes anything.
+    #[test]
+    fn configure_records_the_computers_profile_never_lgps() {
+        let (_d, sys, fake) = testing::sys();
+        install(&sys, "authselect");
+        let rocky = Distro::from_os_release("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9.4");
+        let selects = || fake.commands().iter().filter(|c| c.starts_with("authselect select")).count();
+        let configure = |recorded: &str| {
+            let (selected, mut at_record) = (selects(), None);
+            let how = configure(&sys, &rocky, recorded, &mut |how| {
+                at_record = Some((how.to_owned(), selects()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(at_record, Some((how.clone(), selected)), "recorded after authselect select ran, or not at all");
+            assert_eq!(selects(), selected + 1);
+            how
+        };
+        fake.respond("authselect current", 0, "sssd with-fingerprint\n");
+        assert_eq!(configure(""), "authselect:sssd with-fingerprint");
+        // An earlier attempt's record wins.
+        fake.respond("authselect current", 0, "custom/lgp with-mkhomedir\n");
+        assert_eq!(configure("authselect:sssd with-fingerprint"), "authselect:sssd with-fingerprint");
+        assert_eq!(configure("authselect:"), "authselect:");
+        // No record and lgp's own profile selected: not known.
+        assert_eq!(configure(""), "authselect:");
+        assert_eq!(configure("authselect:custom/lgp"), "authselect:");
     }
 
     #[test]
