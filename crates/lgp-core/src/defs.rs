@@ -11,7 +11,7 @@
 use crate::gpo::Scope;
 use crate::registry::{PolicyRegistry, Source};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -389,21 +389,38 @@ impl<'a> PolicyView<'a> {
             .collect()
     }
 
+    /// An element's value, typed as the element is.
+    fn typed(&self, e: &Element) -> SettingValue {
+        let id = e.id();
+        match e {
+            Element::Boolean { .. } => SettingValue::Bool(self.bool(id)),
+            Element::Decimal { .. } => SettingValue::Number(self.decimal(id)),
+            Element::Text { .. } | Element::Enum { .. } => SettingValue::Text(self.text(id)),
+            Element::MultiText { .. } => SettingValue::List(self.lines(id)),
+            Element::List { explicit_value: true, .. } => SettingValue::Named(self.pairs(id).into_iter().collect()),
+            Element::List { .. } => SettingValue::List(self.list(id)),
+        }
+    }
+
     pub fn summary(&self) -> PolicySummary {
         let state = self.state();
         let mut values = Vec::new();
+        let mut values_by_name = BTreeMap::new();
         if state == PolicyState::Enabled {
             for e in &self.def.elements {
                 let label = e.label().trim_end_matches(':').to_owned();
-                let v = match e {
-                    Element::Boolean { .. } => self.bool(e.id()).to_string(),
-                    Element::Decimal { .. } => self.decimal(e.id()).to_string(),
-                    Element::Text { .. } | Element::Enum { .. } => self.text(e.id()),
-                    Element::MultiText { .. } => self.lines(e.id()).join(" | "),
-                    Element::List { explicit_value: true, .. } => self.pairs(e.id()).iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "),
-                    Element::List { .. } => self.list(e.id()).join(", "),
+                let typed = self.typed(e);
+                let shown = match (&typed, e) {
+                    (SettingValue::Bool(b), _) => b.to_string(),
+                    (SettingValue::Number(n), _) => n.to_string(),
+                    (SettingValue::Text(t), _) => t.clone(),
+                    (SettingValue::List(lines), Element::MultiText { .. }) => lines.join(" | "),
+                    (SettingValue::List(items), _) => items.join(", "),
+                    // In registry order, as `values` has always shown them.
+                    (SettingValue::Named(_), _) => self.pairs(e.id()).iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "),
                 };
-                values.push((label, v));
+                values.push((label, shown));
+                values_by_name.insert(Definitions::element_value_name(self.def, e), typed);
             }
         }
         PolicySummary {
@@ -412,18 +429,43 @@ impl<'a> PolicyView<'a> {
             name: self.def.name.clone(),
             state,
             values,
+            values_by_name,
             winning_gpo: self.source().map(|s| s.gpo_name.clone()).unwrap_or_default(),
         }
     }
 }
 
+/// One element's value in [`PolicySummary::values_by_name`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    /// A boolean element.
+    Bool(bool),
+    /// A decimal element.
+    Number(u32),
+    /// A text element, or an enum element's stored value.
+    Text(String),
+    /// A multi-line text element's lines, or a list element's items.
+    List(Vec<String>),
+    /// An explicit-value list element: value name to value.
+    Named(BTreeMap<String, String>),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicySummary {
     pub id: String,
+    /// Display text, as `name`: its wording is not stable.
     pub category: String,
     pub name: String,
     pub state: PolicyState,
+    /// `[label, value]` pairs for people: the labels are display text, and
+    /// lists and multi-line text are joined into one string.
     pub values: Vec<(String, String)>,
+    /// The same values keyed by the element's frozen value name
+    /// (`<policy>_<element>`), typed: the stable form for scripts. Empty in a
+    /// result saved before it existed, until the next refresh.
+    #[serde(default)]
+    pub values_by_name: BTreeMap<String, SettingValue>,
     pub winning_gpo: String,
 }
 
@@ -431,6 +473,7 @@ pub struct PolicySummary {
 mod tests {
     use super::*;
     use crate::regpol::{PolEntry, RegValue};
+    use std::collections::BTreeSet;
 
     #[test]
     fn builtin_definitions_are_valid() {
@@ -486,6 +529,147 @@ mod tests {
         assert_eq!(s.policy("SudoAdmins").list("Groups"), vec!["Domain Admins", "Linux Admins"]);
         assert!(!s.policy("SudoAdmins").bool("NoPassword"));
         assert_eq!(s.summaries(Scope::Machine).len(), 2);
+    }
+
+    /// The value names policies/frozen.txt freezes for `policy`'s elements.
+    fn frozen_value_names(policy: &str) -> BTreeSet<String> {
+        let prefix = format!("{policy}.");
+        include_str!("../../../policies/frozen.txt")
+            .lines()
+            .filter(|l| l.starts_with(&prefix))
+            .map(|l| l.split_whitespace().nth(3).expect("a frozen element line has a value name").to_owned())
+            .collect()
+    }
+
+    /// REV-compat-3: `values_by_name` is keyed by each element's frozen value
+    /// name and typed as the element is; `values` keeps its labels and joins.
+    #[test]
+    fn summary_values_by_name_is_typed_and_keyed_by_the_frozen_value_names() {
+        use SettingValue::*;
+        let d = Definitions::builtin();
+        let on = |id: &str| PolEntry::new(d.policy_key(d.policy(id).unwrap()), id, &RegValue::Dword(1));
+        let value = |id: &str, el: &str, v: RegValue| PolEntry::new(d.policy_key(d.policy(id).unwrap()), format!("{id}_{el}"), &v);
+        let item = |id: &str, el: &str, name: &str, v: &str| {
+            let p = d.policy(id).unwrap();
+            let e = p.elements.iter().find(|e| e.id() == el).unwrap();
+            PolEntry::new(d.list_key(p, e), name, &RegValue::String(v.into()))
+        };
+        let mut reg = PolicyRegistry::new();
+        reg.apply(
+            &[
+                on("SshPermitRootLogin"),
+                value("SshPermitRootLogin", "Mode", RegValue::String("prohibit-password".into())),
+                on("SshMaxAuthTries"),
+                value("SshMaxAuthTries", "Tries", RegValue::Dword(6)),
+                on("Motd"),
+                value("Motd", "Text", RegValue::MultiString(vec!["Authorized use only".into(), "a, b | c".into()])),
+                on("SudoAdmins"),
+                item("SudoAdmins", "Groups", "Item1", "Domain Admins"),
+                item("SudoAdmins", "Groups", "Item2", "Linux, Admins"),
+                value("SudoAdmins", "NoPassword", RegValue::Dword(1)),
+                on("SysctlSettings"),
+                item("SysctlSettings", "Parameters", "vm.swappiness", "10"),
+                item("SysctlSettings", "Parameters", "net.ipv4.ip_forward", "0"),
+                on("Proxy"),
+                value("Proxy", "HttpProxy", RegValue::String("http://proxy:3128".into())),
+            ],
+            &Source::new("{G}", "Linux Baseline"),
+        );
+        let s = Settings::new(d, &reg);
+        let named = |pairs: &[(&str, &str)]| Named(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        let list = |items: &[&str]| List(items.iter().map(|s| s.to_string()).collect());
+        let expected: [(&str, Vec<(&str, SettingValue)>); 6] = [
+            ("SshPermitRootLogin", vec![("SshPermitRootLogin_Mode", Text("prohibit-password".into()))]),
+            ("SshMaxAuthTries", vec![("SshMaxAuthTries_Tries", Number(6))]),
+            ("Motd", vec![("Motd_Text", list(&["Authorized use only", "a, b | c"]))]),
+            (
+                "SudoAdmins",
+                vec![("SudoAdmins_Groups", list(&["Domain Admins", "Linux, Admins"])), ("SudoAdmins_Users", list(&[])), ("SudoAdmins_NoPassword", Bool(true))],
+            ),
+            ("SysctlSettings", vec![("SysctlSettings_Parameters", named(&[("net.ipv4.ip_forward", "0"), ("vm.swappiness", "10")]))]),
+            (
+                "Proxy",
+                vec![
+                    ("Proxy_HttpProxy", Text("http://proxy:3128".into())),
+                    ("Proxy_HttpsProxy", Text(String::new())),
+                    ("Proxy_NoProxy", Text("localhost,127.0.0.1,::1".into())),
+                ],
+            ),
+        ];
+        for (id, want) in expected {
+            let summary = s.policy(id).summary();
+            let keys: BTreeSet<String> = summary.values_by_name.keys().cloned().collect();
+            assert_eq!(keys, frozen_value_names(id), "{id}: values_by_name keys are not the frozen value names");
+            let want: BTreeMap<String, SettingValue> = want.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+            assert_eq!(summary.values_by_name, want, "{id}");
+        }
+        // `values` is unchanged: labels, and lists and lines joined into one string.
+        let pairs = |id: &str| s.policy(id).summary().values;
+        assert_eq!(pairs("Motd"), [("Message of the day".to_owned(), "Authorized use only | a, b | c".to_owned())]);
+        assert_eq!(pairs("SudoAdmins")[0], ("Groups".to_owned(), "Domain Admins, Linux, Admins".to_owned()));
+        assert_eq!(pairs("SysctlSettings"), [("Kernel parameters".to_owned(), "net.ipv4.ip_forward=0, vm.swappiness=10".to_owned())]);
+
+        // Not Enabled: both are empty.
+        let p = d.policy("SshMaxAuthTries").unwrap();
+        reg.apply(&[PolEntry::new(d.policy_key(p), "SshMaxAuthTries", &RegValue::Dword(0))], &Source::new("{G}", "Linux Baseline"));
+        let off = Settings::new(d, &reg).policy("SshMaxAuthTries").summary();
+        assert_eq!((off.state, off.values.len(), off.values_by_name.len()), (PolicyState::Disabled, 0, 0));
+    }
+
+    /// REV-compat-3: rewording a label (a patch-level change) changes `values`
+    /// but not `values_by_name`, which scripts key on.
+    #[test]
+    fn a_label_reword_changes_values_but_not_values_by_name() {
+        let mut d = Definitions::builtin().clone();
+        let key = d.policy_key(d.policy("SshPermitRootLogin").unwrap());
+        let mut reg = PolicyRegistry::new();
+        reg.apply(
+            &[
+                PolEntry::new(&key, "SshPermitRootLogin", &RegValue::Dword(1)),
+                PolEntry::new(&key, "SshPermitRootLogin_Mode", &RegValue::String("prohibit-password".into())),
+            ],
+            &Source::new("{G}", "Linux Baseline"),
+        );
+        let before = Settings::new(&d, &reg).policy("SshPermitRootLogin").summary();
+        let p = d.policies.iter_mut().find(|p| p.id == "SshPermitRootLogin").unwrap();
+        let Element::Enum { label, .. } = &mut p.elements[0] else { panic!("Mode is an enum") };
+        *label = "Allow root to log in:".into();
+        let after = Settings::new(&d, &reg).policy("SshPermitRootLogin").summary();
+
+        assert_eq!(before.values, [("Root login".to_owned(), "prohibit-password".to_owned())]);
+        assert_eq!(after.values, [("Allow root to log in".to_owned(), "prohibit-password".to_owned())]);
+        assert_eq!(after.values_by_name, before.values_by_name);
+        assert_eq!(after.values_by_name, BTreeMap::from([("SshPermitRootLogin_Mode".to_owned(), SettingValue::Text("prohibit-password".into()))]));
+    }
+
+    /// REV-compat-3 review: in an explicit-value list, names and values are
+    /// trimmed, and of two entries whose names are equal once trimmed the last
+    /// in the natural order of the untrimmed names wins in `values_by_name`,
+    /// whatever their order in Registry.pol (COMPATIBILITY.md section 4), while
+    /// `values` shows both.
+    #[test]
+    fn values_by_name_keeps_the_last_in_natural_order_of_two_names_equal_once_trimmed() {
+        let d = Definitions::builtin();
+        let p = d.policy("SysctlSettings").unwrap();
+        let list_key = d.list_key(p, &p.elements[0]);
+        // Each case is written in Registry.pol order; the natural order of the
+        // untrimmed names is " vm.swappiness" < "vm.swappiness" < "vm.swappiness ".
+        let cases = [
+            // Registry.pol and natural order agree: the trailing-space name is last.
+            ([("vm.swappiness", "10"), ("vm.swappiness ", " 60 ")], "vm.swappiness=10, vm.swappiness=60", "60"),
+            // They disagree: " vm.swappiness" is written last but sorts first, so 10 wins.
+            ([("vm.swappiness", "10"), (" vm.swappiness", "60")], "vm.swappiness=60, vm.swappiness=10", "10"),
+        ];
+        for (entries, shown, winner) in cases {
+            let mut reg = PolicyRegistry::new();
+            let mut pol = vec![PolEntry::new(d.policy_key(p), "SysctlSettings", &RegValue::Dword(1))];
+            pol.extend(entries.iter().map(|(n, v)| PolEntry::new(&list_key, *n, &RegValue::String((*v).into()))));
+            reg.apply(&pol, &Source::new("{G}", "Linux Baseline"));
+            let s = Settings::new(d, &reg).policy("SysctlSettings").summary();
+            assert_eq!(s.values, [("Kernel parameters".to_owned(), shown.to_owned())], "{entries:?}");
+            let want = SettingValue::Named(BTreeMap::from([("vm.swappiness".to_owned(), winner.to_owned())]));
+            assert_eq!(s.values_by_name, BTreeMap::from([("SysctlSettings_Parameters".to_owned(), want)]), "{entries:?}");
+        }
     }
 
     #[test]
