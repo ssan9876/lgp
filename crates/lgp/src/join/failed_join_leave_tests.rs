@@ -521,7 +521,9 @@ fn lock_is_free(root: &std::path::Path, fake: &testing::FakeRunner) -> bool {
     crate::engine::lock_within(&other, Some(std::time::Duration::ZERO)).is_ok()
 }
 
-type Left = std::thread::JoinHandle<(Result<()>, String)>;
+/// What a leave returned and printed.
+type LeaveText = (Result<()>, String);
+type Left = std::thread::JoinHandle<LeaveText>;
 
 /// Starts `lgp leave` as another process would, on a thread, and checks that it
 /// waits (join holds the refresh lock).
@@ -547,7 +549,7 @@ fn a_leave_run_during_join_waits_for_it_then_leaves_normally() {
     std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
     let root = d.path().to_path_buf();
     let leaving: Arc<Mutex<Option<Left>>> = Arc::default();
-    let left: Arc<Mutex<Option<(Result<()>, String)>>> = Arc::default();
+    let left: Arc<Mutex<Option<LeaveText>>> = Arc::default();
     // What the leave found once it had the lock (its first command, on a joined computer).
     let found: Arc<Mutex<Vec<(&str, bool)>>> = Arc::default();
 
