@@ -195,8 +195,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file that was checked.
 - **Commands lgp runs are bounded**: a command that outlives its time limit is stopped
   with the processes in its group, and lgp no longer waits for its output past the
-  limit: once a command has ended, its output is read for at most 2 seconds more (a
-  program it left running in the background keeps running). Each of a command's stdout
+  limit: once a command has ended, its output is read for at most 2 seconds more. A
+  program it left running in the background keeps running, also when it writes to the
+  output it was given: what it writes after the 2 seconds is discarded (a detached
+  `cat` reads it to /dev/null until the program closes it). Each of a command's stdout
   and stderr keeps at most 16 MiB; a command whose output went past that counts as
   failed. Ctrl-C (SIGINT) and SIGTERM that lgp gets while a command runs are passed on
   to the command, so it stops with lgp rather than carrying on alone.
