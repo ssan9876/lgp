@@ -526,7 +526,7 @@ patch-level change only if it fixes a bug against this document.
 | Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |
 | `Invoke-LgpUpdate.ps1` | Fix a status or detail | Add a parameter or an output property | Rename or remove a parameter or output property; change an exit code |
 | WMI `root\LinuxGP` | | Add a property or class | Rename or remove a namespace, class or property; change a property's values (`Family`) |
-| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); move a package repository, rename a channel or a key file (clients are configured with them); raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
+| Packages | Change a recommends | Add a dependency the join already needs; raise the minimum Rust version (the CHANGELOG names the new one) | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); move a package repository, rename a channel or a key file (clients are configured with them) |
 
 Every change to a stable surface gets a CHANGELOG entry; a breaking one gets an upgrade
 note.
