@@ -217,16 +217,33 @@ mod tests {
         "remove_dir_if_empty",
     ];
 
-    /// The names of the public items (`pub` const, static, fn; any `pub(..)`)
-    /// that `source` declares outside its test modules.
+    /// The names of the public items (`pub` const, static, fn; any `pub(..)`;
+    /// a fn after any of `const`, `async`, `unsafe`, `extern "..."`) that
+    /// `source` declares outside its test modules. Panics if it defines a
+    /// macro there: one could declare items no line here shows.
     fn public_items(source: &str) -> Vec<String> {
+        let code = crate::compat_doc_tests::non_test_code(source);
+        assert!(!code.contains("macro_rules!"), "state_paths.rs must not define macros: every path item is written out, so the item check sees it");
         let mut out = Vec::new();
-        for line in crate::compat_doc_tests::non_test_code(source).lines() {
+        for line in code.lines() {
             let Some(rest) = line.trim_start().strip_prefix("pub") else { continue };
             let rest = if rest.starts_with('(') { rest.split_once(')').map_or("", |(_, r)| r) } else { rest };
-            let rest = rest.trim_start();
-            let Some(decl) = ["const ", "static ", "fn "].iter().find_map(|k| rest.strip_prefix(k)) else { continue };
-            out.push(decl.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
+            let mut words = rest.split_whitespace().peekable();
+            let item = loop {
+                match words.next() {
+                    Some("async" | "unsafe") => {}
+                    Some("extern") => {
+                        words.next_if(|w| w.starts_with('"'));
+                    }
+                    Some("const") if words.peek().is_some_and(|w| matches!(*w, "fn" | "async" | "unsafe" | "extern")) => {}
+                    Some("static") => break words.find(|w| *w != "mut"),
+                    Some("const" | "fn") => break words.next(),
+                    _ => break None,
+                }
+            };
+            if let Some(item) = item {
+                out.push(item.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
+            }
         }
         out
     }
@@ -301,7 +318,15 @@ mod tests {
         let source = "pub const NEW_FILE: &str = \"x\";\npub(crate) fn new_dir() -> String {}\nconst PRIVATE: &str = \"y\";\n\
                       pub static S: &str = \"z\";\n#[cfg(test)]\nmod tests {\n    pub fn t() {}\n}\n";
         assert_eq!(public_items(source), ["NEW_FILE", "new_dir", "S"]);
+        let qualified = "pub async fn a() {}\npub unsafe fn b() {}\npub const fn c() -> &'static str { \"x\" }\n\
+                         pub(crate) const unsafe extern \"C\" fn d() {}\npub extern \"C\" fn e() {}\npub static mut F: u8 = 0;\n";
+        assert_eq!(public_items(qualified), ["a", "b", "c", "d", "e", "F"]);
         assert!(public_items(include_str!("state_paths.rs")).contains(&"rsop_file".to_string()));
+        // A macro could declare a public item no line shows: the module may not define one.
+        let with_macro = "macro_rules! probe { () => { pub const PROBE_MACRO: &str = \"/var/lib/lgp/macro.json\"; } }\nprobe!();\n";
+        let refused = std::panic::catch_unwind(|| public_items(with_macro)).expect_err("a macro passed");
+        let message = refused.downcast_ref::<&str>().map(|m| m.to_string()).or_else(|| refused.downcast_ref::<String>().cloned()).unwrap_or_default();
+        assert!(message.contains("must not define macros"), "{message}");
         // A wrong path does not pass as an entry.
         for (path, entry) in [
             ("/var/lib/lgp/rsop/machine.toml", "/var/lib/lgp/rsop/<key>.json"),
