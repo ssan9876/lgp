@@ -153,6 +153,12 @@ mod tests {
         let r = h.run(&Journald);
         assert_eq!(r.warnings, ["ignored Storage=\"bogus\""]);
         assert!(h.file(JOURNALD_DROPIN).unwrap().ends_with("[Journal]\nCompress=yes\nSystemKeepFree=2048M\n"));
+
+        // REV-result-value-names-1 AC2 (issue #172): the result shows the ignored
+        // Storage as stored, not as the default item.
+        let sum = lgp_core::defs::Settings::new(lgp_core::defs::Definitions::builtin(), &h.reg).policy("JournaldLimits").summary();
+        assert_eq!(sum.values_by_name["JournaldLimits_Storage"], lgp_core::defs::SettingValue::Text("bogus".into()));
+        assert!(sum.values.iter().any(|(_, v)| v == "bogus"), "{:?}", sum.values);
     }
 
     /// iface-state-version: a record that does not read stops the extension

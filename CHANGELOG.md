@@ -118,9 +118,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edited before it waits for the regular refresh. The lab's change-watch test
   ([LAB row 99](docs/LAB.md)) waits for that line instead of a fixed time, which a check
   that also refreshed the computer could exceed.
+- **The minimum Rust version rule is settled** (#88): a minor release may raise the
+  minimum Rust version, with a CHANGELOG entry naming the new one; a patch release never
+  raises it ([docs/COMPATIBILITY.md, Semver rules](docs/COMPATIBILITY.md#semver-rules)).
+  The semver table listed it as both major and minor. ROADMAP.md now says 1.85, as
+  `Cargo.toml` does.
 
 ### Fixed
 
+- **`lgp result` shows an enum value the policy does not define as stored** (#172): when
+  Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
+  `values`, `lgp result -v` and the HTML report showed the element's default, such as
+  SELinux mode `enforcing`, though the extension ignored the value with a warning and
+  applied nothing. They now show the stored value.
+- **A failed sync no longer rewrites a released file the release left alone** (#169): when
+  lgp stopped managing a file whose backup was missing, it left the file as it was but
+  reported "removed", and if a later step of the same sync failed, it rewrote the file,
+  giving it a new inode and mode 0644. It now reports "left P as it is: its backup is
+  missing", or "P was already gone" for a file with no original that is gone already, and
+  a failed sync puts back only the files the release restored or removed.
+- **Files, Shortcuts and Folders preferences: a refused change leaves no removal record**: when a
+  path or folder rule refused a write or a mode change after lgp had looked at the file,
+  the item was skipped but what lgp would have changed was still recorded, so removing
+  the item later deleted, restored or reset the mode of a file or folder lgp never
+  changed. A refused change now records nothing (and keeps no backup); an error partway
+  through a write still keeps its record, so removal cleans up after it. Folders a
+  read-only Folder item created are recorded even when setting their mode then fails,
+  so removing the item deletes them.
+- **Files and Shortcuts preferences: temporary names are unique per write**: a write
+  went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
+  `.lgp-tmp` for a long name) and first removed any file that had that name, so a file
+  with that name was lost and two writes in one folder at once could share it. Each
+  write now creates a temporary file under a name of its own (`.<name>.lgp-tmp.<pid>-<n>`,
+  within the 255-byte name limit), skips a name that is taken, and removes only the
+  temporary file it made.
 - **A leave during a join no longer undoes it** ([#142](https://github.com/ssan9876/lgp/issues/142)):
   an `lgp leave` run while `lgp join` was between `adcli join` and writing
   `/etc/lgp/lgp.toml` took the failed-join path: it removed the keytab and `sssd.conf`

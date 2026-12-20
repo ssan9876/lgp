@@ -19,7 +19,7 @@ controllers, GPMC and Group Policy rules they use for Windows.
 The repository is public; make it safe and easy to use and contribute to.
 
 * CI on every push and pull request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test`, on the minimum supported Rust (1.80) and stable.
+  `cargo test`, on the minimum supported Rust (1.85) and stable.
 * Release workflow: pushing a `v*` tag builds static `x86_64` and `aarch64` musl
   binaries and attaches them, with SHA-256 sums, to a GitHub release.
 * `SECURITY.md` (private vulnerability reporting), `CONTRIBUTING.md`, issue templates

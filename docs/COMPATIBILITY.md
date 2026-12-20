@@ -272,7 +272,9 @@ of strings, and an explicit-value list an object of value name to value (names a
 values trimmed; of two entries whose names are equal once trimmed, the last one in
 the natural order of the untrimmed names wins, whatever their order in Registry.pol,
 as the sysctl extension applies them; natural order compares runs of digits as numbers,
-so `Item2` comes before `Item10`). It is empty
+so `Item2` comes before `Item10`). An enum value the policy does not define (only
+possible when Registry.pol is written by other tools) is shown as stored. The extension
+ignores it and reports a warning, so the setting's outcome says what applied. `values_by_name` is empty
 (`{}`) when the policy is not Enabled. A result saved by a release before it existed
 prints it empty until the next refresh. `settings[].values` shows the same values for
 people: its labels, like `settings[].name` and `settings[].category`, are display text
@@ -526,7 +528,7 @@ patch-level change only if it fixes a bug against this document.
 | Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |
 | `Invoke-LgpUpdate.ps1` | Fix a status or detail | Add a parameter or an output property | Rename or remove a parameter or output property; change an exit code |
 | WMI `root\LinuxGP` | | Add a property or class | Rename or remove a namespace, class or property; change a property's values (`Family`) |
-| Packages | Change a recommends | Add a dependency the join already needs | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); move a package repository, rename a channel or a key file (clients are configured with them); raise the minimum Rust version (a minor release may raise it only with a CHANGELOG note, as most Rust projects do) |
+| Packages | Change a recommends | Add a dependency the join already needs; raise the minimum Rust version (the CHANGELOG names the new one) | Rename the package; move an installed file; rename a release asset or change the signing identity (scripts verify with it); move a package repository, rename a channel or a key file (clients are configured with them) |
 
 Every change to a stable surface gets a CHANGELOG entry; a breaking one gets an upgrade
 note.

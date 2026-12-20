@@ -63,8 +63,9 @@ built for x86_64 and aarch64 ([install.md](install.md#installing)).
 ## Rust
 
 Building lgp needs Rust 1.85 or later: `rust-version` in `Cargo.toml`, which CI tests
-along with the latest stable. When a release may raise it:
-[COMPATIBILITY.md, Semver rules](COMPATIBILITY.md#semver-rules) (Packages).
+along with the latest stable. A minor release may raise it, with a CHANGELOG entry; a
+patch release does not ([COMPATIBILITY.md, Semver rules](COMPATIBILITY.md#semver-rules),
+Packages).
 
 ## Releases that get fixes
 

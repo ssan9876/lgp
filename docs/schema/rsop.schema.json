@@ -229,7 +229,7 @@
       }
     },
     "setting_value": {
-      "description": "boolean: a boolean element; integer: a decimal element; string: a text element, or an enum element's stored value; array of strings: a list element's items or multi-line text's lines; object of strings: an explicit-value list element's value names and values.",
+      "description": "boolean: a boolean element; integer: a decimal element; string: a text element, or an enum element's stored value (a value the policy does not define is shown as stored; its extension ignores it with a warning); array of strings: a list element's items or multi-line text's lines; object of strings: an explicit-value list element's value names and values.",
       "type": ["boolean", "integer", "string", "array", "object"],
       "minimum": 0,
       "items": { "type": "string" },
