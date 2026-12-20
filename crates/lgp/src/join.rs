@@ -10,6 +10,7 @@ use crate::distro::{Distro, Family};
 use crate::engine::Engine;
 use crate::hosts::{self, HOSTS};
 use crate::pam_setup::{self, Before};
+use crate::sssd_config;
 use crate::state::{self, DesiredFile, State};
 use crate::state_paths::{self, MACHINE_CCACHE, PENDING_BEFORE, STATE_FILE, WATCH_CCACHE};
 use crate::sys::{Cmd, CmdOut, Sys};
@@ -68,21 +69,16 @@ fn sssd_enabled(sys: &Sys) -> Result<bool> {
     Ok(sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok())
 }
 
-/// Whether the computer had SSSD set up for its own use: `/etc/sssd/sssd.conf`,
-/// or a drop-in SSSD reads from `/etc/sssd/conf.d/` (`*.conf`, not hidden), other
-/// than lgp's own ([`LGP_DROP_IN_PREFIX`]). The SSSD packages write neither, but
-/// enable sssd.service (sssd-common's postinst on Debian and Ubuntu, the preset
-/// on the RHEL family) and add `sss` to NSS and PAM when they are installed, and
-/// lgp's own .deb and .rpm install them before join runs: without a
-/// configuration, those are the packages', not the computer's.
+/// Whether the computer had SSSD set up for its own use: a file SSSD reads its
+/// configuration from ([`sssd_config::config_files`]: sssd.conf or a drop-in),
+/// other than lgp's own drop-ins ([`LGP_DROP_IN_PREFIX`]). The SSSD packages
+/// write none, but enable sssd.service (sssd-common's postinst on Debian and
+/// Ubuntu, the preset on the RHEL family) and on some families add `sss` to NSS
+/// and PAM when they are installed ([`sssd_packages_add`]), and lgp's own .deb
+/// and .rpm install them before join runs: without a configuration, those are
+/// the packages', not the computer's.
 fn sssd_set_up(sys: &Sys) -> bool {
-    sys.exists("/etc/sssd/sssd.conf")
-        || std::fs::read_dir(sys.path("/etc/sssd/conf.d")).is_ok_and(|d| {
-            d.flatten().any(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.ends_with(".conf") && !name.starts_with('.') && !name.starts_with(LGP_DROP_IN_PREFIX)
-            })
-        })
+    sssd_config::config_files(sys).iter().any(|f| !f.rsplit('/').next().unwrap_or(f).starts_with(LGP_DROP_IN_PREFIX))
 }
 
 /// The prefix of every drop-in lgp's own policies write to /etc/sssd/conf.d/
@@ -302,11 +298,43 @@ pub fn login_name(user: &str) -> &str {
     user.rsplit_once('\\').map_or(user, |(_, u)| u)
 }
 
+/// What installing the SSSD packages adds to NSS and PAM on one family.
+struct PackageSss {
+    /// The nsswitch.conf databases the install puts `sss` on.
+    nsswitch: &'static [&'static str],
+    /// The PAM profiles ([`pam_setup::Before::pam_profiles`]) the install turns on.
+    pam_profiles: &'static [&'static str],
+}
+
+/// What installing the SSSD packages lgp's .deb or .rpm depends on adds to NSS
+/// and PAM, by family, measured in containers (issue #168): the install's
+/// nsswitch.conf and PAM files diffed against the image's.
+/// - Debian: libnss-sss's install puts `sss` on six databases and libpam-sss's
+///   turns on pam-auth-update's `sss` profile. Ubuntu 26.04 (libnss-sss and
+///   libpam-sss 2.12.0-1ubuntu5.8), Debian 13 (2.10.1-2+deb13u1).
+/// - RedHat: nothing. glibc's own nsswitch.conf already lists `sss` (passwd,
+///   group, services, netgroup, automount; Rocky 8 shadow too) and the install
+///   leaves the databases as they were. Rocky 9.9 (sssd 2.9.9-3.el9, glibc
+///   2.34-290.el9_9) and Rocky 8.10 (sssd 2.9.4-5.el8_10.7, glibc
+///   2.28-251.el8_10.2), each without authselect and with its `sssd` profile.
+/// - Suse: nothing. openSUSE Leap 16.0 (sssd 2.10.2-160000.7.1), Tumbleweed
+///   20261214 (sssd 2.13.2-2.1).
+/// - Arch: nothing (join installs sssd itself, after measuring). Arch Linux
+///   20261213 (sssd 2.13.2-1).
+/// - Unknown: nothing measured, so nothing is taken for the packages'.
+fn sssd_packages_add(family: Family) -> PackageSss {
+    match family {
+        Family::Debian => PackageSss { nsswitch: &["passwd", "group", "shadow", "services", "netgroup", "automount"], pam_profiles: &["sss"] },
+        Family::RedHat | Family::Suse | Family::Arch | Family::Unknown => PackageSss { nsswitch: &[], pam_profiles: &[] },
+    }
+}
+
 /// PAM, NSS, SSSD and the keytab before join installed anything. The SSSD
-/// packages turn on `sss` in PAM and NSS when they are installed, and on Debian
-/// and Ubuntu enable SSSD; without an SSSD configuration ([`sssd_set_up`]: lgp's
-/// .deb or .rpm installed them first) those are recorded as not the computer's
-/// own. A join that failed after installing them (wrong
+/// packages enable SSSD when they are installed (sssd-common's postinst on
+/// Debian and Ubuntu, the preset on the RHEL family) and on some families turn
+/// on `sss` in PAM and NSS ([`sssd_packages_add`]); without an SSSD
+/// configuration ([`sssd_set_up`]: lgp's .deb or .rpm installed them first)
+/// those are recorded as not the computer's own. A join that failed after installing them (wrong
 /// password, unreachable DC) leaves those changes; the next attempt must not
 /// record them as the computer's own, or leave would keep them. The first
 /// attempt's record is kept until a join succeeds. A record that does not read
@@ -318,7 +346,9 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
         // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
         let migrated = written_format(&b) < 2;
         if migrated {
-            for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_enabled(sys)?, sys.exists("/etc/krb5.keytab")]) {
+            // As for a new record: SSSD without a configuration is the packages' (AC3).
+            let sssd_was_enabled = sssd_set_up(sys) && sssd_enabled(sys)?;
+            for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_was_enabled, sys.exists("/etc/krb5.keytab")]) {
                 value[field] = now.into();
             }
         }
@@ -334,9 +364,11 @@ fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
     let mut pam_nss = pam_setup::record_before(sys, family)?;
     let set_up = sssd_set_up(sys);
     if !set_up {
-        // The SSSD packages' own `sss` entries and PAM profile, not the computer's: leave removes them.
-        pam_nss.nsswitch_sss.clear();
-        pam_nss.pam_profiles.retain(|p| p != "sss");
+        // The SSSD packages' own `sss` entries and PAM profile, not the computer's: leave
+        // removes them. Every other `sss` entry stays the computer's own (AC1, AC2).
+        let added = sssd_packages_add(family);
+        pam_nss.nsswitch_sss.retain(|db| !added.nsswitch.contains(&db.as_str()));
+        pam_nss.pam_profiles.retain(|p| !added.pam_profiles.contains(&p.as_str()));
     }
     let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab") };
     if !sys.dry_run {
@@ -1780,6 +1812,8 @@ mod tests {
         let (_d, sys, fake) = testing::sys();
         sys.write_file(PENDING_BEFORE, format1, 0o600).unwrap();
         sys.write_file("/etc/krb5.keytab", b"computer account key", 0o600).unwrap();
+        // SSSD set up and enabled (without a configuration it migrates to not enabled: AC3, sssd_own_tests).
+        own_sssd_conf(&sys);
         fake.respond("systemctl is-enabled", 0, "");
         let before = before_first_attempt(&sys, Family::Debian).unwrap();
         let pam_nss = Before { nsswitch_sss: vec!["netgroup".into()], pam_profiles: vec!["unix".into(), "mkhomedir".into()] };
@@ -1809,6 +1843,7 @@ mod tests {
     fn state_version_ac4_join_before_is_versioned() {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file("/etc/nsswitch.conf", b"passwd: files sss\ngroup: files\n", 0o644).unwrap();
+        own_sssd_conf(&sys);
         let alpha = br#"{"nsswitch_sss":[],"pam_profiles":["unix"]}"#;
         sys.write_file(PENDING_BEFORE, alpha, 0o600).unwrap();
         let pam_nss = Before { nsswitch_sss: vec![], pam_profiles: vec!["unix".into()] };

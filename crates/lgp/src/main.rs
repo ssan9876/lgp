@@ -23,6 +23,7 @@ mod rsop;
 mod rsop_html;
 mod sessions;
 mod source;
+mod sssd_config;
 mod state;
 mod state_paths;
 mod sys;

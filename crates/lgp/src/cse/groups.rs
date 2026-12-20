@@ -6,6 +6,7 @@
 //! names case-sensitively: the name as typed matches nobody and locks every
 //! user out. So each name is written the way NSS returns it.
 
+use crate::sssd_config;
 use crate::sys::{Cmd, Sys};
 
 /// How SSSD's `case_sensitive` option treats names. Unset means `false` for
@@ -66,15 +67,12 @@ pub fn nss_name(sys: &Sys, database: &str, name: &str) -> Option<String> {
     (!found.is_empty()).then(|| found.to_owned())
 }
 
+/// How SSSD treats names, from every file SSSD reads its configuration from
+/// ([`sssd_config::config_files`], AC4), the last `case_sensitive` winning.
 fn sssd_case(sys: &Sys) -> Case {
-    let mut texts: Vec<String> = sys.read_string_opt("/etc/sssd/sssd.conf").ok().flatten().into_iter().collect();
+    let texts: Vec<String> = sssd_config::config_files(sys).iter().filter_map(|f| sys.read_string_opt(f).ok().flatten()).collect();
     if texts.is_empty() {
         return Case::NoSssd;
-    }
-    if let Ok(dir) = std::fs::read_dir(sys.path("/etc/sssd/conf.d")) {
-        let mut paths: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "conf")).collect();
-        paths.sort();
-        texts.extend(paths.iter().filter_map(|p| std::fs::read_to_string(p).ok()));
     }
     let mut case = Case::Lower;
     for line in texts.iter().flat_map(|t| t.lines()) {
@@ -121,5 +119,21 @@ mod tests {
         std::fs::write(sys.path("/etc/sssd/sssd.conf"), "[domain/corp]\n").unwrap();
         std::fs::write(sys.path("/etc/sssd/conf.d/10-case.conf"), "[domain/corp]\ncase_sensitive = Preserving\n").unwrap();
         assert_eq!(GroupNames::new(&sys).canonical("Ops Team", &mut w), "Ops Team");
+    }
+
+    /// AC4 (issue #168): the case comes from every file SSSD reads
+    /// ([`sssd_config::config_files`]): a drop-in alone counts, lgp's own
+    /// drop-ins are read, and a hidden file or a folder is not.
+    #[test]
+    fn ac4_sssd_case_reads_the_files_sssd_reads() {
+        let (_d, sys, _fake) = testing::sys();
+        let put = |p: &str, text: &str| sys.write_file(p, text.as_bytes(), 0o600).unwrap();
+        put("/etc/sssd/conf.d/.10-hidden.conf", "[domain/corp]\ncase_sensitive = true\n");
+        std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/20-folder.conf")).unwrap();
+        assert_eq!(sssd_case(&sys), Case::NoSssd);
+        put("/etc/sssd/conf.d/90-lgp-logon.conf", "[domain/corp]\nad_access_filter = (cn=x)\n");
+        assert_eq!(sssd_case(&sys), Case::Lower);
+        put("/etc/sssd/conf.d/50-site.conf", "[domain/corp]\ncase_sensitive = true\n");
+        assert_eq!(sssd_case(&sys), Case::Kept);
     }
 }

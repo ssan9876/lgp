@@ -20,6 +20,7 @@ use super::gpp::{ItemOutcome, ItemResult};
 use super::{header, Cse, CseCtx, Outcome};
 use crate::distro::{Distro, Family};
 use crate::source::PkiStore;
+use crate::sssd_config;
 use crate::state::{self, DesiredFile};
 use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Result};
@@ -50,8 +51,6 @@ const NTAUTH_OWNER: &str = "trusted-roots-ntauth";
 /// Where `lgp result` says an enterprise root came from.
 pub const AD_SOURCE: &str = "AD enterprise root";
 
-const SSSD_CONF: &str = "/etc/sssd/sssd.conf";
-const SSSD_CONF_D: &str = "/etc/sssd/conf.d";
 /// SSSD's own smart-card CA database, used when `pam_cert_db_path` is not set.
 const SSSD_DEFAULT_CA_DB: &str = "/etc/sssd/pki/sssd_auth_ca_db.pem";
 
@@ -285,17 +284,11 @@ fn read_store(ctx: &mut CseCtx, store: PkiStore, last: &[String], what: &str) ->
     }
 }
 
-/// The file (sssd.conf or a conf.d snippet other than lgp's) that sets
-/// `pam_cert_db_path` in `[pam]`, if one does.
+/// The file SSSD reads its configuration from ([`sssd_config::config_files`],
+/// AC4), other than lgp's [`NTAUTH_CONF`], that sets `pam_cert_db_path` in
+/// `[pam]`, if one does.
 fn admin_cert_db_path(sys: &Sys) -> Option<String> {
-    let mut files = vec![SSSD_CONF.to_owned()];
-    if let Ok(entries) = std::fs::read_dir(sys.path(SSSD_CONF_D)) {
-        let mut names: Vec<String> =
-            entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".conf") && !n.starts_with('.')).collect();
-        names.sort();
-        files.extend(names.into_iter().map(|n| format!("{SSSD_CONF_D}/{n}")).filter(|p| p != NTAUTH_CONF));
-    }
-    files.into_iter().find(|f| {
+    sssd_config::config_files(sys).into_iter().filter(|f| f != NTAUTH_CONF).find(|f| {
         let text = sys.read_string_opt(f).ok().flatten().unwrap_or_default();
         Ini::parse(&text).sections.iter().any(|(s, kv)| s.eq_ignore_ascii_case("pam") && kv.iter().any(|(k, _)| k.eq_ignore_ascii_case("pam_cert_db_path")))
     })
