@@ -11,7 +11,8 @@
 //! of the directory, `with_file_name` on a file's path, an element of
 //! [`GUARDED`]) gets past them; that is accepted and left to review. So is a
 //! `pub struct` here that hands out a path only through a trait impl
-//! (`Default`, `Display`, `AsRef`). Macros and child modules are refused.
+//! (`Default`, `Display`, `AsRef`). Macros, child modules and included
+//! source files are refused.
 //!
 //! `/etc/lgp` and `/run/lgp` are not here yet; the same pattern would fit them.
 
@@ -227,7 +228,9 @@ mod tests {
     /// folders.
     fn public_items(source: &str) -> Vec<String> {
         let code = crate::compat_doc_tests::non_test_code(source);
-        assert!(!code.contains("macro_rules!"), "state_paths.rs must not define macros: every path item is written out, so the item check sees it");
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!compact.contains("macro_rules!"), "state_paths.rs must not define macros: every path item is written out, so the item check sees it");
+        assert!(!compact.contains("include!"), "state_paths.rs must not include! other files: every path item is written out here, so the item check sees it");
         for line in code.lines() {
             let mut rest = line.trim_start();
             while let Some(after) = rest.strip_prefix("#[").and_then(|r| r.split_once(']')).map(|(_, r)| r.trim_start()) {
@@ -352,6 +355,12 @@ mod tests {
         let with_macro = "macro_rules! probe { () => { pub const PROBE_MACRO: &str = \"/var/lib/lgp/macro.json\"; } }\nprobe!();\n";
         let message = panic_message(|| drop(public_items(with_macro))).expect("a macro passed");
         assert!(message.contains("must not define macros"), "{message}");
+        // An included file is code no line here shows; include_str! and include_bytes! are data.
+        for included in ["include!(\"state_paths_extra.rs\");\n", "std::include! (\"x.rs\");\n"] {
+            let message = panic_message(|| drop(public_items(included))).unwrap_or_else(|| panic!("{included:?} passed"));
+            assert!(message.contains("must not include!"), "{message}");
+        }
+        assert_eq!(public_items("const A: &str = include_str!(\"a\");\nconst B: &[u8] = include_bytes!(\"b\");\n"), Vec::<String>::new());
         // A child module can read the private folders: none is declared, inline
         // or file-backed, plain or public, with an attribute or not, ...
         for child in ["pub mod extra;\n", "mod extra;\n", "pub(crate) mod extra {\n    pub fn f() {}\n}\n", "#[path = \"x.rs\"] mod extra;\n"] {
