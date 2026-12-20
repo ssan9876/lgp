@@ -113,6 +113,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`lgp leave` on RHEL-family computers gives back the authselect profile after a
+  failed join and its retry** ([#83](https://github.com/ssan9876/lgp/issues/83)): a
+  join that failed after it selected lgp's profile (`custom/lgp`), for example at
+  `systemctl restart sssd`, was retried, and the retry recorded `custom/lgp` as the
+  computer's own profile, so leave selected `minimal` instead of the profile the
+  computer had (such as `sssd with-fingerprint`, with its features). Join now records
+  the profile before authselect changes anything, a retry keeps the failed attempt's,
+  and `custom/lgp` is never recorded as the computer's. When lgp does not know the
+  profile from before join (none was selected, only `custom/lgp` was, or it is no
+  longer available), leave selects the local-users-only profile as before, now with a
+  warning that names it and the command to select another.
 - **`lgp leave` on Debian and Ubuntu kept SSSD running when `lgp join` had installed it**
   ([#82](https://github.com/ssan9876/lgp/issues/82)): join checked whether SSSD was
   enabled, and whether `/etc/krb5.keytab` existed, after it installed the packages, and

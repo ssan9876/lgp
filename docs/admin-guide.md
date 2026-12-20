@@ -29,6 +29,18 @@ FQDN already, or one `/etc/hosts` does not name on a line of its own, is not tou
 cloud-init with `manage_etc_hosts: true` writes `/etc/hosts` again at each boot: give
 it the FQDN there (`fqdn:` in the user data).
 
+On RHEL-family computers join selects lgp's authselect profile, `custom/lgp`, and
+records the profile selected before it (with its features), also across a failed
+attempt and its retry; `lgp leave` selects that profile again. When there was none
+(the Rocky 9 cloud image has none), when only `custom/lgp` was selected, or when the
+profile is no longer available, leave selects the local-users-only profile (`local`,
+or `minimal` on authselect 1.2, RHEL 9) and says so in a warning; to use another, run
+`authselect select <profile> --force` (`authselect list` lists them):
+
+```text
+    warning: the authselect profile in use before join is not known (none was selected, or only lgp's own custom/lgp), so leave selected `minimal` (local users only); to use another, run `authselect select <profile> --force` (`authselect list` lists them)
+```
+
 `lgp join --dc <DC>` finds the domain and creates the computer account through that
 domain controller, like `Add-Computer -Server` on Windows. It covers the join and its
 first refresh only: the account is new, and the other domain controllers may not
