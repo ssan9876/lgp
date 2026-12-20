@@ -205,11 +205,13 @@ impl State {
     }
 
     /// Deletes the state file and the backup directory if it is empty (`lgp leave`
-    /// once every managed file has been released). Honors dry-run.
+    /// once every managed file has been released). Honors dry-run. [`KEPT_DIR`]
+    /// goes only when empty too: its copies are the admin's to read and remove.
     pub fn delete(sys: &Sys) -> Result<()> {
         sys.remove_file(STATE_FILE)?;
         if !sys.dry_run {
             let _ = std::fs::remove_dir(sys.path(BACKUP_DIR));
+            let _ = std::fs::remove_dir(sys.path(KEPT_DIR));
         }
         Ok(())
     }
@@ -411,7 +413,7 @@ pub fn sync_files(
                     let taken = state.files.get(&p).filter(|_| !files_before.contains_key(&p)).and_then(|m| m.backup.clone());
                     let kept = match (keep_copy(sys, &p, f), taken) {
                         (Ok(k), _) => format!("its content before this sync is in {k}"),
-                        (Err(k), Some(b)) => match set_aside(sys, &b) {
+                        (Err(k), Some(b)) => match set_aside(sys, &p, &b) {
                             Ok(aside) => format!("its content before this sync is in {aside}"),
                             Err(a) => {
                                 // The only copy left: kept, though the next sync of this file replaces it.
@@ -444,30 +446,45 @@ pub fn sync_files(
     }
 }
 
-/// Where the content of a file a failed sync could not put back is kept.
+/// Where the content of a file a failed sync could not put back is kept: a
+/// folder of its own, because a sync writes backups at whatever name
+/// [`backup_path`] makes of a managed path, so any name in the backup folder
+/// may one day be a backup and be replaced. Nothing but [`keep_copy`] and
+/// [`set_aside`] writes here, and both take only a name nothing has yet.
 const KEPT_DIR: &str = "/var/lib/lgp/kept";
 
-/// Saves `f`, what a failed sync read at `path` and could not write back, under
-/// [`KEPT_DIR`] at a name no file there has yet (a sync never writes there, so
-/// a later one cannot replace it with lgp's content). Returns that name.
-fn keep_copy(sys: &Sys, path: &str, f: &Found) -> Result<String> {
+/// The names a copy of `path` may take in [`KEPT_DIR`], in order, once the
+/// folder is there: root's alone (0700, what it holds may be a user's file) and
+/// a folder, not a link to one.
+fn kept_names(sys: &Sys, path: &str) -> Result<impl Iterator<Item = String>> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = sys.path(KEPT_DIR);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    if !std::fs::symlink_metadata(&dir).with_context(|| format!("cannot stat {}", dir.display()))?.is_dir() {
+        bail!("{} is not a folder", dir.display());
+    }
     let base = format!("{KEPT_DIR}/{}", path.trim_start_matches('/').replace('/', "%"));
-    let name = (0..1000)
-        .map(|i| if i == 0 { base.clone() } else { format!("{base}.{i}") })
+    Ok((0..1000).map(move |i| if i == 0 { base.clone() } else { format!("{base}.{i}") }))
+}
+
+/// Saves `f`, what a failed sync read at `path` and could not write back, in
+/// [`KEPT_DIR`] at a name nothing there has yet, so that no later sync replaces
+/// it with lgp's content. Returns that name.
+fn keep_copy(sys: &Sys, path: &str, f: &Found) -> Result<String> {
+    let name = kept_names(sys, path)?
         .find(|n| std::fs::symlink_metadata(sys.path(n)).is_err())
-        .ok_or_else(|| anyhow!("{base} and 999 others like it exist"))?;
+        .ok_or_else(|| anyhow!("{KEPT_DIR} already holds 1000 copies of {path}"))?;
     write_atomic(&sys.path(&name), &f.content, restorable(f.mode))?;
     Ok(name)
 }
 
-/// Moves `backup`, taken by a failed sync, to `<backup>.kept.<n>`, a name no
-/// sync writes: once the sync is undone its file is not managed, so the next
-/// one backs up lgp's content at `backup`. A hard link, which takes no room on
-/// a full disk where [`keep_copy`] fails, and never replaces a file already at
-/// that name nor follows a link there. Returns the new name.
-fn set_aside(sys: &Sys, backup: &str) -> Result<String> {
-    for n in 1..1000 {
-        let aside = format!("{backup}.kept.{n}");
+/// Moves `backup`, which a failed sync took of `path`, into [`KEPT_DIR`]: once
+/// the sync is undone `path` is not managed, so the next sync backs up lgp's
+/// content at `backup`. A hard link, which takes no room on a full disk where
+/// [`keep_copy`] fails, and never replaces what has a name already nor follows
+/// a link there. Returns the new name.
+fn set_aside(sys: &Sys, path: &str, backup: &str) -> Result<String> {
+    for aside in kept_names(sys, path)? {
         match std::fs::hard_link(sys.path(backup), sys.path(&aside)) {
             Ok(()) => {
                 let _ = std::fs::remove_file(sys.path(backup));
@@ -477,7 +494,7 @@ fn set_aside(sys: &Sys, backup: &str) -> Result<String> {
             Err(e) => return Err(e).with_context(|| format!("cannot link {backup} to {aside}")),
         }
     }
-    bail!("{backup}.kept.1 to .999 all exist")
+    bail!("{KEPT_DIR} already holds 1000 copies of {path}")
 }
 
 /// Puts the files a failed sync changed (`touched`) back as `snapshot` read
@@ -1086,15 +1103,33 @@ mod tests {
         };
         let want = [DesiredFile::new("/etc/b.conf", "third\n", 0o644)];
         let err = format!("{:#}", sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), Some(&fail_both)).unwrap_err());
-        let aside = format!("{}.kept.1", backup_path("/etc/b.conf"));
+        // (A hard link needs no temp name, so it takes the name the copy could not.)
+        let aside = format!("{kept}.2");
         assert!(err.contains(&format!("is in {aside}")), "{err}");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
         assert!(!sys.path(backup_path("/etc/b.conf")).exists(), "moved, not copied");
+        assert_eq!(std::fs::metadata(sys.path(KEPT_DIR)).unwrap().mode() & 0o7777, 0o700);
 
         // The next sync that holds backs up what is there now; the copy set aside stays.
         std::fs::remove_dir_all(sys.path("/etc/.b.conf.lgp-tmp")).unwrap();
         sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path(backup_path("/etc/b.conf"))).unwrap(), "third\n");
+        assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
+
+        // No managed path's backup lands on a kept copy (re-review: the set-aside
+        // name `<backup>.kept.1` was the backup of `/etc/b.conf.kept.1`).
+        let more: Vec<_> = ["/etc/b.conf.kept.1", "/etc/b.conf.2"].iter().map(|p| DesiredFile::new(*p, "lgp\n", 0o644)).collect();
+        for d in &more {
+            std::fs::write(sys.path(&d.path), "another\n").unwrap();
+        }
+        sync_files(&sys, &mut st, "other", &more, &mut Vec::new(), None).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path(backup_path("/etc/b.conf.kept.1"))).unwrap(), "another\n");
+        assert_eq!(std::fs::read_to_string(sys.path(&kept)).unwrap(), "admin's\n");
+        assert_eq!(std::fs::read_to_string(sys.path(format!("{kept}.1"))).unwrap(), "policy\n");
+        assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
+
+        // Leave's last step keeps the copies (only an empty folder goes).
+        State::delete(&sys).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
     }
 
