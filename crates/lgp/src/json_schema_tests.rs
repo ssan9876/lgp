@@ -27,19 +27,20 @@ use crate::source::{Principal, Snapshot};
 use crate::sys::{self, Sys};
 use crate::{config, Cli, Exit};
 use clap::Parser;
-use lgp_core::defs::{Definitions, PolicyState, PolicySummary};
+use lgp_core::defs::{Definitions, PolicyState, PolicySummary, SettingValue};
 use lgp_core::gplink::{GpLink, LINK_DISABLED};
 use lgp_core::gpo::{Gpo, Scope};
 use lgp_core::regpol::{self, PolEntry, RegValue};
 use lgp_core::resolve::{AppliedGpo, DeniedGpo, DenyReason, Som, SomKind};
 use lgp_core::sid::{Sid, AUTHENTICATED_USERS};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const SCHEMA: &str = include_str!("../../../docs/schema/rsop.schema.json");
 
 /// Keywords the validator checks, and annotations it may ignore.
-const CHECKED: &[&str] = &["type", "properties", "required", "items", "prefixItems", "minItems", "maxItems", "enum", "const", "minimum", "oneOf", "$ref"];
+const CHECKED: &[&str] =
+    &["type", "properties", "additionalProperties", "required", "items", "prefixItems", "minItems", "maxItems", "enum", "const", "minimum", "oneOf", "$ref"];
 const ANNOTATIONS: &[&str] = &["$schema", "$id", "$comment", "$defs", "title", "description"];
 
 fn schema() -> Value {
@@ -120,15 +121,19 @@ impl Validator {
                     errors.push(format!("{at}: required property {r:?} is missing"));
                 }
             }
-            if let Some(props) = s.get("properties").and_then(Value::as_object) {
+            // A map (`values_by_name`) gives its values' schema in `additionalProperties`.
+            let props = s.get("properties").and_then(Value::as_object);
+            let rest = s.get("additionalProperties");
+            if props.is_some() || rest.is_some() {
                 for (k, v) in obj {
-                    match props.get(k) {
-                        Some(sub) => {
+                    match (props.and_then(|p| p.get(k)), rest) {
+                        (Some(sub), _) => {
                             let l = format!("{loc}/properties/{k}");
                             seen.insert(l.clone());
                             self.validate(&l, sub, v, &format!("{at}.{k}"), errors, seen);
                         }
-                        None => errors.push(format!("{at}: property {k:?} is not in the schema")),
+                        (None, Some(sub)) => self.validate(&format!("{loc}/additionalProperties"), sub, v, &format!("{at}.{k}"), errors, seen),
+                        (None, None) => errors.push(format!("{at}: property {k:?} is not in the schema")),
                     }
                 }
             }
@@ -179,7 +184,7 @@ impl Validator {
                         Self::declared(&l, sub, out);
                     }
                 }
-                "items" => Self::declared(&format!("{loc}/items"), v, out),
+                "items" | "additionalProperties" => Self::declared(&format!("{loc}/{k}"), v, out),
                 "prefixItems" | "oneOf" => {
                     for (i, sub) in v.as_array().unwrap().iter().enumerate() {
                         Self::declared(&format!("{loc}/{k}/{i}"), sub, out);
@@ -281,6 +286,9 @@ fn ac3_result_json_from_the_harness_matches_the_schema_online_offline_user_and_a
     let mut reasons: Vec<&str> = doc["denied"].as_array().unwrap().iter().filter_map(|x| x["reason"]["reason"].as_str()).collect();
     reasons.sort_unstable();
     assert_eq!(reasons, ["link_disabled", "wmi_filter"], "{online}");
+    // `values_by_name` is keyed by the frozen value name and typed (REV-compat-3).
+    let motd = doc["settings"].as_array().unwrap().iter().find(|s| s["id"] == "Motd").expect("Motd is in effect");
+    assert_eq!(motd["values_by_name"], serde_json::json!({ "Motd_Text": ["Authorized use only"] }), "{online}");
 
     // The user, on the same domain.
     let jdoe = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
@@ -288,6 +296,7 @@ fn ac3_result_json_from_the_harness_matches_the_schema_online_offline_user_and_a
     let doc = parse("user", &result_json(Some("jdoe")));
     v.check("lgp result --user jdoe --json", &doc);
     assert_eq!((&doc["scope"], &doc["settings"][0]["id"]), (&Value::from("user"), &Value::from("UserEnvironmentVariables")));
+    assert_eq!(doc["settings"][0]["values_by_name"], serde_json::json!({ "UserEnvironmentVariables_Variables": { "EDITOR": "nano" } }));
 
     // Offline, as `lgp update` runs it when the domain cannot be reached: no
     // source, the connect error, and the cached GPOs.
@@ -336,6 +345,24 @@ fn every_deny_reason() -> Vec<DenyReason> {
         }
     }
     all
+}
+
+/// A `values_by_name` with every type of value: the match fails to compile
+/// when a type is added, so that the fixture, and with it the schema, cannot miss it.
+fn every_setting_value() -> BTreeMap<String, SettingValue> {
+    let all = [
+        ("Sudo_NoPassword", SettingValue::Bool(true)),
+        ("Ssh_Tries", SettingValue::Number(4)),
+        ("Ssh_Mode", SettingValue::Text("prohibit-password".into())),
+        ("Motd_Text", SettingValue::List(vec!["Authorized use only".into(), "a, b | c".into()])),
+        ("Sysctl_Parameters", SettingValue::Named(BTreeMap::from([("vm.swappiness".into(), "10".into())]))),
+    ];
+    for (_, v) in &all {
+        match v {
+            SettingValue::Bool(_) | SettingValue::Number(_) | SettingValue::Text(_) | SettingValue::List(_) | SettingValue::Named(_) => {}
+        }
+    }
+    all.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
 /// An RSOP with every field set and every enum value used (a match below fails
@@ -417,6 +444,7 @@ fn every_field(scope: Scope) -> Rsop {
                 name: "Message of the day".into(),
                 state,
                 values: vec![("Text".into(), "Authorized use only".into())],
+                values_by_name: every_setting_value(),
                 winning_gpo: "Linux Baseline".into(),
             })
             .collect(),
@@ -449,7 +477,10 @@ fn ac3_every_field_and_enum_value_matches_the_schema_and_the_schema_declares_no_
     let mut v = Validator::new();
     for (key, scope, user) in [("machine", Scope::Machine, None), ("user-jdoe", Scope::User, Some("jdoe"))] {
         rsop::save(&sys, key, &every_field(scope)).unwrap();
-        v.check(&format!("every field ({key})"), &parse(key, &crate::result_json(&sys, user).unwrap()));
+        let printed = parse(key, &crate::result_json(&sys, user).unwrap());
+        v.check(&format!("every field ({key})"), &printed);
+        // Each type of `values_by_name` reads back from the saved file as itself.
+        assert_eq!(printed["settings"], serde_json::to_value(every_field(scope)).unwrap()["settings"], "{key}");
     }
     // The real refresh's shapes too (`link` null, `detail` null).
     let mut bare = every_field(Scope::Machine);
@@ -471,7 +502,7 @@ fn ac3_the_validator_rejects_a_renamed_removed_or_mistyped_field() {
     let mut v = Validator::new();
     v.check("every field", &good);
     type Break = fn(&mut Value);
-    let breaks: [(&str, Break); 7] = [
+    let breaks: [(&str, Break); 10] = [
         ("removed field", |d| {
             d.as_object_mut().unwrap().remove("online");
         }),
@@ -485,6 +516,9 @@ fn ac3_the_validator_rejects_a_renamed_removed_or_mistyped_field() {
             d["denied"][6]["reason"].as_object_mut().unwrap().remove("detail");
         }),
         ("a pair of three", |d| d["settings"][0]["values"][0].as_array_mut().unwrap().push(Value::from("x"))),
+        ("null in values_by_name", |d| d["settings"][0]["values_by_name"]["Ssh_Tries"] = Value::Null),
+        ("a number in a values_by_name list", |d| d["settings"][0]["values_by_name"]["Motd_Text"][0] = Value::from(1)),
+        ("a bool in a values_by_name map", |d| d["settings"][0]["values_by_name"]["Sysctl_Parameters"]["vm.swappiness"] = Value::Bool(true)),
         ("another schema_version", |d| d["schema_version"] = Value::from(2)),
     ];
     for (what, broken) in breaks {
@@ -520,4 +554,25 @@ fn ac3_a_saved_result_prints_this_binarys_schema_version_and_a_newer_one_is_refu
     assert!(err.starts_with("/var/lib/lgp/rsop/machine.json: it was written by a newer lgp (schema_version 2; this lgp reads up to 1)"), "{err}");
     // Deserialized without `rsop::load`'s check, it is refused too.
     assert!(serde_json::from_value::<Rsop>(newer).is_err());
+}
+
+/// REV-compat-3: a result saved before `values_by_name` existed reads back
+/// with it empty, and `lgp result --json` prints `"values_by_name": {}`,
+/// which the schema accepts.
+#[test]
+fn a_result_saved_without_values_by_name_prints_it_empty() {
+    let (_d, sys, _fake) = sys::testing::sys();
+    let mut old = serde_json::to_value(every_field(Scope::Machine)).unwrap();
+    for s in old["settings"].as_array_mut().unwrap() {
+        s.as_object_mut().unwrap().remove("values_by_name").expect("the fixture sets values_by_name");
+    }
+    let path = format!("{}/rsop/machine.json", config::STATE_DIR);
+    sys.write_file(&path, serde_json::to_string(&old).unwrap().as_bytes(), 0o644).unwrap();
+    let text = crate::result_json(&sys, None).unwrap();
+    assert!(text.contains("\"values_by_name\": {}"), "{text}");
+    let doc = parse("an old result", &text);
+    Validator::new().check("a result saved without values_by_name", &doc);
+    for s in doc["settings"].as_array().unwrap() {
+        assert_eq!((&s["values_by_name"], &s["values"]), (&serde_json::json!({}), &serde_json::json!([["Text", "Authorized use only"]])));
+    }
 }

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`values_by_name` in `lgp result --json`**: each `settings[]` entry now also has
+  `values_by_name`, the policy's values keyed by their frozen value name (such as
+  `SshPermitRootLogin_Mode`) and typed: bool, number, string, array of strings (lists and
+  multi-line text, no longer joined) or an object (explicit-value lists). Scripts should
+  read it instead of `values`, whose labels are display text a patch release may reword
+  ([docs/COMPATIBILITY.md, section 4](docs/COMPATIBILITY.md#4-machine-readable-output)).
+  `values` is unchanged. A result saved before the upgrade shows `values_by_name` empty
+  (`{}`) until the next refresh.
 - **Policy reference**: [docs/policies.md](docs/policies.md) lists every Linux policy with
   its GPMC path, class, options (type, range, default), registry key and value names, and
   what it does. It is generated from `policies/linux.yaml`, and a test fails when it is out
