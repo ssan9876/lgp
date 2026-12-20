@@ -14,8 +14,15 @@ const OWN_KRB5: &str = "# the computer's own\n";
 const ROCKY: &str = "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n";
 const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n";
 const NOT_JOINED: &str = "this computer is not joined to a domain (run `lgp join <domain>` first)";
-const JOINED: &str = "this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join; \
-                      put /etc/lgp/lgp.toml back and run `lgp leave`";
+const LGP_SERVICE_ENABLED: &str = "systemctl is-enabled --quiet lgp.service";
+
+/// leave's refusal of a successful join's record, for `why`.
+fn joined(why: &str) -> String {
+    format!(
+        "this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join ({why}); \
+         put /etc/lgp/lgp.toml back and run `lgp leave`"
+    )
+}
 const ACCOUNT_WARNING: &str = "    warning: the failed join's computer account LGP-UBU24 may still be in corp.example.com, and without lgp.toml leave cannot \
                                delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows\n";
 
@@ -29,6 +36,8 @@ fn joinable() -> (tempfile::TempDir, Sys, testing::FakeRunner) {
         install(&sys, program);
     }
     fake.respond("adcli info", 0, "[domain]\ndomain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+    // Only a successful join enables it (the fake's default answer is "enabled").
+    fake.respond(LGP_SERVICE_ENABLED, 1, "");
     (d, sys, fake)
 }
 
@@ -297,17 +306,29 @@ fn leave_after_a_failed_join_keeps_local_group_policy_state() {
     assert!(sys.exists("/etc/lgp/local/Machine/Registry.pol"));
 }
 
-/// What a joined computer has when leave refuses: lgp.toml gone, everything else
-/// as join left it, and nothing run.
-fn assert_refused(sys: &Sys, fake: &testing::FakeRunner) {
+/// What a joined computer has when leave refuses, for `why` (its start): lgp.toml
+/// gone, everything else as join left it, and nothing run but the check of lgp.service.
+fn assert_refused(sys: &Sys, fake: &testing::FakeRunner, why: &str) {
     let before = fake.commands().len();
     let hosts = std::fs::read_to_string(sys.path(HOSTS)).unwrap();
     let err = format!("{:#}", leave(sys, &REVERT, &mut std::io::sink()).unwrap_err());
-    assert_eq!(err, JOINED);
-    assert_eq!(fake.commands().len(), before, "{:?}", fake.commands());
+    let (start, end) = joined(why).split_once(why).map(|(s, e)| (s.to_owned(), e.to_owned())).unwrap();
+    assert!(err.starts_with(&format!("{start}{why}")) && err.ends_with(&end), "{err}");
+    let ran = &fake.commands()[before..];
+    assert!(ran.iter().all(|c| c == LGP_SERVICE_ENABLED), "{ran:?}");
     assert_eq!(std::fs::read_to_string(sys.path(HOSTS)).unwrap(), hosts);
     assert!(State::load(sys).unwrap().cse.contains_key(OWNER));
 }
+
+/// The computer result of a refresh that applied the Default Domain Policy.
+fn domain_result() -> String {
+    let gpo = serde_json::json!({"guid": "{31B2F340-016D-11D2-945F-00C04FB984F9}", "name": "Default Domain Policy", "som": "DC=corp,DC=example,DC=com", "enforced": false, "version": 1});
+    serde_json::json!({"scope": "machine", "principal": "LGP-UBU24$", "principal_dn": null, "time": "", "online": true, "dc": null, "site": null,
+        "applied": [gpo], "denied": [], "extensions": [], "settings": []})
+    .to_string()
+}
+
+const MACHINE_RESULT: &str = "/var/lib/lgp/rsop/machine.json";
 
 /// A successful join whose lgp.toml was removed by hand is not a failed join
 /// (join-before.json is gone): leave refuses and says to put lgp.toml back, and
@@ -320,28 +341,51 @@ fn leave_after_a_successful_join_without_lgp_toml_refuses() {
     join(&sys, &args(), &mut std::io::sink()).unwrap();
     assert!(!sys.exists(PENDING_BEFORE));
     sys.remove_file(crate::config::CONFIG_PATH).unwrap();
-    assert_refused(&sys, &fake);
+    assert_refused(&sys, &fake, "/var/lib/lgp/join-before.json is gone");
     assert!(sys.exists("/etc/krb5.keytab"));
 }
 
-/// A failed join after a successful one (lgp.toml removed by hand, then join run
-/// again): join-before.json is there, but domain policy shows, as records with no
-/// Local Group Policy, or a computer result that applied a GPO: leave refuses.
+/// The review's probe: a successful join applied a GPO and a domain record, beside
+/// Local Group Policy; lgp.toml was removed by hand, then join run again failed,
+/// writing join-before.json again. Each kind of evidence of the domain's policy
+/// makes leave refuse, also when the computer result does not tell: damaged, a
+/// newer lgp's (#135), or missing. With none, leave undoes the failed join.
 #[test]
 fn leave_with_domain_policy_and_no_lgp_toml_refuses() {
+    type Evidence = fn(&Sys, &testing::FakeRunner);
+    let cases: [(&str, Evidence, &str); 6] = [
+        ("a result with a GPO", |sys, _| sys.write_file(MACHINE_RESULT, domain_result().as_bytes(), 0o644).unwrap(), "the last computer result applied a GPO"),
+        ("a damaged result", |sys, _| sys.write_file(MACHINE_RESULT, b"{\"scope\": ", 0o644).unwrap(), "the last computer result does not read"),
+        ("a newer result", |sys, _| sys.write_file(MACHINE_RESULT, b"{\"schema_version\": 99}", 0o644).unwrap(), "the last computer result does not read"),
+        (
+            "cached GPOs",
+            |sys, _| std::fs::create_dir_all(sys.path("/var/cache/lgp/gpo/{31B2F340-016D-11D2-945F-00C04FB984F9}")).unwrap(),
+            "GPOs are cached in /var/cache/lgp/gpo",
+        ),
+        ("lgp.service enabled", |_, fake| fake.respond(LGP_SERVICE_ENABLED, 0, ""), "lgp.service is enabled"),
+        (
+            "records without Local Group Policy",
+            |sys, _| sys.remove_file("/etc/lgp/local/Machine/Registry.pol").unwrap(),
+            "policy is recorded with no Local Group Policy it could come from",
+        ),
+    ];
+    for (what, evidence, why) in cases {
+        let (_d, sys, fake) = joinable();
+        failed_join(&sys, at_sssd, &fake);
+        sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
+        with_policy_record(&sys);
+        evidence(&sys, &fake);
+        eprintln!("{what}");
+        assert_refused(&sys, &fake, why);
+    }
+    // Control: Local Group Policy's record alone, and the result of a local refresh missing.
     let (_d, sys, fake) = joinable();
-    failed_join(&sys, at_the_binary, &fake);
+    failed_join(&sys, at_sssd, &fake);
+    sys.write_file("/etc/lgp/local/Machine/Registry.pol", b"PReg", 0o644).unwrap();
     with_policy_record(&sys);
-    assert_refused(&sys, &fake);
-
-    let (_d, sys, fake) = joinable();
-    failed_join(&sys, at_the_binary, &fake);
-    let gpo = serde_json::json!({"guid": "{31B2F340-016D-11D2-945F-00C04FB984F9}", "name": "Default Domain Policy", "som": "DC=corp,DC=example,DC=com", "enforced": false, "version": 1});
-    let rsop = serde_json::json!({"scope": "machine", "principal": "LGP-UBU24$", "principal_dn": null, "time": "", "online": true, "dc": null, "site": null,
-        "applied": [gpo], "denied": [], "extensions": [], "settings": []});
-    sys.write_file(format!("{STATE_DIR}/rsop/machine.json"), rsop.to_string().as_bytes(), 0o644).unwrap();
-    assert!(crate::rsop::load(&sys, "machine").unwrap().is_some());
-    assert_refused(&sys, &fake);
+    assert!(!sys.exists(MACHINE_RESULT));
+    leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
+    assert!(!State::load(&sys).unwrap().cse.contains_key(OWNER));
 }
 
 /// leave holds the refresh lock while it puts back what the failed join changed.
@@ -362,10 +406,10 @@ fn leave_after_a_failed_join_waits_for_the_refresh_lock() {
 }
 
 /// A failed join's record written by an older lgp, which recorded how PAM was set
-/// up only with lgp.toml: leave says PAM was not put back and how to check it,
+/// up only with lgp.toml: leave says PAM may be partly set up and how to check it,
 /// and does not say it put everything back.
 #[test]
-fn leave_after_an_older_lgps_failed_join_says_pam_was_not_put_back() {
+fn leave_after_an_older_lgps_failed_join_says_to_check_pam() {
     let (_d, sys, fake) = joinable();
     sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
     failed_join(&sys, at_sssd, &fake);
@@ -376,18 +420,35 @@ fn leave_after_an_older_lgps_failed_join_says_pam_was_not_put_back() {
     st.save(&sys).unwrap();
     let (left, out) = leave_text(&sys, &REVERT);
     left.unwrap();
+    assert!(out.contains("    warning: PAM may be partly set up by join: check it with `pam-auth-update`\n"), "{out}");
     assert!(
-        out.contains(
-            "    warning: PAM was not put back: join's record (of an older lgp) does not say how join set it up; run `pam-auth-update` and turn off \
-             what join turned on (lgp, and SSSD unless the computer used it before)\n"
+        out.ends_with(
+            "Put back what the failed join changed, except perhaps PAM (see the warning above), but its computer account may still be in the domain.\n"
         ),
         "{out}"
     );
-    assert!(
-        out.ends_with("Put back what the failed join changed, except PAM (see the warning above), but its computer account may still be in the domain.\n"),
-        "{out}"
-    );
     assert!(!fake.ran("pam-auth-update --remove"), "{:?}", fake.commands());
+    assert_undone(&sys, &out);
+}
+
+/// SUSE: `pam-config -a` fails inside PAM setup, before join records how PAM was
+/// set up (this lgp): leave says to check PAM with `pam-config -q`, never to
+/// remove pam_sss (the admin's own may be there), and runs no pam-config.
+#[test]
+fn leave_after_pam_config_failed_says_to_check_pam() {
+    let (_d, sys, fake) = joinable();
+    std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+    install(&sys, "pam-config");
+    sys.write_file("/etc/os-release", b"NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n", 0o644).unwrap();
+    fake.respond("pam-config", 1, "common-session is no symlink to common-session-pc");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("pam-config could not add SSSD to PAM"), "{err}");
+    let joined = fake.commands().len();
+    let (left, out) = leave_text(&sys, &REVERT);
+    left.unwrap();
+    assert!(out.contains("    warning: PAM may be partly set up by join: check it with `pam-config -q`\n"), "{out}");
+    assert!(!out.contains("pam_sss"), "{out}");
+    assert!(!fake.commands()[joined..].iter().any(|c| c.starts_with("pam-config")), "{:?}", fake.commands());
     assert_undone(&sys, &out);
 }
 

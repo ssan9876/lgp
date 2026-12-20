@@ -140,16 +140,21 @@ leave` then puts that back as a leave does, holding the refresh lock: PAM and NS
 `/etc/krb5.keytab` when the failed attempt made it. It reverts no Group Policy (a join
 applies none before `lgp.toml` is written) and keeps Local Group Policy. It then
 removes the record and `join-before.json`; another `lgp leave` says the computer is
-not joined, as it does when no join was tried. A record that an older lgp wrote may
-not say how join set up PAM: leave then says PAM was not put back, and how to check it.
+not joined, as it does when no join was tried. When the record does not say how join
+set up PAM (PAM setup failed part way, as `pam-config -a` can on SUSE, or an older lgp
+wrote the record), leave says `PAM may be partly set up by join: check it with ...`,
+naming `pam-auth-update`, `authselect current` or `pam-config -q`.
 
 A successful join removes `join-before.json`. So when `lgp.toml` is missing but join's
-record has no `join-before.json` beside it, or domain Group Policy shows (the last
-computer result applied a GPO, or policy is recorded with no Local Group Policy it
-could come from), leave changes nothing and fails:
+record has no `join-before.json` beside it, or domain Group Policy shows, leave changes
+nothing and fails, saying why. Domain Group Policy shows when the last computer result
+(`/var/lib/lgp/rsop/machine.json`) applied a GPO or does not read (damaged, or written
+by a newer lgp), when GPOs are cached in `/var/cache/lgp/gpo`, when `lgp.service` is
+enabled (only a successful join enables it), or when policy is recorded with no Local
+Group Policy it could come from:
 
 ```text
-lgp: this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join; put /etc/lgp/lgp.toml back and run `lgp leave`
+lgp: this computer is not joined to a domain: /etc/lgp/lgp.toml is missing, but join's record is from a successful join (lgp.service is enabled); put /etc/lgp/lgp.toml back and run `lgp leave`
 ```
 
 leave cannot delete the computer account without `lgp.toml`. When the failed attempt

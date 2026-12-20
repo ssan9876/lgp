@@ -1116,9 +1116,10 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     let _lock = crate::engine::lock(sys)?;
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
-    if !sys.exists(PENDING_BEFORE) || domain_policy_applied(sys, &st) {
+    let successful = if sys.exists(PENDING_BEFORE) { domain_policy_applied(sys, &st) } else { Some(format!("{PENDING_BEFORE} is gone")) };
+    if let Some(why) = successful {
         bail!(
-            "this computer is not joined to a domain: {} is missing, but join's record is from a successful join; put {0} back and run `lgp leave`",
+            "this computer is not joined to a domain: {} is missing, but join's record is from a successful join ({why}); put {0} back and run `lgp leave`",
             crate::config::CONFIG_PATH
         );
     }
@@ -1128,18 +1129,20 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     let account_may_exist = made_keytab || st.files.values().any(|m| m.owner == OWNER);
     let (name, realm) = failed_join_account(sys, &st, made_keytab);
     let domain = realm.map(|r| r.to_ascii_lowercase());
-    // Join writes its pam_env placeholder just before it sets up PAM: a record
-    // without `pam` after that is an older lgp's, which recorded it only with lgp.toml.
+    // Join writes its pam_env placeholder just before it sets up PAM. A record
+    // without `pam` after that does not say what PAM setup did: it failed part
+    // way (pam-config), or an older lgp recorded it only with lgp.toml.
     let pam_unknown = js.pam.is_empty() && sys.exists(PAM_ENV_FILE) && !st.files.contains_key(PAM_ENV_FILE);
     let mut warnings = Vec::new();
     restore_pam(sys, &js, &mut warnings, out);
     if pam_unknown {
         let how = match Distro::detect(sys).family {
-            Family::Debian => "run `pam-auth-update` and turn off what join turned on (lgp, and SSSD unless the computer used it before)",
-            Family::RedHat => "check `authselect current`, and select the computer's profile with `authselect select <profile> --force`",
-            _ => "take pam_sss and lgp's lines out of /etc/pam.d",
+            Family::Debian => "`pam-auth-update`",
+            Family::RedHat => "`authselect current`",
+            Family::Suse => "`pam-config -q`",
+            _ => "the files in /etc/pam.d",
         };
-        warnings.push(format!("PAM was not put back: join's record (of an older lgp) does not say how join set it up; {how}"));
+        warnings.push(format!("PAM may be partly set up by join: check it with {how}"));
     }
     step(out, "Stopping SSSD and clearing its caches");
     clear_sssd(sys, domain.as_deref(), !js.sssd_was_enabled, &mut warnings);
@@ -1176,7 +1179,7 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     for w in &warnings {
         say!(out, "    warning: {w}");
     }
-    let except = if pam_unknown { ", except PAM (see the warning above)" } else { "" };
+    let except = if pam_unknown { ", except perhaps PAM (see the warning above)" } else { "" };
     let account = if account_may_exist { ", but its computer account may still be in the domain" } else { "" };
     say!(out, "Put back what the failed join changed{except}{account}.");
     if account_may_exist && args.user.is_some() {
@@ -1185,15 +1188,30 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     Ok(())
 }
 
-/// Whether Group Policy from a domain shows on a computer without lgp.toml: the
-/// last computer result applied a GPO, or the state holds policy (a file or a
-/// record of an extension) with no Local Group Policy it could come from.
-fn domain_policy_applied(sys: &Sys, st: &State) -> bool {
-    let gpo = crate::rsop::load(sys, "machine").ok().flatten().is_some_and(|r| r.applied.iter().any(|g| g.guid != "Local"));
+/// What shows Group Policy from a domain on a computer without lgp.toml, if
+/// anything: a successful join, whose policy a failed-join leave would strand.
+/// Fail-safe: a computer result that does not read (damaged, or a newer lgp's)
+/// may have applied a GPO. A failed join never caches a GPO or enables
+/// lgp.service (the package does not either), and a leave removes and disables
+/// both; nor does it record policy, which needs Local Group Policy to come from.
+fn domain_policy_applied(sys: &Sys, st: &State) -> Option<String> {
+    match crate::rsop::load(sys, "machine") {
+        Ok(Some(r)) if r.applied.iter().any(|g| g.guid != "Local") => return Some("the last computer result applied a GPO".into()),
+        Ok(_) => {}
+        Err(e) => return Some(format!("the last computer result does not read, so it may have applied a GPO: {e:#}")),
+    }
+    let cache = format!("{CACHE_DIR}/gpo");
+    if std::fs::read_dir(sys.path(&cache)).is_ok_and(|mut d| d.next().is_some()) {
+        return Some(format!("GPOs are cached in {cache}"));
+    }
+    // No systemctl to ask: no unit enabled.
+    if sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "lgp.service"])).is_ok_and(|o| o.ok()) {
+        return Some("lgp.service is enabled".into());
+    }
     let policy =
         st.files.values().any(|m| m.owner != OWNER) || st.cse.iter().any(|(k, v)| k != OWNER && !crate::cse::gpp::is_runonce_key(k) && state::holds_records(v));
     let local = ["Machine", "User"].iter().any(|s| sys.exists(format!("{}/{s}/Registry.pol", crate::config::LOCAL_POLICY_DIR)));
-    gpo || (policy && !local)
+    (policy && !local).then(|| "policy is recorded with no Local Group Policy it could come from".into())
 }
 
 /// The computer account (without its `$`) and the realm of a failed join. The
