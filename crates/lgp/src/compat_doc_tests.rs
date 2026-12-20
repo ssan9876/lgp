@@ -149,12 +149,45 @@ pub(crate) fn non_test_code(text: &str) -> String {
     out
 }
 
+/// The byte offset of the last byte of the string, raw string, character
+/// literal or comment that starts at byte `i` of `code` (the end of `code`
+/// if it is not closed), or `None` if none starts there.
+fn token_end(code: &str, i: usize) -> Option<usize> {
+    let b = code.as_bytes();
+    let last = code.len() - 1;
+    match b[i] {
+        b'/' if b.get(i + 1) == Some(&b'/') => Some(code[i..].find('\n').map_or(last, |e| i + e)),
+        b'/' if b.get(i + 1) == Some(&b'*') => Some(code[i + 2..].find("*/").map_or(last, |e| i + 2 + e + 1)),
+        b'r' if matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) => {
+            let hashes = code[i + 1..].bytes().take_while(|&c| c == b'#').count();
+            let close = format!("\"{}", "#".repeat(hashes));
+            let start = i + 2 + hashes;
+            Some(code.get(start..).and_then(|r| r.find(&close)).map_or(last, |e| start + e + close.len() - 1))
+        }
+        b'"' => {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'"' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            Some(j.min(last))
+        }
+        // A character literal ('{', '\'', ')'); a lifetime ('a) has no closing quote.
+        b'\'' if b.get(i + 1) == Some(&b'\\') => code.get(i + 3..)?.find('\'').map(|e| i + 3 + e),
+        b'\'' if b.get(i + 2) == Some(&b'\'') => Some(i + 2),
+        _ => None,
+    }
+}
+
 /// The byte offset of the `}` that closes the `{` that `code` starts with,
 /// past braces in strings, character literals and comments.
 fn closing_brace(code: &str) -> usize {
     let b = code.as_bytes();
     let (mut i, mut depth) = (0, 0usize);
     while i < b.len() {
+        if let Some(end) = token_end(code, i) {
+            i = end + 1;
+            continue;
+        }
         match b[i] {
             b'{' => depth += 1,
             b'}' => {
@@ -163,23 +196,6 @@ fn closing_brace(code: &str) -> usize {
                     return i;
                 }
             }
-            b'/' if b.get(i + 1) == Some(&b'/') => i += code[i..].find('\n').unwrap_or(code.len() - i),
-            b'/' if b.get(i + 1) == Some(&b'*') => i += code[i..].find("*/").map_or(code.len() - i, |e| e + 1),
-            b'r' if matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) => {
-                let hashes = code[i + 1..].bytes().take_while(|&c| c == b'#').count();
-                let close = format!("\"{}", "#".repeat(hashes));
-                let start = i + 2 + hashes;
-                i = start + code[start..].find(&close).unwrap_or(code.len() - start) + close.len() - 1;
-            }
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            // A character literal ('{', '\''); a lifetime ('a) has no closing quote.
-            b'\'' if b.get(i + 1) == Some(&b'\\') => i += code[i + 3..].find('\'').map_or(0, |e| e + 3),
-            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
             _ => {}
         }
         i += 1;
@@ -192,9 +208,127 @@ fn is_file_name(v: &str) -> bool {
     v.contains('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-/// Every path under `/var/lib/lgp` that non-test code names: `"/var/lib/lgp/..."`
-/// literals, `{STATE_DIR}/...` in format strings (up to the first placeholder),
-/// and the file-name constants of a module that joins names to `STATE_DIR`.
+/// Whether `expr` is the state directory: `STATE_DIR` or a path ending in `::STATE_DIR`.
+fn is_state_dir(expr: &str) -> bool {
+    let e = expr.trim();
+    e == "STATE_DIR" || e.ends_with("::STATE_DIR")
+}
+
+/// The body of the `"..."` literal `code` starts with, and the code after it.
+fn string_literal(code: &str) -> Option<(&str, &str)> {
+    if !code.starts_with('"') {
+        return None;
+    }
+    let end = token_end(code, 0).filter(|&e| e > 0 && code.as_bytes()[e] == b'"')?;
+    Some((&code[1..end], &code[end + 1..]))
+}
+
+/// The comma-separated arguments in `code` up to the `)` that closes the
+/// call, past nested brackets, strings, character literals and comments.
+fn call_args(code: &str) -> Vec<&str> {
+    let b = code.as_bytes();
+    let (mut args, mut start, mut depth, mut i) = (Vec::new(), 0, 0usize, 0);
+    while i < b.len() {
+        if let Some(end) = token_end(code, i) {
+            i = end + 1;
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => break,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(&code[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    args.push(&code[start..i.min(code.len())]);
+    args
+}
+
+/// Adds `/var/lib/lgp/<tail>`, `tail` cut at the end of its string, its first
+/// placeholder, escape or whitespace.
+fn add_state_path(found: &mut BTreeSet<String>, tail: &str) {
+    let tail = tail[..tail.find(|c: char| "\"{\\".contains(c) || c.is_whitespace()).unwrap_or(tail.len())].trim_end_matches('/');
+    if !tail.is_empty() {
+        found.insert(format!("/var/lib/lgp/{tail}"));
+    }
+}
+
+/// Every path under `/var/lib/lgp` that one source file names outside its
+/// test modules: `"/var/lib/lgp/..."` literals; `{STATE_DIR}/...` in format
+/// strings; `format!("{}/...", STATE_DIR)`, where the placeholder before the
+/// `/` is positional (`{}`, `{1}`, `{:.*}`) and its argument is `STATE_DIR` or
+/// a path ending in `::STATE_DIR` (each up to the first placeholder, escape or
+/// whitespace);
+/// `Path::new(STATE_DIR)` or `PathBuf::from(STATE_DIR)` with `.join("...")`
+/// literals; and the file-name constants of a module that uses `STATE_DIR`.
+fn state_paths_in(source: &str) -> BTreeSet<String> {
+    let code = non_test_code(source);
+    let code = code.as_str();
+    let mut found = BTreeSet::new();
+    for marker in ["\"/var/lib/lgp/", "{STATE_DIR}/"] {
+        for (i, _) in code.match_indices(marker) {
+            add_state_path(&mut found, &code[i + marker.len()..]);
+        }
+    }
+    for (i, _) in code.match_indices("format!(") {
+        let Some((fmt, after)) = string_literal(code[i + "format!(".len()..].trim_start()) else { continue };
+        let args = after.trim_start().strip_prefix(',').map(call_args).unwrap_or_default();
+        let (mut next, mut rest) = (0, fmt);
+        while let Some(open) = rest.find('{') {
+            rest = &rest[open + 1..];
+            if let Some(r) = rest.strip_prefix('{') {
+                rest = r; // `{{` is a literal brace
+                continue;
+            }
+            let Some(close) = rest.find('}') else { break };
+            let (id, spec) = rest[..close].split_once(':').unwrap_or((&rest[..close], ""));
+            if spec.contains(".*") {
+                next += 1; // `.*` takes its precision from the next positional argument
+            }
+            // `{name}` names an argument and takes no positional one.
+            let index = if id.is_empty() {
+                next += 1;
+                Some(next - 1)
+            } else {
+                id.parse::<usize>().ok()
+            };
+            rest = &rest[close + 1..];
+            if let (Some(tail), Some(_)) = (rest.strip_prefix('/'), index.and_then(|n| args.get(n)).filter(|a| is_state_dir(a))) {
+                add_state_path(&mut found, tail);
+            }
+        }
+    }
+    for call in ["Path::new(", "PathBuf::from("] {
+        for (i, _) in code.match_indices(call) {
+            let rest = &code[i + call.len()..];
+            let Some(close) = rest.find(')').filter(|&c| is_state_dir(&rest[..c])) else { continue };
+            let (mut rest, mut path) = (&rest[close + 1..], String::new());
+            while let Some((part, after)) = rest.trim_start().strip_prefix(".join(").and_then(|r| string_literal(r.trim_start())) {
+                let Some(after) = after.trim_start().strip_prefix(')') else { break };
+                path = if path.is_empty() { part.to_string() } else { format!("{path}/{part}") };
+                rest = after;
+            }
+            add_state_path(&mut found, &path);
+        }
+    }
+    if code.contains("STATE_DIR") {
+        for line in code.lines() {
+            let l = line.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+            let value = l.strip_prefix("const ").and_then(|r| r.split_once(": &str = \"")).map(|(_, v)| v.trim_end_matches("\";"));
+            if let Some(v) = value.filter(|v| is_file_name(v)) {
+                found.insert(format!("/var/lib/lgp/{v}"));
+            }
+        }
+    }
+    found
+}
+
+/// Every path under `/var/lib/lgp` that non-test code in this crate names (see [`state_paths_in`]).
 fn state_paths() -> BTreeSet<String> {
     let mut files = Vec::new();
     rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
@@ -205,28 +339,82 @@ fn state_paths() -> BTreeSet<String> {
         if name.ends_with("tests.rs") {
             continue;
         }
-        let code = non_test_code(&std::fs::read_to_string(&file).unwrap());
-        let code = code.as_str();
-        for marker in ["\"/var/lib/lgp/", "{STATE_DIR}/"] {
-            for (i, _) in code.match_indices(marker) {
-                let rest = &code[i + marker.len()..];
-                let tail = rest[..rest.find(['"', '{']).unwrap_or(rest.len())].trim_end_matches('/');
-                if !tail.is_empty() {
-                    found.insert(format!("/var/lib/lgp/{tail}"));
-                }
-            }
-        }
-        if code.contains("STATE_DIR") {
-            for line in code.lines() {
-                let l = line.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ");
-                let value = l.strip_prefix("const ").and_then(|r| r.split_once(": &str = \"")).map(|(_, v)| v.trim_end_matches("\";"));
-                if let Some(v) = value.filter(|v| is_file_name(v)) {
-                    found.insert(format!("/var/lib/lgp/{v}"));
-                }
-            }
-        }
+        found.extend(state_paths_in(&std::fs::read_to_string(&file).unwrap()));
     }
     found
+}
+
+/// The scan finds each form a state path takes in non-test code, and leaves
+/// test modules, other directories and placeholder-only names alone (issue
+/// #85: `format!("{}/..", crate::config::STATE_DIR)` went unseen).
+#[test]
+fn compat_doc_state_path_scan_finds_each_form() {
+    let source = r#"
+use crate::config::{CACHE_DIR, STATE_DIR};
+const RECORD: &str = "record.json";
+fn paths(sys: &Sys, key: &str) {
+    let _ = "/var/lib/lgp/literal.json";
+    let _ = format!("{STATE_DIR}/inline/{key}.json");
+    let _ = format!("{}/positional.json", STATE_DIR);
+    let _ = format!("{}/qualified.json", crate::config::STATE_DIR);
+    let _ = format!("{0}/indexed.json", STATE_DIR);
+    let _ = format!("{:?} {}/second.json", key, STATE_DIR);
+    let _ = format!("{1}/one.json", key, STATE_DIR);
+    let _ = format!("{key}/{}/named.json", STATE_DIR);
+    let _ = format!("{:.*} {}/precision.json", 2, 1.5, STATE_DIR);
+    let _ = format!("{}{}/paren.json", key.trim_end_matches(')'), STATE_DIR);
+    let _ = format!("{}{}/quote.json", key.trim_end_matches('"'), STATE_DIR);
+    let _ = format!("{}/spaced.json is missing\n", STATE_DIR);
+    let _ = format!("{}/escaped.json\n", STATE_DIR);
+    let _ = "/var/lib/lgp/trailing.json ";
+    let _ = sys.path(format!(
+        "{}/wrapped/{}.json",
+        crate::config::STATE_DIR,
+        key,
+    ));
+    let _ = Path::new(STATE_DIR).join("joined.json");
+    let _ = PathBuf::from(config::STATE_DIR)
+        .join("chain")
+        .join("link.json");
+    // Not state paths:
+    let _ = format!("{}/cache.json", CACHE_DIR);
+    let _ = format!("{}/mine.json", MY_STATE_DIR);
+    let _ = format!("{}/first.json {}", key, STATE_DIR);
+    let _ = format!("{0}/zero.json {1}", key, STATE_DIR);
+    let _ = format!("{}/{}", STATE_DIR, key);
+    let _ = Path::new(CACHE_DIR).join("cache.json");
+    let _ = Path::new(STATE_DIR);
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        let _ = format!("{}/test-only.json", STATE_DIR);
+        let _ = "/var/lib/lgp/test-literal.json";
+    }
+}
+"#;
+    let expected = [
+        "literal.json",
+        "inline",
+        "positional.json",
+        "qualified.json",
+        "indexed.json",
+        "second.json",
+        "one.json",
+        "named.json",
+        "precision.json",
+        "paren.json",
+        "quote.json",
+        "spaced.json",
+        "escaped.json",
+        "trailing.json",
+        "wrapped",
+        "joined.json",
+        "chain/link.json",
+        "record.json",
+    ];
+    let expected: BTreeSet<String> = expected.iter().map(|p| format!("/var/lib/lgp/{p}")).collect();
+    assert_eq!(state_paths_in(source), expected);
 }
 
 /// Whether the document names `path` as a code span: `` `path` `` or `` `path/... ``.
