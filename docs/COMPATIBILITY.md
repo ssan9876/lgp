@@ -270,7 +270,9 @@ JSON bool, a decimal element a number, a text element a string, an enum element 
 stored value (such as `"prohibit-password"`), a list element or multi-line text an array
 of strings, and an explicit-value list an object of value name to value (names and
 values trimmed; of two entries whose names are equal once trimmed, the last one in
-registry order wins, as the sysctl extension applies them). It is empty
+the natural order of the untrimmed names wins, whatever their order in Registry.pol,
+as the sysctl extension applies them; natural order compares runs of digits as numbers,
+so `Item2` comes before `Item10`). It is empty
 (`{}`) when the policy is not Enabled. A result saved by a release before it existed
 prints it empty until the next refresh. `settings[].values` shows the same values for
 people: its labels, like `settings[].name` and `settings[].category`, are display text

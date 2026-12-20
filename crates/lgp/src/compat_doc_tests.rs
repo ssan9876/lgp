@@ -142,7 +142,10 @@ fn compat_doc_values_by_name_is_the_key_for_scripts_and_labels_are_patch_level()
     // text (lgp applies a default, so it shows in `values_by_name`).
     let s1 = section("## 1. Linux policies (ADMX/ADML)").split("\n\n").map(|p| p.replace('\n', " ")).collect::<Vec<_>>();
     let patch = s1.iter().find(|p| p.contains("a patch release may reword them")).expect("section 1 says a patch release may reword labels");
-    let patch_sentence = &patch[..patch.find("a patch release may reword them").unwrap()];
+    // The whole sentence: from the end of the one before it to its own full stop.
+    let at = patch.find("a patch release may reword them").unwrap();
+    let start = patch[..at].rfind(". ").map_or(0, |i| i + 2);
+    let patch_sentence = &patch[start..at + patch[at..].find(". ").unwrap_or(patch.len() - at)];
     assert!(patch_sentence.contains("labels"), "{patch}");
     for not_text in ["range", "default"] {
         assert!(!patch_sentence.contains(not_text), "section 1 lets a patch release change {not_text}s: {patch}");
@@ -159,7 +162,10 @@ fn compat_doc_values_by_name_is_the_key_for_scripts_and_labels_are_patch_level()
     assert!(cells[2].contains("widen a decimal range") && cells[3].contains("narrow a range"), "the ADMX row does not place ranges: {row}");
     assert!(cells[3].contains("change an element's default"), "the ADMX row does not place defaults: {row}");
     // Section 4 says how names that are equal once trimmed fold.
-    assert!(json.replace('\n', " ").contains("the last one in registry order wins"), "section 4 does not say which duplicate name wins");
+    assert!(
+        json.replace('\n', " ").contains("the last one in the natural order of the untrimmed names wins, whatever their order in Registry.pol"),
+        "section 4 does not say which duplicate name wins"
+    );
 }
 
 /// Every `.rs` file under `dir`.

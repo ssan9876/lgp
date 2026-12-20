@@ -642,28 +642,34 @@ mod tests {
         assert_eq!(after.values_by_name, BTreeMap::from([("SshPermitRootLogin_Mode".to_owned(), SettingValue::Text("prohibit-password".into()))]));
     }
 
-    /// REV-compat-3 review: in an explicit-value list, names are trimmed and of
-    /// two entries whose names are equal once trimmed the last in registry order
-    /// wins in `values_by_name` (as COMPATIBILITY.md section 4 says), while
+    /// REV-compat-3 review: in an explicit-value list, names and values are
+    /// trimmed, and of two entries whose names are equal once trimmed the last
+    /// in the natural order of the untrimmed names wins in `values_by_name`,
+    /// whatever their order in Registry.pol (COMPATIBILITY.md section 4), while
     /// `values` shows both.
     #[test]
-    fn values_by_name_keeps_the_last_of_two_names_equal_once_trimmed() {
+    fn values_by_name_keeps_the_last_in_natural_order_of_two_names_equal_once_trimmed() {
         let d = Definitions::builtin();
         let p = d.policy("SysctlSettings").unwrap();
         let list_key = d.list_key(p, &p.elements[0]);
-        let mut reg = PolicyRegistry::new();
-        reg.apply(
-            &[
-                PolEntry::new(d.policy_key(p), "SysctlSettings", &RegValue::Dword(1)),
-                PolEntry::new(&list_key, "vm.swappiness", &RegValue::String("10".into())),
-                PolEntry::new(&list_key, "vm.swappiness ", &RegValue::String(" 60 ".into())),
-            ],
-            &Source::new("{G}", "Linux Baseline"),
-        );
-        let s = Settings::new(d, &reg).policy("SysctlSettings").summary();
-        assert_eq!(s.values, [("Kernel parameters".to_owned(), "vm.swappiness=10, vm.swappiness=60".to_owned())]);
-        let want = SettingValue::Named(BTreeMap::from([("vm.swappiness".to_owned(), "60".to_owned())]));
-        assert_eq!(s.values_by_name, BTreeMap::from([("SysctlSettings_Parameters".to_owned(), want)]));
+        // Each case is written in Registry.pol order; the natural order of the
+        // untrimmed names is " vm.swappiness" < "vm.swappiness" < "vm.swappiness ".
+        let cases: [(&[(&str, &str)], &str, &str); 2] = [
+            // Registry.pol and natural order agree: the trailing-space name is last.
+            (&[("vm.swappiness", "10"), ("vm.swappiness ", " 60 ")], "vm.swappiness=10, vm.swappiness=60", "60"),
+            // They disagree: " vm.swappiness" is written last but sorts first, so 10 wins.
+            (&[("vm.swappiness", "10"), (" vm.swappiness", "60")], "vm.swappiness=60, vm.swappiness=10", "10"),
+        ];
+        for (entries, shown, winner) in cases {
+            let mut reg = PolicyRegistry::new();
+            let mut pol = vec![PolEntry::new(d.policy_key(p), "SysctlSettings", &RegValue::Dword(1))];
+            pol.extend(entries.iter().map(|(n, v)| PolEntry::new(&list_key, *n, &RegValue::String((*v).into()))));
+            reg.apply(&pol, &Source::new("{G}", "Linux Baseline"));
+            let s = Settings::new(d, &reg).policy("SysctlSettings").summary();
+            assert_eq!(s.values, [("Kernel parameters".to_owned(), shown.to_owned())], "{entries:?}");
+            let want = SettingValue::Named(BTreeMap::from([("vm.swappiness".to_owned(), winner.to_owned())]));
+            assert_eq!(s.values_by_name, BTreeMap::from([("SysctlSettings_Parameters".to_owned(), want)]), "{entries:?}");
+        }
     }
 
     #[test]
