@@ -241,7 +241,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Only the files the failed step had already written are put back: one it never wrote
   keeps its mode, owner and inode. A file that cannot be written back is left as it is,
   never removed, and the error names it and where its earlier content was saved
-  (`/var/lib/lgp/kept`).
+  (`/var/lib/lgp/kept`); so is a new file it cannot remove. The backup of an original
+  that a step restored is deleted only once the whole step succeeds: before, a later
+  failure in the same step lost the original.
 - **The .rpm installs on openSUSE**: zypper refused it on Leap 16 and Tumbleweed
   (nothing provides `authselect`; `krb5-workstation` and `openldap-clients` have other
   names there). Its dependencies now name both families' packages with rpm's rich
