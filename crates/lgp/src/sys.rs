@@ -163,6 +163,9 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 /// Installs [`forward_signal`] for each of [`FORWARDED`] that has its default
 /// action; one lgp ignores (`nohup`, a handler of its own) is left alone.
 fn forward_signals() {
+    // Used up even when the first command runs under join's or leave's
+    // exit::Steps (the actions are not the defaults then, so none is set):
+    // harmless only because lgp exits once join or leave returns.
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         for sig in FORWARDED {
