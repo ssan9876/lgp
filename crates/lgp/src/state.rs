@@ -764,6 +764,12 @@ fn remove_made_dirs(sys: &Sys, state: &mut State, made: &[String]) {
     }
 }
 
+/// The backup `b` as [`read_managed`] reads it, but a dangling link there is
+/// no backup: it has no content to restore, so it counts as missing.
+fn read_backup(sys: &Sys, b: &str) -> Result<Option<Found>> {
+    Ok(read_managed(sys, b)?.filter(|f| !f.dangling))
+}
+
 /// Puts `path` back as it was before lgp: the link it was, its original from
 /// the backup, or no file. In a dry run, only reads what decides the outcome.
 fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String>) -> Result<Released> {
@@ -778,7 +784,7 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String
         return Ok(Released::Restored);
     }
     match m.backup {
-        Some(b) => match read_managed(sys, &b)? {
+        Some(b) => match read_backup(sys, &b)? {
             Some(_) if sys.dry_run => Ok(Released::Restored),
             Some(f) => {
                 write_atomic(&real, &f.content, restorable(f.mode))?;
@@ -1359,6 +1365,33 @@ mod tests {
         assert_eq!(changes, ["left /etc/motd as it is: its backup is missing"]);
         assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n", "still there");
         assert!(!st.files.contains_key("/etc/motd"), "no longer managed");
+    }
+
+    /// putback-symlink: a backup that is a dangling link is a missing backup,
+    /// never an empty original. The release, and its dry run, leave the
+    /// managed file as it was.
+    #[test]
+    fn putback_symlink_a_dangling_link_at_a_backup_is_a_missing_backup() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, mut sys, _) = testing::sys();
+        let mut st = State::default();
+        let both = motd_with_its_backup_missing(&sys, &mut st);
+        std::os::unix::fs::symlink("/nowhere", sys.path(backup_file("/etc/motd"))).unwrap();
+        let motd = sys.path("/etc/motd");
+        let before = std::fs::metadata(&motd).unwrap();
+
+        sys.dry_run = true;
+        let mut dry = Vec::new();
+        sync_files(&sys, &mut st.clone(), "messages", &both[1..], &mut dry, None).unwrap();
+        assert_eq!(dry, ["left /etc/motd as it is: its backup is missing"]);
+        sys.dry_run = false;
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &both[1..], &mut changes, None).unwrap();
+        assert_eq!(changes, ["left /etc/motd as it is: its backup is missing"]);
+        let after = std::fs::metadata(&motd).unwrap();
+        assert_eq!((after.ino(), after.mode() & 0o7777), (before.ino(), 0o664), "not written");
+        assert_eq!(holds(&sys, "/etc/motd"), "policy\n");
     }
 
     /// REV-rollback-touched-1 AC3 (#169): a file with no original that is
