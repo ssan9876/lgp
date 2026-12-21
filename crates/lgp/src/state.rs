@@ -10,7 +10,7 @@
 //! migrated when it is read ([`migrate_state`]), a newer one is refused, and a
 //! CSE record that does not read is an error, never a default ([`State::cse_get`]).
 
-use crate::state_paths::{self, backup_names, backups_full, kept_full, kept_names, STATE_FILE};
+use crate::state_paths::{self, backup_file, backup_names, backups_full, kept_full, kept_names, STATE_FILE};
 use crate::sys::{write_atomic, Sys};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -579,7 +579,14 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
 /// another path's backup holds. A dry run picks the name and writes nothing.
 /// Returns the name, which the record keeps: readers never rebuild it.
 fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let recorded = |n: &str| state.files.values().any(|m| m.backup.as_deref() == Some(n));
+    if !sys.dry_run {
+        // Made once, with its own error: a file or a dangling link there is not a taken name.
+        if let Some(dir) = sys.path(backup_file(path)).parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+    }
     for name in backup_names(path) {
         let real = sys.path(&name);
         if recorded(&name) || std::fs::symlink_metadata(&real).is_ok() {
@@ -588,27 +595,27 @@ fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String
         if sys.dry_run {
             return Ok(name);
         }
-        match create_backup(&real, f) {
-            Ok(()) => return Ok(name),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("cannot write the backup of {path} at {}", real.display())),
-        }
+        let file = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&real) {
+            Ok(file) => file,
+            // Only the file's own create says the name is taken (a race).
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot create the backup of {path} at {}", real.display())),
+        };
+        write_backup(file, &real, f).with_context(|| format!("cannot write the backup of {path} at {}", real.display()))?;
+        return Ok(name);
     }
     Err(backups_full(path))
 }
 
-/// Makes `real` new with `f`'s content and its [`restorable`] mode; a failed
-/// write removes what it made.
-fn create_backup(real: &std::path::Path, f: &Found) -> std::io::Result<()> {
+/// Writes `f`'s content and its [`restorable`] mode into `file`, just made at
+/// `real`; a failed write removes it.
+fn write_backup(mut file: std::fs::File, real: &std::path::Path, f: &Found) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(dir) = real.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(real)?;
+    use std::os::unix::fs::PermissionsExt;
     let written =
         file.set_permissions(std::fs::Permissions::from_mode(restorable(f.mode))).and_then(|()| file.write_all(&f.content)).and_then(|()| file.sync_all());
     if written.is_err() {
+        drop(file);
         let _ = std::fs::remove_file(real);
     }
     written
@@ -716,7 +723,6 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state_paths::backup_file;
 
     /// The folders state_paths keeps to itself, spelled out for the tests.
     const BACKUP_DIR: &str = "/var/lib/lgp/backup";
@@ -1603,7 +1609,7 @@ mod tests {
     /// the next, and what it holds or points to is left as it is.
     #[test]
     fn backup_name_collision_ac3_a_folder_or_link_at_the_first_name_is_passed_over() {
-        let (_d, sys, _) = testing::sys();
+        let (_d, mut sys, _) = testing::sys();
         let gpp = crate::state_paths::gpp_backup("etc%x", 0);
         std::fs::create_dir_all(sys.path(&gpp).parent().unwrap()).unwrap();
         std::fs::write(sys.path(&gpp), "a preference's backup\n").unwrap();
@@ -1611,9 +1617,19 @@ mod tests {
         originals(&sys, &["/gpp", "/etc/x"]);
         std::fs::write(sys.path("/etc/target"), "not lgp's\n").unwrap();
         std::os::unix::fs::symlink(sys.path("/etc/target"), sys.path(backup_file("/etc/x"))).unwrap();
+        let want = [DesiredFile::new("/gpp", "lgp\n", 0o644), DesiredFile::new("/etc/x", "lgp\n", 0o644)];
+
+        // A dry run passes over them too, and makes no backup.
+        sys.dry_run = true;
+        let mut st = State::default();
+        sync_files(&sys, &mut st, "one", &want, &mut Vec::new(), None).unwrap();
+        for p in ["/gpp", "/etc/x"] {
+            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p)), "dry run");
+            assert!(!sys.path(recorded(&st, p)).exists(), "a dry run writes nothing");
+        }
+        sys.dry_run = false;
 
         let mut st = State::default();
-        let want = [DesiredFile::new("/gpp", "lgp\n", 0o644), DesiredFile::new("/etc/x", "lgp\n", 0o644)];
         sync_files(&sys, &mut st, "one", &want, &mut Vec::new(), None).unwrap();
         for p in ["/gpp", "/etc/x"] {
             assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p)));
@@ -1643,6 +1659,69 @@ mod tests {
         assert!(st.files.is_empty());
         assert_eq!(holds(&sys, "/etc/x"), "original of /etc/x\n");
         assert_eq!(holds(&sys, &backup_file("/etc/x")), format!("original of {}\n", backup_file("/etc/x")), "no backup replaced");
+    }
+
+    /// backup-name-collision review: a file or a dangling link where the
+    /// backup folder goes is an error naming the folder, not 1000 names taken.
+    #[test]
+    fn backup_name_collision_a_broken_backup_folder_is_named() {
+        for broken in ["a file", "a dangling link"] {
+            let (_d, sys, _) = testing::sys();
+            originals(&sys, &["/etc/x"]);
+            std::fs::create_dir_all(sys.path("/var/lib/lgp")).unwrap();
+            if broken == "a file" {
+                std::fs::write(sys.path(BACKUP_DIR), "x").unwrap();
+            } else {
+                std::os::unix::fs::symlink(sys.path("/nowhere"), sys.path(BACKUP_DIR)).unwrap();
+            }
+            let mut st = State::default();
+            let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
+            assert!(err.contains(&format!("cannot create {}", sys.path(BACKUP_DIR).display())), "{broken}: {err}");
+            assert!(!err.contains("no free name"), "{broken}: {err}");
+            assert!(st.files.is_empty());
+            assert_eq!(holds(&sys, "/etc/x"), "original of /etc/x\n");
+        }
+    }
+
+    /// backup-name-collision review: a backup whose write fails part way (here
+    /// the file size limit, in a process of its own) is removed, so no release
+    /// ever restores half an original; the file stays unmanaged.
+    #[test]
+    fn backup_name_collision_a_failed_backup_write_leaves_no_partial_backup() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["state::tests::backup_name_collision_partial_write_alone", "--exact", "--ignored", "--test-threads=1"])
+            .env("LGP_TEST_PARTIAL_BACKUP", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    /// Run alone by the test above: it lowers this process's file size limit.
+    #[test]
+    #[ignore = "run alone, in its own process, by backup_name_collision_a_failed_backup_write_leaves_no_partial_backup"]
+    fn backup_name_collision_partial_write_alone() {
+        if std::env::var_os("LGP_TEST_PARTIAL_BACKUP").is_none() {
+            return;
+        }
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/x"), vec![b'x'; 8192]).unwrap();
+        // SAFETY: plain libc calls with a valid rlimit; this process runs this test alone.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = 4096;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        let mut st = State::default();
+        let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
+        assert!(err.contains("cannot write the backup of /etc/x"), "{err}");
+        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).is_err(), "the partial backup is removed");
+        assert!(st.files.is_empty());
+        assert_eq!(std::fs::read(sys.path("/etc/x")).unwrap(), vec![b'x'; 8192]);
     }
 
     /// backup-name-collision AC4: the state an older lgp wrote names its
