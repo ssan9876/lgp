@@ -132,6 +132,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file's original. A new backup now takes the first of that name, `~1`, `~2`, ... that
   no file, folder or record has, and is never written over. Backups made before keep
   their names.
+- **`lgp result` shows an enum value the policy does not define as stored** (#172): when
+  Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
+  `values`, `lgp result -v` and the HTML report showed the element's default, such as
+  SELinux mode `enforcing`, though the extension ignored the value with a warning and
+  applied nothing. They now show the stored value.
 - **A failed sync no longer rewrites a released file the release left alone** (#169): when
   lgp stopped managing a file whose backup was missing, it left the file as it was but
   reported "removed", and if a later step of the same sync failed, it rewrote the file,
@@ -211,17 +216,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`lgp leave` kept SSSD, and `sss` in NSS and PAM, when lgp's .deb or .rpm had
   installed SSSD** ([#146](https://github.com/ssan9876/lgp/issues/146)): the packages
   depend on SSSD, and installing them enables `sssd.service` (sssd-common on Debian and
-  Ubuntu, the systemd preset on the RHEL family) and adds `sss` to nsswitch.conf (and on
-  Debian and Ubuntu the `sss` PAM profile) before `lgp join` runs, so join recorded all
-  of it as the computer's own and leave kept it. SSSD now counts as the computer's own
-  only when `/etc/sssd/sssd.conf`, or a `*.conf` drop-in in `/etc/sssd/conf.d/` other
-  than lgp's own (`90-lgp-*`, which Local Group Policy can write before join), existed
-  before the first join attempt; without one, join records SSSD as not enabled and no
-  `sss` entries or `sss` profile, and leave disables SSSD, clears its caches and removes
-  them. This holds also for an SSSD installed by hand but never configured. A leave
+  Ubuntu, the systemd preset on the RHEL family) and, on Debian and Ubuntu, adds `sss` to
+  nsswitch.conf and turns on the `sss` PAM profile before `lgp join` runs, so join
+  recorded all of it as the computer's own and leave kept it. SSSD now counts as the
+  computer's own only when `/etc/sssd/sssd.conf`, or a drop-in SSSD reads in
+  `/etc/sssd/conf.d/` other than lgp's own (`90-lgp-*`, which Local Group Policy can
+  write before join), existed before the first join attempt; without one, join records
+  SSSD as not enabled and leaves out the `sss` entries and profile the packages add on
+  Debian and Ubuntu (on the RHEL family, SUSE and Arch they add none: see #168 below),
+  and leave disables SSSD, clears its caches and removes those entries. This holds also
+  for an SSSD installed by hand but never configured. A leave
   after a failed join on Debian and Ubuntu now also turns off the `sss` PAM profile
   the package install turned on (it removed `sss` from NSS only). A computer joined
   before this fix keeps its old record, and what it says, until it leaves.
+- **Leave after a failed join no longer removes `sss` entries the distribution's own
+  nsswitch.conf already had** ([#168](https://github.com/ssan9876/lgp/issues/168)): on
+  the RHEL family glibc's nsswitch.conf lists `sss` (passwd, group, services, netgroup,
+  automount) before SSSD is installed, and the fix for #146 took those for the SSSD
+  packages' and removed them (`netgroup: sss` became `netgroup: files`). Without an SSSD
+  configuration, join now leaves out only what installing the SSSD packages adds on that
+  family, measured in containers: on Debian and Ubuntu `sss` on passwd, group, shadow,
+  services, netgroup and automount and the `sss` PAM profile; on the RHEL family, SUSE and
+  Arch nothing. A `join-before.json` of format 1 now records SSSD as enabled only with a
+  configuration, as a new one does. SSSD's configuration means the same files everywhere
+  lgp looks: `sssd.conf` and the drop-ins SSSD reads (`*.conf`, not hidden; with SSSD
+  before 2.10, which skips the others, also owned by root:root and not readable by group
+  or others), so a drop-in alone sets the group-name case and a hidden file is never
+  read. lgp's own drop-ins alone are no SSSD configuration: group names stay as typed.
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
   docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with

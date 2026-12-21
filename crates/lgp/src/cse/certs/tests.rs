@@ -8,6 +8,7 @@ use crate::cse::testing::Harness;
 use crate::cse::CseStatus;
 use crate::rsop::{self, Rsop};
 use crate::source::Directory;
+use crate::sssd_config::SSSD_CONF;
 use crate::sys::testing::{install, FakeRunner};
 use crate::sys::{CmdOut, RealRunner, Runner};
 use lgp_core::certblob::ROOT_CERTIFICATES_KEY;
@@ -433,6 +434,21 @@ fn ac5_an_admin_pam_cert_db_path_is_left_alone() {
         assert_eq!(h.file(SSSD_CONF).unwrap(), before);
         assert_eq!(h.file(file).unwrap(), text);
     }
+}
+
+/// AC4 (issue #168): an admin's `pam_cert_db_path` is looked for only in the
+/// files SSSD reads ([`sssd_config::config_files`]): not in a hidden snippet, a
+/// folder named `*.conf`, or lgp's own [`NTAUTH_CONF`].
+#[test]
+fn ac4_admin_cert_db_path_reads_only_the_files_sssd_reads() {
+    let h = harness(Fam::RedHat);
+    let sets = "[pam]\npam_cert_db_path = /etc/pki/smartcard.pem\n";
+    h.put("/etc/sssd/conf.d/.50-smartcard.conf", sets);
+    h.put(NTAUTH_CONF, sets);
+    std::fs::create_dir_all(h.sys.path("/etc/sssd/conf.d/60-folder.conf")).unwrap();
+    assert_eq!(admin_cert_db_path(&h.sys), None);
+    h.put("/etc/sssd/conf.d/50-smartcard.conf", sets);
+    assert_eq!(admin_cert_db_path(&h.sys).as_deref(), Some("/etc/sssd/conf.d/50-smartcard.conf"));
 }
 
 /// The PEM SSSD reads for smart-card logon, with `pam_cert_db_path` still
