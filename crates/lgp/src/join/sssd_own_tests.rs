@@ -24,6 +24,16 @@ fn after_the_package(sys: &Sys) {
     sys.write_file("/etc/pam.d/common-auth", PACKAGE_COMMON_AUTH.as_bytes(), 0o644).unwrap();
 }
 
+/// Rocky 9.9's /etc/nsswitch.conf as glibc ships it, byte for byte (rockylinux:9,
+/// glibc-2.34-290.el9_9; installing the SSSD packages changes nothing in it).
+const ROCKY_9_NSSWITCH: &str = include_str!("fixtures/rocky-9.9-nsswitch.conf");
+/// The databases [`ROCKY_9_NSSWITCH`] lists `sss` on.
+const ROCKY_9_SSS: [&str; 5] = ["passwd", "group", "services", "netgroup", "automount"];
+
+fn rocky_stock_nsswitch(sys: &Sys) {
+    sys.write_file("/etc/nsswitch.conf", ROCKY_9_NSSWITCH.as_bytes(), 0o644).unwrap();
+}
+
 /// An admin's drop-in: SSSD configured through conf.d alone.
 fn own_drop_in(sys: &Sys) {
     sys.write_file("/etc/sssd/conf.d/10-site.conf", b"[sssd]\ndomains = other.test\n", 0o600).unwrap();
@@ -80,35 +90,37 @@ fn ubuntu_sssd_with_sssd_conf_or_a_drop_in_is_the_computers_own_and_leave_keeps_
 }
 
 /// The RHEL family (run #743, Rocky 9): the .rpm's install enables SSSD through
-/// the preset and puts `sss` in nsswitch.conf; without sssd.conf neither is the
-/// computer's own, and leave disables SSSD.
+/// the preset; without sssd.conf that SSSD is not the computer's own, and leave
+/// disables it. The install adds no `sss` to nsswitch.conf: glibc's own file
+/// already has it (issue #168), it is the computer's own, and leave leaves the
+/// file byte for byte (AC1).
 #[test]
 fn rocky_sssd_enabled_by_the_preset_without_a_configuration_is_the_packages() {
-    let nsswitch = |sys: &Sys| sys.write_file("/etc/nsswitch.conf", PACKAGE_NSSWITCH.as_bytes(), 0o644).unwrap();
-    let (_d, sys, ran_, js) = install_failed_join_retry_leave(ROCKY, "dnf install", true, nsswitch, true, |_| ());
+    let (_d, sys, ran_, js) = install_failed_join_retry_leave(ROCKY, "dnf install", true, rocky_stock_nsswitch, true, |_| ());
     assert!(!js.sssd_was_enabled, "{js:?}");
-    assert_eq!(js.before, Some(Before::default()));
+    assert_eq!(js.before, Some(Before { nsswitch_sss: ROCKY_9_SSS.map(String::from).to_vec(), pam_profiles: vec![] }));
     assert!(ran(&ran_, "systemctl disable --now sssd"), "{:?}", ran_.leave);
     assert!(!ran(&ran_, "systemctl restart sssd"), "{:?}", ran_.leave);
     assert!(!sys.exists(OTHER_DOMAIN_CACHE));
+    assert_eq!(sys.read_string_opt("/etc/nsswitch.conf").unwrap().as_deref(), Some(ROCKY_9_NSSWITCH));
 
     // Control: with sssd.conf, the preset's SSSD is the computer's own and stays.
-    let own = move |sys: &Sys| {
-        nsswitch(sys);
+    let own = |sys: &Sys| {
+        rocky_stock_nsswitch(sys);
         own_sssd_conf(sys);
     };
     let (_d, sys, ran_, js) = install_failed_join_retry_leave(ROCKY, "dnf install", true, own, true, |_| ());
     assert!(js.sssd_was_enabled, "{js:?}");
-    assert_eq!(js.before.unwrap().nsswitch_sss, PACKAGE_SSS);
+    assert_eq!(js.before.unwrap().nsswitch_sss, ROCKY_9_SSS);
     assert_eq!(ran_.leave.last().map(String::as_str), Some("systemctl restart sssd"), "{:?}", ran_.leave);
     assert!(sys.exists(OTHER_DOMAIN_CACHE));
 }
 
 /// join-before.json as the first attempt writes it: without a configuration
-/// SSSD is not asked about and the package's `sss` is left out; files in conf.d
-/// SSSD does not read (not `*.conf`, or hidden), and lgp's own drop-ins, are no
-/// configuration. A retry
-/// reads the file back, not the system.
+/// SSSD is not asked about and the `sss` the family's packages add is left out
+/// (on Debian; the RHEL family's packages add none, issue #168); files in conf.d
+/// SSSD does not read (not `*.conf`, hidden, or a folder), and lgp's own
+/// drop-ins, are no configuration. A retry reads the file back, not the system.
 #[test]
 fn join_before_records_sssd_only_with_a_configuration() {
     for (family, profiles) in [(Family::Debian, vec!["mkhomedir".to_owned()]), (Family::RedHat, vec![])] {
@@ -117,17 +129,19 @@ fn join_before_records_sssd_only_with_a_configuration() {
         sys.write_file("/etc/pam.d/common-session", b"session\toptional\tpam_mkhomedir.so\n", 0o644).unwrap();
         sys.write_file("/etc/sssd/conf.d/README", b"drop-ins go here\n", 0o644).unwrap();
         sys.write_file("/etc/sssd/conf.d/.10-site.conf", b"[sssd]\n", 0o600).unwrap();
+        std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/20-folder.conf")).unwrap();
         // lgp's own drop-ins, which Local Group Policy can write before join.
         for own in [crate::cse::certs::NTAUTH_CONF, crate::cse::logon::FILE] {
             sys.write_file(own, b"[pam]\n", 0o600).unwrap();
         }
         // The fake's `systemctl is-enabled` succeeds: the install enabled SSSD.
         let before = before_first_attempt(&sys, family).unwrap();
-        let pam_nss = Before { nsswitch_sss: vec![], pam_profiles: profiles.clone() };
+        let own_sss: Vec<String> = if family == Family::Debian { vec![] } else { PACKAGE_SSS.map(String::from).to_vec() };
+        let pam_nss = Before { nsswitch_sss: own_sss.clone(), pam_profiles: profiles.clone() };
         assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: false }, "{family:?}");
         assert!(!fake.ran("systemctl is-enabled --quiet sssd"), "{family:?}: {:?}", fake.commands());
         let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
-        let expected = serde_json::json!({"format": 2, "nsswitch_sss": [], "pam_profiles": profiles, "sssd_was_enabled": false, "keytab_existed": false});
+        let expected = serde_json::json!({"format": 2, "nsswitch_sss": own_sss, "pam_profiles": profiles, "sssd_was_enabled": false, "keytab_existed": false});
         assert_eq!(written, expected, "{family:?}");
 
         // The failed attempt wrote join's sssd.conf: the retry keeps the record.
@@ -145,13 +159,39 @@ fn join_before_records_sssd_only_with_a_configuration() {
     }
 }
 
-/// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`LGP_DROP_IN_PREFIX`],
+/// AC4 (issue #168): SSSD is set up when a file SSSD reads
+/// ([`sssd_config::config_files`]) other than lgp's own is there, each alone.
+#[test]
+fn ac4_sssd_set_up_by_the_files_sssd_reads() {
+    for (file, set_up) in [
+        ("/etc/sssd/sssd.conf", true),
+        ("/etc/sssd/conf.d/50-site.conf", true),
+        ("/etc/sssd/conf.d/.50-site.conf", false),
+        ("/etc/sssd/conf.d/90-lgp-logon.conf", false),
+        ("/etc/sssd/conf.d/50-site.conf.rpmnew", false),
+    ] {
+        let (_d, sys, _fake) = testing::sys();
+        sys.write_file(file, b"[sssd]\n", 0o600).unwrap();
+        assert_eq!(sssd_set_up(&sys), set_up, "{file}");
+    }
+    let (_d, sys, fake) = testing::sys();
+    std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/50-folder.conf")).unwrap();
+    assert!(!sssd_set_up(&sys), "a folder named *.conf");
+    // A drop-in SSSD 2.9 skips for its mode is no configuration there; SSSD 2.12 reads it.
+    sys.write_file("/etc/sssd/conf.d/50-site.conf", b"[sssd]\n", 0o644).unwrap();
+    fake.respond("sssd --version", 0, "2.9.9\n");
+    assert!(!sssd_set_up(&sys), "a drop-in SSSD 2.9 skips");
+    fake.respond("sssd --version", 0, "2.12.0\n");
+    assert!(sssd_set_up(&sys), "a drop-in SSSD 2.12 reads");
+}
+
+/// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`crate::sssd_config::LGP_DROP_IN_PREFIX`],
 /// which [`sssd_set_up`] does not take for the computer's SSSD setup.
 #[test]
 fn lgps_sssd_drop_ins_carry_its_prefix() {
     for own in [crate::cse::certs::NTAUTH_CONF, crate::cse::logon::FILE] {
         let name = own.strip_prefix("/etc/sssd/conf.d/").unwrap_or_else(|| panic!("{own} is not in /etc/sssd/conf.d"));
-        assert!(name.starts_with(LGP_DROP_IN_PREFIX) && name.ends_with(".conf"), "{own}");
+        assert!(name.starts_with(crate::sssd_config::LGP_DROP_IN_PREFIX) && name.ends_with(".conf"), "{own}");
     }
 }
 
@@ -204,9 +244,56 @@ fn leave_after_a_failed_join_turns_off_the_packages_sss_pam_profile_on_ubuntu() 
 
 /// On Rocky the same leave runs no pam-auth-update (PAM is authselect's, and
 /// the failed join selected nothing), and still disables SSSD.
+/// AC1 (issue #168, the reproducer's scenario): glibc's stock nsswitch.conf,
+/// with `sss` on five databases, is left byte for byte.
 #[test]
 fn leave_after_a_failed_join_on_rocky_runs_no_pam_auth_update() {
-    let (_d, _sys, left) = package_install_failed_join_leave(ROCKY, |_| (), |_| ());
+    let (_d, sys, left) = package_install_failed_join_leave(ROCKY, rocky_stock_nsswitch, |_| ());
     assert!(!left.iter().any(|c| c.starts_with("pam-auth-update")), "{left:?}");
     assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
+    assert_eq!(sys.read_string_opt("/etc/nsswitch.conf").unwrap().as_deref(), Some(ROCKY_9_NSSWITCH));
+}
+
+/// AC2 (issue #168): on Ubuntu without a configuration, leave after a failed
+/// join still removes the `sss` libnss-sss added and turns off the `sss` PAM
+/// profile, but keeps `sss` on a database libnss-sss does not add (sudoers).
+#[test]
+fn ac2_ubuntu_leave_keeps_sss_on_a_database_the_package_does_not_add() {
+    let sudoers = |sys: &Sys| {
+        let text = format!("{PACKAGE_NSSWITCH}sudoers:        files sss\n");
+        sys.write_file("/etc/nsswitch.conf", text.as_bytes(), 0o644).unwrap();
+    };
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, sudoers, |_| ());
+    assert!(left.iter().any(|c| c == "pam-auth-update --disable sss"), "{left:?}");
+    assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
+    assert_eq!(sss_databases(&sys), ["sudoers"]);
+}
+
+/// A join-before.json an older lgp's failed attempt wrote at format 1.
+fn format_1_record(sys: &Sys) {
+    sys.write_file(PENDING_BEFORE, include_bytes!("../../tests/fixtures/state/join-before-format1.json"), 0o600).unwrap();
+}
+
+/// AC3 (issue #168): a format-1 join-before.json, SSSD enabled (the fake's
+/// default) and no configuration, migrates to `sssd_was_enabled: false`, and
+/// leave after the failed join disables SSSD. With sssd.conf it migrates to
+/// `true`, and leave keeps SSSD.
+#[test]
+fn ac3_a_format_1_record_migrates_sssd_by_its_configuration() {
+    for (configured, setup) in [
+        (false, format_1_record as fn(&Sys)),
+        (true, |sys: &Sys| {
+            format_1_record(sys);
+            own_sssd_conf(sys);
+        }),
+    ] {
+        let (_d, sys, _fake) = testing::sys();
+        setup(&sys);
+        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap().sssd_was_enabled, configured);
+        let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
+        assert_eq!((written["format"].as_u64(), written["sssd_was_enabled"].as_bool()), (Some(2), Some(configured)), "{written}");
+
+        let (_d, _sys, left) = package_install_failed_join_leave(UBUNTU, setup, |_| ());
+        assert_eq!(left.iter().any(|c| c == "systemctl disable --now sssd"), !configured, "configured: {configured}: {left:?}");
+    }
 }
