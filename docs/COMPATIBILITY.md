@@ -187,6 +187,8 @@ an existing condition another code is a breaking change ([Semver rules](#semver-
 | 0 | `Success` | Success. `lgp update`: the refresh ran with no error. `lgp result`: the requested result was printed or written. `--help` and `--version`. |
 | 1 | `Failed`, `RefreshErrors` | An error, printed to standard error as `lgp: <message>`: not root, not joined, the domain refused, a file lgp may not write, and so on. `lgp update` also exits 1 when the refresh ran but recorded an error (the domain could not be reached and cached GPOs were applied, a GPO's SYSVOL did not answer and its cached copy was applied, or an extension's status is `error`). `lgp result` exits 1 when no result is saved for the computer or for `--user` (since 0.1.0-alpha.8). `lgp leave -U` exits 1 when the computer account could not be deleted, after it has finished leaving locally (`lgp.toml` is not kept); a `warning:` line on standard output gives the command that deletes it by hand (before, it exited 0). After a failed join (no `lgp.toml`; join's record and `/var/lib/lgp/join-before.json` left), `lgp leave` undoes the attempt and exits 0, and `lgp leave -U` exits 1 when the attempt got past `adcli join` or wrote the keytab (leave cannot delete the account without `lgp.toml`), after it has undone the attempt; a `warning:` line gives the commands that delete it by hand (before, both exited 1 with "not joined" and undid nothing). Without `lgp.toml` but with the record of a successful join (no `join-before.json`, a computer result that applied a GPO or does not read, cached GPOs, or an enabled `lgp.service`; policy that `lgp leave --keep-policy` kept does not count), `lgp leave` changes nothing and exits 1, saying to put `lgp.toml` back or to join again and then leave. |
 | 2 | `Usage` | A usage error from the argument parser: an unknown subcommand or flag, a missing argument, flags that conflict (`--json` with `--html`, `--all-users` without `--html`, `--all-users` with `--json`). |
+| 130 | `Interrupted` | `lgp join` or `lgp leave` stopped between two steps on Ctrl-C (SIGINT), after the `lgp: <message>` line. lgp ends by the signal, as any program Ctrl-C ends: 130 is what the shell shows (128 + 2), as it did before lgp caught the signal. |
+| 143 | `Terminated` | The same on SIGTERM (128 + 15). |
 
 `lgp pam` always exits 0, so that it never fails a session; its errors go to the
 journal. `lgp scripts` exits 0 when a script fails (each failure is logged, and later
@@ -198,6 +200,20 @@ command's own code, with nothing on standard error. `lgp join` and `lgp leave` d
 what they cannot print and run to the end, exiting with their own code; their log
 warnings still go to standard error. A closed standard error does not change the exit
 code either: the `lgp: <message>` line is dropped.
+
+A dropped terminal (an interactive ssh session that closed, which sends SIGHUP) does not
+stop `lgp join` or `lgp leave` once they have begun to change the computer: they run to
+the end, the first refresh join starts included, and what they print is dropped; check
+the result with `lgp result` or the journal. Ctrl-C (SIGINT) and SIGTERM never stop them
+in the middle of a step (a file half written): the step finishes, and the command then
+stops with exit code 130 or 143 and a `lgp: ... stopped by ... between two of its steps`
+line that says what is left. A join stopped after the password prompt is part way
+joined, and `lgp leave` puts it back (one stopped before it changed nothing but the
+packages it installed); a leave stops only before it puts back PAM, SSSD and join's files, and `lgp
+leave` run again finishes it. A second Ctrl-C changes nothing; a Ctrl-C at the password
+prompt ends lgp there, as before. The commands lgp runs (adcli, apt, dnf, systemctl) run
+in process groups of their own, so neither signal reaches them from the terminal, and
+lgp does not pass them on during join and leave.
 
 ## 4. Machine-readable output
 
