@@ -834,7 +834,10 @@ mod tests {
         std::fs::create_dir_all(h.sys.path("/run/user/1500/systemd")).unwrap();
         let u = jdoe();
         h.put("/etc/lgp/user-environment/1500.sh", "# lgp-user: jdoe\n_lgp_vars='EDITOR PAGER'\nexport EDITOR='vim'\nexport PAGER='less'\n");
-        h.state.files.insert("/etc/lgp/user-environment/1500.sh".into(), crate::state::ManagedFile { owner: "gpp-environment-user:jdoe".into(), backup: None });
+        h.state.files.insert(
+            "/etc/lgp/user-environment/1500.sh".into(),
+            crate::state::ManagedFile { owner: "gpp-environment-user:jdoe".into(), backup: None, link: None },
+        );
         h.enable("UserEnvironmentVariables", &[("Variables", Val::Pairs(&[("EDITOR", "nano")]))]);
         let [_, policy] = run_user(&mut h, &u);
         assert_eq!(policy.status, CseStatus::Ok, "{:?}", policy.detail);

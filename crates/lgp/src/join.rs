@@ -2522,7 +2522,7 @@ mod tests {
         let mut st = State::load(&sys).unwrap();
         let hosts = resolve_to_fqdn(&sys, "lgp-ubu24", JOINED_FQDN, &mut std::io::sink(), |_| Ok(()));
         st.cse_set(OWNER, &JoinState { pam: "manual".into(), hosts, ..Default::default() });
-        st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
+        st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None, link: None });
         st.save(&sys).unwrap();
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert!(Config::load(&sys).unwrap().is_some(), "leave must run again");
@@ -2572,7 +2572,7 @@ mod tests {
     fn leave_keeps_state_and_config_when_a_file_was_not_released() {
         leave_twice_with_something_left(
             |st| {
-                st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None });
+                st.files.insert("/etc/retired.conf".into(), state::ManagedFile { owner: "retired".into(), backup: None, link: None });
             },
             |st| {
                 st.files.remove("/etc/retired.conf");

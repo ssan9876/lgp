@@ -136,6 +136,13 @@ pub struct ManagedFile {
     pub owner: String,
     /// Where the pre-existing original was saved, if there was one.
     pub backup: Option<String>,
+    /// The original was this link (its text, as `readlink` gave it): releasing
+    /// the file puts the link back (#171). The backup still holds what it
+    /// pointed to, which `CseCtx::original` reads. None for a regular file, in
+    /// a record an older lgp wrote, and for a link text that is not UTF-8 (that
+    /// one goes back as a file, as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 impl State {
@@ -277,6 +284,12 @@ struct Found {
     mode: u32,
     uid: u32,
     gid: u32,
+    /// The path was this link, which the read followed (its text, exactly):
+    /// it goes back as the link, never as a file holding what it pointed to (#171).
+    link: Option<std::path::PathBuf>,
+    /// The link points to nothing: `link` is all there was. The content and
+    /// mode are empty, the owner is the link's, and there is nothing to back up.
+    dangling: bool,
 }
 
 /// Each file a sync touches, as it was before (`None`: there was none).
@@ -307,6 +320,7 @@ fn running_as() -> (u32, u32) {
 /// the user lgp runs as: managed paths are in folders only root can write to, so
 /// root put it there (Fedora's `/etc/issue -> ../usr/lib/issue`), and writing the
 /// file replaces the link with a regular file. A link anyone else owns is refused.
+/// A followed link's text is kept in [`Found::link`].
 fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -315,9 +329,22 @@ fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
         let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if follow { 0 } else { libc::O_NOFOLLOW };
         std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&real)
     };
+    let mut link = None;
     let opened = match open(false) {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => match std::fs::symlink_metadata(&real) {
-            Ok(l) if l.file_type().is_symlink() && l.uid() == running_as().0 => open(true),
+            Ok(l) if l.file_type().is_symlink() && l.uid() == running_as().0 => {
+                let text = std::fs::read_link(&real).with_context(|| format!("cannot read the link {}", real.display()))?;
+                match open(true) {
+                    // A dangling link is still what was there: it goes back as it was (#171).
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Some(Found { content: Vec::new(), mode: 0, uid: l.uid(), gid: l.gid(), link: Some(text), dangling: true }));
+                    }
+                    other => {
+                        link = Some(text);
+                        other
+                    }
+                }
+            }
             Ok(l) if l.file_type().is_symlink() => bail!("{} is a link that uid {} made; lgp follows only its own", real.display(), l.uid()),
             _ => Err(e),
         },
@@ -341,7 +368,7 @@ fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
     if content.len() as u64 > MAX_MANAGED {
         return Err(too_big());
     }
-    Ok(Some(Found { content, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid() }))
+    Ok(Some(Found { content, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), link, dangling: false }))
 }
 
 /// Makes the files owned by `owner` exactly `desired`: writes what changed,
@@ -402,6 +429,11 @@ pub fn sync_files(
                         not_put_back.push(format!("{p} ({why:#}; it was not there before this sync and still holds what lgp wrote)"));
                         continue;
                     };
+                    if let Some(link) = f.link.as_ref().filter(|_| f.dangling) {
+                        // Its text is all it held: naming it is what keeping a copy would give.
+                        not_put_back.push(format!("{p} ({why:#}; it was the link to {}, which pointed to nothing)", link.display()));
+                        continue;
+                    }
                     let taken = state.files.get(&p).filter(|_| !files_before.contains_key(&p)).and_then(|m| m.backup.clone());
                     let kept = match (keep_copy(sys, &p, f), taken) {
                         (Ok(k), _) => format!("its content before this sync is in {k}"),
@@ -474,7 +506,8 @@ fn set_aside(sys: &Sys, path: &str, backup: &str) -> Result<String> {
 /// goes back with that owner, given before it takes its name. A file that
 /// cannot be written back (lgp is not root and cannot give the owner, a full
 /// disk) is left as the sync made it, never removed: returned, with why. So is
-/// a file the sync made that cannot be removed.
+/// a file the sync made that cannot be removed. A path that was a link goes
+/// back as that link ([`relink`]), not as a file holding what it pointed to.
 fn put_back(sys: &Sys, snapshot: &Snapshot, touched: &BTreeSet<String>) -> Vec<(String, anyhow::Error)> {
     let mut failed = Vec::new();
     for p in touched {
@@ -489,12 +522,51 @@ fn put_back(sys: &Sys, snapshot: &Snapshot, touched: &BTreeSet<String>) -> Vec<(
             }
             continue;
         };
-        let owner = Some((f.uid, f.gid)).filter(|&o| o != running_as());
-        if let Err(e) = crate::sys::write_atomic_as(&real, &f.content, restorable(f.mode), owner) {
+        let put = match &f.link {
+            // putback-symlink AC1: the link lgp's user made, not its target's content.
+            Some(link) => relink(&real, link),
+            None => crate::sys::write_atomic_as(&real, &f.content, restorable(f.mode), Some((f.uid, f.gid)).filter(|&o| o != running_as())),
+        };
+        if let Err(e) = put {
             failed.push((p.clone(), e));
         }
     }
     failed
+}
+
+/// The most temporary names [`relink`] tries.
+const RELINK_TRIES: usize = 100;
+
+/// Makes `real` the link `link` (its text, exactly as it was) again. Through a
+/// temporary name next to `real`, renamed over it: at every moment the path
+/// is the file lgp wrote or the link, never missing, and nothing is written
+/// through the link (its target, maybe missing, is not touched or made). A
+/// temporary name something already has may be the admin's: passed over,
+/// never removed (putback-symlink AC5).
+fn relink(real: &std::path::Path, link: &std::path::Path) -> Result<()> {
+    let dir = real.parent().context("path has no parent")?;
+    let name = real.file_name().context("path has no file name")?.to_string_lossy();
+    for i in 0..RELINK_TRIES {
+        let tmp = dir.join(format!(".{name}.lgp-link{i}"));
+        match std::os::unix::fs::symlink(link, &tmp) {
+            Ok(()) => {
+                // The file at `real` took the original link's SELinux label when lgp
+                // wrote it: the link gets it back, else the policy's (best effort).
+                let labelled = crate::sys::copy_selinux_label(real, &tmp);
+                if let Err(e) = std::fs::rename(&tmp, real) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e).with_context(|| format!("cannot put the link {} -> {} back", real.display(), link.display()));
+                }
+                if !labelled {
+                    crate::sys::restore_selinux_label(real);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot make the link {} -> {}", tmp.display(), link.display())),
+        }
+    }
+    bail!("cannot put the link {} -> {} back: the {RELINK_TRIES} temporary names next to it are all taken", real.display(), link.display())
 }
 
 /// What [`apply_files`] has done so far, filled as each change lands rather
@@ -546,10 +618,11 @@ fn apply_files(
 fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, current: Option<&Found>) -> Result<bool> {
     if !state.files.contains_key(&d.path) {
         let backup = match current {
-            Some(f) => Some(save_backup(sys, state, &d.path, f)?),
-            None => None,
+            Some(f) if !f.dangling => Some(save_backup(sys, state, &d.path, f)?),
+            _ => None,
         };
-        state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup });
+        let link = current.and_then(|f| f.link.as_deref()).and_then(|l| l.to_str()).map(str::to_owned);
+        state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup, link });
         // The directories writing it creates: removed with it.
         let mut made = Vec::new();
         let mut dir = std::path::Path::new(&d.path).parent();
@@ -561,7 +634,7 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
             state.made_dirs.insert(d.path.clone(), made);
         }
     }
-    if current.is_some_and(|f| f.content == d.content && f.mode == d.mode) {
+    if current.is_some_and(|f| !f.dangling && f.content == d.content && f.mode == d.mode) {
         return Ok(false);
     }
     if !sys.dry_run {
@@ -691,12 +764,27 @@ fn remove_made_dirs(sys: &Sys, state: &mut State, made: &[String]) {
     }
 }
 
-/// Puts `path` back as it was before lgp: its original from the backup, or
-/// no file. In a dry run, only reads what decides the outcome.
+/// The backup `b` as [`read_managed`] reads it, but a dangling link there is
+/// no backup: it has no content to restore, so it counts as missing.
+fn read_backup(sys: &Sys, b: &str) -> Result<Option<Found>> {
+    Ok(read_managed(sys, b)?.filter(|f| !f.dangling))
+}
+
+/// Puts `path` back as it was before lgp: the link it was, its original from
+/// the backup, or no file. In a dry run, only reads what decides the outcome.
 fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String>) -> Result<Released> {
     let real = sys.path(path);
+    if let Some(link) = m.link {
+        // putback-symlink AC2, AC4: the link text is the original, so a missing
+        // backup (or target) does not stop it; the backup only copies the target.
+        if !sys.dry_run {
+            relink(&real, std::path::Path::new(&link))?;
+            restored_from.extend(m.backup);
+        }
+        return Ok(Released::Restored);
+    }
     match m.backup {
-        Some(b) => match read_managed(sys, &b)? {
+        Some(b) => match read_backup(sys, &b)? {
             Some(_) if sys.dry_run => Ok(Released::Restored),
             Some(f) => {
                 write_atomic(&real, &f.content, restorable(f.mode))?;
@@ -1025,7 +1113,7 @@ mod tests {
         let real = sys.path(path);
         let touched = BTreeSet::from([path.to_owned()]);
         write_atomic(&real, b"lgp's\n", 0o600).unwrap();
-        let theirs = Found { content: b"theirs\n".to_vec(), mode: 0o4755, uid: 65534, gid: 65534 };
+        let theirs = Found { content: b"theirs\n".to_vec(), mode: 0o4755, uid: 65534, gid: 65534, link: None, dangling: false };
         let failed = put_back(&sys, &Snapshot::from([(path.to_owned(), Some(theirs))]), &touched);
         if running_as().0 == 0 {
             assert!(failed.is_empty(), "{failed:?}");
@@ -1040,7 +1128,7 @@ mod tests {
 
         // lgp's own file comes back as it was, the mode masked.
         let (uid, gid) = running_as();
-        let own = Found { content: b"mine\n".to_vec(), mode: 0o1666, uid, gid };
+        let own = Found { content: b"mine\n".to_vec(), mode: 0o1666, uid, gid, link: None, dangling: false };
         assert!(put_back(&sys, &Snapshot::from([(path.to_owned(), Some(own))]), &touched).is_empty());
         assert_eq!(std::fs::read(&real).unwrap(), b"mine\n");
         assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o7777, 0o644);
@@ -1279,6 +1367,33 @@ mod tests {
         assert!(!st.files.contains_key("/etc/motd"), "no longer managed");
     }
 
+    /// putback-symlink: a backup that is a dangling link is a missing backup,
+    /// never an empty original. The release, and its dry run, leave the
+    /// managed file as it was.
+    #[test]
+    fn putback_symlink_a_dangling_link_at_a_backup_is_a_missing_backup() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, mut sys, _) = testing::sys();
+        let mut st = State::default();
+        let both = motd_with_its_backup_missing(&sys, &mut st);
+        std::os::unix::fs::symlink("/nowhere", sys.path(backup_file("/etc/motd"))).unwrap();
+        let motd = sys.path("/etc/motd");
+        let before = std::fs::metadata(&motd).unwrap();
+
+        sys.dry_run = true;
+        let mut dry = Vec::new();
+        sync_files(&sys, &mut st.clone(), "messages", &both[1..], &mut dry, None).unwrap();
+        assert_eq!(dry, ["left /etc/motd as it is: its backup is missing"]);
+        sys.dry_run = false;
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &both[1..], &mut changes, None).unwrap();
+        assert_eq!(changes, ["left /etc/motd as it is: its backup is missing"]);
+        let after = std::fs::metadata(&motd).unwrap();
+        assert_eq!((after.ino(), after.mode() & 0o7777), (before.ino(), 0o664), "not written");
+        assert_eq!(holds(&sys, "/etc/motd"), "policy\n");
+    }
+
     /// REV-rollback-touched-1 AC3 (#169): a file with no original that is
     /// already gone is not "removed" and not touched, its empty folders lgp
     /// made still go, and a failed sync creates nothing at its path.
@@ -1483,6 +1598,167 @@ mod tests {
         }
     }
 
+    /// The link at `path` (its text), or None when the path is not a link.
+    fn link_at(sys: &Sys, path: &str) -> Option<String> {
+        std::fs::read_link(sys.path(path)).ok().map(|l| l.to_string_lossy().into_owned())
+    }
+
+    /// Fedora's `/etc/issue -> ../usr/lib/issue` and a time zone link, as root makes them.
+    const VENDOR_LINKS: [(&str, &str, &str); 2] =
+        [("/etc/localtime", "../usr/share/zoneinfo/Europe/Berlin", "/usr/share/zoneinfo/Europe/Berlin"), ("/etc/issue", "../usr/lib/issue", "/usr/lib/issue")];
+
+    fn vendor_links(sys: &Sys) {
+        for (path, text, target) in VENDOR_LINKS {
+            originals(sys, &[target]);
+            std::fs::create_dir_all(sys.path(path).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(text, sys.path(path)).unwrap();
+        }
+    }
+
+    /// No temporary name `relink` or `write_atomic` uses is left in `dir`.
+    fn no_temp_names(sys: &Sys, dir: &str) {
+        let left: Vec<String> = std::fs::read_dir(sys.path(dir)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!left.iter().any(|n| n.contains(".lgp-")), "{left:?}");
+    }
+
+    /// putback-symlink AC1 (#171, the probe): a sync writes two paths that were
+    /// links and then fails. Both are the same links again, and their targets
+    /// never changed.
+    #[test]
+    fn putback_symlink_ac1_a_failed_sync_puts_each_link_back() {
+        let (_d, sys, _) = testing::sys();
+        vendor_links(&sys);
+        let want: Vec<DesiredFile> = VENDOR_LINKS.iter().map(|(p, _, _)| DesiredFile::new(*p, "policy\n", 0o644)).collect();
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        let mut st = State::default();
+        let err = sync_files(&sys, &mut st, "probe", &want, &mut Vec::new(), Some(&fail)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "a later step failed", "everything was put back");
+        for (path, text, target) in VENDOR_LINKS {
+            assert_eq!(link_at(&sys, path).as_deref(), Some(text), "{path}");
+            assert_eq!(holds(&sys, target), format!("original of {target}\n"), "{target} untouched");
+        }
+        assert!(st.files.is_empty());
+        no_temp_names(&sys, "/etc");
+    }
+
+    /// putback-symlink: a link is recorded, a release puts it back (AC2, which
+    /// messages.rs checks through the extension) and drops its backup, and a
+    /// sync that fails after that release puts lgp's file back, the record
+    /// still naming the link.
+    #[test]
+    fn putback_symlink_a_release_puts_the_link_back_and_a_failed_one_is_undone() {
+        let (_d, sys, _) = testing::sys();
+        vendor_links(&sys);
+        let want = [DesiredFile::new("/etc/issue", "policy\n", 0o644)];
+        let mut st = State::default();
+        sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
+        assert_eq!(st.files["/etc/issue"].link.as_deref(), Some("../usr/lib/issue"));
+        assert_eq!(holds(&sys, &recorded(&st, "/etc/issue")), "original of /usr/lib/issue\n", "the backup still copies the target");
+        assert!(link_at(&sys, "/etc/issue").is_none(), "the managed write replaces the link with a file");
+
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        assert!(sync_files(&sys, &mut st, "messages", &[], &mut Vec::new(), Some(&fail)).is_err());
+        assert!(link_at(&sys, "/etc/issue").is_none());
+        assert_eq!(holds(&sys, "/etc/issue"), "policy\n");
+        assert_eq!(st.files["/etc/issue"].link.as_deref(), Some("../usr/lib/issue"));
+        assert!(sys.path(recorded(&st, "/etc/issue")).exists(), "the record's backup is kept");
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &[], &mut changes, None).unwrap();
+        assert_eq!(changes, ["restored original /etc/issue"]);
+        assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"));
+        assert_eq!(holds(&sys, "/usr/lib/issue"), "original of /usr/lib/issue\n");
+        assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none(), "the backup dropped once restored");
+        no_temp_names(&sys, "/etc");
+    }
+
+    /// putback-symlink AC3: a state.json without `link` (alpha 8's) reads every
+    /// record as a file, not a link, releases and restores as before, and a
+    /// record without a link is saved without the field.
+    #[test]
+    fn putback_symlink_ac3_a_record_without_link_releases_as_before() {
+        let (_d, sys, _) = testing::sys();
+        sys.write_file(STATE_FILE, ALPHA8.as_bytes(), 0o600).unwrap();
+        let mut st = State::load(&sys).unwrap();
+        assert!(!st.files.is_empty() && st.files.values().all(|m| m.link.is_none()));
+        assert!(!String::from_utf8(versioned_json(STATE_FORMAT, &st).unwrap()).unwrap().contains("\"link\""));
+        originals(&sys, &["/var/lib/lgp/backup/etc%krb5.conf", "/etc/krb5.conf"]);
+        sync_files(&sys, &mut st, "join", &[], &mut Vec::new(), None).unwrap();
+        assert!(link_at(&sys, "/etc/krb5.conf").is_none());
+        assert_eq!(holds(&sys, "/etc/krb5.conf"), "original of /var/lib/lgp/backup/etc%krb5.conf\n");
+    }
+
+    /// putback-symlink AC4: a link whose target is gone at release, and whose
+    /// backup is gone too, is still put back as the link (the link text is the
+    /// original: restored). lgp does not make the target.
+    #[test]
+    fn putback_symlink_ac4_a_link_to_a_missing_target_is_put_back() {
+        let (_d, sys, _) = testing::sys();
+        vendor_links(&sys);
+        let mut st = State::default();
+        sync_files(&sys, &mut st, "time", &[DesiredFile::new("/etc/localtime", "policy\n", 0o644)], &mut Vec::new(), None).unwrap();
+        std::fs::remove_file(sys.path("/usr/share/zoneinfo/Europe/Berlin")).unwrap();
+        std::fs::remove_file(sys.path(recorded(&st, "/etc/localtime"))).unwrap();
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "time", &[], &mut changes, None).unwrap();
+        assert_eq!(changes, ["restored original /etc/localtime"]);
+        assert_eq!(link_at(&sys, "/etc/localtime").as_deref(), Some("../usr/share/zoneinfo/Europe/Berlin"));
+        assert!(std::fs::metadata(sys.path("/etc/localtime")).is_err(), "the target is not made");
+        assert!(st.files.is_empty());
+    }
+
+    /// putback-symlink: a link that already points to nothing when lgp first
+    /// takes the path is still the original. A failed sync puts it back, a
+    /// sync records it with no backup, and the release puts it back; its target
+    /// is never made.
+    #[test]
+    fn putback_symlink_a_dangling_link_at_first_take_comes_back() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::os::unix::fs::symlink("../usr/lib/issue", sys.path("/etc/issue")).unwrap();
+        let want = [DesiredFile::new("/etc/issue", "policy\n", 0o644)];
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        let mut st = State::default();
+        let err = sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), Some(&fail)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "a later step failed", "put back");
+        assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"), "after a failed sync");
+
+        sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
+        assert_eq!(holds(&sys, "/etc/issue"), "policy\n");
+        assert_eq!(st.files["/etc/issue"], ManagedFile { owner: "messages".into(), backup: None, link: Some("../usr/lib/issue".into()) });
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &[], &mut changes, None).unwrap();
+        assert_eq!(changes, ["restored original /etc/issue"]);
+        assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"), "after release");
+        assert!(std::fs::symlink_metadata(sys.path("/usr/lib")).is_err(), "the target is not made");
+        no_temp_names(&sys, "/etc");
+    }
+
+    /// putback-symlink AC5: the link is made under a temporary name and renamed
+    /// over the path. Temporary names already taken (a file, a link) are passed
+    /// over and left as they were.
+    #[test]
+    fn putback_symlink_ac5_a_taken_temporary_name_is_skipped_never_removed() {
+        let (_d, sys, _) = testing::sys();
+        originals(&sys, &["/etc/issue", "/etc/.issue.lgp-link0"]);
+        std::os::unix::fs::symlink("/nowhere", sys.path("/etc/.issue.lgp-link1")).unwrap();
+        relink(&sys.path("/etc/issue"), std::path::Path::new("../usr/lib/issue")).unwrap();
+        assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"));
+        assert_eq!(holds(&sys, "/etc/.issue.lgp-link0"), "original of /etc/.issue.lgp-link0\n");
+        assert_eq!(link_at(&sys, "/etc/.issue.lgp-link1").as_deref(), Some("/nowhere"));
+        assert!(std::fs::symlink_metadata(sys.path("/etc/.issue.lgp-link2")).is_err(), "renamed away");
+
+        // Every name taken: an error, the path left as it is.
+        for i in 2..RELINK_TRIES {
+            std::fs::create_dir(sys.path(format!("/etc/.issue.lgp-link{i}"))).unwrap();
+        }
+        std::fs::remove_file(sys.path("/etc/issue")).unwrap();
+        originals(&sys, &["/etc/issue"]);
+        let err = relink(&sys.path("/etc/issue"), std::path::Path::new("../usr/lib/issue")).unwrap_err();
+        assert!(format!("{err:#}").contains("temporary names next to it are all taken"), "{err:#}");
+        assert_eq!(holds(&sys, "/etc/issue"), "original of /etc/issue\n");
+    }
+
     #[test]
     fn refuses_files_owned_by_another_cse() {
         let (_d, sys, _) = testing::sys();
@@ -1591,7 +1867,7 @@ mod tests {
         std::fs::create_dir_all(sys.path("/etc/a")).unwrap();
         std::fs::write(sys.path("/etc/a/b"), "lgp one\n").unwrap();
         let mut st = State::default();
-        st.files.insert("/etc/a/b".into(), ManagedFile { owner: "one".into(), backup: Some(backup_file("/etc/a/b")) });
+        st.files.insert("/etc/a/b".into(), ManagedFile { owner: "one".into(), backup: Some(backup_file("/etc/a/b")), link: None });
         assert!(!sys.path(backup_file("/etc/a/b")).exists());
 
         sync_files(&sys, &mut st, "two", &[DesiredFile::new("/etc/a%b", "lgp two\n", 0o644)], &mut Vec::new(), None).unwrap();
