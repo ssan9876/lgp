@@ -475,7 +475,9 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 /// and writes only [`PENDING_BEFORE`], which refreshes never read. Nothing under
 /// the refresh lock takes it again (flock is per open file: that would wait
 /// forever); it is released before lgp.service starts, whose first refresh
-/// (`lgp update`) takes it.
+/// (`lgp update`) takes it. From its first change to its end it holds
+/// [`Steps`]: a SIGHUP does not stop it, and Ctrl-C or SIGTERM stop it only
+/// between two steps, with an error ([`crate::exit::Stopped`]) that says `lgp leave` undoes it.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let _joining = join_lock(sys, out)?;
     if let Some(cfg) = Config::load(sys)? {
@@ -957,7 +959,9 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
 /// failed join ([`leave_failed_join`]). A join or leave in progress is waited
 /// for first (the join lock, #142); the refresh lock is taken only after the
-/// password is read.
+/// password is read. From then on it holds [`Steps`]: a SIGHUP does not stop
+/// it, and Ctrl-C or SIGTERM stop it only before it puts back PAM, SSSD and
+/// join's files (a leave run again finishes it); a failed join's leave runs to the end.
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     // A join or leave in progress is waited for, all of it (#142): lgp.toml and
     // join's record are read under the join lock (only join and leave create or
