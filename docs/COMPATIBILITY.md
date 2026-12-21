@@ -224,7 +224,9 @@ the rest:
   before its first refresh. Stopped before it has asked for the password, join changed
   nothing but the packages it installed, and `lgp join` run again joins. Stopped before
   the first refresh, the computer is joined: join starts `lgp.service` without waiting
-  for it, and the service runs the first refresh. Stopped in between, the computer is
+  for it, and the service runs the first refresh (`systemctl status lgp.service` shows
+  it); if the service does not start, a `warning:` line names the error, and join still
+  stops with 130 or 143 and its line. Stopped in between, the computer is
   part way joined, and `lgp leave` puts it back.
 - Leave has one stop point, after it has reverted Group Policy and stopped
   `lgp.service`, before it puts back PAM, SSSD and join's files; stopped there, the

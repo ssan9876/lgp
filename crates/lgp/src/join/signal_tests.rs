@@ -346,15 +346,48 @@ fn sigint_ac3_before_refresh_alone() {
     let (_d, sys, fake) = joinable();
     fake.on_run("systemctl enable lgp.service", || raise(libc::SIGINT));
     let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
-    assert_eq!(
-        format!("{err:#}"),
-        "stopped by Ctrl-C (SIGINT) between two steps: this computer is joined; lgp.service runs the first refresh in the background \
-         (`lgp result` shows it once done)"
-    );
+    assert_eq!(format!("{err:#}"), JOINED_LINE);
     assert_eq!(Exit::of_error(&err), Exit::Interrupted);
     assert!(Config::load(&sys).unwrap().is_some(), "not joined");
     assert!(fake.ran("systemctl start --no-block lgp.service") && !fake.ran("systemctl start lgp.service"), "{:?}", fake.commands());
     println!("{CHECKED}");
+}
+
+/// Join's stop line once stopped just before its first refresh.
+const JOINED_LINE: &str = "stopped by Ctrl-C (SIGINT) between two steps: this computer is joined; lgp.service runs the first refresh in the \
+                           background (`systemctl status lgp.service` shows it, `lgp result` once done)";
+
+/// Review 2: when lgp.service does not start at that stop, join still stops
+/// by the signal with its joined line, after a warning that names the error.
+#[test]
+fn sigint_ac3_a_failed_start_at_the_last_stop_keeps_the_stop_and_its_line() {
+    let out = alone("sigint_ac3_failed_start_alone");
+    assert_eq!(out.status.signal(), Some(libc::SIGINT), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("lgp: {JOINED_LINE}\n")), "{}", text(&out));
+    assert!(
+        stdout.contains("    warning: lgp.service did not start (`systemctl start --no-block lgp.service` failed")
+            && stdout.contains("start it with `systemctl start lgp.service`\n"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+#[ignore = "run alone by sigint_ac3_a_failed_start_at_the_last_stop_keeps_the_stop_and_its_line"]
+fn sigint_ac3_failed_start_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    fake.on_run("systemctl enable lgp.service", || raise(libc::SIGINT));
+    fake.respond("systemctl start --no-block lgp.service", 1, "");
+    let mut out = Vec::new();
+    let err = join(&sys, &args(), &mut out).unwrap_err();
+    print!("{}", String::from_utf8(out).unwrap());
+    // As main prints it and ends on it.
+    println!("lgp: {err:#}");
+    Exit::of_error(&err).exit();
 }
 
 /// Once no stop point is left (join's first refresh, leave putting things
@@ -484,6 +517,16 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         unreleased.contains("no longer stop part way when an interactive ssh session drops, and Ctrl-C no longer cuts a step in half"),
         "no CHANGELOG entry"
     );
+    // As section 3 says them (review 2): join's first change, and the install's two limits.
+    for said in [
+        "for join, noting how PAM, NSS, SSSD and the keytab were in `join-before.json`, then the package install",
+        "up to 10 minutes for `apt-get update`, then 30 for the install",
+        "`systemctl status lgp.service` shows it; a warning says so if the service did not start",
+    ] {
+        assert!(unreleased.contains(said), "the CHANGELOG entry does not say {said:?}");
+    }
+    assert!(section3.contains("up to 10 minutes for `apt-get update`, then 30 for the install"));
+    assert!(section3.contains("if the service does not start, a `warning:` line names the error, and join still stops with 130 or 143"));
     let changelog = flat(changelog);
     for caveat in ["run a long join in `tmux`", "still sends SIGHUP"] {
         assert!(!changelog.contains(caveat), "the CHANGELOG still says {caveat:?}");

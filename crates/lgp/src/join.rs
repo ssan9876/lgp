@@ -169,7 +169,8 @@ const JOIN_NOT_YET: &str = "join changed nothing but the packages it installed; 
 /// What a join stopped after its record was saved leaves: leave undoes it from the record.
 const JOIN_PART_WAY: &str = "this computer is part way joined: `lgp leave` puts it back";
 /// What a join stopped just before its first refresh leaves.
-const JOINED_REFRESH_IN_BACKGROUND: &str = "this computer is joined; lgp.service runs the first refresh in the background (`lgp result` shows it once done)";
+const JOINED_REFRESH_IN_BACKGROUND: &str = "this computer is joined; lgp.service runs the first refresh in the background \
+                                            (`systemctl status lgp.service` shows it, `lgp result` once done)";
 /// What a leave stopped before it took SSSD and lgp out of PAM leaves.
 const LEAVE_PART_WAY: &str = "this computer is still joined, with lgp.service stopped and its Group Policy reverted (unless --keep-policy): \
                               run `lgp leave` again to finish";
@@ -679,7 +680,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // refresh to lgp.service without waiting for it. Past here the refresh,
     // once started, runs to its end, and so does join.
     if let Err(stop) = steps.check(JOINED_REFRESH_IN_BACKGROUND) {
-        sys.exec_ok(Cmd::new("systemctl").args(["start", "--no-block", "lgp.service"]))?;
+        // The stop and its line win over a failed start: the computer is joined
+        // either way, and the warning says what to run.
+        if let Err(e) = sys.exec_ok(Cmd::new("systemctl").args(["start", "--no-block", "lgp.service"])) {
+            say!(out, "    warning: lgp.service did not start ({e:#}): start it with `systemctl start lgp.service`");
+        }
         return Err(stop.into());
     }
     steps.no_stop_ahead();
