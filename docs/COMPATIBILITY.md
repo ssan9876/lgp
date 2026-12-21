@@ -201,14 +201,16 @@ what they cannot print and run to the end, exiting with their own code; their lo
 warnings still go to standard error. A closed standard error does not change the exit
 code either: the `lgp: <message>` line is dropped.
 
-Signals during `lgp join` and `lgp leave`. Each takes the refresh lock after its
-password prompt. Before that, leave has changed nothing, and join has only installed
-packages and noted how PAM, NSS, SSSD and the keytab were (`join-before.json`). Until
-then (join's package install and domain controller lookup, the password prompt, the wait
-for the lock) Ctrl-C (SIGINT), SIGTERM and a dropped terminal (an interactive ssh session
-that closed, which sends SIGHUP) end lgp at once, as before, and lgp passes Ctrl-C and
-SIGTERM on to the command running then (a package install); `lgp join` run again goes on
-from there. From the lock to the end:
+Signals during `lgp join` and `lgp leave`, from their first change to the computer to
+their end. Join's first change is noting how PAM, NSS, SSSD and the keytab were
+(`join-before.json`) and installing packages; leave changes nothing before the refresh
+lock, which it takes after its password prompt. Both let signals act at once while they
+wait with no step running: Ctrl-C (SIGINT), SIGTERM and a dropped terminal (an
+interactive ssh session that closed, which sends SIGHUP) end lgp at once during leave's
+password prompt and its wait for the refresh lock, as before, and during join's password
+prompt and its wait for the lock; there, on Ctrl-C or SIGTERM, lgp first says that join
+changed nothing but the packages it installed and that `lgp join` run again joins. Over
+the rest:
 
 - A dropped terminal does not stop them: they run to the end, the first refresh join
   starts included, and what they print is dropped; check the result with `lgp result`
@@ -218,11 +220,12 @@ from there. From the lock to the end:
   step finishes, and the command stops at the next stop point with exit code 130 or 143
   and a `lgp: stopped by ... between two steps: ...` line that says what is left. A step
   that fails meanwhile fails as before (exit 1). A second Ctrl-C changes nothing.
-- Join's stop points are between its steps, from before it creates the computer account
-  up to just before its first refresh. Stopped before the first refresh, the computer is
-  joined: join starts `lgp.service` without waiting for it, and the service runs the
-  first refresh. Stopped earlier, the computer is part way joined, and `lgp leave` puts
-  it back.
+- Join's stop points are between its steps, from after the package install up to just
+  before its first refresh. Stopped before it has asked for the password, join changed
+  nothing but the packages it installed, and `lgp join` run again joins. Stopped before
+  the first refresh, the computer is joined: join starts `lgp.service` without waiting
+  for it, and the service runs the first refresh. Stopped in between, the computer is
+  part way joined, and `lgp leave` puts it back.
 - Leave has one stop point, after it has reverted Group Policy and stopped
   `lgp.service`, before it puts back PAM, SSSD and join's files; stopped there, the
   computer is still joined, and `lgp leave` run again finishes it.
@@ -231,12 +234,14 @@ from there. From the lock to the end:
   lgp says `lgp: cannot stop now: this part runs to its end, then lgp exits with its
   result`, and the command exits with its own result (join's first refresh may take up
   to its 30-minute limit).
-- The wait for the running step can be as long as that step's time limit (`adcli join`:
-  180 s); some steps have no time limit of lgp's own (`systemctl`: enabling and
-  restarting SSSD, reloading systemd, enabling and stopping `lgp.service`).
+- The wait for the running step can be as long as that step's time limit (the package
+  install: up to 10 minutes for `apt-get update`, then 30 for the install; `adcli join`:
+  180 s); some steps have no
+  time limit of lgp's own (`systemctl`: enabling and restarting SSSD, reloading systemd,
+  enabling and stopping `lgp.service`).
 - The commands lgp runs (adcli, apt, dnf, systemctl) never get the terminal's Ctrl-C or
   hang-up: each runs in a process group of its own, which the terminal does not signal,
-  and lgp passes neither on from the lock to the end. The running command finishes.
+  and lgp passes neither on during join and leave. The running command finishes.
 
 ## 4. Machine-readable output
 

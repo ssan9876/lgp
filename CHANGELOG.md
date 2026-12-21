@@ -399,21 +399,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`lgp join` and `lgp leave` no longer stop part way when an interactive ssh session
   drops, and Ctrl-C no longer cuts a step in half**: the session's SIGHUP ended lgp where
   it was, which could leave a join half done (packages installed, keytab written, PAM or
-  SSSD half configured). From the refresh lock, taken after the password prompt, to
-  their end, the first refresh join starts included, both now ignore SIGHUP and run to
-  the end, dropping what they cannot print. Over that span Ctrl-C (SIGINT) and SIGTERM
-  let the step under way finish, which can take up to that step's time limit (`adcli
-  join`: 180 s; `systemctl` has none of lgp's), and stop the command at the next stop
-  point, with exit code 130 or 143 and a line saying what is left. Join stops between
-  its steps up to just before its first refresh: stopped there, the computer is joined
-  and `lgp.service` runs the first refresh; stopped earlier, `lgp leave` undoes the
-  join. Leave stops only once, before it puts back PAM, SSSD and join's files, and `lgp
-  leave` run again finishes it. With no stop point left (the first refresh, leave putting
-  things back, a failed join's leave), lgp says it cannot stop now and exits with the
-  command's own result. A second Ctrl-C changes nothing. The commands lgp runs never get
-  the terminal's Ctrl-C (each runs in a process group of its own), and lgp does not pass
-  it on over that span. Before the lock (the package install, the password prompt, the
-  wait for the lock) Ctrl-C and a dropped terminal still end lgp at once
+  SSSD half configured). From their first change to the computer (join's package
+  install) to their end, the first refresh join starts included, both now ignore SIGHUP
+  and run to the end, dropping what they cannot print. Over that span Ctrl-C (SIGINT)
+  and SIGTERM let the step under way finish, which can take up to that step's time limit
+  (the package install: 30 minutes; `adcli join`: 180 s; `systemctl` has none of
+  lgp's), and stop the command at the next stop point, with exit code 130 or 143 and a
+  line saying what is left. Join stops between its steps from after the package install
+  up to just before its first refresh: stopped there, the computer is joined and
+  `lgp.service` runs the first refresh; stopped after its record is saved, `lgp leave`
+  undoes the join; stopped before, only packages were installed. Leave stops only once,
+  before it puts back PAM, SSSD and join's files, and `lgp leave` run again finishes it.
+  With no stop point left (the first refresh, leave putting things back, a failed join's
+  leave), lgp says it cannot stop now and exits with the command's own result. A second
+  Ctrl-C changes nothing. The commands lgp runs never get the terminal's Ctrl-C (each
+  runs in a process group of its own), and lgp does not pass it on during join and
+  leave. While they wait with no step running (the password prompt, the wait for the
+  refresh lock) Ctrl-C and a dropped terminal still end lgp at once; join first says it
+  changed nothing but the packages it installed
   ([docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line)).
 - **A refresh that could not read the domain undid every domain GPO when the saved result
   was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
