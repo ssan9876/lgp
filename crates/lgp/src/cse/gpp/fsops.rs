@@ -1738,6 +1738,27 @@ mod tests {
         assert_eq!(made, vec!["/srv/c".to_string()]);
     }
 
+    /// A folder lgp made that is another user's by the time it is reopened was
+    /// replaced: the operation is refused and the folder is not handed back,
+    /// so removing the item never deletes it (AC4, AC5). (Root's folders are
+    /// always trusted, so this plays the swap only when not running as root.)
+    #[test]
+    fn a_made_folder_replaced_by_another_users_is_not_handed_back() {
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let (_d, sys, _) = testing::sys();
+        TRUSTED_FOR_TESTS.with(|t| t.set(Some(euid + 1)));
+        let fs = Fs::new(&sys, None);
+        TRUSTED_FOR_TESTS.with(|t| t.set(None));
+        let mut made = Vec::new();
+        let e = fs.mkdirs("/srv/x/y", 0o755, &mut made).unwrap_err();
+        assert!(refusal(&e).is_some_and(|r| r.contains("/srv was replaced by another user's folder")), "{e:#}");
+        assert_eq!(made, Vec::<String>::new());
+    }
+
     /// What an error says about the target: a failure before the first change
     /// is [`Unchanged`] (AC1, AC6), one after it or a time-out is not (AC3);
     /// folders made before a failure are handed back (AC4, AC5); a name too
