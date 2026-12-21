@@ -409,8 +409,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stop point, with exit code 130 or 143 and a line saying what is left. Join stops
   between its steps from after the package install up to just before its first refresh:
   stopped there, the computer is joined and `lgp.service` runs the first refresh
-  (`systemctl status lgp.service` shows it; a warning says so if the service did not
-  start); stopped after its record is saved, `lgp leave` undoes the join; stopped
+  (if systemctl cannot start it, a warning names the error; otherwise `systemctl status
+  lgp.service` shows how it went); stopped after its record is saved, `lgp leave` undoes the join; stopped
   before, only packages were installed. Leave stops only once,
   before it puts back PAM, SSSD and join's files, and `lgp leave` run again finishes it.
   With no stop point left (the first refresh, leave putting things back, a failed join's

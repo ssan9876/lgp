@@ -357,7 +357,7 @@ fn sigint_ac3_before_refresh_alone() {
 const JOINED_LINE: &str = "stopped by Ctrl-C (SIGINT) between two steps: this computer is joined; lgp.service runs the first refresh in the \
                            background (`systemctl status lgp.service` shows it, `lgp result` once done)";
 
-/// Review 2: when lgp.service does not start at that stop, join still stops
+/// Review 2: when systemctl cannot start lgp.service at that stop, join still stops
 /// by the signal with its joined line, after a warning that names the error.
 #[test]
 fn sigint_ac3_a_failed_start_at_the_last_stop_keeps_the_stop_and_its_line() {
@@ -521,12 +521,18 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     for said in [
         "for join, noting how PAM, NSS, SSSD and the keytab were in `join-before.json`, then the package install",
         "up to 10 minutes for `apt-get update`, then 30 for the install",
-        "`systemctl status lgp.service` shows it; a warning says so if the service did not start",
+        "if systemctl cannot start it, a warning names the error; otherwise `systemctl status lgp.service` shows how it went",
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG entry does not say {said:?}");
     }
     assert!(section3.contains("up to 10 minutes for `apt-get update`, then 30 for the install"));
-    assert!(section3.contains("if the service does not start, a `warning:` line names the error, and join still stops with 130 or 143"));
+    assert!(section3.contains(
+        "If systemctl cannot start it, a `warning:` line names the error; otherwise `systemctl status lgp.service` shows how it went. Either way join stops with 130 or 143"
+    ));
+    // Review 3: no promise of a warning for a refresh that fails after systemctl queued the start.
+    for loose in ["if the service does not start", "if the service did not start"] {
+        assert!(!section3.contains(loose) && !unreleased.contains(loose), "{loose:?}");
+    }
     let changelog = flat(changelog);
     for caveat in ["run a long join in `tmux`", "still sends SIGHUP"] {
         assert!(!changelog.contains(caveat), "the CHANGELOG still says {caveat:?}");
