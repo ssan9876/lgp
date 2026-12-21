@@ -126,6 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A managed path that was a link goes back as the link** (#171): Fedora's
+  `/etc/issue -> ../usr/lib/issue` stayed a regular file holding the vendor text after
+  the banner policy was removed, or after a sync that wrote it failed, so package updates
+  of `/usr/lib/issue` no longer showed. Writing the policy still replaces the link with a
+  file; a failed sync and a release now make the same link again (through a new name
+  renamed over the path, never writing through it), even when its target or its backup
+  is gone. `state.json` records the link in a new optional `link` field.
 - **Two managed files no longer share one backup** (#170): a backup's name is the path with
   each `/` made `%`, so `/etc/a/b` and `/etc/a%b` had the same one, and managing the
   second wrote its original over the first's; releasing either then put back the other
