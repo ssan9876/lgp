@@ -1689,20 +1689,26 @@ mod tests {
     #[test]
     fn backup_name_collision_a_failed_backup_write_leaves_no_partial_backup() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["state::tests::backup_name_collision_partial_write_alone", "--exact", "--ignored", "--test-threads=1"])
-            .env("LGP_TEST_PARTIAL_BACKUP", "1")
+            .args(["state::tests::backup_name_collision_partial_write_alone", "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(PARTIAL_BACKUP_ENV, "1")
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        // The marker, not only "1 passed": the child passes without checking when the variable is not set.
+        assert!(out.status.success() && stdout.contains(PARTIAL_BACKUP_CHECKED), "{stdout}\n{stderr}");
     }
+
+    /// Set for the child process the test above runs; without it the child checks nothing.
+    const PARTIAL_BACKUP_ENV: &str = "LGP_TEST_PARTIAL_BACKUP";
+    /// What the child prints once its checks have held.
+    const PARTIAL_BACKUP_CHECKED: &str = "partial-backup checks held";
 
     /// Run alone by the test above: it lowers this process's file size limit.
     #[test]
     #[ignore = "run alone, in its own process, by backup_name_collision_a_failed_backup_write_leaves_no_partial_backup"]
     fn backup_name_collision_partial_write_alone() {
-        if std::env::var_os("LGP_TEST_PARTIAL_BACKUP").is_none() {
+        if std::env::var_os(PARTIAL_BACKUP_ENV).is_none() {
             return;
         }
         let (_d, sys, _) = testing::sys();
@@ -1722,6 +1728,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).is_err(), "the partial backup is removed");
         assert!(st.files.is_empty());
         assert_eq!(std::fs::read(sys.path("/etc/x")).unwrap(), vec![b'x'; 8192]);
+        println!("{PARTIAL_BACKUP_CHECKED}");
     }
 
     /// backup-name-collision AC4: the state an older lgp wrote names its
