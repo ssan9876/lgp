@@ -22,7 +22,7 @@
 //!
 //! In User Configuration every operation runs as the user.
 
-use super::fsops::{refusal, refused, skip_refusals, DeleteOptions, Fs, Kind};
+use super::fsops::{may_have_changed, refused, skip_refusals, DeleteOptions, Fs, Kind};
 use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::cse::{Cse, CseCtx, Outcome};
@@ -65,11 +65,13 @@ impl FoldersHandler {
         }
         match fs.meta(&resolved)? {
             None => {
-                let created = fs.mkdirs(&resolved, 0o755)?;
-                // Recorded before the mode is set: if that fails, removing the item still deletes them.
+                let mut made = Vec::new();
+                let r = fs.mkdirs(&resolved, 0o755, &mut made);
+                // Recorded whatever the outcome, and before the mode is set: removing the item deletes them.
                 if track {
-                    record.created.extend(created.into_iter().filter(|c| !record.created.contains(c)).collect::<Vec<_>>());
+                    record.created.extend(made.into_iter().filter(|c| !record.created.contains(c)).collect::<Vec<_>>());
                 }
+                r?;
                 ctx.changes.push(format!("created {resolved}"));
                 if ro {
                     fs.chmod(&resolved, 0o555)?;
@@ -92,8 +94,8 @@ impl FoldersHandler {
                         record.moded = Some((resolved.clone(), m.mode));
                     }
                     if let Err(e) = fs.chmod(&resolved, mode) {
-                        // A refused change was never made: removing the item must not undo it.
-                        if recorded && refusal(&e).is_some() {
+                        // A change refused or failed before it was made: removing the item must not undo it.
+                        if recorded && !may_have_changed(&e) {
                             record.moded = None;
                         }
                         return Err(e);
@@ -461,6 +463,59 @@ mod tests {
         assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
         assert!(!h.sys.path("/srv/drop/new").exists(), "the folders it created are gone");
         assert!(h.sys.path("/srv/drop").is_dir());
+    }
+
+    fn recorded(h: &Harness) -> Vec<FolderRecord> {
+        let st: crate::cse::gpp::Records<FolderRecord> = h.state.cse_get("gpp-folders").unwrap();
+        st.items.values().map(|r| r.record.clone()).collect()
+    }
+
+    /// AC4: a Folder Create whose last name is too long for any entry fails
+    /// after making the folders before it: they are recorded, and removing the
+    /// item deletes them.
+    #[test]
+    fn ac4_folders_made_before_a_failed_create_are_recorded() {
+        let mut h = Harness::new();
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        let path = format!("/srv/new/{}", "n".repeat(256));
+        gpo(&mut h, "G", "Machine", FILE, &folders_xml(&[folder("1", &path, "C", RP, ATTRS)]));
+        let r = h.run(&Folders);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert!(h.sys.path("/srv/new").is_dir());
+        let created: Vec<String> = recorded(&h).into_iter().flat_map(|r| r.created).collect();
+        assert_eq!(created, vec!["/srv/new".to_string()]);
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Folders);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert!(!h.sys.path("/srv/new").exists(), "the folder it made is gone");
+        assert!(h.sys.path("/srv").is_dir());
+    }
+
+    /// AC6: an Update whose mode change fails before it is made (not a
+    /// refusal; injected, since the test may run as root) records no old
+    /// mode, and removing the item leaves the mode the admin set meanwhile.
+    #[test]
+    fn ac6_a_mode_change_that_fails_before_it_is_made_records_no_mode() {
+        use crate::cse::gpp::fsops::{Fault, FAULT_FOR_TESTS};
+        let mut h = Harness::new();
+        std::fs::create_dir_all(h.sys.path("/srv/existing")).unwrap();
+        std::fs::set_permissions(h.sys.path("/srv/existing"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &folders_xml(&[folder("1", "/srv/existing", "U", RP, r#"readOnly="1" archive="0" hidden="0""#)]));
+        FAULT_FOR_TESTS.with(|f| *f.borrow_mut() = Some((Fault::BeforeChange, "/srv/existing".into())));
+        let r = h.run(&Folders);
+        FAULT_FOR_TESTS.with(|f| *f.borrow_mut() = None);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("cannot set the mode of /srv/existing")), "{:?}", r.items);
+        assert_eq!(mode(&h, "/srv/existing"), 0o755);
+        assert!(recorded(&h).iter().all(|r| r.moded.is_none()), "{:?}", recorded(&h));
+
+        std::fs::set_permissions(h.sys.path("/srv/existing"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        h.gpo_dirs.clear();
+        let r = h.run(&Folders);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(mode(&h, "/srv/existing"), 0o700, "lgp never changed it");
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
     }
 
     #[test]

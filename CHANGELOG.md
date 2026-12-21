@@ -126,6 +126,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A managed path that was a link goes back as the link** (#171): Fedora's
+  `/etc/issue -> ../usr/lib/issue` stayed a regular file holding the vendor text after
+  the banner policy was removed, or after a sync that wrote it failed, so package updates
+  of `/usr/lib/issue` no longer showed. Writing the policy still replaces the link with a
+  file; a failed sync and a release now make the same link again (through a new name
+  renamed over the path, never writing through it), even when its target or its backup
+  is gone. `state.json` records the link in a new optional `link` field.
+- **Two managed files no longer share one backup** (#170): a backup's name is the path with
+  each `/` made `%`, so `/etc/a/b` and `/etc/a%b` had the same one, and managing the
+  second wrote its original over the first's; releasing either then put back the other
+  file's original. A new backup now takes the first of that name, `~1`, `~2`, ... that
+  no file, folder or record has, and is never written over. Backups made before keep
+  their names.
 - **`lgp result` shows an enum value the policy does not define as stored** (#172): when
   Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
   `values`, `lgp result -v` and the HTML report showed the element's default, such as
@@ -145,6 +158,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through a write still keeps its record, so removal cleans up after it. Folders a
   read-only Folder item created are recorded even when setting their mode then fails,
   so removing the item deletes them.
+- **Files, Shortcuts and Folders preferences: removing an item after a failed apply undoes
+  only what the apply did**: a write or mode change that failed before it changed
+  anything (for example a folder lgp could not write to at the time) now records
+  nothing and keeps no backup, so removing the item later leaves a file someone else put
+  there. Folders made before a write or a Folder item failed are recorded, so removing the
+  item deletes them. A record of a path whose name is too long to exist is removed without
+  an error.
 - **Files and Shortcuts preferences: temporary names are unique per write**: a write
   went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
   `.lgp-tmp` for a long name) and first removed any file that had that name, so a file

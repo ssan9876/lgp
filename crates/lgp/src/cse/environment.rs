@@ -279,7 +279,7 @@ mod tests {
         install(&h.sys, "systemctl");
         // What an older lgp left: its file, managed by this CSE.
         h.put(OLD_ENVIRONMENT_D, "PATH=\"/old\"\n");
-        h.state.files.insert(OLD_ENVIRONMENT_D.into(), crate::state::ManagedFile { owner: Environment.id().into(), backup: None });
+        h.state.files.insert(OLD_ENVIRONMENT_D.into(), crate::state::ManagedFile { owner: Environment.id().into(), backup: None, link: None });
         h.enable("EnvironmentVariables", &[("Variables", Val::Pairs(&[("COMPANY", "Acme")]))]);
         h.run(&Environment);
         assert!(h.file(OLD_ENVIRONMENT_D).is_none() && !h.state.files.contains_key(OLD_ENVIRONMENT_D));

@@ -654,7 +654,7 @@ const SELINUX_XATTR: &[u8] = b"security.selinux\0";
 /// written next to its target gets the directory's default type (etc_t for
 /// /etc/krb5.conf instead of krb5_conf_t, which SSSD is then denied). True if
 /// `path` existed and had a label; a no-op without SELinux.
-fn copy_selinux_label(path: &Path, tmp: &Path) -> bool {
+pub(crate) fn copy_selinux_label(path: &Path, tmp: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let (Ok(src), Ok(dst)) = (std::ffi::CString::new(path.as_os_str().as_bytes()), std::ffi::CString::new(tmp.as_os_str().as_bytes())) else {
         return false;
@@ -672,7 +672,7 @@ fn copy_selinux_label(path: &Path, tmp: &Path) -> bool {
 
 /// A new file gets the type the policy names for its path (restorecon), as
 /// a package would. Best effort: only when SELinux is on and restorecon exists.
-fn restore_selinux_label(path: &Path) {
+pub(crate) fn restore_selinux_label(path: &Path) {
     if Path::new("/sys/fs/selinux/enforce").exists() && Path::new("/usr/sbin/restorecon").exists() {
         let _ = std::process::Command::new("/usr/sbin/restorecon").arg(path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }

@@ -29,7 +29,7 @@
 //! owner) and restores a mode it changed. In User Configuration every file
 //! operation runs as the user.
 
-use super::fsops::{has_wildcard, other_links, refusal, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
+use super::fsops::{has_wildcard, may_have_changed, other_links, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
 use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
 use crate::config::Config;
@@ -77,6 +77,18 @@ pub struct FileRecord {
     /// Folders created for them, outermost first.
     #[serde(default)]
     pub dirs: Vec<String>,
+}
+
+impl FileRecord {
+    /// Records folders made for the files, each once (a folder removed and made
+    /// again by a later refresh is the same entry).
+    fn add_dirs(&mut self, made: Vec<String>) {
+        for d in made {
+            if !self.dirs.contains(&d) {
+                self.dirs.push(d);
+            }
+        }
+    }
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -135,12 +147,13 @@ thread_local! {
 }
 
 /// Passes on the result of the change [`put_file`] recorded from
-/// `record.files[pushed..]`. A refused change was never made, so its record
-/// (and backup) is dropped: removing the item must not undo what lgp did not
-/// do. Any other error keeps the record, since a write may have stopped
-/// partway and removing the item cleans up after it.
-fn unrecord_refused<T>(sys: &Sys, record: &mut FileRecord, pushed: usize, r: Result<T>) -> Result<T> {
-    if r.as_ref().is_err_and(|e| refusal(e).is_some()) {
+/// `record.files[pushed..]`. A change that was refused or failed before the
+/// file operations changed anything was never made, so its record (and
+/// backup) is dropped: removing the item must not undo what lgp did not do.
+/// An error after the first change keeps the record, since a write may have
+/// stopped partway and removing the item cleans up after it.
+fn unrecord_unchanged<T>(sys: &Sys, record: &mut FileRecord, pushed: usize, r: Result<T>) -> Result<T> {
+    if r.as_ref().is_err_and(|e| !may_have_changed(e)) {
         for w in record.files.drain(pushed..) {
             if let Some(b) = w.backup {
                 let _ = sys.remove_file(b);
@@ -151,9 +164,10 @@ fn unrecord_refused<T>(sys: &Sys, record: &mut FileRecord, pushed: usize, r: Res
 }
 
 /// Makes `path` hold `content` (or, with `None`, only sets its mode), and,
-/// with `track`, records what was there. `new_mode` is for a new file.
-/// `Ok(Some(why))`: refused by a path rule. A change the file operations
-/// refuse (an `Err` with a [`super::fsops::Refusal`]) leaves no record.
+/// with `track`, records what was there and the folders it made (also when
+/// the write fails). `new_mode` is for a new file. `Ok(Some(why))`: refused
+/// by a path rule. A change the file operations refuse or fail before making
+/// ([`super::fsops::may_have_changed`]) leaves no record.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_file(
     ctx: &mut CseCtx,
@@ -180,7 +194,7 @@ pub(crate) fn put_file(
         Some(_) => return Ok(Some(format!("{resolved} exists and is not a regular file; it is left as it is"))),
     };
     let known = record.files.iter().any(|w| w.path == resolved);
-    // What this call records starts here (see `unrecord_refused`).
+    // What this call records starts here (see `unrecord_unchanged`).
     let pushed = record.files.len();
     #[cfg(test)]
     if let Some(f) = BEFORE_CHANGE_FOR_TESTS.with(|h| h.borrow_mut().take()) {
@@ -205,16 +219,26 @@ pub(crate) fn put_file(
                 });
             }
             let owner = if fs.user.is_none() { Some((meta.uid, meta.gid)) } else { None };
-            unrecord_refused(ctx.sys, record, pushed, fs.write(&resolved, bytes, mode, owner))?;
+            let mut made = Vec::new();
+            let r = fs.write(&resolved, bytes, mode, owner, &mut made);
+            if track {
+                record.add_dirs(made);
+            }
+            unrecord_unchanged(ctx.sys, record, pushed, r)?;
             ctx.changes.push(format!("replaced {resolved}"));
         }
         (Some(bytes), None) => {
             if track && !known {
                 record.files.push(Written { path: resolved.clone(), created: true, ..Default::default() });
             }
-            let dirs = unrecord_refused(ctx.sys, record, pushed, fs.write(&resolved, bytes, mode_for(new_mode, read_only), None))?;
+            let mut made = Vec::new();
+            let r = fs.write(&resolved, bytes, mode_for(new_mode, read_only), None, &mut made);
+            // The folders it made are recorded whatever the outcome: removing the item deletes them.
             if track {
-                record.dirs.extend(dirs);
+                record.add_dirs(made);
+            }
+            unrecord_unchanged(ctx.sys, record, pushed, r)?;
+            if track {
                 let dir = fs.dir_id(split(&resolved)?.0)?;
                 if let Some(w) = record.files.iter_mut().find(|w| w.path == resolved && w.created && w.dir.is_none()) {
                     w.dir = dir;
@@ -229,7 +253,7 @@ pub(crate) fn put_file(
                     let dir = fs.dir_id(split(&resolved)?.0)?;
                     record.files.push(Written { path: resolved.clone(), created: false, backup: None, mode: Some(meta.mode), owner: None, dir });
                 }
-                unrecord_refused(ctx.sys, record, pushed, fs.chmod(&resolved, mode))?;
+                unrecord_unchanged(ctx.sys, record, pushed, fs.chmod(&resolved, mode))?;
                 ctx.changes.push(format!("set the mode of {resolved} to {mode:o}"));
             }
         }
@@ -267,7 +291,7 @@ pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Re
             match ctx.sys.read_opt(b)? {
                 Some(bytes) => {
                     let owner = w.owner.filter(|_| fs.user.is_none());
-                    fs.write(&w.path, &bytes, w.mode.unwrap_or(0o644), owner)?;
+                    fs.write(&w.path, &bytes, w.mode.unwrap_or(0o644), owner, &mut Vec::new())?;
                     ctx.sys.remove_file(b)?;
                     ctx.changes.push(format!("restored the original {}", w.path));
                 }
@@ -601,6 +625,7 @@ impl Cse for FilesUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cse::gpp::fsops::{Fault, FAULT_FOR_TESTS};
     use crate::cse::gpp::vars::testing::{gpo, jdoe};
     use crate::cse::gpp::{ItemOutcome, Records};
     use crate::cse::testing::Harness;
@@ -1210,10 +1235,147 @@ mod tests {
         assert!(r.changes.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.changes, r.warnings);
     }
 
-    /// An error that is not a refusal keeps what was recorded: the write may
-    /// have stopped partway, and removing the item is what cleans up after it.
+    fn recorded_dirs(h: &Harness) -> Vec<String> {
+        let st: Records<FileRecord> = h.state.cse_get("gpp-files").unwrap();
+        st.items.values().flat_map(|r| r.record.dirs.clone()).collect()
+    }
+
+    fn backups(h: &Harness) -> usize {
+        std::fs::read_dir(h.sys.path(GPP_BACKUP_DIR)).map(|d| d.count()).unwrap_or(0)
+    }
+
+    /// Injects a failure into the file operations on `path` (as errors show it) until [`no_fault`].
+    fn fault(at: Fault, path: &str) {
+        FAULT_FOR_TESTS.with(|f| *f.borrow_mut() = Some((at, path.to_owned())));
+    }
+
+    fn no_fault() {
+        FAULT_FOR_TESTS.with(|f| *f.borrow_mut() = None);
+    }
+
+    /// Makes `dir` a folder lgp cannot write to (mode 0555). Root may write
+    /// there anyway, so as root the same failure is injected at the first
+    /// change of `path`.
+    fn not_writable(h: &Harness, dir: &str, path: &str) {
+        chmod(h, dir, 0o555);
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            fault(Fault::BeforeChange, path);
+        }
+    }
+
+    /// AC1 (the review's probe): a new file in a folder lgp cannot write to at
+    /// the time fails before anything is written, so nothing is recorded; once
+    /// the admin puts their own file there, removing the item leaves it.
     #[test]
-    fn an_error_other_than_a_refusal_keeps_the_record() {
+    fn ac1_a_new_file_that_fails_before_it_is_written_leaves_no_record() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv/ro")).unwrap();
+        not_writable(&h, "/srv/ro", "/srv/ro/app.conf");
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/ro/app.conf", "U", RP, "")]));
+        let r = h.run(&Files);
+        no_fault();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("Permission denied")), "{:?}", r.items);
+        assert!(h.file("/srv/ro/app.conf").is_none());
+        assert_eq!(recorded_files(&h), vec![], "nothing was written, so nothing is recorded");
+
+        chmod(&h, "/srv/ro", 0o755);
+        h.put("/srv/ro/app.conf", "the admin's own");
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(h.file("/srv/ro/app.conf").as_deref(), Some("the admin's own"));
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+    }
+
+    /// AC2: a Replace that read and backed up the file, then failed before the
+    /// write, keeps no backup and records no mode; removing the item leaves
+    /// the file's later content and mode.
+    #[test]
+    fn ac2_a_replace_that_fails_before_the_write_keeps_no_backup_or_mode() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        h.put("/srv/ro/app.conf", "original");
+        chmod(&h, "/srv/ro/app.conf", 0o640);
+        not_writable(&h, "/srv/ro", "/srv/ro/app.conf");
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/ro/app.conf", "R", RP, "")]));
+        let r = h.run(&Files);
+        no_fault();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert_eq!((h.file("/srv/ro/app.conf").as_deref(), mode(&h, "/srv/ro/app.conf")), (Some("original"), 0o640));
+        assert_eq!(recorded_files(&h), vec![], "no mode or owner recorded");
+        assert_eq!(backups(&h), 0, "no backup kept");
+
+        chmod(&h, "/srv/ro", 0o755);
+        h.put("/srv/ro/app.conf", "edited locally");
+        chmod(&h, "/srv/ro/app.conf", 0o600);
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!((h.file("/srv/ro/app.conf").as_deref(), mode(&h, "/srv/ro/app.conf")), (Some("edited locally"), 0o600));
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+    }
+
+    /// AC3: an error after the first change keeps the record, since the file
+    /// may be there; removing the item deletes it. In a folder lgp trusts the
+    /// first change is the rename; in a sticky one others can write to, the
+    /// file created in place.
+    #[test]
+    fn ac3_an_error_after_the_first_change_keeps_the_record() {
+        for (dir, dir_mode) in [("/srv/d", 0o755), ("/srv/shared", 0o1777)] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path(dir)).unwrap();
+            chmod(&h, dir, dir_mode);
+            let path = format!("{dir}/app.conf");
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, &path, "U", RP, "")]));
+            fault(Fault::AfterChange, &path);
+            let r = h.run(&Files);
+            no_fault();
+            assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{dir}: {:?}", r.items);
+            assert!(h.file(&path).is_some(), "{dir}: the file is there");
+            let files = recorded_files(&h);
+            assert!(files.len() == 1 && files[0].created && files[0].path == path, "{dir}: {files:?}");
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{dir}: {:?}", r.items);
+            assert!(h.file(&path).is_none(), "{dir}: removing the item deletes it");
+        }
+    }
+
+    /// AC5: a new file whose name is too long for any entry: the folders made
+    /// for it before the write failed are recorded, the file is not (it was
+    /// never written), and removing the item deletes the folders.
+    #[test]
+    fn ac5_folders_made_before_a_failed_write_are_recorded() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        let path = format!("/srv/new/sub/{}", "n".repeat(256));
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, &path, "U", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert!(r.items[0].detail.as_deref().is_some_and(|d| d.contains("too long")), "{:?}", r.items);
+        assert!(h.sys.path("/srv/new/sub").is_dir());
+        assert_eq!(recorded_dirs(&h), vec!["/srv/new".to_string(), "/srv/new/sub".into()]);
+        assert_eq!(recorded_files(&h), vec![], "the file was never written");
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert!(!h.sys.path("/srv/new").exists(), "the folders it made are gone");
+        assert!(h.sys.path("/srv").is_dir());
+        assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+    }
+
+    /// AC1: a folder appeared at the target between lgp's look and its write:
+    /// the write fails before changing anything, so nothing is recorded, and
+    /// removing the item leaves the file put there later.
+    #[test]
+    fn ac1_a_folder_at_the_target_leaves_no_record() {
         let mut h = Harness::new();
         serve(&h, &[("app.conf", "from gpo")]);
         std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
@@ -1222,14 +1384,67 @@ mod tests {
         before_change(move || std::fs::create_dir(appears).unwrap());
         let r = h.run(&Files);
         assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
-        let files = recorded_files(&h);
-        assert_eq!(files.len(), 1, "{files:?}");
-        assert!(files[0].created && files[0].path == "/srv/app.conf", "{files:?}");
+        assert_eq!(recorded_files(&h), vec![], "nothing was written, so nothing is recorded");
+
+        std::fs::remove_dir(h.sys.path("/srv/app.conf")).unwrap();
+        h.put("/srv/app.conf", "someone else's");
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(h.file("/srv/app.conf").as_deref(), Some("someone else's"));
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
     }
 
-    /// A refusal is found under the context the file operations add on the
-    /// way up: what this call recorded goes with its backup, and an earlier
-    /// record stays. Another error under the same context keeps both.
+    /// AC5: the same folders made again by a later failed refresh (they were
+    /// removed meanwhile) are recorded once.
+    #[test]
+    fn ac5_folders_made_by_two_failed_refreshes_are_recorded_once() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        let path = format!("/srv/new/sub/{}", "n".repeat(256));
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, &path, "U", RP, "")]));
+        for _ in 0..2 {
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+            assert!(h.sys.path("/srv/new/sub").is_dir());
+            assert_eq!(recorded_dirs(&h), vec!["/srv/new".to_string(), "/srv/new/sub".into()]);
+            std::fs::remove_dir_all(h.sys.path("/srv/new")).unwrap();
+        }
+    }
+
+    /// AC7: records an older lgp kept of paths whose names are too long for
+    /// any entry (the file, or a folder on the way to it) are removed without
+    /// error: such a path cannot be there.
+    #[test]
+    fn ac7_a_record_of_a_name_too_long_is_removed() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv/new/sub")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/app.conf", "U", RP, "")]));
+        h.run(&Files);
+        let long = "n".repeat(256);
+        let mut st: Records<FileRecord> = h.state.cse_get("gpp-files").unwrap();
+        for r in st.items.values_mut() {
+            r.record.files = [format!("/srv/new/sub/{long}"), format!("/srv/{long}/f")]
+                .into_iter()
+                .map(|path| Written { path, created: true, ..Default::default() })
+                .collect();
+        }
+        h.state.cse_set("gpp-files", &st);
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+        assert!(h.sys.path("/srv/new/sub").is_dir());
+    }
+
+    /// A refusal, or an error before the first change (AC1), is found under
+    /// the context the file operations add on the way up: what this call
+    /// recorded goes with its backup, and an earlier record stays. Another
+    /// error under the same context (AC3) keeps both.
     #[test]
     fn a_refusal_under_context_still_drops_this_calls_record() {
         let h = Harness::new();
@@ -1240,16 +1455,18 @@ mod tests {
             (Written { path: "/srv/b".into(), backup: Some(backup.clone()), mode: Some(0o644), ..Default::default() }, backup)
         };
         let refused = || anyhow::Error::new(crate::cse::gpp::fsops::Refusal { why: "refused: test".into(), other_links: false });
+        let failed_early = || crate::cse::gpp::fsops::unchanged::<()>(Err(anyhow::anyhow!("Permission denied"))).unwrap_err();
 
-        for layers in [1, 2] {
+        for (layers, was_refused) in [(1, true), (2, true), (1, false), (2, false)] {
             let (w, backup) = this_call(&h);
             let mut record = FileRecord { target: "/srv".into(), files: vec![earlier.clone(), w], dirs: vec![] };
-            let mut e = refused().context("cannot write /srv/b");
+            let mut e = (if was_refused { refused() } else { failed_early() }).context("cannot write /srv/b");
             if layers == 2 {
                 e = e.context("outer");
             }
+            assert!(!may_have_changed(&e), "{e:#}");
             let r: Result<()> = Err(e);
-            assert!(unrecord_refused(&h.sys, &mut record, 1, r).is_err());
+            assert!(unrecord_unchanged(&h.sys, &mut record, 1, r).is_err());
             assert_eq!(record.files, vec![earlier.clone()], "{layers} layer(s) of context");
             assert!(h.file(&backup).is_none(), "the backup goes too");
         }
@@ -1257,7 +1474,7 @@ mod tests {
         let (w, backup) = this_call(&h);
         let mut record = FileRecord { target: "/srv".into(), files: vec![earlier.clone(), w.clone()], dirs: vec![] };
         let r: Result<()> = Err(anyhow::anyhow!("no space left on device").context("cannot write /srv/b"));
-        assert!(unrecord_refused(&h.sys, &mut record, 1, r).is_err());
+        assert!(unrecord_unchanged(&h.sys, &mut record, 1, r).is_err());
         assert_eq!(record.files, vec![earlier, w]);
         assert_eq!(h.file(&backup).as_deref(), Some("old"));
     }
