@@ -161,7 +161,7 @@ fn sigint_ac3_alone() {
     let mut out = Vec::new();
     let err = join(&sys, &args(), &mut out).unwrap_err();
     let out = String::from_utf8(out).unwrap();
-    assert_eq!(format!("{err:#}"), "lgp join stopped by Ctrl-C (SIGINT) between two of its steps: this computer is part way joined: `lgp leave` puts it back");
+    assert_eq!(format!("{err:#}"), "stopped by Ctrl-C (SIGINT) between two steps: this computer is part way joined: `lgp leave` puts it back");
     assert_eq!((Exit::of_error(&err), Exit::of_error(&err).code()), (Exit::Interrupted, 130));
     assert!(out.ends_with("==> Creating computer account LGP-UBU24$\n"), "the next step started: {out}");
     assert_eq!(read(&sys, "/etc/krb5.keytab"), b"the computer account's whole key", "adcli's step was cut");
@@ -223,7 +223,7 @@ fn sigint_ac3_leave_alone() {
     let out = String::from_utf8(out).unwrap();
     assert_eq!(
         format!("{err:#}"),
-        "lgp leave stopped by Ctrl-C (SIGINT) between two of its steps: this computer is still joined, with lgp.service stopped and its \
+        "stopped by Ctrl-C (SIGINT) between two steps: this computer is still joined, with lgp.service stopped and its \
          Group Policy reverted (unless --keep-policy): run `lgp leave` again to finish"
     );
     assert_eq!(Exit::of_error(&err), Exit::Interrupted);

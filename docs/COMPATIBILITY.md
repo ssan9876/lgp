@@ -206,14 +206,15 @@ stop `lgp join` or `lgp leave` once they have begun to change the computer: they
 the end, the first refresh join starts included, and what they print is dropped; check
 the result with `lgp result` or the journal. Ctrl-C (SIGINT) and SIGTERM never stop them
 in the middle of a step (a file half written): the step finishes, and the command then
-stops with exit code 130 or 143 and a `lgp: ... stopped by ... between two of its steps`
-line that says what is left. A join stopped after the password prompt is part way
-joined, and `lgp leave` puts it back (one stopped before it changed nothing but the
-packages it installed); a leave stops only before it puts back PAM, SSSD and join's files, and `lgp
-leave` run again finishes it. A second Ctrl-C changes nothing; a Ctrl-C at the password
-prompt ends lgp there, as before. The commands lgp runs (adcli, apt, dnf, systemctl) run
-in process groups of their own, so neither signal reaches them from the terminal, and
-lgp does not pass them on during join and leave.
+stops with exit code 130 or 143 and a `lgp: stopped by ... between two steps: ...` line
+that says what is left. A join stopped after the password prompt is part way joined,
+and `lgp leave` puts it back (one stopped before it changed nothing but the packages it
+installed); a leave stops only before it puts back PAM, SSSD and join's files, and `lgp
+leave` run again finishes it. A step that fails meanwhile fails as before (exit 1). A
+second Ctrl-C changes nothing; a Ctrl-C at the password prompt ends lgp there, as
+before. The commands lgp runs (adcli, apt, dnf, systemctl) run in process groups of
+their own, so neither signal reaches them from the terminal, and lgp does not pass them
+on during join and leave: the step's command finishes.
 
 ## 4. Machine-readable output
 

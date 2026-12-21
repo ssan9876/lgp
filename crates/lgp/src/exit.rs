@@ -77,7 +77,7 @@ impl Exit {
     }
 }
 
-/// Why `lgp join` or `lgp leave` stopped between two of its steps: a SIGINT or
+/// Why `lgp join` or `lgp leave` stopped between two steps: a SIGINT or
 /// SIGTERM came during the step before. `main` prints it as any error and ends
 /// with its [`Exit`].
 #[derive(Debug)]
@@ -85,19 +85,18 @@ pub struct Stopped {
     pub exit: Exit,
     /// What the computer is left with, and what puts it right.
     pub left: &'static str,
-    pub command: &'static str,
 }
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let by = if self.exit == Exit::Terminated { "SIGTERM" } else { "Ctrl-C (SIGINT)" };
-        write!(f, "{} stopped by {by} between two of its steps: {}", self.command, self.left)
+        write!(f, "stopped by {by} between two steps: {}", self.left)
     }
 }
 
 impl std::error::Error for Stopped {}
 
-/// The signals [`Steps`] holds: SIGHUP is let pass, SIGINT and SIGTERM wait for the step's end.
+/// The signals [`Steps`] holds: SIGHUP does nothing, SIGINT and SIGTERM wait for the step's end.
 const HELD: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
 
 /// The SIGINT or SIGTERM that came while a [`Steps`] was held (0: none).
@@ -147,13 +146,13 @@ impl Steps {
 
     /// Err([`Stopped`]) when a SIGINT or SIGTERM came since [`Steps::hold`]:
     /// the command stops here. `left` says what the computer is left with.
-    pub fn check(&self, command: &'static str, left: &'static str) -> Result<(), Stopped> {
+    pub fn check(&self, left: &'static str) -> Result<(), Stopped> {
         let exit = match STOP.load(std::sync::atomic::Ordering::SeqCst) {
             0 => return Ok(()),
             libc::SIGTERM => Exit::Terminated,
             _ => Exit::Interrupted,
         };
-        Err(Stopped { exit, command, left })
+        Err(Stopped { exit, left })
     }
 
     /// Runs `prompt` (the password prompt, which changes nothing) with SIGINT
