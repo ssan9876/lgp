@@ -61,7 +61,9 @@ mod tests {
 
     /// Fedora ships `/etc/issue -> ../usr/lib/issue` (and issue.net): the
     /// banner replaces the links with files, the Motd in the same refresh
-    /// applies, and removing the policy restores the text, not the vendor file.
+    /// applies, and removing the policy puts the links back (putback-symlink
+    /// AC2, #171), so a package update of the vendor files shows again. The
+    /// vendor files are never written.
     #[test]
     fn symlinked_issue_files_as_on_fedora_are_replaced() {
         let mut h = Harness::new();
@@ -80,8 +82,13 @@ mod tests {
         assert!(std::fs::symlink_metadata(h.sys.path("/etc/issue")).unwrap().is_file());
         assert_eq!(h.file("/usr/lib/issue").unwrap(), "\\S\nKernel \\r on \\m\n", "the vendor file is untouched");
         h.clear();
-        h.run(&Messages);
-        assert_eq!(h.file("/etc/issue").unwrap(), "\\S\nKernel \\r on \\m\n");
-        assert_eq!(h.file("/etc/issue.net").unwrap(), "\\S\n");
+        let r = h.run(&Messages);
+        assert_eq!(r.status, crate::cse::CseStatus::Ok, "{r:?}");
+        for f in ["issue", "issue.net"] {
+            let link = std::fs::read_link(h.sys.path(format!("/etc/{f}"))).unwrap_or_else(|e| panic!("/etc/{f} is a link again: {e}"));
+            assert_eq!(link, std::path::Path::new(&format!("../usr/lib/{f}")));
+        }
+        assert_eq!(h.file("/usr/lib/issue").unwrap(), "\\S\nKernel \\r on \\m\n", "the vendor file is untouched");
+        assert_eq!(h.file("/usr/lib/issue.net").unwrap(), "\\S\n");
     }
 }
