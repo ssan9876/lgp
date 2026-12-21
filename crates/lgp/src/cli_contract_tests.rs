@@ -122,6 +122,8 @@ fn cli_contract_ac1_parse_errors_exit_with_clap_codes() {
         assert_eq!(exit.code(), e.exit_code(), "{argv:?}: clap's own code");
     }
     assert_eq!((Exit::Success.code(), Exit::Failed.code(), Exit::RefreshErrors.code(), Exit::Usage.code()), (0, 1, 1, 2));
+    // join-leave-sighup: a shell's codes for the signals (128 + n).
+    assert_eq!((Exit::Interrupted.code(), Exit::Terminated.code()), (130, 143));
 }
 
 /// Each place in `code` that picks an exit code itself.

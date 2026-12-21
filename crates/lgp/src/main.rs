@@ -224,7 +224,8 @@ fn result_json(sys: &Sys, user: Option<&str>) -> Result<String> {
     Ok(serde_json::to_string_pretty(&rsop::load_required(sys, user)?)?)
 }
 
-/// Runs the command; an error is [`Exit::Failed`] (`main` prints it).
+/// Runs the command; an error is [`Exit::Failed`] (`main` prints it), or a
+/// join or leave stopped by a signal ([`exit::Stopped`]).
 fn run(cli: Cli) -> Result<Exit> {
     let dry = matches!(cli.command, Command::Update { dry_run: true, .. });
     let sys = match &cli.root {
@@ -370,7 +371,7 @@ fn main() {
         Ok(exit) => exit.exit(),
         Err(e) => {
             to_stderr!("lgp: {e:#}");
-            Exit::Failed.exit()
+            Exit::of_error(&e).exit()
         }
     }
 }
