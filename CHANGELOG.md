@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two managed files no longer share one backup** (#170): a backup's name is the path with
+  each `/` made `%`, so `/etc/a/b` and `/etc/a%b` had the same one, and managing the
+  second wrote its original over the first's; releasing either then put back the other
+  file's original. A new backup now takes the first of that name, `~1`, `~2`, ... that
+  no file, folder or record has, and is never written over. Backups made before keep
+  their names.
 - **`lgp result` shows an enum value the policy does not define as stored** (#172): when
   Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
   `values`, `lgp result -v` and the HTML report showed the element's default, such as

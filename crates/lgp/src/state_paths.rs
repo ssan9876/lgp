@@ -53,7 +53,7 @@ const GPP_BACKUP_DIR: &str = "/var/lib/lgp/backup/gpp";
 
 /// What a failed sync could not put back, kept for the admin ([`kept_names`]).
 /// A folder of its own, because a sync writes backups at whatever name
-/// [`backup_file`] makes of a managed path, so any name in the backup folder
+/// [`backup_names`] makes of a managed path, so any name in the backup folder
 /// may one day be a backup and be replaced. Nothing but `state::keep_copy` and
 /// `state::set_aside` writes here, and both take only a name nothing has yet.
 /// DOCUMENTED: `/var/lib/lgp/kept/`.
@@ -131,9 +131,28 @@ fn flat(path: &str) -> String {
     path.trim_start_matches('/').replace('/', "%")
 }
 
-/// The backup of the original of the managed file `path`. DOCUMENTED: in `/var/lib/lgp/backup/`.
+/// The backup of the original of the managed file `path`, the first of its
+/// [`backup_names`]. DOCUMENTED: in `/var/lib/lgp/backup/`.
 pub fn backup_file(path: &str) -> String {
     format!("{BACKUP_DIR}/{}", flat(path))
+}
+
+/// How many names [`backup_names`] offers.
+const BACKUP_NAMES: usize = 1000;
+
+/// The names the backup of the original of `path` may take, in order:
+/// [`backup_file`], then it with `~1`, `~2`, ... Two paths can share a
+/// [`flat`] name (`/etc/a/b` and `/etc/a%b`, issue #170), and `backup/gpp` is
+/// a folder, so `state` takes the first name that is free and records it.
+/// DOCUMENTED: in `/var/lib/lgp/backup/`.
+pub fn backup_names(path: &str) -> impl Iterator<Item = String> {
+    let base = backup_file(path);
+    (0..BACKUP_NAMES).map(move |i| if i == 0 { base.clone() } else { format!("{base}~{i}") })
+}
+
+/// The error when every one of [`backup_names`] for `path` is taken.
+pub fn backups_full(path: &str) -> anyhow::Error {
+    anyhow!("{BACKUP_DIR} has no free name for a backup of {path}: {} and its {} next names are taken", backup_file(path), BACKUP_NAMES - 1)
 }
 
 /// The `i`th name (from 0) a kept copy of `path` may take.
@@ -214,6 +233,7 @@ mod tests {
         "GUARDED",
         "rsop_keys",
         "kept_full",
+        "backups_full",
         "create_dir",
         "remove_backup_dirs_if_empty",
         "remove_rsop_and_scripts",
@@ -301,6 +321,7 @@ mod tests {
         let built: Vec<(&str, String, &str)> = vec![
             ("STATE_FILE", STATE_FILE.into(), "/var/lib/lgp/state.json"),
             ("backup_file", backup_file("/etc/ssh/ssh_config"), "/var/lib/lgp/backup/"),
+            ("backup_names", backup_names("/etc/ssh/ssh_config").nth(2).unwrap(), "/var/lib/lgp/backup/"),
             ("gpp_backup", gpp_backup("etc%x", 0), "/var/lib/lgp/backup/gpp/"),
             ("gpp_backup", gpp_backup("etc%x", 2), "/var/lib/lgp/backup/gpp/"),
             ("kept_names", kept[0].clone(), "/var/lib/lgp/kept/"),
@@ -396,6 +417,11 @@ mod tests {
         assert_eq!(user_scripts("CORP\\j doe@x"), "/var/lib/lgp/scripts/user/CORP_j_doe@x");
         assert_eq!(manifest("/var/lib/lgp/scripts/machine"), "/var/lib/lgp/scripts/machine/manifest.json");
         assert_eq!(backup_file("/etc/ssh/ssh_config"), "/var/lib/lgp/backup/etc%ssh%ssh_config");
+        // The first backup name is the one lgp always wrote (issue #170 added the rest).
+        let names: Vec<String> = backup_names("/etc/a/b").collect();
+        assert_eq!(names[..3], ["/var/lib/lgp/backup/etc%a%b", "/var/lib/lgp/backup/etc%a%b~1", "/var/lib/lgp/backup/etc%a%b~2"]);
+        assert_eq!(names.len(), BACKUP_NAMES);
+        assert!(backups_full("/etc/a/b").to_string().contains("/var/lib/lgp/backup/etc%a%b and its 999 next names are taken"));
         assert_eq!(kept_file("/etc/b.conf", 0), "/var/lib/lgp/kept/etc%b.conf");
         assert_eq!(kept_file("/etc/b.conf", 3), "/var/lib/lgp/kept/etc%b.conf.3");
         assert_eq!(gpp_backup("etc%x", 0), "/var/lib/lgp/backup/gpp/etc%x");

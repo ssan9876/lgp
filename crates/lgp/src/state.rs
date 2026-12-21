@@ -10,7 +10,7 @@
 //! migrated when it is read ([`migrate_state`]), a newer one is refused, and a
 //! CSE record that does not read is an error, never a default ([`State::cse_get`]).
 
-use crate::state_paths::{self, backup_file, kept_full, kept_names, STATE_FILE};
+use crate::state_paths::{self, backup_file, backup_names, backups_full, kept_full, kept_names, STATE_FILE};
 use crate::sys::{write_atomic, Sys};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -408,9 +408,9 @@ pub fn sync_files(
                         (Err(k), Some(b)) => match set_aside(sys, &p, &b) {
                             Ok(aside) => format!("its content before this sync is in {aside}"),
                             Err(a) => {
-                                // The only copy left: kept, though the next sync of this file replaces it.
+                                // The only copy left: kept. A later backup takes another name (#170).
                                 keep.insert(b.clone());
-                                format!("its content before this sync is in {b} until the next sync replaces it ({k:#}; {a:#})")
+                                format!("its content before this sync is in {b} ({k:#}; {a:#})")
                             }
                         },
                         (Err(k), None) => format!("its content before this sync could not be kept: {k:#}"),
@@ -448,8 +448,9 @@ fn keep_copy(sys: &Sys, path: &str, f: &Found) -> Result<String> {
 }
 
 /// Moves `backup`, which a failed sync took of `path`, into the kept folder: once
-/// the sync is undone `path` is not managed, so the next sync backs up lgp's
-/// content at `backup`. A hard link, which takes no room on a full disk where
+/// the sync is undone `path` is not managed and no record names `backup`, and
+/// the kept folder is where the admin finds what lgp could not put back. A hard
+/// link, which takes no room on a full disk where
 /// [`keep_copy`] fails, and never replaces what has a name already nor follows
 /// a link there. Returns the new name.
 fn set_aside(sys: &Sys, path: &str, backup: &str) -> Result<String> {
@@ -545,13 +546,7 @@ fn apply_files(
 fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, current: Option<&Found>) -> Result<bool> {
     if !state.files.contains_key(&d.path) {
         let backup = match current {
-            Some(f) => {
-                let b = backup_file(&d.path);
-                if !sys.dry_run {
-                    write_atomic(&sys.path(&b), &f.content, restorable(f.mode))?;
-                }
-                Some(b)
-            }
+            Some(f) => Some(save_backup(sys, state, &d.path, f)?),
             None => None,
         };
         state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup });
@@ -573,6 +568,57 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
         write_atomic(&sys.path(&d.path), &d.content, d.mode)?;
     }
     Ok(true)
+}
+
+/// Saves `f`, the original of the managed file `path`, at the first of its
+/// [`backup_names`] that is free: nothing (a file, a folder, a link) has the
+/// name, and no record names it (its backup may have gone missing). Two paths
+/// can share the first name (`/etc/a/b` and `/etc/a%b`, #170), and the gpp
+/// backup folder has one. The file is made new (`O_EXCL`, so not through a
+/// link) and written through that handle, so even a race never replaces what
+/// another path's backup holds. A dry run picks the name and writes nothing.
+/// Returns the name, which the record keeps: readers never rebuild it.
+fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let recorded = |n: &str| state.files.values().any(|m| m.backup.as_deref() == Some(n));
+    if !sys.dry_run {
+        // Made once, with its own error: a file or a dangling link there is not a taken name.
+        if let Some(dir) = sys.path(backup_file(path)).parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+    }
+    for name in backup_names(path) {
+        let real = sys.path(&name);
+        if recorded(&name) || std::fs::symlink_metadata(&real).is_ok() {
+            continue;
+        }
+        if sys.dry_run {
+            return Ok(name);
+        }
+        let file = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&real) {
+            Ok(file) => file,
+            // Only the file's own create says the name is taken (a race).
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot create the backup of {path} at {}", real.display())),
+        };
+        write_backup(file, &real, f).with_context(|| format!("cannot write the backup of {path} at {}", real.display()))?;
+        return Ok(name);
+    }
+    Err(backups_full(path))
+}
+
+/// Writes `f`'s content and its [`restorable`] mode into `file`, just made at
+/// `real`; a failed write removes it.
+fn write_backup(mut file: std::fs::File, real: &std::path::Path, f: &Found) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let written =
+        file.set_permissions(std::fs::Permissions::from_mode(restorable(f.mode))).and_then(|()| file.write_all(&f.content)).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(real);
+    }
+    written
 }
 
 /// What releasing a file did to it.
@@ -1472,6 +1518,265 @@ mod tests {
             let st: St = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(st.reload_pending.is_some(), pending, "{saved}");
             assert_eq!(holds_records(&serde_json::to_value(&st).unwrap()), pending, "{saved}");
+        }
+    }
+
+    /// What `p` holds, or the error reading it.
+    fn holds(sys: &Sys, p: &str) -> String {
+        std::fs::read_to_string(sys.path(p)).unwrap_or_else(|e| format!("<{e}>"))
+    }
+
+    /// Writes `original of <path>` at each of `paths`, folders made.
+    fn originals(sys: &Sys, paths: &[&str]) {
+        for p in paths {
+            let real = sys.path(p);
+            std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+            std::fs::write(real, format!("original of {p}\n")).unwrap();
+        }
+    }
+
+    /// The backup the record of `path` names.
+    fn recorded(st: &State, path: &str) -> String {
+        st.files[path].backup.clone().unwrap()
+    }
+
+    /// backup-name-collision AC1 (#170): `/etc/a/b` and `/etc/a%b` have one
+    /// first backup name. Managed in either order, by two owners, each gets
+    /// its own backup, and releasing each puts back its own original.
+    #[test]
+    fn backup_name_collision_ac1_two_paths_with_one_flat_name_keep_their_own_originals() {
+        for (first, second) in [("/etc/a/b", "/etc/a%b"), ("/etc/a%b", "/etc/a/b")] {
+            let (_d, sys, _) = testing::sys();
+            originals(&sys, &[first, second]);
+            assert_eq!(backup_file(first), backup_file(second), "the names collide");
+            let mut st = State::default();
+            sync_files(&sys, &mut st, "one", &[DesiredFile::new(first, "lgp one\n", 0o644)], &mut Vec::new(), None).unwrap();
+            sync_files(&sys, &mut st, "two", &[DesiredFile::new(second, "lgp two\n", 0o644)], &mut Vec::new(), None).unwrap();
+            let (b1, b2) = (recorded(&st, first), recorded(&st, second));
+            assert_eq!(b1, backup_file(first), "the first keeps the name lgp always used");
+            assert_eq!(b2, format!("{}~1", backup_file(second)));
+            assert_eq!(holds(&sys, &b1), format!("original of {first}\n"));
+            assert_eq!(holds(&sys, &b2), format!("original of {second}\n"));
+
+            sync_files(&sys, &mut st, "one", &[], &mut Vec::new(), None).unwrap();
+            assert_eq!(holds(&sys, first), format!("original of {first}\n"), "{first} then {second}");
+            assert_eq!(holds(&sys, second), "lgp two\n", "still managed");
+            sync_files(&sys, &mut st, "two", &[], &mut Vec::new(), None).unwrap();
+            assert_eq!(holds(&sys, second), format!("original of {second}\n"), "{first} then {second}");
+            assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none(), "both backups dropped");
+        }
+        // One sync that manages both, and its dry run, pick the same two names.
+        for dry_run in [true, false] {
+            let (_d, mut sys, _) = testing::sys();
+            originals(&sys, &["/etc/a/b", "/etc/a%b"]);
+            sys.dry_run = dry_run;
+            let mut st = State::default();
+            let both = [DesiredFile::new("/etc/a/b", "x\n", 0o644), DesiredFile::new("/etc/a%b", "y\n", 0o644)];
+            sync_files(&sys, &mut st, "one", &both, &mut Vec::new(), None).unwrap();
+            assert_eq!(
+                (recorded(&st, "/etc/a/b"), recorded(&st, "/etc/a%b")),
+                (backup_file("/etc/a/b"), format!("{}~1", backup_file("/etc/a/b"))),
+                "dry run {dry_run}"
+            );
+        }
+    }
+
+    /// backup-name-collision AC2: a record names a backup that has gone
+    /// missing. Another path never takes that name, so releasing the first
+    /// leaves it (its backup is missing) instead of giving it the other's original.
+    #[test]
+    fn backup_name_collision_ac2_a_name_a_record_holds_is_taken_though_its_file_is_missing() {
+        let (_d, sys, _) = testing::sys();
+        originals(&sys, &["/etc/a%b"]);
+        std::fs::create_dir_all(sys.path("/etc/a")).unwrap();
+        std::fs::write(sys.path("/etc/a/b"), "lgp one\n").unwrap();
+        let mut st = State::default();
+        st.files.insert("/etc/a/b".into(), ManagedFile { owner: "one".into(), backup: Some(backup_file("/etc/a/b")) });
+        assert!(!sys.path(backup_file("/etc/a/b")).exists());
+
+        sync_files(&sys, &mut st, "two", &[DesiredFile::new("/etc/a%b", "lgp two\n", 0o644)], &mut Vec::new(), None).unwrap();
+        assert_eq!(recorded(&st, "/etc/a%b"), format!("{}~1", backup_file("/etc/a%b")));
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "one", &[], &mut changes, None).unwrap();
+        assert_eq!(changes, ["left /etc/a/b as it is: its backup is missing"]);
+        assert_eq!(holds(&sys, "/etc/a/b"), "lgp one\n");
+        sync_files(&sys, &mut st, "two", &[], &mut Vec::new(), None).unwrap();
+        assert_eq!(holds(&sys, "/etc/a%b"), "original of /etc/a%b\n");
+    }
+
+    /// backup-name-collision AC3: a folder (the gpp backups' at
+    /// `backup_file("/gpp")`) or a link at the first name is passed over for
+    /// the next, and what it holds or points to is left as it is.
+    #[test]
+    fn backup_name_collision_ac3_a_folder_or_link_at_the_first_name_is_passed_over() {
+        let (_d, mut sys, _) = testing::sys();
+        let gpp = crate::state_paths::gpp_backup("etc%x", 0);
+        std::fs::create_dir_all(sys.path(&gpp).parent().unwrap()).unwrap();
+        std::fs::write(sys.path(&gpp), "a preference's backup\n").unwrap();
+        assert_eq!(backup_file("/gpp"), std::path::Path::new(&gpp).parent().unwrap().to_str().unwrap(), "the gpp folder is /gpp's first name");
+        originals(&sys, &["/gpp", "/etc/x"]);
+        std::fs::write(sys.path("/etc/target"), "not lgp's\n").unwrap();
+        std::os::unix::fs::symlink(sys.path("/etc/target"), sys.path(backup_file("/etc/x"))).unwrap();
+        let want = [DesiredFile::new("/gpp", "lgp\n", 0o644), DesiredFile::new("/etc/x", "lgp\n", 0o644)];
+
+        // A dry run passes over them too, and makes no backup.
+        sys.dry_run = true;
+        let mut st = State::default();
+        sync_files(&sys, &mut st, "one", &want, &mut Vec::new(), None).unwrap();
+        for p in ["/gpp", "/etc/x"] {
+            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p)), "dry run");
+            assert!(!sys.path(recorded(&st, p)).exists(), "a dry run writes nothing");
+        }
+        sys.dry_run = false;
+
+        let mut st = State::default();
+        sync_files(&sys, &mut st, "one", &want, &mut Vec::new(), None).unwrap();
+        for p in ["/gpp", "/etc/x"] {
+            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p)));
+            assert_eq!(holds(&sys, &recorded(&st, p)), format!("original of {p}\n"));
+        }
+        assert_eq!(holds(&sys, &gpp), "a preference's backup\n");
+        assert_eq!(holds(&sys, "/etc/target"), "not lgp's\n", "not written through the link");
+
+        sync_files(&sys, &mut st, "one", &[], &mut Vec::new(), None).unwrap();
+        assert_eq!((holds(&sys, "/gpp"), holds(&sys, "/etc/x")), ("original of /gpp\n".into(), "original of /etc/x\n".into()));
+        assert_eq!(holds(&sys, &gpp), "a preference's backup\n");
+        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).unwrap().file_type().is_symlink());
+    }
+
+    /// backup-name-collision (plan): when every backup name is taken the sync
+    /// fails saying so, the file stays as it was and lgp does not manage it.
+    #[test]
+    fn backup_name_collision_with_no_free_name_the_file_is_left_unmanaged() {
+        let (_d, sys, _) = testing::sys();
+        originals(&sys, &["/etc/x"]);
+        for name in crate::state_paths::backup_names("/etc/x") {
+            originals(&sys, &[&name]);
+        }
+        let mut st = State::default();
+        let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
+        assert!(err.contains("no free name for a backup of /etc/x"), "{err}");
+        assert!(st.files.is_empty());
+        assert_eq!(holds(&sys, "/etc/x"), "original of /etc/x\n");
+        assert_eq!(holds(&sys, &backup_file("/etc/x")), format!("original of {}\n", backup_file("/etc/x")), "no backup replaced");
+    }
+
+    /// backup-name-collision review: a file or a dangling link where the
+    /// backup folder goes is an error naming the folder, not 1000 names taken.
+    #[test]
+    fn backup_name_collision_a_broken_backup_folder_is_named() {
+        for broken in ["a file", "a dangling link"] {
+            let (_d, sys, _) = testing::sys();
+            originals(&sys, &["/etc/x"]);
+            std::fs::create_dir_all(sys.path("/var/lib/lgp")).unwrap();
+            if broken == "a file" {
+                std::fs::write(sys.path(BACKUP_DIR), "x").unwrap();
+            } else {
+                std::os::unix::fs::symlink(sys.path("/nowhere"), sys.path(BACKUP_DIR)).unwrap();
+            }
+            let mut st = State::default();
+            let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
+            assert!(err.contains(&format!("cannot create {}", sys.path(BACKUP_DIR).display())), "{broken}: {err}");
+            assert!(!err.contains("no free name"), "{broken}: {err}");
+            assert!(st.files.is_empty());
+            assert_eq!(holds(&sys, "/etc/x"), "original of /etc/x\n");
+        }
+    }
+
+    /// backup-name-collision review: a backup whose write fails part way (here
+    /// the file size limit, in a process of its own) is removed, so no release
+    /// ever restores half an original; the file stays unmanaged.
+    #[test]
+    fn backup_name_collision_a_failed_backup_write_leaves_no_partial_backup() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["state::tests::backup_name_collision_partial_write_alone", "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(PARTIAL_BACKUP_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // The marker, not only "1 passed": the child passes without checking when the variable is not set.
+        assert!(out.status.success() && stdout.contains(PARTIAL_BACKUP_CHECKED), "{stdout}\n{stderr}");
+    }
+
+    /// Set for the child process the test above runs; without it the child checks nothing.
+    const PARTIAL_BACKUP_ENV: &str = "LGP_TEST_PARTIAL_BACKUP";
+    /// What the child prints once its checks have held.
+    const PARTIAL_BACKUP_CHECKED: &str = "partial-backup checks held";
+
+    /// Run alone by the test above: it lowers this process's file size limit.
+    #[test]
+    #[ignore = "run alone, in its own process, by backup_name_collision_a_failed_backup_write_leaves_no_partial_backup"]
+    fn backup_name_collision_partial_write_alone() {
+        if std::env::var_os(PARTIAL_BACKUP_ENV).is_none() {
+            return;
+        }
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/etc/x"), vec![b'x'; 8192]).unwrap();
+        // SAFETY: plain libc calls with a valid rlimit; this process runs this test alone.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = 4096;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        let mut st = State::default();
+        let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
+        assert!(err.contains("cannot write the backup of /etc/x"), "{err}");
+        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).is_err(), "the partial backup is removed");
+        assert!(st.files.is_empty());
+        assert_eq!(std::fs::read(sys.path("/etc/x")).unwrap(), vec![b'x'; 8192]);
+        println!("{PARTIAL_BACKUP_CHECKED}");
+    }
+
+    /// backup-name-collision AC4: the state an older lgp wrote names its
+    /// backups at the first name; they are read from the record and restored.
+    #[test]
+    fn backup_name_collision_ac4_an_alpha8_state_releases_from_its_recorded_backups() {
+        let (_d, sys, _) = testing::sys();
+        sys.write_file(STATE_FILE, ALPHA8.as_bytes(), 0o600).unwrap();
+        let mut st = State::load(&sys).unwrap();
+        assert_eq!(recorded(&st, "/etc/krb5.conf"), "/var/lib/lgp/backup/etc%krb5.conf");
+        originals(&sys, &["/var/lib/lgp/backup/etc%krb5.conf"]);
+        std::fs::create_dir_all(sys.path("/etc/sssd")).unwrap();
+        std::fs::write(sys.path("/etc/krb5.conf"), "lgp's krb5\n").unwrap();
+        std::fs::write(sys.path("/etc/sssd/sssd.conf"), "lgp's sssd\n").unwrap();
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "join", &[], &mut changes, None).unwrap();
+        assert_eq!(changes, ["restored original /etc/krb5.conf", "removed /etc/sssd/sssd.conf"]);
+        assert_eq!(holds(&sys, "/etc/krb5.conf"), "original of /var/lib/lgp/backup/etc%krb5.conf\n");
+        assert!(!sys.path("/var/lib/lgp/backup/etc%krb5.conf").exists(), "the backup dropped once restored");
+    }
+
+    /// backup-name-collision AC5: while both colliding paths are managed,
+    /// `CseCtx::original` (what time.rs and updates.rs build from) gives each its own.
+    #[test]
+    fn backup_name_collision_ac5_a_cse_reads_each_file_s_own_original() {
+        use lgp_core::defs::{Definitions, Settings};
+        let mut h = crate::cse::testing::Harness::new();
+        originals(&h.sys, &["/etc/a/b", "/etc/a%b"]);
+        sync_files(&h.sys, &mut h.state, "one", &[DesiredFile::new("/etc/a/b", "lgp one\n", 0o644)], &mut Vec::new(), None).unwrap();
+        sync_files(&h.sys, &mut h.state, "two", &[DesiredFile::new("/etc/a%b", "lgp two\n", 0o644)], &mut Vec::new(), None).unwrap();
+        let ctx = crate::cse::CseCtx {
+            sys: &h.sys,
+            settings: Settings::new(Definitions::builtin(), &h.reg),
+            state: &mut h.state,
+            distro: &h.distro,
+            cfg: Some(&h.cfg),
+            directory: None,
+            gpo_dirs: &h.gpo_dirs,
+            user: None,
+            target: &h.target,
+            changes: Vec::new(),
+            warnings: Vec::new(),
+            items: Vec::new(),
+            owner: "two".into(),
+        };
+        for p in ["/etc/a/b", "/etc/a%b"] {
+            assert_eq!(ctx.original(p).unwrap().as_deref(), Some(format!("original of {p}\n").as_bytes()), "{p}");
         }
     }
 }
