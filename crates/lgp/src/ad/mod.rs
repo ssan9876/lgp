@@ -97,10 +97,6 @@ fn gpo_from(e: &ldif::Entry) -> Gpo {
     }
 }
 
-fn ccache_name(sys: &Sys, file: &str) -> String {
-    format!("FILE:{}", sys.path(file).display())
-}
-
 /// Gets a TGT for the computer account from the host keytab into lgp's own
 /// credential cache, and returns the cache name.
 pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
@@ -109,7 +105,7 @@ pub fn machine_ccache(sys: &Sys, cfg: &Config) -> Result<String> {
 
 fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
     state_paths::create_dir(sys)?;
-    let ccache = ccache_name(sys, file);
+    let ccache = state_paths::ccache_uri(sys, file);
     let out = sys.query(Cmd::new("kinit").args(["-k", "-t", &cfg.keytab, "-c", &ccache, &cfg.machine_principal()]).timeout_secs(30))?;
     if !out.ok() {
         bail!(
@@ -139,7 +135,7 @@ fn kinit(sys: &Sys, cfg: &Config, file: &str) -> Result<String> {
 /// cache, whether its ticket was reused: only a reused ticket can be one the
 /// domain refuses for a clock that moved since it was got.
 pub fn watch_ccache(sys: &Sys, cfg: &Config, min: std::time::Duration) -> Result<(String, bool)> {
-    let ccache = ccache_name(sys, WATCH_CCACHE);
+    let ccache = state_paths::ccache_uri(sys, WATCH_CCACHE);
     match tgt_valid_for(sys, &ccache, &cfg.realm) {
         Some(left) if left >= min => Ok((ccache, true)),
         _ => Ok((kinit(sys, cfg, WATCH_CCACHE)?, false)),

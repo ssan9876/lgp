@@ -7,8 +7,20 @@
 //! file's path, or asks this module to create, list or remove a folder, so it
 //! has no folder to join a new name onto.
 //!
+//! A path derived from one of this module's paths is built here too: a
+//! suffix, another name next to it or in it (issue #175). Outside this
+//! module, the scan in `compat_doc_tests` refuses an item that builds a path
+//! (or a name it is imported as) used in `format!`, `format_args!`, `write!`,
+//! `writeln!` or `concat!` (as an argument or as a `{name}` in the format
+//! string), or in one statement with `.join(`, `.with_extension(`,
+//! `.with_file_name(`, `.set_extension(`, `.set_file_name(`, `push_str(` or
+//! `+`. There is no allowlist: a message names a path through a variable.
+//! And the builders refuse an argument that is not one plain file-name
+//! [`component`], so none leaves its folder.
+//!
 //! The checks are plain searches and a table, so deliberate evasion (`concat!`
-//! of the directory, `with_file_name` on a file's path, an element of
+//! of the directory, a path bound to a variable first and derived from that,
+//! `PathBuf::push` or `Path::parent` on a file's path, an element of
 //! [`GUARDED`]) gets past them; that is accepted and left to review. So is a
 //! `pub struct` here that hands out a path only through a trait impl
 //! (`Default`, `Display`, `AsRef`). Macros, child modules and included
@@ -84,9 +96,21 @@ pub const WATCH_CCACHE: &str = "/var/lib/lgp/watch.ccache";
 /// all of [`STATE_DIR`].
 pub const GUARDED: &[&str] = &[STATE_DIR];
 
-/// The result saved for `key` (`rsop::key_for`). DOCUMENTED: `/var/lib/lgp/rsop/<key>.json`.
-pub fn rsop_file(key: &str) -> String {
-    format!("{RSOP_DIR}/{key}.json")
+/// `name` when it is one plain file-name component: not empty, `.` or `..`,
+/// and without `/` or NUL; otherwise an error naming it as `what`. Every name
+/// a builder takes from its caller passes here, so that the path it builds
+/// stays in the folder its DOCUMENTED entry names (issue #175).
+fn component<'a>(what: &str, name: &'a str) -> Result<&'a str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        bail!("{what} {name:?} is not a plain file name");
+    }
+    Ok(name)
+}
+
+/// The result saved for `key` (`rsop::key_for`); refused when `key` is not
+/// one plain [`component`]. DOCUMENTED: `/var/lib/lgp/rsop/<key>.json`.
+pub fn rsop_file(key: &str) -> Result<String> {
+    Ok(format!("{RSOP_DIR}/{}.json", component("result key", key)?))
 }
 
 /// The keys of every saved result ("machine", "user-jdoe", ...: each
@@ -108,22 +132,49 @@ pub fn rsop_keys(sys: &Sys) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// A folder of GPO scripts. Only [`machine_scripts`] and [`user_scripts`]
+/// make one, so what its methods build is in one of the two documented
+/// script folders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptsDir(String);
+
+impl ScriptsDir {
+    /// The folder's manifest. DOCUMENTED: in `/var/lib/lgp/scripts/machine/`,
+    /// `/var/lib/lgp/scripts/user/<user>/`.
+    pub fn manifest_file(&self) -> String {
+        format!("{}/manifest.json", self.0)
+    }
+
+    /// The `n`th script (from 1) of the folder, `<phase>/NNN-<name>`; refused
+    /// when `phase` or the file name is not one plain [`component`].
+    /// DOCUMENTED: in `/var/lib/lgp/scripts/machine/`, `/var/lib/lgp/scripts/user/<user>/`.
+    pub fn script_file(&self, phase: &str, n: usize, name: &str) -> Result<String> {
+        let file = format!("{n:03}-{name}");
+        Ok(format!("{}/{}/{}", self.0, component("script phase", phase)?, component("script file name", &file)?))
+    }
+
+    /// Removes the folder of each of `phases`, then the folder itself, each
+    /// only if nothing is left in it; errors are ignored.
+    pub fn remove_empty(&self, sys: &Sys, phases: &[&str]) {
+        for phase in phases.iter().filter_map(|p| component("script phase", p).ok()) {
+            let _ = std::fs::remove_dir(sys.path(format!("{}/{phase}", self.0)));
+        }
+        let _ = std::fs::remove_dir(sys.path(&self.0));
+    }
+}
+
 /// The computer's scripts. DOCUMENTED: `/var/lib/lgp/scripts/machine/`.
-pub fn machine_scripts() -> String {
-    format!("{SCRIPTS_DIR}/machine")
+pub fn machine_scripts() -> ScriptsDir {
+    ScriptsDir(format!("{SCRIPTS_DIR}/machine"))
 }
 
 /// `user`'s scripts, characters other than letters, digits, `.`, `_`, `-` and
-/// `@` made `_`. DOCUMENTED: `/var/lib/lgp/scripts/user/<user>/`.
-pub fn user_scripts(user: &str) -> String {
+/// `@` made `_`; refused when `user` is not one plain [`component`] (the
+/// error names the user). DOCUMENTED: `/var/lib/lgp/scripts/user/<user>/`.
+pub fn user_scripts(user: &str) -> Result<ScriptsDir> {
+    let user = component("user name", user).context("no user scripts")?;
     let safe: String = user.chars().map(|c| if c.is_ascii_alphanumeric() || "._-@".contains(c) { c } else { '_' }).collect();
-    format!("{SCRIPTS_DIR}/user/{safe}")
-}
-
-/// The manifest in a scripts folder `dir` ([`machine_scripts`] or [`user_scripts`]).
-/// DOCUMENTED: in `/var/lib/lgp/scripts/machine/`, `/var/lib/lgp/scripts/user/<user>/`.
-pub fn manifest(dir: &str) -> String {
-    format!("{dir}/manifest.json")
+    Ok(ScriptsDir(format!("{SCRIPTS_DIR}/user/{safe}")))
 }
 
 /// `path` as a name in a folder: without its leading `/`, each other `/` made `%`.
@@ -185,14 +236,28 @@ pub fn kept_full(path: &str) -> anyhow::Error {
     anyhow!("{KEPT_DIR} already holds 1000 copies of {path}")
 }
 
-/// The `i`th name (from 0) a Files preference's backup named `base` may take.
+/// The longest name, in bytes, [`gpp_backup`] gives a backup before its `~i`.
+const GPP_BACKUP_NAME_MAX: usize = 180;
+
+/// The `i`th name (from 0) the backup of the file `path` a Files preference
+/// replaced may take: `path` as a name ([`flat`]) cut to 180 bytes, then
+/// `~i` after the first. Refused when that name is not one plain
+/// [`component`] (`path` is `/`, `/.` or `/..`).
 /// DOCUMENTED: in `/var/lib/lgp/backup/gpp/`.
-pub fn gpp_backup(base: &str, i: usize) -> String {
-    if i == 0 {
-        format!("{GPP_BACKUP_DIR}/{base}")
-    } else {
-        format!("{GPP_BACKUP_DIR}/{base}~{i}")
+pub fn gpp_backup(path: &str, i: usize) -> Result<String> {
+    let mut base = flat(path);
+    if base.len() > GPP_BACKUP_NAME_MAX {
+        let cut = (0..=GPP_BACKUP_NAME_MAX).rev().find(|i| base.is_char_boundary(*i)).unwrap_or(0);
+        base.truncate(cut);
     }
+    let base = component("backup name", &base)?;
+    Ok(if i == 0 { format!("{GPP_BACKUP_DIR}/{base}") } else { format!("{GPP_BACKUP_DIR}/{base}~{i}") })
+}
+
+/// The name kinit and `KRB5CCNAME` take for the credential cache `file`
+/// ([`MACHINE_CCACHE`] or [`WATCH_CCACHE`]): `FILE:` and where it is on `sys`.
+pub fn ccache_uri(sys: &Sys, file: &str) -> String {
+    format!("FILE:{}", sys.path(file).display())
 }
 
 /// Creates [`STATE_DIR`] (and its parents) if it is not there.
@@ -222,7 +287,7 @@ pub fn remove_dir_if_empty(sys: &Sys) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The public items that build no path: the directory itself, the list of
@@ -238,7 +303,15 @@ mod tests {
         "remove_backup_dirs_if_empty",
         "remove_rsop_and_scripts",
         "remove_dir_if_empty",
+        "remove_empty",
     ];
+
+    /// The public items that build a path, every one but [`BUILD_NO_PATH`]:
+    /// what the scan in `compat_doc_tests` refuses to see derived from outside
+    /// this module (issue #175).
+    pub(crate) fn path_items() -> Vec<String> {
+        public_items(include_str!("state_paths.rs")).into_iter().filter(|i| !BUILD_NO_PATH.contains(&i.as_str())).collect()
+    }
 
     /// The names of the public items (`pub` const, static, fn; any `pub(..)`;
     /// a fn after any of `const`, `async`, `unsafe`, `extern "..."`) that
@@ -317,24 +390,33 @@ mod tests {
     fn state_paths_each_item_builds_its_documented_entry() {
         let (_d, sys, _f) = crate::sys::testing::sys();
         let kept: Vec<String> = kept_names(&sys, "/etc/b.conf").unwrap().take(3).collect();
+        // A ccache_uri names a file on `sys`: its path is what follows `FILE:` and the root.
+        let without_root = |uri: &str| {
+            let real = uri.strip_prefix("FILE:").expect("a FILE: name");
+            format!("/{}", std::path::Path::new(real).strip_prefix(sys.path("/")).expect("a file on sys").display())
+        };
         // (item, what it builds, the entry that names it)
         let built: Vec<(&str, String, &str)> = vec![
             ("STATE_FILE", STATE_FILE.into(), "/var/lib/lgp/state.json"),
             ("backup_file", backup_file("/etc/ssh/ssh_config"), "/var/lib/lgp/backup/"),
             ("backup_names", backup_names("/etc/ssh/ssh_config").nth(2).unwrap(), "/var/lib/lgp/backup/"),
-            ("gpp_backup", gpp_backup("etc%x", 0), "/var/lib/lgp/backup/gpp/"),
-            ("gpp_backup", gpp_backup("etc%x", 2), "/var/lib/lgp/backup/gpp/"),
+            ("gpp_backup", gpp_backup("/etc/x", 0).unwrap(), "/var/lib/lgp/backup/gpp/"),
+            ("gpp_backup", gpp_backup("/etc/x", 2).unwrap(), "/var/lib/lgp/backup/gpp/"),
             ("kept_names", kept[0].clone(), "/var/lib/lgp/kept/"),
             ("kept_names", kept[2].clone(), "/var/lib/lgp/kept/"),
             ("PENDING_BEFORE", PENDING_BEFORE.into(), "/var/lib/lgp/join-before.json"),
-            ("rsop_file", rsop_file("machine"), "/var/lib/lgp/rsop/<key>.json"),
-            ("rsop_file", rsop_file("user-jdoe"), "/var/lib/lgp/rsop/<key>.json"),
-            ("machine_scripts", machine_scripts(), "/var/lib/lgp/scripts/machine/"),
-            ("manifest", manifest(&machine_scripts()), "/var/lib/lgp/scripts/machine/"),
-            ("user_scripts", user_scripts("jdoe"), "/var/lib/lgp/scripts/user/<user>/"),
-            ("manifest", manifest(&user_scripts("CORP\\j doe")), "/var/lib/lgp/scripts/user/<user>/"),
+            ("rsop_file", rsop_file("machine").unwrap(), "/var/lib/lgp/rsop/<key>.json"),
+            ("rsop_file", rsop_file("user-jdoe").unwrap(), "/var/lib/lgp/rsop/<key>.json"),
+            ("machine_scripts", machine_scripts().0, "/var/lib/lgp/scripts/machine/"),
+            ("manifest_file", machine_scripts().manifest_file(), "/var/lib/lgp/scripts/machine/"),
+            ("script_file", machine_scripts().script_file("Startup", 1, "setup.sh").unwrap(), "/var/lib/lgp/scripts/machine/"),
+            ("user_scripts", user_scripts("jdoe").unwrap().0, "/var/lib/lgp/scripts/user/<user>/"),
+            ("manifest_file", user_scripts("CORP\\j doe").unwrap().manifest_file(), "/var/lib/lgp/scripts/user/<user>/"),
+            ("script_file", user_scripts("jdoe").unwrap().script_file("Logon", 12, "map.sh").unwrap(), "/var/lib/lgp/scripts/user/<user>/"),
             ("MACHINE_CCACHE", MACHINE_CCACHE.into(), "/var/lib/lgp/machine.ccache"),
             ("WATCH_CCACHE", WATCH_CCACHE.into(), "/var/lib/lgp/watch.ccache"),
+            ("ccache_uri", without_root(&ccache_uri(&sys, MACHINE_CCACHE)), "/var/lib/lgp/machine.ccache"),
+            ("ccache_uri", without_root(&ccache_uri(&sys, WATCH_CCACHE)), "/var/lib/lgp/watch.ccache"),
         ];
         no_child_module_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
         for item in public_items(include_str!("state_paths.rs")) {
@@ -351,11 +433,11 @@ mod tests {
         // The private folders hold what their items build.
         for (dir, child) in [
             (BACKUP_DIR, backup_file("/etc/a")),
-            (GPP_BACKUP_DIR, gpp_backup("a", 0)),
+            (GPP_BACKUP_DIR, gpp_backup("/a", 0).unwrap()),
             (KEPT_DIR, kept[0].clone()),
-            (RSOP_DIR, rsop_file("machine")),
-            (SCRIPTS_DIR, machine_scripts()),
-            (SCRIPTS_DIR, user_scripts("jdoe")),
+            (RSOP_DIR, rsop_file("machine").unwrap()),
+            (SCRIPTS_DIR, machine_scripts().0),
+            (SCRIPTS_DIR, user_scripts("jdoe").unwrap().0),
         ] {
             assert!(child.starts_with(&format!("{dir}/")), "{child} is not in {dir}");
         }
@@ -412,10 +494,10 @@ mod tests {
     /// Byte for byte the paths lgp built before they moved here (issue #159).
     #[test]
     fn state_paths_are_the_ones_lgp_always_wrote() {
-        assert_eq!(rsop_file("user-j_doe"), "/var/lib/lgp/rsop/user-j_doe.json");
-        assert_eq!(machine_scripts(), "/var/lib/lgp/scripts/machine");
-        assert_eq!(user_scripts("CORP\\j doe@x"), "/var/lib/lgp/scripts/user/CORP_j_doe@x");
-        assert_eq!(manifest("/var/lib/lgp/scripts/machine"), "/var/lib/lgp/scripts/machine/manifest.json");
+        assert_eq!(rsop_file("user-j_doe").unwrap(), "/var/lib/lgp/rsop/user-j_doe.json");
+        assert_eq!(machine_scripts().0, "/var/lib/lgp/scripts/machine");
+        assert_eq!(user_scripts("CORP\\j doe@x").unwrap().0, "/var/lib/lgp/scripts/user/CORP_j_doe@x");
+        assert_eq!(machine_scripts().manifest_file(), "/var/lib/lgp/scripts/machine/manifest.json");
         assert_eq!(backup_file("/etc/ssh/ssh_config"), "/var/lib/lgp/backup/etc%ssh%ssh_config");
         // The first backup name is the one lgp always wrote (issue #170 added the rest).
         let names: Vec<String> = backup_names("/etc/a/b").collect();
@@ -424,8 +506,79 @@ mod tests {
         assert!(backups_full("/etc/a/b").to_string().contains("/var/lib/lgp/backup/etc%a%b and its 999 next names are taken"));
         assert_eq!(kept_file("/etc/b.conf", 0), "/var/lib/lgp/kept/etc%b.conf");
         assert_eq!(kept_file("/etc/b.conf", 3), "/var/lib/lgp/kept/etc%b.conf.3");
-        assert_eq!(gpp_backup("etc%x", 0), "/var/lib/lgp/backup/gpp/etc%x");
-        assert_eq!(gpp_backup("etc%x", 2), "/var/lib/lgp/backup/gpp/etc%x~2");
+        assert_eq!(gpp_backup("/etc/x", 0).unwrap(), "/var/lib/lgp/backup/gpp/etc%x");
+        assert_eq!(gpp_backup("/etc/x", 2).unwrap(), "/var/lib/lgp/backup/gpp/etc%x~2");
         assert_eq!(kept_full("/etc/b.conf").to_string(), "/var/lib/lgp/kept already holds 1000 copies of /etc/b.conf");
+    }
+
+    /// REV-state-paths-1 AC2: the script paths, the ccache names and the Files
+    /// backups, built in cse/scripts.rs, ad/mod.rs and cse/gpp/files.rs until
+    /// issue #175, are byte for byte what those built (their code, copied here).
+    #[test]
+    fn state_paths_derived_names_are_the_ones_lgp_built_before_175() {
+        // cse/scripts.rs: `{dest}/{phase}/{n:03}-{base}` and `{dest}/manifest.json`.
+        for (dir, dest) in [(machine_scripts(), "/var/lib/lgp/scripts/machine"), (user_scripts("CORP\\j doe").unwrap(), "/var/lib/lgp/scripts/user/CORP_j_doe")]
+        {
+            for (phase, n, base) in
+                [("Startup", 1, "setup.sh"), ("Shutdown", 12, "bye"), ("Logon", 999, "a b.py"), ("Logoff", 1000, ".hidden"), ("Logon", 3, "")]
+            {
+                assert_eq!(dir.script_file(phase, n, base).unwrap(), format!("{dest}/{phase}/{n:03}-{base}"));
+            }
+            assert_eq!(dir.manifest_file(), format!("{dest}/manifest.json"));
+        }
+        // ad/mod.rs: `FILE:{}` of the file on `sys`.
+        let (_d, sys, _f) = crate::sys::testing::sys();
+        for file in [MACHINE_CCACHE, WATCH_CCACHE] {
+            assert_eq!(ccache_uri(&sys, file), format!("FILE:{}", sys.path(file).display()));
+        }
+        // cse/gpp/files.rs: the path without its leading `/`, each `/` made `%`, cut to 180 bytes.
+        let before = |path: &str, i: usize| {
+            let mut base: String = path.trim_start_matches('/').replace('/', "%");
+            if base.len() > 180 {
+                let cut = (0..=180).rev().find(|i| base.is_char_boundary(*i)).unwrap_or(0);
+                base.truncate(cut);
+            }
+            if i == 0 {
+                format!("/var/lib/lgp/backup/gpp/{base}")
+            } else {
+                format!("/var/lib/lgp/backup/gpp/{base}~{i}")
+            }
+        };
+        let long = format!("/srv/{}", "d/".repeat(147) + "file.txt");
+        assert_eq!(long.len(), 307);
+        // A 2-byte character across the 180-byte cut.
+        let straddling = format!("/srv/{}é{}", "x".repeat(175), "y".repeat(120));
+        for path in ["/srv/b", "/etc/ssh/ssh_config", "//double//slash", "/a%b", "/~1", long.as_str(), straddling.as_str()] {
+            for i in [0, 1, 2, 17] {
+                assert_eq!(gpp_backup(path, i).unwrap(), before(path, i), "{path} {i}");
+            }
+        }
+        assert_eq!(gpp_backup(&long, 0).unwrap().len(), "/var/lib/lgp/backup/gpp/".len() + 180);
+        assert_eq!(gpp_backup(&straddling, 0).unwrap().len(), "/var/lib/lgp/backup/gpp/".len() + 179);
+    }
+
+    /// REV-state-paths-1 AC3: a builder refuses a name that is not one plain
+    /// file-name component, so none builds a path outside its documented entry.
+    #[test]
+    fn state_paths_builders_refuse_a_name_that_is_not_one_component() {
+        for user in ["..", ".", "a/b", "", "a\0b", "/", "../machine"] {
+            let e = user_scripts(user).expect_err(user);
+            assert!(format!("{e:#}").contains(&format!("{user:?}")) && format!("{e:#}").contains("no user scripts"), "{e:#}");
+        }
+        for key in ["../x", "..", ".", "", "a/b", "x\0"] {
+            assert!(rsop_file(key).is_err(), "{key:?}");
+        }
+        for path in ["/", "", "/.", "/..", "//", "/a\0b"] {
+            assert!(gpp_backup(path, 0).is_err() && gpp_backup(path, 3).is_err(), "{path:?}");
+        }
+        let dir = machine_scripts();
+        for (phase, name) in [("..", "x.sh"), (".", "x.sh"), ("", "x.sh"), ("Startup/..", "x.sh"), ("Startup", "a/b.sh"), ("Startup", "x\0")] {
+            assert!(dir.script_file(phase, 1, name).is_err(), "{phase:?} {name:?}");
+        }
+        // Names that only look odd are plain components: lgp keeps building them as before.
+        for user in ["...", ".x", "x.", "CORP\\j doe", "j@x"] {
+            assert!(user_scripts(user).is_ok(), "{user:?}");
+        }
+        assert!(rsop_file("user-..").is_ok() && gpp_backup("/a/..", 0).is_ok());
     }
 }

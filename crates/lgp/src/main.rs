@@ -279,10 +279,10 @@ fn run(cli: Cli) -> Result<Exit> {
                     cse::scripts::run_phase(&sys, &state_paths::machine_scripts(), "Shutdown", None, 600)?;
                 }
                 (Phase::Logon, Some(u)) => {
-                    cse::scripts::run_phase(&sys, &state_paths::user_scripts(u), "Logon", Some(u), 600)?;
+                    cse::scripts::run_user_phase(&sys, u, "Logon", 600)?;
                 }
                 (Phase::Logoff, Some(u)) => {
-                    cse::scripts::run_phase(&sys, &state_paths::user_scripts(u), "Logoff", Some(u), 600)?;
+                    cse::scripts::run_user_phase(&sys, u, "Logoff", 600)?;
                 }
                 _ => bail!("logon and logoff scripts need --user"),
             }

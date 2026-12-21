@@ -16,7 +16,7 @@
 use super::{Cse, CseCtx, GpoDir, Outcome, SlowLink};
 use crate::ad::sysvol::find_case_insensitive;
 use crate::state::DesiredFile;
-use crate::state_paths::{machine_scripts, manifest as manifest_path, user_scripts};
+use crate::state_paths::{machine_scripts, user_scripts, ScriptsDir};
 use crate::sys::{Cmd, Sys};
 use anyhow::{Context, Result};
 use lgp_core::gpo::Scope;
@@ -50,7 +50,7 @@ fn is_linux_script(name: &str, content: &[u8]) -> bool {
 
 /// Collects the Linux scripts for `phases` from the applied GPOs (in GPO
 /// order) and returns the files to install plus the manifest.
-fn collect(gpo_dirs: &[GpoDir], scope: Scope, phases: &[&str], dest: &str, warnings: &mut Vec<String>) -> (Vec<DesiredFile>, Manifest) {
+fn collect(gpo_dirs: &[GpoDir], scope: Scope, phases: &[&str], dest: &ScriptsDir, warnings: &mut Vec<String>) -> (Vec<DesiredFile>, Manifest) {
     let mut files = Vec::new();
     let mut manifest = Manifest::default();
     let mut n = 0;
@@ -82,7 +82,13 @@ fn collect(gpo_dirs: &[GpoDir], scope: Scope, phases: &[&str], dest: &str, warni
                 let content: Vec<u8> = String::from_utf8_lossy(&content).replace("\r\n", "\n").into_bytes();
                 n += 1;
                 let base = cmd.rsplit(['\\', '/']).next().unwrap_or(cmd);
-                let path = format!("{dest}/{phase}/{n:03}-{base}");
+                let path = match dest.script_file(phase, n, base) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warnings.push(format!("{}: script {cmd}: {e}", gd.applied.name));
+                        continue;
+                    }
+                };
                 manifest.phases.entry(phase.to_string()).or_default().push(ScriptItem {
                     path: path.clone(),
                     parameters: entry.parameters.clone(),
@@ -94,21 +100,17 @@ fn collect(gpo_dirs: &[GpoDir], scope: Scope, phases: &[&str], dest: &str, warni
         }
     }
     if !manifest.phases.is_empty() {
-        files.push(DesiredFile::new(manifest_path(dest), serde_json::to_vec_pretty(&manifest).unwrap_or_default(), 0o644));
+        files.push(DesiredFile::new(dest.manifest_file(), serde_json::to_vec_pretty(&manifest).unwrap_or_default(), 0o644));
     }
     (files, manifest)
 }
 
 /// Removes the phase folders that sync_files left empty when their last
 /// script went, then the script folder if nothing else is in it.
-fn prune(sys: &Sys, dest: &str, phases: &[&str]) {
-    if sys.dry_run {
-        return;
+fn prune(sys: &Sys, dest: &ScriptsDir, phases: &[&str]) {
+    if !sys.dry_run {
+        dest.remove_empty(sys, phases);
     }
-    for phase in phases {
-        let _ = std::fs::remove_dir(sys.path(format!("{dest}/{phase}")));
-    }
-    let _ = std::fs::remove_dir(sys.path(dest));
 }
 
 pub struct MachineScripts;
@@ -128,9 +130,10 @@ impl Cse for MachineScripts {
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
         let phases = ["Startup", "Shutdown"];
-        let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &phases, &machine_scripts(), &mut ctx.warnings);
+        let dest = machine_scripts();
+        let (files, _) = collect(ctx.gpo_dirs, Scope::Machine, &phases, &dest, &mut ctx.warnings);
         ctx.sync_files(&files)?;
-        prune(ctx.sys, &machine_scripts(), &phases);
+        prune(ctx.sys, &dest, &phases);
         Ok(Outcome::Applied)
     }
 }
@@ -155,7 +158,16 @@ impl Cse for UserScripts {
         let Some(user) = ctx.user else {
             return Ok(Outcome::NotApplicable("no user".into()));
         };
-        let dest = user_scripts(&user.name);
+        let dest = match user_scripts(&user.name) {
+            Ok(d) => d,
+            Err(e) => {
+                // A name that is no folder name (issue #175): no scripts, and
+                // any an earlier lgp wrote for it go.
+                ctx.warnings.push(format!("{e:#}"));
+                ctx.sync_files(&[])?;
+                return Ok(Outcome::Applied);
+            }
+        };
         let phases = ["Logon", "Logoff"];
         let (files, _) = collect(ctx.gpo_dirs, Scope::User, &phases, &dest, &mut ctx.warnings);
         ctx.sync_files(&files)?;
@@ -164,8 +176,8 @@ impl Cse for UserScripts {
     }
 }
 
-pub fn load_manifest(sys: &Sys, dir: &str) -> Result<Manifest> {
-    match sys.read_opt(manifest_path(dir))? {
+pub fn load_manifest(sys: &Sys, dir: &ScriptsDir) -> Result<Manifest> {
+    match sys.read_opt(dir.manifest_file())? {
         None => Ok(Manifest::default()),
         Some(b) => serde_json::from_slice(&b).context("corrupt scripts manifest"),
     }
@@ -174,7 +186,7 @@ pub fn load_manifest(sys: &Sys, dir: &str) -> Result<Manifest> {
 /// Runs the scripts of one phase, in order. Machine scripts run as root;
 /// `as_user` runs them as that user (logon/logoff). Errors are logged and
 /// do not stop later scripts, as on Windows.
-pub fn run_phase(sys: &Sys, dir: &str, phase: &str, as_user: Option<&str>, timeout_secs: u64) -> Result<usize> {
+pub fn run_phase(sys: &Sys, dir: &ScriptsDir, phase: &str, as_user: Option<&str>, timeout_secs: u64) -> Result<usize> {
     let manifest = load_manifest(sys, dir)?;
     let items = manifest.phases.get(phase).cloned().unwrap_or_default();
     let mut failures = 0;
@@ -200,6 +212,19 @@ pub fn run_phase(sys: &Sys, dir: &str, phase: &str, as_user: Option<&str>, timeo
         log::warn!("{failures} of {} {phase} script(s) failed", items.len());
     }
     Ok(items.len())
+}
+
+/// Runs `user`'s scripts of one phase as that user ([`run_phase`]). A user
+/// whose name is no folder name ([`user_scripts`] refuses it, issue #175) has
+/// none: a warning names the user and none run.
+pub fn run_user_phase(sys: &Sys, user: &str, phase: &str, timeout_secs: u64) -> Result<usize> {
+    match user_scripts(user) {
+        Ok(dir) => run_phase(sys, &dir, phase, Some(user), timeout_secs),
+        Err(e) => {
+            log::warn!("{e:#}");
+            Ok(0)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -252,7 +277,7 @@ mod tests {
         h.gpo_dirs.clear();
         h.run(&MachineScripts);
         assert!(load_manifest(&h.sys, &machine_scripts()).unwrap().phases.is_empty());
-        assert!(!h.sys.exists(machine_scripts()), "empty script folders are removed");
+        assert!(!h.sys.exists("/var/lib/lgp/scripts/machine"), "empty script folders are removed");
     }
 
     /// iface-state-version AC4: the manifest is a cache of the GPOs' scripts: a
@@ -262,7 +287,7 @@ mod tests {
         let mut h = Harness::new();
         gpo_with_scripts(&mut h, "Machine", "[Startup]\r\n0CmdLine=setup.sh\r\n0Parameters=\r\n", &[("Startup/setup.sh", "#!/bin/sh\ntrue\n")]);
         h.run(&MachineScripts);
-        let manifest = format!("{}/manifest.json", machine_scripts());
+        let manifest = machine_scripts().manifest_file();
         std::fs::write(h.sys.path(&manifest), b"{\"phases\": ").unwrap();
         assert!(run_phase(&h.sys, &machine_scripts(), "Startup", None, 60).is_err());
         let r = h.run(&MachineScripts);
@@ -277,7 +302,53 @@ mod tests {
         gpo_with_scripts(&mut h, "User", "[Logon]\r\n0CmdLine=map.sh\r\n0Parameters=\r\n", &[("Logon/map.sh", "#!/bin/sh\ntrue\n")]);
         let u = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
         h.run_with(&UserScripts, None, Some(&u));
-        run_phase(&h.sys, &user_scripts("jdoe"), "Logon", Some("jdoe"), 60).unwrap();
+        run_user_phase(&h.sys, "jdoe", "Logon", 60).unwrap();
         assert!(h.fake.commands().iter().any(|c| c.starts_with("runuser -u jdoe -- ") && c.ends_with("001-map.sh")));
+    }
+
+    /// Every file under `dir` on `h`, as paths relative to the fake root.
+    fn files_under(h: &Harness, dir: &str) -> Vec<String> {
+        fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                out.push(format!("/{}", p.strip_prefix(base).unwrap().display()));
+                if p.is_dir() {
+                    walk(base, &p, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&h.sys.path("/"), &h.sys.path(dir), &mut out);
+        out.sort();
+        out
+    }
+
+    /// REV-state-paths-1 AC3: a user named `..` or `.` gets no user scripts and
+    /// a warning that names the user: nothing is written under
+    /// /var/lib/lgp/scripts (an earlier lgp wrote `scripts/user/..`, which is
+    /// `scripts/` itself), and `lgp scripts logon` runs none.
+    #[test]
+    fn user_scripts_for_a_user_named_dot_dot_are_refused_with_a_warning() {
+        for name in ["..", "."] {
+            let mut h = Harness::new();
+            gpo_with_scripts(&mut h, "User", "[Logon]\r\n0CmdLine=map.sh\r\n0Parameters=\r\n", &[("Logon/map.sh", "#!/bin/sh\ntrue\n")]);
+            let u = UserInfo { name: name.into(), uid: 1500, gid: 1500, home: "/home/x".into() };
+            let r = h.run_with(&UserScripts, None, Some(&u));
+            assert_eq!(r.status, crate::cse::CseStatus::Ok, "{r:?}");
+            assert!(r.warnings.iter().any(|w| w.contains("no user scripts") && w.contains(&format!("{name:?}"))), "{:?}", r.warnings);
+            assert_eq!(files_under(&h, "/var/lib/lgp/scripts"), Vec::<String>::new());
+            assert_eq!(run_user_phase(&h.sys, name, "Logon", 60).unwrap(), 0);
+            assert!(!h.fake.commands().iter().any(|c| c.contains("runuser")), "{:?}", h.fake.commands());
+        }
+        // A user with a plain name next to it still gets its folder, and only it.
+        let mut h = Harness::new();
+        gpo_with_scripts(&mut h, "User", "[Logon]\r\n0CmdLine=map.sh\r\n0Parameters=\r\n", &[("Logon/map.sh", "#!/bin/sh\ntrue\n")]);
+        let u = UserInfo { name: "...".into(), uid: 1500, gid: 1500, home: "/home/x".into() };
+        h.run_with(&UserScripts, None, Some(&u));
+        let written = files_under(&h, "/var/lib/lgp/scripts");
+        let dir = "/var/lib/lgp/scripts/user/...";
+        assert!(written.contains(&format!("{dir}/Logon/001-map.sh")), "{written:?}");
+        assert!(written.iter().all(|p| dir.starts_with(p.as_str()) || p.starts_with(&format!("{dir}/"))), "{written:?}");
     }
 }

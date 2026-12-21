@@ -100,15 +100,10 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 fn save_backup(sys: &Sys, path: &str, content: &[u8]) -> Result<String> {
-    let mut base: String = path.trim_start_matches('/').replace('/', "%");
-    if base.len() > 180 {
-        let cut = (0..=180).rev().find(|i| base.is_char_boundary(*i)).unwrap_or(0);
-        base.truncate(cut);
-    }
-    let mut name = gpp_backup(&base, 0);
+    let mut name = gpp_backup(path, 0)?;
     let mut i = 1;
     while sys.exists(&name) {
-        name = gpp_backup(&base, i);
+        name = gpp_backup(path, i)?;
         i += 1;
     }
     if !sys.dry_run {

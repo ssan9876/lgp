@@ -186,14 +186,15 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     struct Version {
         schema_version: Option<u64>,
     }
-    let Some(b) = sys.read_opt(rsop_file(key))? else { return Ok(None) };
+    let file = rsop_file(key)?;
+    let Some(b) = sys.read_opt(&file)? else { return Ok(None) };
     // Checked first, so that a newer result is not reported as corrupt.
     if let Ok(Version { schema_version: Some(v) }) = serde_json::from_slice(&b) {
         if v > u64::from(SCHEMA_VERSION) {
-            return Err(NewerResult { path: rsop_file(key), found: v }.into());
+            return Err(NewerResult { path: file, found: v }.into());
         }
     }
-    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", rsop_file(key)))?))
+    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {file}"))?))
 }
 
 /// The one result `lgp result` cannot do without: `user`'s with `--user`, the
@@ -231,7 +232,7 @@ pub fn keys(sys: &Sys) -> Result<Vec<String>> {
 }
 
 pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
-    sys.write_file(rsop_file(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
+    sys.write_file(rsop_file(key)?, &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
 pub fn render(r: &Rsop, verbose: bool) -> String {
