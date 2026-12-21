@@ -151,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through a write still keeps its record, so removal cleans up after it. Folders a
   read-only Folder item created are recorded even when setting their mode then fails,
   so removing the item deletes them.
+- **Files, Shortcuts and Folders preferences: removing an item after a failed apply undoes
+  only what the apply did**: a write or mode change that failed before it changed
+  anything (for example a folder lgp could not write to at the time) now records
+  nothing and keeps no backup, so removing the item later leaves a file someone else put
+  there. Folders made before a write or a Folder item failed are recorded, so removing the
+  item deletes them. A record of a path whose name is too long to exist is removed without
+  an error.
 - **Files and Shortcuts preferences: temporary names are unique per write**: a write
   went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
   `.lgp-tmp` for a long name) and first removed any file that had that name, so a file
