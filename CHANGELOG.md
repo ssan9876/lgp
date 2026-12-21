@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Logon and logoff scripts stay in their user's folder** (#175): a user named `.` or
+  `..` got the scripts folder of no user (`..` wrote them into
+  `/var/lib/lgp/scripts/` itself). Such a user now gets no logon or logoff scripts, and a
+  warning names the user. Every path lgp derives under `/var/lib/lgp` is now built in one
+  place, which a test holds to docs/COMPATIBILITY.md section 5; that section now says
+  that a crash can leave a temporary dot-file there, safe to delete.
 - **A managed path that was a link goes back as the link** (#171): Fedora's
   `/etc/issue -> ../usr/lib/issue` stayed a regular file holding the vendor text after
   the banner policy was removed, or after a sync that wrote it failed, so package updates

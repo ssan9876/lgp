@@ -701,6 +701,20 @@ fn compat_doc_ac1_names_every_var_lib_lgp_path() {
     assert!(not_in_code.is_empty(), "section 5 names paths state_paths.rs does not list in DOCUMENTED: {not_in_code:#?}");
 }
 
+/// REV-state-paths-1 AC4: section 5 says that a file there is written through
+/// a temporary dot-file next to it, which a crash can leave and which is safe
+/// to delete, without naming its format (task atomic-write-temp-names may
+/// change it).
+#[test]
+fn compat_doc_state_paths_ac4_name_the_temporary_dot_file() {
+    let state = section("## 5. Files and paths");
+    let text = state.split("\n\n").find(|p| p.contains("temporary dot-file")).expect("section 5 does not describe the temporary dot-file");
+    for says in ["in the same folder", "renamed over", "A crash can leave", "safe to delete"] {
+        assert!(text.contains(says), "the temporary dot-file paragraph does not say {says:?}: {text}");
+    }
+    assert!(!text.contains("lgp-tmp"), "the paragraph names the temporary file's format: {text}");
+}
+
 /// Each check above fails on what it is there to catch.
 #[test]
 fn compat_doc_state_path_checks_fail_on_a_gap() {
