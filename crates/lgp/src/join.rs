@@ -163,8 +163,10 @@ fn step(out: &mut dyn Write, msg: &str) {
     say!(out, "==> {msg}");
 }
 
-/// What a join stopped by Ctrl-C or SIGTERM ([`Steps::check`]) leaves: leave
-/// undoes it from join's record.
+/// What a join stopped by Ctrl-C or SIGTERM ([`Steps::check`]) before its
+/// record leaves (as [`crate::exit::ENDED_WAITING`] says).
+const JOIN_NOT_YET: &str = "join changed nothing but the packages it installed; run `lgp join` again to join";
+/// What a join stopped after its record was saved leaves: leave undoes it from the record.
 const JOIN_PART_WAY: &str = "this computer is part way joined: `lgp leave` puts it back";
 /// What a join stopped just before its first refresh leaves.
 const JOINED_REFRESH_IN_BACKGROUND: &str = "this computer is joined; lgp.service runs the first refresh in the background (`lgp result` shows it once done)";
@@ -476,8 +478,9 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 /// and writes only [`PENDING_BEFORE`], which refreshes never read. Nothing under
 /// the refresh lock takes it again (flock is per open file: that would wait
 /// forever); it is released before lgp.service starts, whose first refresh
-/// (`lgp update`) takes it. From the refresh lock to its end it holds
-/// [`Steps`]: a SIGHUP does not stop it, and Ctrl-C or SIGTERM stop it only
+/// (`lgp update`) takes it. From its first change to its end it holds
+/// [`Steps`], let go only around the password prompt and the wait for the
+/// refresh lock: a SIGHUP does not stop it, and Ctrl-C or SIGTERM stop it only
 /// between two steps up to just before the first refresh, with an error
 /// ([`crate::exit::Stopped`]) that says what is left.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
@@ -490,6 +493,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
     say!(out, "Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
+    // From the first change (join-before.json, then the packages) to the end,
+    // the first refresh included: no SIGHUP stops join, and Ctrl-C and SIGTERM
+    // stop it only between two steps, up to just before the first refresh.
+    // Let go only around the prompt and the wait for the refresh lock.
+    let steps = Steps::hold();
     let before = before_first_attempt(sys, distro.family)?;
 
     if !args.no_install {
@@ -512,6 +520,7 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         bail!("required programs are missing: {}", missing.join(", "));
     }
 
+    steps.check(JOIN_NOT_YET)?;
     step(out, "Finding a domain controller");
     let info = discover::adcli_info(sys, &domain, args.dc.as_deref(), NETWORK_TIMEOUT_SECS)?;
     let dc = args.dc.clone().unwrap_or(info.domain_controller.clone());
@@ -532,15 +541,15 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let fqdn = if hostname.contains('.') { hostname.to_ascii_lowercase() } else { format!("{short}.{domain}") };
 
     let user = login_name(&args.user);
-    let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
-    // From here join changes the state and the files a refresh reads.
-    let lock = crate::engine::lock(sys)?;
-    // From its first change after the lock (its record) to the end, the first
-    // refresh included: no SIGHUP stops join, and Ctrl-C and SIGTERM stop it
-    // only between two steps, up to just before the first refresh. Not over the
-    // waits before (the package install, the prompt, the lock): Ctrl-C ends lgp
-    // there at once, as before.
-    let steps = Steps::hold();
+    steps.check(JOIN_NOT_YET)?;
+    // No step runs while the admin types or a refresh holds the lock: a signal
+    // there ends lgp at once, with nothing changed but the packages. The guard
+    // is back before the next change (join's record).
+    let (password, lock) = steps.let_go(|| -> Result<_> {
+        let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
+        // From here join changes the state and the files a refresh reads.
+        Ok((password, crate::engine::lock(sys)?))
+    })?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
     save_record(sys, &mut st, &js)?;

@@ -136,9 +136,10 @@ extern "C" fn note_signal(sig: libc::c_int) {
     }
 }
 
-/// join-leave-sighup: join and leave from their first change after the refresh
-/// lock to their end (never over a wait that changes nothing: before it,
-/// Ctrl-C ends lgp at once). While held, SIGHUP (an interactive ssh session
+/// join-leave-sighup: join and leave from their first change to their end, and
+/// never over a wait while no step runs (leave's prompt and lock come before
+/// its first change; join lets go around its own, [`Steps::let_go`]): there
+/// Ctrl-C ends lgp at once. While held, SIGHUP (an interactive ssh session
 /// that dropped) does not stop the process, and SIGINT and SIGTERM stop it only
 /// at the next [`Steps::check`], between two steps, never in the middle of one
 /// (a file half written); once no check is left ([`Steps::no_stop_ahead`]) they
@@ -178,6 +179,52 @@ impl Steps {
         };
         Err(Stopped { exit, left })
     }
+
+    /// Runs `wait` (join's password prompt and its wait for the refresh lock,
+    /// where no step runs and nothing changes) with the guard let go: a SIGHUP
+    /// takes its earlier action, and a SIGINT or SIGTERM says [`ENDED_WAITING`]
+    /// and ends lgp at once by the signal. The guard is taken again when `wait`
+    /// returns or unwinds, before the next change.
+    pub fn let_go<T>(&self, wait: impl FnOnce() -> T) -> T {
+        struct Again;
+        impl Drop for Again {
+            fn drop(&mut self) {
+                let taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (sig, _) in &taken.1 {
+                    take(*sig);
+                }
+            }
+        }
+        {
+            let taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (sig, old) in &taken.1 {
+                if *sig == libc::SIGHUP {
+                    // SAFETY: an action sigaction gave back for this signal.
+                    unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
+                } else {
+                    set(*sig, end_waiting);
+                }
+            }
+        }
+        let _again = Again;
+        wait()
+    }
+}
+
+/// What a Ctrl-C or SIGTERM during [`Steps::let_go`] says before it ends lgp.
+pub const ENDED_WAITING: &str = "\nlgp: stopped while waiting: join changed nothing but the packages it installed; run `lgp join` again to join\n";
+
+/// The SIGINT and SIGTERM handler during [`Steps::let_go`]: says
+/// [`ENDED_WAITING`], then ends lgp by the signal's default action (the
+/// signal, raised again, is delivered once the handler returns). Only
+/// async-signal-safe calls.
+extern "C" fn end_waiting(sig: libc::c_int) {
+    // SAFETY: write, signal and raise are async-signal-safe.
+    unsafe {
+        libc::write(2, ENDED_WAITING.as_ptr().cast(), ENDED_WAITING.len());
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
 }
 
 impl Drop for Steps {
@@ -196,7 +243,12 @@ impl Drop for Steps {
 /// Sets [`note_signal`] for `sig`, with SA_RESTART (a read or wait it
 /// interrupts goes on), unless `sig` is ignored. Returns the action it replaced.
 fn take(sig: libc::c_int) -> Option<libc::sigaction> {
-    // SAFETY: sigaction with zeroed (valid) structs; the handler only makes
+    set(sig, note_signal)
+}
+
+/// Sets `handler` for `sig` as [`take`] does.
+fn set(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) -> Option<libc::sigaction> {
+    // SAFETY: sigaction with zeroed (valid) structs; the handlers only make
     // async-signal-safe calls.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
@@ -204,7 +256,7 @@ fn take(sig: libc::c_int) -> Option<libc::sigaction> {
             return None;
         }
         let mut new: libc::sigaction = std::mem::zeroed();
-        new.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        new.sa_sigaction = handler as libc::sighandler_t;
         new.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut new.sa_mask);
         (libc::sigaction(sig, &new, std::ptr::null_mut()) == 0).then_some(old)

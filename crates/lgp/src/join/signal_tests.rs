@@ -108,6 +108,47 @@ fn sighup_ac1_alone() {
     println!("{CHECKED}");
 }
 
+/// AC1: join's first change is its package install: a SIGHUP while apt runs
+/// does not end join either, and a Ctrl-C there stops join once the install
+/// is done, before it looks for a domain controller.
+#[test]
+fn sighup_ac1_package_install_does_not_end_join() {
+    let out = alone("sighup_ac1_install_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by sighup_ac1_package_install_does_not_end_join"]
+fn sighup_ac1_install_alone() {
+    if !in_alone() {
+        return;
+    }
+    const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n";
+    let installing = JoinArgs { no_install: false, ..args() };
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+    fake.on_run("apt-get install", || raise(libc::SIGHUP));
+    let mut out = Vec::new();
+    join(&sys, &installing, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("\n==> Installing ") && out.contains("\nJoined corp.example.com as LGP-UBU24$.\n"), "{out}");
+
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+    fake.on_run("apt-get install", || raise(libc::SIGINT));
+    let mut out = Vec::new();
+    let err = join(&sys, &installing, &mut out).unwrap_err();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        format!("{err:#}"),
+        "stopped by Ctrl-C (SIGINT) between two steps: join changed nothing but the packages it installed; run `lgp join` again to join"
+    );
+    assert_eq!(Exit::of_error(&err), Exit::Interrupted);
+    assert!(out.contains("\n==> Installing ") && !out.contains("Finding a domain controller"), "{out}");
+    assert!(!fake.ran("adcli"), "{:?}", fake.commands());
+    println!("{CHECKED}");
+}
+
 /// AC2: the same for leave, of a join and of a failed join.
 #[test]
 fn sighup_ac2_leave_runs_every_step() {
@@ -192,6 +233,7 @@ fn sigint_ac3_at_the_password_prompt_ends_lgp_there() {
     let out = alone("sigint_ac3_prompt_alone");
     assert_eq!(out.status.signal(), Some(libc::SIGINT), "{}", text(&out));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("after the prompt"), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(crate::exit::ENDED_WAITING), "{}", text(&out));
 }
 
 #[test]
@@ -365,6 +407,9 @@ fn sigint_while_waiting_for_the_refresh_lock_ends_lgp_at_once() {
         assert_eq!(out.status.signal(), Some(libc::SIGINT), "{name}: {}", text(&out));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("waiting") && !stdout.contains(ran), "{name}: {}", text(&out));
+        // Join has installed packages by then, and says so; leave has changed nothing.
+        let ended = String::from_utf8_lossy(&out.stderr).contains(crate::exit::ENDED_WAITING);
+        assert_eq!(ended, ran == "join returned", "{name}: {}", text(&out));
     }
 }
 
@@ -415,10 +460,12 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     let compat = include_str!("../../../../docs/COMPATIBILITY.md");
     let section3 = flat(&compat[compat.find("## 3. Command line").unwrap()..compat.find("## 4. Machine-readable output").unwrap()]);
     for said in [
-        "a dropped terminal (an interactive ssh session that closed, which sends SIGHUP) end lgp at once, as before",
-        "From the lock to the end: - A dropped terminal does not stop them",
+        "Signals during `lgp join` and `lgp leave`, from their first change to the computer to their end",
+        "Join's first change is noting how PAM, NSS, SSSD and the keytab were (`join-before.json`) and installing packages",
+        "during join's password prompt and its wait for the lock; there, on Ctrl-C or SIGTERM, lgp first says that join changed nothing but the packages it installed",
+        "Over the rest: - A dropped terminal does not stop them",
         "Ctrl-C (SIGINT) and SIGTERM never stop them in the middle of a step",
-        "Join's stop points are between its steps, from before it creates the computer account up to just before its first refresh",
+        "Join's stop points are between its steps, from after the package install up to just before its first refresh",
         "part way joined, and `lgp leave` puts it back",
         "Leave has one stop point",
         "can be as long as that step's time limit",
