@@ -272,7 +272,9 @@ of strings, and an explicit-value list an object of value name to value (names a
 values trimmed; of two entries whose names are equal once trimmed, the last one in
 the natural order of the untrimmed names wins, whatever their order in Registry.pol,
 as the sysctl extension applies them; natural order compares runs of digits as numbers,
-so `Item2` comes before `Item10`). It is empty
+so `Item2` comes before `Item10`). An enum value the policy does not define (only
+possible when Registry.pol is written by other tools) is shown as stored. The extension
+ignores it and reports a warning, so the setting's outcome says what applied. `values_by_name` is empty
 (`{}`) when the policy is not Enabled. A result saved by a release before it existed
 prints it empty until the next refresh. `settings[].values` shows the same values for
 people: its labels, like `settings[].name` and `settings[].category`, are display text
