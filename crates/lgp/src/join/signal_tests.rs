@@ -20,14 +20,26 @@ const CHECKED: &str = "lgp-signal-test: checked";
 /// Set in the environment of a test process started by [`alone`].
 const ALONE: &str = "LGP_SIGNAL_TEST_ALONE";
 
-/// Runs the ignored test `name` in a test process of its own.
+/// Runs the ignored test `name` in a test process of its own, for 60 s at most
+/// (a Ctrl-C noted rather than acted on would leave it waiting).
 fn alone(name: &str) -> Output {
-    Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args([&format!("join::signal_tests::{name}"), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
         .env(ALONE, "1")
         .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > std::time::Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("{name} had not ended after 60 s: {}", text(&child.wait_with_output().unwrap()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
 }
 
 /// True in the process [`alone`] started: an ignored test run by hand
@@ -142,7 +154,7 @@ fn sigint_ac3_join_stops_between_steps() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(CHECKED), "{}", text(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(stderr.matches("\nlgp: stopping when this step ends (once is enough)\n").count(), 2, "{}", text(&out));
+    assert_eq!(stderr.matches(crate::exit::STOPPING).count(), 2, "{}", text(&out));
 }
 
 #[test]
@@ -273,6 +285,126 @@ fn sigint_ac4_alone() {
     println!("{CHECKED}");
 }
 
+/// AC3, the last stop: Ctrl-C while join enables lgp.service stops join before
+/// its first refresh, with the computer joined: lgp.service is started without
+/// waiting for it, and the line says so.
+#[test]
+fn sigint_ac3_join_stops_before_the_first_refresh_with_the_computer_joined() {
+    let out = alone("sigint_ac3_before_refresh_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches(crate::exit::STOPPING).count(), 1, "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by sigint_ac3_join_stops_before_the_first_refresh_with_the_computer_joined"]
+fn sigint_ac3_before_refresh_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    fake.on_run("systemctl enable lgp.service", || raise(libc::SIGINT));
+    let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "stopped by Ctrl-C (SIGINT) between two steps: this computer is joined; lgp.service runs the first refresh in the background \
+         (`lgp result` shows it once done)"
+    );
+    assert_eq!(Exit::of_error(&err), Exit::Interrupted);
+    assert!(Config::load(&sys).unwrap().is_some(), "not joined");
+    assert!(fake.ran("systemctl start --no-block lgp.service") && !fake.ran("systemctl start lgp.service"), "{:?}", fake.commands());
+    println!("{CHECKED}");
+}
+
+/// Once no stop point is left (join's first refresh, leave putting things
+/// back, a failed join's leave), Ctrl-C does not stop the command: it says
+/// so, and the command finishes with its own result.
+#[test]
+fn sigint_without_a_stop_ahead_says_it_cannot_stop_and_finishes() {
+    let out = alone("sigint_no_stop_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches(crate::exit::NOT_STOPPING).count(), 3, "{}", text(&out));
+    assert!(!stderr.contains(crate::exit::STOPPING), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by sigint_without_a_stop_ahead_says_it_cannot_stop_and_finishes"]
+fn sigint_no_stop_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    // Join's first refresh.
+    fake.on_run("systemctl start lgp.service", || raise(libc::SIGINT));
+    let mut out = Vec::new();
+    join(&sys, &args(), &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("\nJoined corp.example.com as LGP-UBU24$.\n"));
+    // Leave, putting back the computer's configuration (SSSD is stopped after its one stop).
+    fake.hooks.lock().unwrap().clear();
+    fake.on_run("systemctl stop sssd", || raise(libc::SIGINT));
+    leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
+    assert_eq!((read(&sys, HOSTS), read(&sys, "/etc/krb5.conf")), (CLOUD_HOSTS.into(), OWN_KRB5.into()));
+    // A failed join's leave (join stops no SSSD: the hook raises in leave only).
+    fake.respond("systemctl restart sssd", 1, "");
+    join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    let mut out = Vec::new();
+    leave(&sys, &REVERT, &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().starts_with("This computer is not joined to a domain: putting back what a failed `lgp join` changed\n"));
+    assert_eq!((read(&sys, HOSTS), read(&sys, "/etc/krb5.conf")), (CLOUD_HOSTS.into(), OWN_KRB5.into()));
+    println!("{CHECKED}");
+}
+
+/// Review 1: a Ctrl-C while leave or join waits for the refresh lock (a long
+/// refresh holds it) ends lgp at once with nothing changed, rather than being
+/// noted and acted on only after Group Policy was reverted (leave) or join's
+/// record was saved (join).
+#[test]
+fn sigint_while_waiting_for_the_refresh_lock_ends_lgp_at_once() {
+    for (name, ran) in [("sigint_lock_wait_leave_alone", "leave returned"), ("sigint_lock_wait_join_alone", "join returned")] {
+        let out = alone(name);
+        assert_eq!(out.status.signal(), Some(libc::SIGINT), "{name}: {}", text(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("waiting") && !stdout.contains(ran), "{name}: {}", text(&out));
+    }
+}
+
+/// Holds the refresh lock as a refresh would, and sends this process a Ctrl-C
+/// while `f` waits for it. The lock is released after 3 s, so that a Ctrl-C
+/// noted rather than acted on lets `f` go on and return.
+fn ctrl_c_while_the_lock_is_held<T: std::fmt::Debug>(sys: &Sys, what: &str, f: impl FnOnce() -> T) {
+    let held = crate::engine::lock(sys).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        raise(libc::SIGINT);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(held);
+    });
+    println!("waiting");
+    let r = f();
+    println!("{what} returned: {r:?}");
+}
+
+#[test]
+#[ignore = "run alone by sigint_while_waiting_for_the_refresh_lock_ends_lgp_at_once"]
+fn sigint_lock_wait_leave_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, _fake) = joinable();
+    join(&sys, &args(), &mut std::io::sink()).unwrap();
+    ctrl_c_while_the_lock_is_held(&sys, "leave", || leave(&sys, &REVERT, &mut std::io::sink()));
+}
+
+#[test]
+#[ignore = "run alone by sigint_while_waiting_for_the_refresh_lock_ends_lgp_at_once"]
+fn sigint_lock_wait_join_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, _fake) = joinable();
+    ctrl_c_while_the_lock_is_held(&sys, "join", || join(&sys, &args(), &mut std::io::sink()));
+}
+
 /// AC5: docs/COMPATIBILITY.md section 3 and the CHANGELOG say what a dropped
 /// terminal and Ctrl-C do to join and leave, and the old SIGHUP caveat (the #80
 /// entry's "run a long join in tmux", join.rs's "SIGHUP still does") is gone.
@@ -283,9 +415,17 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     let compat = include_str!("../../../../docs/COMPATIBILITY.md");
     let section3 = flat(&compat[compat.find("## 3. Command line").unwrap()..compat.find("## 4. Machine-readable output").unwrap()]);
     for said in [
-        "A dropped terminal (an interactive ssh session that closed, which sends SIGHUP) does not stop `lgp join` or `lgp leave`",
+        "a dropped terminal (an interactive ssh session that closed, which sends SIGHUP) end lgp at once, as before",
+        "From the lock to the end: - A dropped terminal does not stop them",
         "Ctrl-C (SIGINT) and SIGTERM never stop them in the middle of a step",
+        "Join's stop points are between its steps, from before it creates the computer account up to just before its first refresh",
         "part way joined, and `lgp leave` puts it back",
+        "Leave has one stop point",
+        "can be as long as that step's time limit",
+        "some steps have no time limit of lgp's own (`systemctl`",
+        "never get the terminal's Ctrl-C or hang-up: each runs in a process group of its own",
+        crate::exit::STOPPING.trim(),
+        crate::exit::NOT_STOPPING.trim(),
         "| 130 | `Interrupted` |",
         "| 143 | `Terminated` |",
     ] {

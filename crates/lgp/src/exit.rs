@@ -107,30 +107,47 @@ static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0)
 /// last gives them back).
 static TAKEN: std::sync::Mutex<(usize, Vec<(libc::c_int, libc::sigaction)>)> = std::sync::Mutex::new((0, Vec::new()));
 
+/// False once the command has passed its last [`Steps::check`]
+/// ([`Steps::no_stop_ahead`]): a Ctrl-C then cannot stop it, and says so.
+static STOP_AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// What a Ctrl-C or SIGTERM says while a stop point is ahead.
+pub const STOPPING: &str = "\nlgp: stopping when this step ends (once is enough)\n";
+/// What it says once none is left.
+pub const NOT_STOPPING: &str = "\nlgp: cannot stop now: this part runs to its end, then lgp exits with its result\n";
+
 /// The handler while a [`Steps`] is held. SIGHUP does nothing: a dropped
 /// terminal does not stop join or leave, whose output is then dropped. SIGINT
-/// and SIGTERM are noted for [`Steps::check`] and said on standard error. Only
-/// async-signal-safe calls (an atomic store, write).
+/// and SIGTERM are noted for [`Steps::check`] and said on standard error, as
+/// [`STOPPING`] or [`NOT_STOPPING`]. Only async-signal-safe calls (atomics,
+/// write); errno is put back, as the code the signal interrupted may read it.
 extern "C" fn note_signal(sig: libc::c_int) {
     if sig == libc::SIGHUP {
         return;
     }
     STOP.store(sig, std::sync::atomic::Ordering::SeqCst);
-    const SAID: &[u8] = b"\nlgp: stopping when this step ends (once is enough)\n";
-    // SAFETY: write is async-signal-safe; a failed write (no terminal) is fine.
-    unsafe { libc::write(2, SAID.as_ptr().cast(), SAID.len()) };
+    let said = if STOP_AHEAD.load(std::sync::atomic::Ordering::SeqCst) { STOPPING } else { NOT_STOPPING };
+    // SAFETY: __errno_location is this thread's errno; write is
+    // async-signal-safe, and a failed write (no terminal) is fine.
+    unsafe {
+        let errno = *libc::__errno_location();
+        libc::write(2, said.as_ptr().cast(), said.len());
+        *libc::__errno_location() = errno;
+    }
 }
 
-/// join-leave-sighup: join and leave from their first change to the computer
-/// to their end. While held, SIGHUP (an interactive ssh session that dropped)
-/// does not stop the process, and SIGINT and SIGTERM stop it only at the next
-/// [`Steps::check`], between two steps, never in the middle of one (a file
-/// half written). A second Ctrl-C changes nothing. A signal lgp was started
-/// with ignored (`nohup`) stays ignored. Commands lgp runs meanwhile get none
-/// of them: each runs in a process group of its own, which a terminal's Ctrl-C
-/// and hang-up do not reach, and lgp passes on no signal while held, so the
-/// step's command finishes. They start with the default actions (a handler is
-/// not inherited, as an ignored signal would be).
+/// join-leave-sighup: join and leave from their first change after the refresh
+/// lock to their end (never over a wait that changes nothing: before it,
+/// Ctrl-C ends lgp at once). While held, SIGHUP (an interactive ssh session
+/// that dropped) does not stop the process, and SIGINT and SIGTERM stop it only
+/// at the next [`Steps::check`], between two steps, never in the middle of one
+/// (a file half written); once no check is left ([`Steps::no_stop_ahead`]) they
+/// do not stop it at all. A second Ctrl-C changes nothing. A signal lgp was
+/// started with ignored (`nohup`) stays ignored. Commands lgp runs meanwhile get
+/// none of them: each runs in a process group of its own, which a terminal's
+/// Ctrl-C and hang-up do not reach, and lgp passes on no signal while held, so
+/// the step's command finishes. They start with the default actions (a handler
+/// is not inherited, as an ignored signal would be).
 pub struct Steps(());
 
 impl Steps {
@@ -138,10 +155,17 @@ impl Steps {
         let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if taken.0 == 0 {
             STOP.store(0, std::sync::atomic::Ordering::SeqCst);
+            STOP_AHEAD.store(true, std::sync::atomic::Ordering::SeqCst);
             taken.1 = HELD.iter().filter_map(|&sig| take(sig).map(|old| (sig, old))).collect();
         }
         taken.0 += 1;
         Steps(())
+    }
+
+    /// From here the command runs to its end: a Ctrl-C or SIGTERM says
+    /// [`NOT_STOPPING`], and the command exits with its own result.
+    pub fn no_stop_ahead(&self) {
+        STOP_AHEAD.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Err([`Stopped`]) when a SIGINT or SIGTERM came since [`Steps::hold`]:
@@ -153,27 +177,6 @@ impl Steps {
             _ => Exit::Interrupted,
         };
         Err(Stopped { exit, left })
-    }
-
-    /// Runs `prompt` (the password prompt, which changes nothing) with SIGINT
-    /// and SIGTERM as before [`Steps::hold`]: Ctrl-C at the prompt ends lgp
-    /// there, rather than wait for a line typed after it.
-    pub fn prompt<T>(&self, prompt: impl FnOnce() -> T) -> T {
-        let restore = |ours: bool| {
-            let taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (sig, old) in taken.1.iter().filter(|(sig, _)| *sig != libc::SIGHUP) {
-                if ours {
-                    take(*sig);
-                } else {
-                    // SAFETY: an action sigaction gave back for this signal.
-                    unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
-                }
-            }
-        };
-        restore(false);
-        let read = prompt();
-        restore(true);
-        read
     }
 }
 
