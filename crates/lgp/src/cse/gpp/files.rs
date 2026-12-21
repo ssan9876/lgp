@@ -79,6 +79,18 @@ pub struct FileRecord {
     pub dirs: Vec<String>,
 }
 
+impl FileRecord {
+    /// Records folders made for the files, each once (a folder removed and made
+    /// again by a later refresh is the same entry).
+    fn add_dirs(&mut self, made: Vec<String>) {
+        for d in made {
+            if !self.dirs.contains(&d) {
+                self.dirs.push(d);
+            }
+        }
+    }
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir == "/" {
         format!("/{name}")
@@ -210,7 +222,7 @@ pub(crate) fn put_file(
             let mut made = Vec::new();
             let r = fs.write(&resolved, bytes, mode, owner, &mut made);
             if track {
-                record.dirs.extend(made);
+                record.add_dirs(made);
             }
             unrecord_unchanged(ctx.sys, record, pushed, r)?;
             ctx.changes.push(format!("replaced {resolved}"));
@@ -223,7 +235,7 @@ pub(crate) fn put_file(
             let r = fs.write(&resolved, bytes, mode_for(new_mode, read_only), None, &mut made);
             // The folders it made are recorded whatever the outcome: removing the item deletes them.
             if track {
-                record.dirs.extend(made);
+                record.add_dirs(made);
             }
             unrecord_unchanged(ctx.sys, record, pushed, r)?;
             if track {
@@ -1357,6 +1369,48 @@ mod tests {
         assert!(!h.sys.path("/srv/new").exists(), "the folders it made are gone");
         assert!(h.sys.path("/srv").is_dir());
         assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{:?}", h.state.cse.keys());
+    }
+
+    /// AC1: a folder appeared at the target between lgp's look and its write:
+    /// the write fails before changing anything, so nothing is recorded, and
+    /// removing the item leaves the file put there later.
+    #[test]
+    fn ac1_a_folder_at_the_target_leaves_no_record() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/app.conf", "U", RP, "")]));
+        let appears = h.sys.path("/srv/app.conf");
+        before_change(move || std::fs::create_dir(appears).unwrap());
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert_eq!(recorded_files(&h), vec![], "nothing was written, so nothing is recorded");
+
+        std::fs::remove_dir(h.sys.path("/srv/app.conf")).unwrap();
+        h.put("/srv/app.conf", "someone else's");
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(h.file("/srv/app.conf").as_deref(), Some("someone else's"));
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+    }
+
+    /// AC5: the same folders made again by a later failed refresh (they were
+    /// removed meanwhile) are recorded once.
+    #[test]
+    fn ac5_folders_made_by_two_failed_refreshes_are_recorded_once() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        let path = format!("/srv/new/sub/{}", "n".repeat(256));
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, &path, "U", RP, "")]));
+        for _ in 0..2 {
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+            assert!(h.sys.path("/srv/new/sub").is_dir());
+            assert_eq!(recorded_dirs(&h), vec!["/srv/new".to_string(), "/srv/new/sub".into()]);
+            std::fs::remove_dir_all(h.sys.path("/srv/new")).unwrap();
+        }
     }
 
     /// AC7: records an older lgp kept of paths whose names are too long for

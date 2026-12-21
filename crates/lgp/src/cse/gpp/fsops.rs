@@ -523,6 +523,11 @@ impl Walk {
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
                         Err(e) => bail!("cannot create {cur}: {e}"),
                     };
+                    if made {
+                        // Handed back from here on, so a later step that fails leaves it recorded.
+                        created.push(cur.clone());
+                        after_first_change(&cur)?;
+                    }
                     (io_ctx(openat(fd.as_raw_fd(), comp, flags, 0), || format!("cannot open {cur}"))?, made)
                 }
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
@@ -533,9 +538,10 @@ impl Walk {
             let m = io_ctx(fstat(&next), || format!("cannot stat {cur}"))?;
             if made {
                 if !self.owned(&m) {
+                    // The folder lgp made is gone; the one there now is not lgp's to remove.
+                    created.pop();
                     return refuse(format!("refused: {cur} was replaced by another user's folder while lgp created it"));
                 }
-                created.push(cur.clone());
                 // The umask may have taken bits away.
                 // SAFETY: valid fd.
                 io_ctx(check(unsafe { libc::fchmod(next.as_raw_fd(), create.unwrap_or(0o755) as libc::mode_t) }), || format!("cannot set the mode of {cur}"))?;
@@ -906,16 +912,17 @@ impl<'a> Fs<'a> {
     }
 
     /// [`Fs::run`] of `f` with a list for the folders it makes, which go to
-    /// `made` when `f` fails too (not when it is abandoned at the time limit).
+    /// `made` when `f` fails or panics too (not when it is abandoned at the
+    /// time limit: it may still be making them).
     fn run_making<R: Send + 'static>(&self, made: &mut Vec<String>, f: impl FnOnce(&Walk, &mut Vec<String>) -> Result<R> + Send + 'static) -> Result<R> {
         use std::sync::{Arc, Mutex, PoisonError};
         let shared = Arc::new(Mutex::new(Vec::new()));
         let theirs = Arc::clone(&shared);
         let r = self.run(move |w| {
             let mut mine = Vec::new();
-            let r = f(w, &mut mine);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w, &mut mine)));
             theirs.lock().unwrap_or_else(PoisonError::into_inner).extend(mine);
-            r
+            r.unwrap_or_else(|p| std::panic::resume_unwind(p))
         });
         made.append(&mut shared.lock().unwrap_or_else(PoisonError::into_inner));
         r
@@ -1677,25 +1684,58 @@ mod tests {
     }
 
     /// A write that fails after its temporary file was made removes that file
-    /// only: the target and the folder's other files are left as they were.
+    /// only: the target and the folder's other files are left as they were,
+    /// so the error is [`Unchanged`] (AC1).
     #[test]
     fn a_failed_write_removes_only_its_temporary_file() {
         let (_d, sys, _) = testing::sys();
         std::fs::create_dir_all(sys.path("/srv/d/f.txt/inside")).unwrap();
+        std::fs::create_dir_all(sys.path("/srv/d/e.txt")).unwrap();
         std::fs::write(sys.path("/srv/d/.f.txt.lgp-tmp"), "mine").unwrap();
         std::fs::write(sys.path("/srv/d/other"), "other").unwrap();
         let dir = openat(libc::AT_FDCWD, &sys.path("/srv/d").to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap();
-        // The rename is blocked by a folder that is not empty.
-        assert!(write_at(&dir, "f.txt", b"x", 0o644, None, "/srv/d/f.txt").is_err());
+        // The rename is blocked by a folder, empty or not (EISDIR).
+        for name in ["f.txt", "e.txt"] {
+            let e = write_at(&dir, name, b"x", 0o644, None, &format!("/srv/d/{name}")).unwrap_err();
+            assert!(!may_have_changed(&e) && format!("{e:#}").contains("cannot replace"), "{name}: {e:#}");
+        }
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
-            // Giving the file to root is refused when not root.
-            assert!(write_at(&dir, "g.txt", b"x", 0o644, Some((0, 0)), "/srv/d/g.txt").is_err());
+            // Giving the file to root is refused when not root: a failure before the rename.
+            let e = write_at(&dir, "g.txt", b"x", 0o644, Some((0, 0)), "/srv/d/g.txt").unwrap_err();
+            assert!(!may_have_changed(&e), "{e:#}");
         }
-        assert_eq!(names_in(&sys, "/srv/d"), vec![".f.txt.lgp-tmp", "f.txt", "other"]);
+        assert_eq!(names_in(&sys, "/srv/d"), vec![".f.txt.lgp-tmp", "e.txt", "f.txt", "other"]);
+        assert!(names_in(&sys, "/srv/d/e.txt").is_empty());
         assert_eq!(names_in(&sys, "/srv/d/f.txt"), vec!["inside"]);
         assert_eq!(std::fs::read_to_string(sys.path("/srv/d/.f.txt.lgp-tmp")).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(sys.path("/srv/d/other")).unwrap(), "other");
+    }
+
+    /// A folder made is handed back from the moment it exists: also when a
+    /// later step fails (here the reopen right after it was made, injected) or
+    /// the operation panics, so the caller records it (AC4, AC5).
+    #[test]
+    fn made_folders_are_handed_back_from_the_moment_they_exist() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        FAULT_FOR_TESTS.with(|x| *x.borrow_mut() = Some((Fault::AfterChange, "/srv/a".into())));
+        let mut made = Vec::new();
+        let e = fs.mkdirs("/srv/a/b", 0o755, &mut made).unwrap_err();
+        FAULT_FOR_TESTS.with(|x| *x.borrow_mut() = None);
+        assert!(format!("{e:#}").contains("injected"), "{e:#}");
+        assert_eq!(made, vec!["/srv".to_string(), "/srv/a".into()]);
+        assert!(sys.path("/srv/a").is_dir() && !sys.path("/srv/a/b").exists());
+
+        let mut made = Vec::new();
+        let e = fs
+            .run_making(&mut made, |w, made| -> Result<()> {
+                w.open_dir("/srv/c", Some(0o755), made)?;
+                panic!("a panic after making a folder");
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("panicked"), "{e:#}");
+        assert_eq!(made, vec!["/srv/c".to_string()]);
     }
 
     /// What an error says about the target: a failure before the first change
