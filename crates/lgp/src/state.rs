@@ -287,6 +287,9 @@ struct Found {
     /// The path was this link, which the read followed (its text, exactly):
     /// it goes back as the link, never as a file holding what it pointed to (#171).
     link: Option<std::path::PathBuf>,
+    /// The link points to nothing: `link` is all there was. The content and
+    /// mode are empty, the owner is the link's, and there is nothing to back up.
+    dangling: bool,
 }
 
 /// Each file a sync touches, as it was before (`None`: there was none).
@@ -330,8 +333,17 @@ fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
     let opened = match open(false) {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => match std::fs::symlink_metadata(&real) {
             Ok(l) if l.file_type().is_symlink() && l.uid() == running_as().0 => {
-                link = Some(std::fs::read_link(&real).with_context(|| format!("cannot read the link {}", real.display()))?);
-                open(true)
+                let text = std::fs::read_link(&real).with_context(|| format!("cannot read the link {}", real.display()))?;
+                match open(true) {
+                    // A dangling link is still what was there: it goes back as it was (#171).
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Some(Found { content: Vec::new(), mode: 0, uid: l.uid(), gid: l.gid(), link: Some(text), dangling: true }));
+                    }
+                    other => {
+                        link = Some(text);
+                        other
+                    }
+                }
             }
             Ok(l) if l.file_type().is_symlink() => bail!("{} is a link that uid {} made; lgp follows only its own", real.display(), l.uid()),
             _ => Err(e),
@@ -356,7 +368,7 @@ fn read_managed(sys: &Sys, path: &str) -> Result<Option<Found>> {
     if content.len() as u64 > MAX_MANAGED {
         return Err(too_big());
     }
-    Ok(Some(Found { content, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), link }))
+    Ok(Some(Found { content, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), link, dangling: false }))
 }
 
 /// Makes the files owned by `owner` exactly `desired`: writes what changed,
@@ -417,6 +429,11 @@ pub fn sync_files(
                         not_put_back.push(format!("{p} ({why:#}; it was not there before this sync and still holds what lgp wrote)"));
                         continue;
                     };
+                    if let Some(link) = f.link.as_ref().filter(|_| f.dangling) {
+                        // Its text is all it held: naming it is what keeping a copy would give.
+                        not_put_back.push(format!("{p} ({why:#}; it was the link to {}, which pointed to nothing)", link.display()));
+                        continue;
+                    }
                     let taken = state.files.get(&p).filter(|_| !files_before.contains_key(&p)).and_then(|m| m.backup.clone());
                     let kept = match (keep_copy(sys, &p, f), taken) {
                         (Ok(k), _) => format!("its content before this sync is in {k}"),
@@ -533,10 +550,17 @@ fn relink(real: &std::path::Path, link: &std::path::Path) -> Result<()> {
         let tmp = dir.join(format!(".{name}.lgp-link{i}"));
         match std::os::unix::fs::symlink(link, &tmp) {
             Ok(()) => {
-                return std::fs::rename(&tmp, real).or_else(|e| {
+                // The file at `real` took the original link's SELinux label when lgp
+                // wrote it: the link gets it back, else the policy's (best effort).
+                let labelled = crate::sys::copy_selinux_label(real, &tmp);
+                if let Err(e) = std::fs::rename(&tmp, real) {
                     let _ = std::fs::remove_file(&tmp);
-                    Err(e).with_context(|| format!("cannot put the link {} -> {} back", real.display(), link.display()))
-                });
+                    return Err(e).with_context(|| format!("cannot put the link {} -> {} back", real.display(), link.display()));
+                }
+                if !labelled {
+                    crate::sys::restore_selinux_label(real);
+                }
+                return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).with_context(|| format!("cannot make the link {} -> {}", tmp.display(), link.display())),
@@ -594,8 +618,8 @@ fn apply_files(
 fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, current: Option<&Found>) -> Result<bool> {
     if !state.files.contains_key(&d.path) {
         let backup = match current {
-            Some(f) => Some(save_backup(sys, state, &d.path, f)?),
-            None => None,
+            Some(f) if !f.dangling => Some(save_backup(sys, state, &d.path, f)?),
+            _ => None,
         };
         let link = current.and_then(|f| f.link.as_deref()).and_then(|l| l.to_str()).map(str::to_owned);
         state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup, link });
@@ -610,7 +634,7 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
             state.made_dirs.insert(d.path.clone(), made);
         }
     }
-    if current.is_some_and(|f| f.content == d.content && f.mode == d.mode) {
+    if current.is_some_and(|f| !f.dangling && f.content == d.content && f.mode == d.mode) {
         return Ok(false);
     }
     if !sys.dry_run {
@@ -1083,7 +1107,7 @@ mod tests {
         let real = sys.path(path);
         let touched = BTreeSet::from([path.to_owned()]);
         write_atomic(&real, b"lgp's\n", 0o600).unwrap();
-        let theirs = Found { content: b"theirs\n".to_vec(), mode: 0o4755, uid: 65534, gid: 65534, link: None };
+        let theirs = Found { content: b"theirs\n".to_vec(), mode: 0o4755, uid: 65534, gid: 65534, link: None, dangling: false };
         let failed = put_back(&sys, &Snapshot::from([(path.to_owned(), Some(theirs))]), &touched);
         if running_as().0 == 0 {
             assert!(failed.is_empty(), "{failed:?}");
@@ -1098,7 +1122,7 @@ mod tests {
 
         // lgp's own file comes back as it was, the mode masked.
         let (uid, gid) = running_as();
-        let own = Found { content: b"mine\n".to_vec(), mode: 0o1666, uid, gid, link: None };
+        let own = Found { content: b"mine\n".to_vec(), mode: 0o1666, uid, gid, link: None, dangling: false };
         assert!(put_back(&sys, &Snapshot::from([(path.to_owned(), Some(own))]), &touched).is_empty());
         assert_eq!(std::fs::read(&real).unwrap(), b"mine\n");
         assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o7777, 0o644);
@@ -1648,6 +1672,33 @@ mod tests {
         assert_eq!(link_at(&sys, "/etc/localtime").as_deref(), Some("../usr/share/zoneinfo/Europe/Berlin"));
         assert!(std::fs::metadata(sys.path("/etc/localtime")).is_err(), "the target is not made");
         assert!(st.files.is_empty());
+    }
+
+    /// putback-symlink: a link that already points to nothing when lgp first
+    /// takes the path is still the original. A failed sync puts it back, a
+    /// sync records it with no backup, and the release puts it back; its target
+    /// is never made.
+    #[test]
+    fn putback_symlink_a_dangling_link_at_first_take_comes_back() {
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::os::unix::fs::symlink("../usr/lib/issue", sys.path("/etc/issue")).unwrap();
+        let want = [DesiredFile::new("/etc/issue", "policy\n", 0o644)];
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        let mut st = State::default();
+        let err = sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), Some(&fail)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "a later step failed", "put back");
+        assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"), "after a failed sync");
+
+        sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
+        assert_eq!(holds(&sys, "/etc/issue"), "policy\n");
+        assert_eq!(st.files["/etc/issue"], ManagedFile { owner: "messages".into(), backup: None, link: Some("../usr/lib/issue".into()) });
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &[], &mut changes, None).unwrap();
+        assert_eq!(changes, ["restored original /etc/issue"]);
+        assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"), "after release");
+        assert!(std::fs::symlink_metadata(sys.path("/usr/lib")).is_err(), "the target is not made");
+        no_temp_names(&sys, "/etc");
     }
 
     /// putback-symlink AC5: the link is made under a temporary name and renamed
