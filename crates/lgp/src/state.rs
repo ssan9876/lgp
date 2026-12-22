@@ -95,7 +95,7 @@ pub(crate) fn versioned_json<T: Serialize>(format: u32, value: &T) -> Result<Vec
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct State {
     /// Managed files, keyed by absolute path.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "files_by_path")]
     pub files: BTreeMap<String, ManagedFile>,
     /// Free-form per-CSE state (packages installed, original service states...).
     #[serde(default)]
@@ -179,13 +179,25 @@ impl TryFrom<ManagedFileRecord> for ManagedFile {
     fn try_from(r: ManagedFileRecord) -> std::result::Result<Self, String> {
         use std::os::unix::ffi::OsStringExt;
         let link = match (r.link, r.link_bytes) {
-            (Some(_), Some(_)) => return Err(format!("the record of {}'s file holds both link and link_bytes", r.owner)),
+            (Some(_), Some(_)) => return Err("it holds both link and link_bytes".to_owned()),
             (Some(text), None) => Some(text.into()),
             (None, Some(raw)) => Some(std::ffi::OsString::from_vec(raw).into()),
             (None, None) => None,
         };
         Ok(ManagedFile { owner: r.owner, backup: r.backup, link })
     }
+}
+
+/// Reads [`State::files`]: an error names the managed path whose record does
+/// not read (the record itself does not hold it).
+fn files_by_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<String, ManagedFile>, D::Error> {
+    BTreeMap::<String, ManagedFileRecord>::deserialize(d)?
+        .into_iter()
+        .map(|(path, r)| match ManagedFile::try_from(r) {
+            Ok(m) => Ok((path, m)),
+            Err(e) => Err(serde::de::Error::custom(format!("the record of {path}: {e}"))),
+        })
+        .collect()
 }
 
 impl State {
@@ -1924,7 +1936,7 @@ mod tests {
         }
         let both = r#"{"format": 1, "files": {"/etc/issue": {"owner": "messages", "backup": null, "link": "a", "link_bytes": [97]}}}"#;
         let e = format!("{:#}", State::parse(both.as_bytes()).unwrap_err());
-        assert!(e.contains("corrupt") && e.contains("holds both link and link_bytes"), "{e}");
+        assert!(e.contains("corrupt") && e.contains("the record of /etc/issue: it holds both link and link_bytes"), "{e}");
     }
 
     /// putback-symlink AC5: the link is made under a temporary name and renamed
