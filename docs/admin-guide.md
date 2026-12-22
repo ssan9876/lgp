@@ -117,8 +117,9 @@ those same few seconds:
   up to 20 for its `adcli info` and 5 for the check; the search gets the remaining 64.
   So one that accepts the connection and then answers nothing costs at most those 31
   seconds before the search, and the step takes at most its 120 seconds.
-* `lgp join` stops, before it asks for the password, when the domain controller it
-  found (or `--dc`) fails the check, and says to name another with `--dc`. A domain
+* `lgp join` stops, before it creates the computer account, when the domain controller
+  it found (or `--dc`) fails the check, and says to name another with `--dc`. Join asks
+  for the password first, before its first change, so this comes after it. A domain
   controller that passes it and then answers nothing still holds `adcli join` to its
   limit, 180 seconds.
 

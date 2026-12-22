@@ -746,7 +746,8 @@ fn join_holds_the_join_lock_throughout_and_the_refresh_lock_while_it_changes_the
     let seen = seen.lock().unwrap().clone();
     let at = |cmd: &str| seen.iter().position(|(c, ..)| c.starts_with(cmd)).unwrap_or_else(|| panic!("join ran no `{cmd}`: {seen:?}"));
     let (info, password, adcli_join, reload) = (at("adcli info"), at(THE_PASSWORD), at("adcli join"), at("systemctl daemon-reload"));
-    assert!(info < password && password < adcli_join && adcli_join < reload && at("systemctl start lgp.service") > reload, "{seen:?}");
+    // The password before the domain controller is found (#185: before join's first change).
+    assert!(password < info && info < adcli_join && adcli_join < reload && at("systemctl start lgp.service") > reload, "{seen:?}");
     for (i, (cmd, join_free, refresh_free)) in seen.iter().enumerate() {
         assert!(!join_free, "the join lock was free at `{cmd}`");
         assert_eq!(*refresh_free, i < adcli_join || i >= reload, "the refresh lock at `{cmd}` (free: {refresh_free})");

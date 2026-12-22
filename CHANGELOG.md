@@ -438,9 +438,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Ctrl-C changes nothing. The commands lgp runs never get the terminal's Ctrl-C (each
   runs in a process group of its own), and lgp does not pass it on during join and
   leave. While they wait with no step running (the password prompt, the wait for the
-  refresh lock) Ctrl-C and a dropped terminal still end lgp at once; join first says it
-  changed nothing but the packages it installed
+  refresh lock) Ctrl-C and a dropped terminal still end lgp at once; in its wait for the
+  lock, join first says it changed nothing but the packages it installed
   ([docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line)).
+- **`lgp join` asks for the password first, so a session that drops during the package
+  install no longer ends the join at the prompt** (#185): join asked for it after the
+  install and failed there with no terminal ("cannot read the password"), leaving the
+  packages installed and the computer not joined. It now asks before its first change,
+  at the terminal or with `--password-stdin`; a dropped terminal after that does not stop
+  join. A wrong domain or a domain controller that does not answer is now said after the
+  password is typed.
 - **A refresh that could not read the domain undid every domain GPO when the saved result
   was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
   no result. That covers a damaged one, and one a newer lgp wrote (a higher
