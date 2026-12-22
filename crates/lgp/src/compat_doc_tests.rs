@@ -290,17 +290,541 @@ fn state_paths_outside_their_module(src: &Path) -> Vec<String> {
     found
 }
 
+/// `code` with each comment, string and character literal made spaces (line
+/// breaks kept, so offsets and line numbers still match): code only.
+fn code_only(code: &str) -> String {
+    let b = code.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        match token_end(code, i) {
+            Some(end) => {
+                for c in &mut out[i..=end] {
+                    if *c != b'\n' {
+                        *c = b' ';
+                    }
+                }
+                i = end + 1;
+            }
+            None => i += 1,
+        }
+    }
+    String::from_utf8(out).expect("literals are blanked whole")
+}
+
+/// The byte offsets where `word` stands as a whole identifier in `code`.
+fn word_at(code: &str, word: &str) -> Vec<usize> {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    code.match_indices(word).map(|(i, _)| i).filter(|&i| !ident(code[..i].chars().next_back()) && !ident(code[i + word.len()..].chars().next())).collect()
+}
+
+/// The macros that make a new string of what they are given: a path built in
+/// state_paths.rs may not be among their arguments outside it (issue #175).
+const DERIVING_MACROS: &[&str] = &["format!", "format_args!", "write!", "writeln!", "concat!"];
+
+/// The methods that derive another path or name from a path built in
+/// state_paths.rs, called on it or given it (issue #175): the receiver of
+/// `.name(..)` or the first argument of `Type::name(..)`, and the other
+/// arguments, each where [`value_at`] finds a path item. But for the
+/// [`RECEIVER_ONLY`] and [`ARGUMENTS_ONLY`] ones. `+` and `+=` are checked
+/// apart ([`arithmetic`]).
+const DERIVING_CALLS: &[&str] = &[
+    "join",
+    "with_extension",
+    "with_file_name",
+    "set_extension",
+    "set_file_name",
+    "push_str",
+    "insert_str",
+    "replace",
+    "replacen",
+    "concat",
+    "extend",
+    "from_iter",
+];
+
+/// The [`DERIVING_CALLS`] whose arguments are no part of what they make: a
+/// path given to `replace` is what replaces (a message's `{file}`, or
+/// `Option::replace`, `mem::replace`), and `concat` takes none.
+const RECEIVER_ONLY: &[&str] = &["replace", "replacen", "concat"];
+
+/// The [`DERIVING_CALLS`] that have no receiver: `PathBuf::from_iter(..)`.
+const ARGUMENTS_ONLY: &[&str] = &["from_iter"];
+
+/// The calls that hand on the path they are given as it is: a path item in
+/// their argument is the value of the call (`Path::new(STATE_FILE).join(..)`,
+/// `sys.path(rsop_file(key)?)`).
+const PATH_WRAPPERS: &[&str] = &["Path::new", "PathBuf::from", "String::from", "OsStr::new", "OsString::from", ".path"];
+
+/// The byte ranges of the parts of `code[from..to]` between the commas
+/// outside brackets.
+fn split_top(code: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
+    let (mut parts, mut start, mut depth) = (Vec::new(), from, 0usize);
+    for (i, c) in code[from..to].bytes().enumerate().map(|(i, c)| (from + i, c)) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push((start, to));
+    parts
+}
+
+/// Where, in the expression `code[from..to]` (and `text`, the source it is
+/// the [`code_only`] of), one of `words` is the value itself rather than
+/// something passed along to another call: a word outside the expression's
+/// brackets (`&rsop_file(key)?`, `STATE_FILE.to_string()`), or in the
+/// argument of one of [`PATH_WRAPPERS`] there. In an array or `vec!`, a
+/// direct element, and only when another element is a string literal: text
+/// glued to the path (`[STATE_FILE, ".bak"]`), where an array of paths and
+/// other values is a list of them (`[STATE_FILE, WATCH_CCACHE]`).
+fn value_at(text: &str, code: &str, from: usize, to: usize, words: &[String]) -> Option<usize> {
+    let from = from + (code[from..to].len() - code[from..to].trim_start().len());
+    let to = from + code[from..to].trim().len();
+    if from >= to {
+        return None;
+    }
+    let e = &code[from..to];
+    let open = if e.starts_with('[') {
+        Some(from)
+    } else if e.starts_with("vec![") || e.starts_with("vec!(") {
+        Some(from + 4)
+    } else {
+        None
+    };
+    if let Some(open) = open.filter(|&o| closing(code, o) == to - 1) {
+        let elements = split_top(code, open + 1, to - 1);
+        let literal = elements.iter().any(|&(a, b)| {
+            let t = text[a..b].trim();
+            t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#")
+        });
+        return elements.iter().filter(|_| literal).filter_map(|&(a, b)| value_at(text, code, a, b, words)).min();
+    }
+    let hits: Vec<usize> = words.iter().flat_map(|w| word_at(e, w)).collect();
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    for (i, c) in e.bytes().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => {
+                if depth == 0 && c == b'(' {
+                    let callee_at = e[..i].rfind(|c: char| !(c.is_alphanumeric() || "_:.".contains(c))).map_or(0, |k| k + 1);
+                    let callee = &e[callee_at..i];
+                    let wraps = PATH_WRAPPERS
+                        .iter()
+                        .any(|w| callee.ends_with(w) && (w.starts_with('.') || callee.len() == w.len() || callee[..callee.len() - w.len()].ends_with(':')));
+                    if wraps {
+                        found.extend(value_at(text, code, from + i + 1, closing(code, from + i), words));
+                    }
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && hits.contains(&i) => found.push(from + i),
+            _ => {}
+        }
+    }
+    found.into_iter().min()
+}
+
+/// Whether the `+` between the operands `left` and `right` (code) adds
+/// numbers: one is a number literal or ends in `.len()` or `.count()`, which
+/// a string never is, so `STATE_FILE.len() + 1` derives no path.
+fn arithmetic(left: &str, right: &str) -> bool {
+    [left.trim(), right.trim()].iter().any(|o| o.starts_with(|c: char| c.is_ascii_digit()) || o.ends_with(".len()") || o.ends_with(".count()"))
+}
+
+/// The byte offset of the bracket that closes the one at `open` in `code`
+/// (a [`code_only`] text), or of its last byte when none does.
+fn closing(code: &str, open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in code.bytes().enumerate().skip(open) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len() - 1
+}
+
+/// A byte that can be part of an operand: of a name, a path (`::`), a field
+/// or method (`.`), or `?`, `&`, `*`, `!`.
+fn operand_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c >= 0x80 || b"_.:?&*!".contains(&c)
+}
+
+/// Where the operand that ends before byte `end` of `code` starts: back over
+/// names, `.`, `::`, `?`, `&` and whole brackets, and over line breaks before
+/// a `.` (a method chain rustfmt split).
+fn operand_start(code: &str, end: usize) -> usize {
+    let b = code.as_bytes();
+    let mut i = end;
+    while i > 0 && b[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    while i > 0 {
+        let c = b[i - 1];
+        if matches!(c, b')' | b']' | b'}') {
+            let mut depth = 0usize;
+            let mut j = i - 1;
+            loop {
+                match b[j] {
+                    b')' | b']' | b'}' => depth += 1,
+                    b'(' | b'[' | b'{' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 || j == 0 {
+                    break;
+                }
+                j -= 1;
+            }
+            i = j;
+        } else if operand_byte(c) {
+            i -= 1;
+        } else if c.is_ascii_whitespace() && b[i] == b'.' {
+            while i > 0 && b[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// The last byte of the operand that starts at or after byte `start` of
+/// `code`: over names, `.`, `::`, `?`, `&` and whole brackets.
+fn operand_end(code: &str, start: usize) -> usize {
+    let b = code.as_bytes();
+    let mut i = start;
+    while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'=') {
+        i += 1;
+    }
+    let mut last = i.min(b.len() - 1);
+    while i < b.len() {
+        if matches!(b[i], b'(' | b'[' | b'{') {
+            i = closing(code, i);
+        } else if !operand_byte(b[i]) {
+            break;
+        }
+        last = i;
+        i += 1;
+    }
+    last
+}
+
+/// Whether `c` may be part of a file name: a value next to one in a format
+/// string is glued to other name text, so the string is a derived path.
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || "._-~%/@+".contains(c)
+}
+
+/// The placeholders of the format string literal `lit` (its source text,
+/// quotes included): each one's argument (`""` for the next one, an index or
+/// a name), its byte offset in `lit`, and whether it is glued: right next to
+/// a [`name_char`] or another placeholder. An escape counts as no name
+/// character.
+fn placeholders(lit: &str) -> Vec<(String, usize, bool)> {
+    enum Part {
+        Char(char),
+        Arg(String, usize),
+    }
+    let start = lit.find('"').map_or(lit.len(), |i| i + 1);
+    let end = lit.rfind('"').filter(|&e| e >= start).unwrap_or(lit.len());
+    let raw = lit.starts_with('r');
+    let mut parts = Vec::new();
+    let mut chars = lit[start..end].char_indices().map(|(i, c)| (start + i, c)).peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if !raw => {
+                chars.next();
+                parts.push(Part::Char(' '));
+            }
+            '{' if chars.next_if(|(_, c)| *c == '{').is_some() => parts.push(Part::Char('{')),
+            '}' if chars.next_if(|(_, c)| *c == '}').is_some() => parts.push(Part::Char('}')),
+            '{' => {
+                let spec: String = chars.by_ref().map(|(_, c)| c).take_while(|c| *c != '}').collect();
+                parts.push(Part::Arg(spec.split(':').next().unwrap_or_default().trim().to_string(), i));
+            }
+            c => parts.push(Part::Char(c)),
+        }
+    }
+    let glue = |p: Option<&Part>| match p {
+        Some(Part::Char(c)) => name_char(*c),
+        Some(Part::Arg(..)) => true,
+        None => false,
+    };
+    // A `.` that ends the string or comes before a space or an escape ends a
+    // sentence ("... in {}."), not a name.
+    let period = |k: usize| matches!(parts.get(k), Some(Part::Char('.'))) && matches!(parts.get(k + 1), None | Some(Part::Char(' ' | '\t' | '\n')));
+    (0..parts.len())
+        .filter_map(|k| match &parts[k] {
+            Part::Arg(arg, i) => {
+                let after = !period(k + 1) && glue(parts.get(k + 1));
+                Some((arg.clone(), *i, glue(k.checked_sub(1).and_then(|k| parts.get(k))) || after))
+            }
+            Part::Char(_) => None,
+        })
+        .collect()
+}
+
+/// Where, in the call of the deriving macro `mac` whose brackets are at
+/// `open` and `close` (in `text`, and in `code`, its [`code_only`]), a value
+/// one of `words` builds is glued to other text: an argument of `concat!`, or
+/// one a glued placeholder of the format string takes (an expression, or a
+/// name in the string); every one when the format string is not a literal.
+fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, words: &[String]) -> Option<usize> {
+    let args = split_top(code, open + 1, close);
+    let fmt = if mac.starts_with("write") { 1 } else { 0 };
+    let literal = args.get(fmt).map(|&(a, b)| text[a..b].trim()).filter(|t| t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#"));
+    let Some(literal) = literal.filter(|_| mac != "concat!") else {
+        return args.iter().filter_map(|&(a, b)| value_at(text, code, a, b, words)).min();
+    };
+    let lit_at = text[args[fmt].0..].find(literal).map_or(0, |i| args[fmt].0 + i);
+    let rest = &args[fmt + 1..];
+    let named = |name: &str| {
+        rest.iter()
+            .find(|&&(a, b)| code[a..b].trim_start().strip_prefix(name).is_some_and(|r| r.trim_start().starts_with('=') && !r.trim_start().starts_with("==")))
+    };
+    let mut next = 0;
+    let mut at = Vec::new();
+    for (arg, i, glued) in placeholders(literal) {
+        let target = if arg.is_empty() {
+            next += 1;
+            rest.get(next - 1)
+        } else if let Ok(n) = arg.parse::<usize>() {
+            rest.get(n)
+        } else if let Some(r) = named(&arg) {
+            Some(r)
+        } else {
+            // A name the string captures.
+            if glued && words.contains(&arg) {
+                at.push(lit_at + i);
+            }
+            continue;
+        };
+        if let (true, Some(&(a, b))) = (glued, target) {
+            // A named argument's value follows its `name =`.
+            let a = if arg.is_empty() || arg.parse::<usize>().is_ok() { a } else { code[a..b].find('=').map_or(a, |e| a + e + 1) };
+            at.extend(value_at(text, code, a, b, words));
+        }
+    }
+    at.into_iter().min()
+}
+
+/// The lines of non-test code under `src` (as [`state_paths_outside_their_module`]
+/// reads it) that derive a path from one `items` builds (the path items of
+/// state_paths.rs, or a name one is imported as): an item glued to other
+/// text by one of [`DERIVING_MACROS`] ([`glued_in_macro`]: `{}.prev`, not a
+/// message's `in {}: ...`), or an item that is the receiver or an argument
+/// of one of [`DERIVING_CALLS`], or either side of a `+` ([`value_at`] says
+/// when it is the value, not passed along). As `file:line: text`, at the item.
+fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(src, &mut files);
+    files.sort();
+    let mut found = Vec::new();
+    for file in files {
+        let name = file.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+        if name == "state_paths.rs" || name.ends_with("tests.rs") {
+            continue;
+        }
+        let text = non_test_code(&std::fs::read_to_string(&file).unwrap());
+        let code = code_only(&text);
+        // `use crate::state_paths::{rsop_file as file}` makes `file` one too.
+        let mut words: Vec<String> = items.to_vec();
+        for item in items {
+            for i in word_at(&code, item) {
+                let mut after = code[i + item.len()..].split_whitespace();
+                if let (Some("as"), Some(alias)) = (after.next(), after.next()) {
+                    // Only a name: `STATE_FILE as &str` is a cast, and an
+                    // empty word would be found everywhere.
+                    let alias: String = alias.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                    if alias.starts_with(|c: char| c.is_alphabetic() || c == '_') && alias != "_" {
+                        words.push(alias);
+                    }
+                }
+            }
+        }
+        let value = |from: usize, to: usize| value_at(&text, &code, from, to, &words);
+        let mut at = BTreeSet::new();
+        for mac in DERIVING_MACROS {
+            for start in word_at(&code, mac.trim_end_matches('!')).into_iter().filter(|&i| code[i..].starts_with(mac)) {
+                let open = start + mac.len() + code[start + mac.len()..].len() - code[start + mac.len()..].trim_start().len();
+                if !code[open..].starts_with(['(', '[', '{']) {
+                    continue;
+                }
+                at.extend(glued_in_macro(&text, &code, mac, open, closing(&code, open), &words));
+            }
+        }
+        for call in DERIVING_CALLS {
+            for (i, _) in code.match_indices(&format!("{call}(")) {
+                let open = i + call.len();
+                let mut args = split_top(&code, open + 1, closing(&code, open));
+                let receiver = if code[..i].ends_with('.') {
+                    Some((operand_start(&code, i - 1), i - 1))
+                } else if code[..i].ends_with("::") {
+                    (!ARGUMENTS_ONLY.contains(call)).then(|| args.remove(0))
+                } else {
+                    continue;
+                };
+                if !ARGUMENTS_ONLY.contains(call) {
+                    at.extend(receiver.and_then(|(a, b)| value(a, b)));
+                }
+                if !RECEIVER_ONLY.contains(call) {
+                    at.extend(args.iter().filter_map(|&(a, b)| value(a, b)).min());
+                }
+            }
+        }
+        for (i, _) in code.match_indices('+') {
+            let (from, to) = (operand_start(&code, i), operand_end(&code, i + 1));
+            let right = i + 1 + (code[i + 1..=to].len() - code[i + 1..=to].trim_start_matches(|c: char| c == '=' || c.is_whitespace()).len());
+            if !arithmetic(&code[from..i], &code[right..=to]) {
+                at.extend(value(from, i).into_iter().chain(value(right, to + 1)).min());
+            }
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let mut reported = BTreeSet::new();
+        for i in at {
+            let n = text[..i].matches('\n').count();
+            if reported.insert(n) {
+                found.push(format!("{name}:{}: {}", n + 1, lines[n].trim()));
+            }
+        }
+    }
+    found
+}
+
 /// Issue #159: every path under `/var/lib/lgp` is built in `state_paths.rs`,
 /// where [`crate::state_paths::DOCUMENTED`] lists it. A plain search, so no
-/// form of a macro, a join or a format string elsewhere escapes it.
+/// form of a macro, a join or a format string elsewhere escapes it. Issue
+/// #175: so is every path derived from one it builds (a suffix, a name next
+/// to it or in it).
 #[test]
 fn compat_doc_state_paths_are_built_in_one_place() {
-    let outside = state_paths_outside_their_module(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let outside = state_paths_outside_their_module(&src);
     assert!(
         outside.is_empty(),
         "build each path under /var/lib/lgp in state_paths.rs, with its DOCUMENTED entry, and use it from there:\n{}",
         outside.join("\n")
     );
+    let items = crate::state_paths::tests::path_items();
+    for item in ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file", "script_file", "gpp_backup", "backup_names", "ccache_uri"] {
+        assert!(items.iter().any(|i| i == item), "{item} is not among the path items: {items:?}");
+    }
+    let derived = state_paths_derived_outside_their_module(&src, &items);
+    assert!(
+        derived.is_empty(),
+        "build a path derived from a state_paths.rs path there too, with its DOCUMENTED entry, and use it from there:\n{}",
+        derived.join("\n")
+    );
+}
+
+/// REV-state-paths-1 AC1: each way of deriving a path from a state_paths.rs
+/// item is found outside the module, the reviewer's probe of issue #175 first;
+/// using an item as it is, test code and the module itself are not.
+#[test]
+fn compat_doc_state_paths_derived_are_found() {
+    let items: Vec<String> = ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file"].map(String::from).to_vec();
+    let dir = std::env::temp_dir().join(format!("lgp-state-paths-derived-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("cse")).unwrap();
+    let derived = [
+        // The probe of issue #175, in rsop::save.
+        "    let _ = std::fs::copy(sys.path(rsop_file(key)), sys.path(format!(\"{}.prev\", rsop_file(key))));",
+        "    let p = format!(\"{STATE_FILE}.bak\");",
+        "    let p = format!(\"{STATE_FILE:?}.bak\");",
+        "    let p = format_args!(\"{}.bak\", crate::state_paths::STATE_FILE);",
+        "    let _ = write!(out, \"{}.x\", STATE_FILE);",
+        "    let _ = writeln!(out, \"{}/x\", dir.manifest_file());",
+        "    let p = concat!(\"x\", STATE_FILE);",
+        "    let p = Path::new(STATE_FILE).with_extension(\"bak\");",
+        "    let p = sys.path(rsop_file(key)?).with_file_name(\"summary.json\");",
+        "    let p = Path::new(&rsop_file(key)?).join(\"x\");",
+        "    let p = rsop_file(key)? + \".prev\";",
+        "    let p = String::from(\".prev\") + &rsop_file(key)?;",
+        "    s.push_str(&dir.manifest_file());",
+        "    p.set_extension(\"old\"); let q = PathBuf::from(STATE_FILE).set_file_name(\"x\");",
+        "    let p = format!(\n        \"{}.prev\",\n        rsop_file(key)\n    );",
+        "    let p = format!(\"{}.prev\", file(key));",
+        "    let p = format!(\"{}{}\", STATE_FILE, \".bak\");",
+        "    let p = format!(\"{0}~{1}\", n, STATE_FILE);",
+        "    let p = format!(\"{f}.bak\", f = STATE_FILE);",
+        "    let p = format!(r\"{}%x\", rsop_file(key));",
+        "    let p = format!(some_format(), STATE_FILE);",
+        "    let p = Path::new(STATE_FILE)\n        .parent()\n        .unwrap()\n        .join(\"x\");",
+        "    let p = [\"a\", STATE_FILE].join(\"\");",
+        "    let p = base.join(rsop_file(key)?);",
+        "    let mut p = String::new(); p += STATE_FILE;",
+        "    let p = [STATE_FILE, \".bak\"].concat();",
+        "    let p = rsop_file(key)?.replace(\".json\", \".old\");",
+        "    p.insert_str(0, STATE_FILE);",
+        "    p.extend([STATE_FILE, \".bak\"]);",
+        "    let p = Path::join(Path::new(STATE_FILE), \"x\");",
+        "    let p = PathBuf::from_iter([STATE_FILE, \"x\"]);",
+        "    let p = format!(\"{}.bak \", STATE_FILE);",
+    ];
+    let mut source = String::from("use crate::state_paths::{rsop_file as file, STATE_FILE};\nfn f() {\n");
+    let mut want = Vec::new();
+    for d in derived {
+        let line = source.lines().count() + 1;
+        let text = d.lines().find(|l| ["STATE_FILE", "rsop_file", "manifest_file", "file("].iter().any(|w| l.contains(w))).unwrap().trim();
+        assert!(d.lines().filter(|l| l.trim() == text).count() == 1);
+        want.push(format!("cse/new.rs:{}: {text}", line + d.lines().position(|l| l.trim() == text).unwrap()));
+        source.push_str(d);
+        source.push('\n');
+    }
+    // Used as they are, named in a message, or in test code: not derived.
+    source.push_str(concat!(
+        "    sys.write_file(rsop_file(key)?, b\"{}\", 0o644)?;\n",
+        "    let f = rsop_file(key)?;\n",
+        "    let m = format!(\"corrupt {f}: see rsop_file\");\n",
+        "    let m = format!(\"corrupt {STATE_FILE}: remove it\");\n",
+        "    let m = format!(\"{STATE_FILE} is gone\");\n",
+        "    let m = format!(\"in {} ({}): kept\\n{}\", STATE_FILE, rsop_file(key)?, x.join(\", \"));\n",
+        "    let _ = write!(f, \"the record \\\"{}\\\" in {STATE_FILE} ({})\", id, why);\n",
+        "    let m = format!(\"{0}.{1} from {2}\", a, b, STATE_FILE);\n",
+        "    // format!(\"{}.x\", STATE_FILE)\n",
+        "    let n = a + 1;\n",
+        "    let m = format!(\"{} and {}\", lines.join(\", \"), STATE_FILE);\n",
+        "    warn(STATE_FILE, x + 1, names.join(\",\"));\n",
+        "    let m = format!(\"cannot read {STATE_FILE}.\");\n",
+        "    let m = format!(\"cannot read {}. Remove it\", STATE_FILE);\n",
+        "    let n = STATE_FILE.len() + 1;\n",
+        "    let n = 2 + rsop_file(key)?.len();\n",
+        "    let s = STATE_FILE as &str;\n",
+        "    let j = names.join(\",\") + &other;\n",
+        "    let joined = list.joined(STATE_FILE);\n",
+        "    out.extend(load(sys, &rsop_file(key)?)?);\n",
+        "    paths.extend([STATE_FILE, WATCH_CCACHE]);\n",
+        "    let set = HashSet::from_iter([STATE_FILE, PENDING_BEFORE]);\n",
+        "    let old = std::mem::replace(&mut x, STATE_FILE.to_string());\n",
+        "    let old = slot.replace(STATE_FILE);\n",
+        "    let old = Option::replace(&mut slot, STATE_FILE);\n",
+        "    let m = e.to_string().replace(STATE_FILE, \"\u{2026}\");\n",
+        "    let all = [vec![STATE_FILE], others].concat();\n",
+        "    let r = thread::spawn(move || load(STATE_FILE)).join();\n",
+        "    let m = format!(\"{}.bak\", load(STATE_FILE));\n",
+        "    let m = msg + &describe(STATE_FILE);\n",
+        "}\n#[cfg(test)]\nmod tests {\n    const T: &str = format!(\"{}.t\", STATE_FILE);\n}\n",
+    ));
+    std::fs::write(dir.join("cse/new.rs"), &source).unwrap();
+    std::fs::write(dir.join("state_paths.rs"), "pub fn rsop_file(key: &str) -> String { format!(\"{RSOP_DIR}/{key}.json\") + \"\" }\n").unwrap();
+    std::fs::write(dir.join("x_tests.rs"), "fn t() { let _ = format!(\"{}.t\", STATE_FILE); }\n").unwrap();
+    let found = state_paths_derived_outside_their_module(&dir, &items);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found, want, "{source}");
 }
 
 /// The `/var/lib/lgp/...` paths `section` names as code spans that
@@ -321,6 +845,25 @@ fn compat_doc_ac1_names_every_var_lib_lgp_path() {
     let (not_in_code, not_in_doc) = state_path_mismatches(section("## 5. Files and paths"), documented);
     assert!(not_in_doc.is_empty(), "docs/COMPATIBILITY.md section 5 does not name: {not_in_doc:#?}");
     assert!(not_in_code.is_empty(), "section 5 names paths state_paths.rs does not list in DOCUMENTED: {not_in_code:#?}");
+}
+
+/// REV-state-paths-1 AC4: section 5 says that a file there is written through
+/// a temporary dot-file next to it, which a crash can leave and which is safe
+/// to delete, without naming its format (task atomic-write-temp-names may
+/// change it).
+#[test]
+fn compat_doc_state_paths_ac4_name_the_temporary_dot_file() {
+    let state = section("## 5. Files and paths");
+    let text = state.split("\n\n").find(|p| p.contains("temporary dot-file")).expect("section 5 does not describe the temporary dot-file");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The exceptions too: what lgp writes there without one (state.rs's
+    // write_backup at a new name, set_aside's hard link, kinit's caches).
+    for says in
+        ["in the same folder", "renamed over", "A crash can leave", "safe to delete", "originals in `backup/`", "`kept/`, a hard link", "`kinit` writes"]
+    {
+        assert!(text.contains(says), "the temporary dot-file paragraph does not say {says:?}: {text}");
+    }
+    assert!(!text.contains("lgp-tmp"), "the paragraph names the temporary file's format: {text}");
 }
 
 /// Each check above fails on what it is there to catch.

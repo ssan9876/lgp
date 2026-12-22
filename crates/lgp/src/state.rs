@@ -1886,7 +1886,7 @@ mod tests {
     #[test]
     fn backup_name_collision_ac3_a_folder_or_link_at_the_first_name_is_passed_over() {
         let (_d, mut sys, _) = testing::sys();
-        let gpp = crate::state_paths::gpp_backup("etc%x", 0);
+        let gpp = crate::state_paths::gpp_backup("/etc/x", 0).unwrap();
         std::fs::create_dir_all(sys.path(&gpp).parent().unwrap()).unwrap();
         std::fs::write(sys.path(&gpp), "a preference's backup\n").unwrap();
         assert_eq!(backup_file("/gpp"), std::path::Path::new(&gpp).parent().unwrap().to_str().unwrap(), "the gpp folder is /gpp's first name");

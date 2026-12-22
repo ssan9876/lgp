@@ -131,7 +131,7 @@ fn a_slow_link_skips_software_and_scripts_and_keeps_what_they_did() {
     assert_eq!(status(&r, "scripts"), (CseStatus::NotApplicable, why));
     assert!(!sys.exists("/etc/motd"), "the other extensions run");
     assert!(!fake.ran("apt-get remove"), "no revert on a slow link");
-    assert!(sys.exists(STARTUP_SCRIPT) && sys.exists(format!("{}/manifest.json", machine_scripts())));
+    assert!(sys.exists(STARTUP_SCRIPT) && sys.exists(machine_scripts().manifest_file()));
     let state_after = State::load(&sys).unwrap();
     assert!(state_before.cse.contains_key("packages"));
     assert_eq!(state_before.cse.get("packages"), state_after.cse.get("packages"));
@@ -187,7 +187,7 @@ fn allow_processing_across_a_slow_link_per_extension() {
     let src = domain(&sys, &[no_slow_link(SOFTWARE_INSTALLATION_CSE, 1)]);
     let engine = Engine::new(&sys, None);
     let (user, principal) = jdoe();
-    let logon_script = format!("{}/Logon/001-map.sh", user_scripts("jdoe"));
+    let logon_script = user_scripts("jdoe").unwrap().script_file("Logon", 1, "map.sh").unwrap();
 
     let r = engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
     assert_eq!(skipped(&r), ["packages", "scripts"]);

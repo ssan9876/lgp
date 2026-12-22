@@ -180,20 +180,22 @@ impl std::fmt::Display for NewerResult {
 impl std::error::Error for NewerResult {}
 
 /// The result saved under `key`: `None` when there is none; an error when it
-/// is damaged, or a [`NewerResult`] (the error itself, not wrapped).
+/// is damaged or `key` is no file name ([`rsop_file`]), or a [`NewerResult`]
+/// (the error itself, not wrapped).
 pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     #[derive(Deserialize)]
     struct Version {
         schema_version: Option<u64>,
     }
-    let Some(b) = sys.read_opt(rsop_file(key))? else { return Ok(None) };
+    let file = rsop_file(key)?;
+    let Some(b) = sys.read_opt(&file)? else { return Ok(None) };
     // Checked first, so that a newer result is not reported as corrupt.
     if let Ok(Version { schema_version: Some(v) }) = serde_json::from_slice(&b) {
         if v > u64::from(SCHEMA_VERSION) {
-            return Err(NewerResult { path: rsop_file(key), found: v }.into());
+            return Err(NewerResult { path: file, found: v }.into());
         }
     }
-    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {}", rsop_file(key)))?))
+    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {file}"))?))
 }
 
 /// The one result `lgp result` cannot do without: `user`'s with `--user`, the
@@ -231,7 +233,7 @@ pub fn keys(sys: &Sys) -> Result<Vec<String>> {
 }
 
 pub fn save(sys: &Sys, key: &str, rsop: &Rsop) -> Result<()> {
-    sys.write_file(rsop_file(key), &serde_json::to_vec_pretty(rsop)?, 0o644)
+    sys.write_file(rsop_file(key)?, &serde_json::to_vec_pretty(rsop)?, 0o644)
 }
 
 pub fn render(r: &Rsop, verbose: bool) -> String {
@@ -456,5 +458,22 @@ mod tests {
         // Online but never measured: no link line rather than a wrong one.
         let shown = render(&r, false);
         assert!(!shown.contains("Link to DC"), "{shown}");
+    }
+
+    /// REV-state-paths-1: a file in the results folder whose key `rsop_file`
+    /// refuses (`.json`, `..json`, `...json`) is no result: `keys` and
+    /// `load_all` pass over it instead of failing on it.
+    #[test]
+    fn a_result_name_rsop_file_refuses_is_skipped() {
+        let (_d, sys, _fake) = crate::sys::testing::sys();
+        let machine = r#"{"scope":"machine","principal":"LINUX01$","time":"2026-12-10 09:00:00 +00:00","online":true,"applied":[],"denied":[],"extensions":[],"settings":[]}"#;
+        sys.write_file(format!("{STATE_DIR}/rsop/machine.json"), machine.as_bytes(), 0o644).unwrap();
+        for stray in [".json", "..json", "...json"] {
+            sys.write_file(format!("{STATE_DIR}/rsop/{stray}"), b"{", 0o644).unwrap();
+        }
+        assert_eq!(keys(&sys).unwrap(), ["machine"]);
+        let all = load_all(&sys).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].principal, "LINUX01$");
     }
 }

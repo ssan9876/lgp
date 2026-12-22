@@ -45,7 +45,7 @@ fn logged_on() -> (tempfile::TempDir, Sys, FakeRunner) {
         std::fs::write(&path, t.lines().filter(|l| !l.contains(" - cifs ")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
     });
     let manifest = r#"{"phases":{"Logoff":[{"path":"/var/lib/lgp/scripts/user/jdoe/001-bye.sh","parameters":"","gpo":"Users","shebang":true}]}}"#;
-    put(&sys, &format!("{}/manifest.json", crate::state_paths::user_scripts("jdoe")), manifest);
+    put(&sys, &crate::state_paths::user_scripts("jdoe").unwrap().manifest_file(), manifest);
     (d, sys, fake)
 }
 

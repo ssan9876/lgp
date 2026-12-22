@@ -367,6 +367,12 @@ lgp's own records, read again by later releases. Mode 0600 for `state.json` and 
 credential caches. Every path here is built in `state_paths.rs`, whose `DOCUMENTED` list
 a test holds to this table both ways.
 
+lgp writes each file here through a temporary dot-file in the same folder, renamed over
+the file once complete. The exceptions are the originals in `backup/` (not in
+`backup/gpp/`), each created at a name nothing had; a backup set aside in `kept/`, a hard
+link to it made at a name nothing had; and the credential caches, which `kinit` writes.
+A crash can leave a temporary dot-file behind; it is safe to delete.
+
 | Path | What | Format | Code |
 |---|---|---|---|
 | `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original, and the link text when the original was a link, put back as that link), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state_paths.rs` (`STATE_FILE`), `state.rs` (`STATE_FORMAT`) |
