@@ -109,7 +109,10 @@ pub trait Runner: Send + Sync {
 /// [`OUTPUT_CAP`] bytes; a command whose output went past that counts as
 /// failed, so a cut output is never read as a whole one. SIGINT and SIGTERM
 /// that lgp gets while a command runs are passed on to the command's group,
-/// and lgp then ends as it would without it (see [`forward_signal`]).
+/// and lgp then ends as it would without it (see [`forward_signal`]), except
+/// while `lgp join` or `lgp leave` holds its step guard ([`crate::exit::Steps`]):
+/// then none is passed on, the command finishes, and join or leave stops at its
+/// next stop point, if any.
 pub struct RealRunner;
 
 /// The most bytes kept of each of a command's stdout and stderr.

@@ -165,20 +165,77 @@ fn step(out: &mut dyn Write, msg: &str) {
 
 /// What a join stopped by Ctrl-C or SIGTERM ([`Steps::check`]) before its
 /// record leaves (as [`crate::exit::ENDED_WAITING`] says).
-const JOIN_NOT_YET: &str = "join changed nothing but the packages it installed; run `lgp join` again to join";
-/// What a join stopped after its record was saved leaves: leave undoes it from the record.
+const JOIN_NOT_YET: &str = "join changed nothing but the packages it installed and join-before.json \
+                            (how the computer was before them, which the next join reuses); run `lgp join` again to join";
+/// What a join stopped after its record was saved, before `adcli join`, leaves:
+/// leave undoes it from the record.
 const JOIN_PART_WAY: &str = "this computer is part way joined: `lgp leave` puts it back";
 /// What a join stopped just before its first refresh leaves.
 const JOINED_REFRESH_IN_BACKGROUND: &str = "this computer is joined; lgp.service runs the first refresh in the background \
                                             (`systemctl status lgp.service` shows it, `lgp result` once done)";
-/// What a leave stopped before it took SSSD and lgp out of PAM leaves.
-const LEAVE_PART_WAY: &str = "this computer is still joined, with lgp.service stopped and its Group Policy reverted (unless --keep-policy): \
-                              run `lgp leave` again to finish";
+
+/// What a join stopped after `adcli join` made the computer account `computer`
+/// (without its `$`) in `domain` leaves. Before lgp.toml is written
+/// (`configured` false), `lgp leave` takes the failed-join path, which cannot
+/// delete the account: the line says how to delete it by hand. After it, `lgp
+/// leave -U` deletes it.
+fn join_part_way_with_account(domain: &str, computer: &str, configured: bool) -> String {
+    if configured {
+        format!(
+            "this computer is part way joined, and its computer account {computer}$ is in {domain}: \
+             `lgp leave -U <user>` puts this computer back and deletes the account (`lgp leave` keeps it)"
+        )
+    } else {
+        format!(
+            "this computer is part way joined, and its computer account {computer}$ is in {domain}: \
+             `lgp leave` puts this computer back but cannot delete the account; delete it by hand: {}",
+            delete_by_hand(domain, computer)
+        )
+    }
+}
+
+/// The command that finishes a leave stopped at its stop point: `lgp leave`
+/// with the options that change what it does (`-U`, `--keep-policy`,
+/// `--password-stdin`), as `args` has them. The stop comes before leave
+/// deletes the computer account or removes lgp.toml, so the same command run
+/// again does all that the first was asked to.
+fn leave_command(args: &LeaveArgs) -> String {
+    let mut cmd = String::from("lgp leave");
+    if let Some(user) = &args.user {
+        cmd.push_str(" -U ");
+        cmd.push_str(&shell_word(user));
+    }
+    if args.keep_policy {
+        cmd.push_str(" --keep-policy");
+    }
+    if args.password_stdin {
+        cmd.push_str(" --password-stdin");
+    }
+    cmd
+}
+
+/// `word` as a shell reads it back: as it is when the shell would not change
+/// it, else in single quotes (`DOMAIN\user`, a name with a space).
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        crate::sys::sh_quote(word)
+    }
+}
+
+/// What a leave stopped before it took SSSD and lgp out of PAM leaves, and the
+/// command ([`leave_command`]) that finishes it.
+fn leave_part_way(args: &LeaveArgs) -> String {
+    let policy = if args.keep_policy { "kept" } else { "reverted" };
+    format!("this computer is still joined, with lgp.service stopped and its Group Policy {policy}: run `{}` again to finish", leave_command(args))
+}
 
 /// Join's next step: stops join here if a Ctrl-C or SIGTERM came during the
-/// step before ([`Steps::check`]), else says the step.
-fn join_step(steps: &Steps, out: &mut dyn Write, msg: &str) -> Result<()> {
-    steps.check(JOIN_PART_WAY)?;
+/// step before ([`Steps::check`]), saying `left`, else says the step.
+fn join_step(steps: &Steps, out: &mut dyn Write, left: &str, msg: &str) -> Result<()> {
+    steps.check(left)?;
     step(out, msg);
     Ok(())
 }
@@ -231,6 +288,15 @@ fn packages_to_install(sys: &Sys, distro: &Distro) -> Result<Vec<String>> {
         missing.retain(|p| p != "adcli");
     }
     Ok(missing)
+}
+
+/// Fails when a program join runs is missing (not in a dry run, which installs nothing).
+fn programs_present(sys: &Sys) -> Result<()> {
+    let missing: Vec<&str> = ["adcli", "kinit", "ldapsearch", "smbclient", "sssd"].into_iter().filter(|p| !sys.have(p)).collect();
+    if !missing.is_empty() && !sys.dry_run {
+        bail!("required programs are missing: {}", missing.join(", "));
+    }
+    Ok(())
 }
 
 /// Installed by join on Debian but not a .deb dependency (AC4): krb5-user pulls
@@ -355,22 +421,40 @@ fn sssd_packages_add(family: Family) -> PackageSss {
 /// record them as the computer's own, or leave would keep them. The first
 /// attempt's record is kept until a join succeeds. A record that does not read
 /// (a newer lgp's format, a damaged file) stops the join rather than be
-/// measured again from what the failed attempt left.
+/// measured again from what the failed attempt left. Join reads it in two
+/// parts, [`earlier_attempt`] before the password prompt and
+/// [`record_first_attempt`] after.
+#[cfg(test)]
 fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
-    if let Some(b) = sys.read_opt(PENDING_BEFORE)? {
-        let mut value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
-        // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
-        let migrated = written_format(&b) < 2;
-        if migrated {
-            // As for a new record: SSSD without a configuration is the packages' (AC3).
-            let sssd_was_enabled = sssd_set_up(sys) && sssd_enabled(sys)?;
-            for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_was_enabled, sys.exists("/etc/krb5.keytab")]) {
-                value[field] = now.into();
-            }
+    record_first_attempt(sys, family, earlier_attempt(sys)?)
+}
+
+/// An earlier attempt's [`PENDING_BEFORE`], read and checked, and whether it
+/// is of an older format, to be written again at this one; None when there is
+/// none. Changes nothing, so join reads it before the password prompt (#184):
+/// one that does not read is refused there.
+fn earlier_attempt(sys: &Sys) -> Result<Option<(BeforeJoin, bool)>> {
+    let Some(b) = sys.read_opt(PENDING_BEFORE)? else { return Ok(None) };
+    let mut value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
+    // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
+    let migrated = written_format(&b) < 2;
+    if migrated {
+        // As for a new record: SSSD without a configuration is the packages' (AC3).
+        let sssd_was_enabled = sssd_set_up(sys) && sssd_enabled(sys)?;
+        for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_was_enabled, sys.exists("/etc/krb5.keytab")]) {
+            value[field] = now.into();
         }
-        let before: BeforeJoin = serde_json::from_value(value).with_context(|| {
-            format!("corrupt {PENDING_BEFORE}: remove it to record PAM, NSS, SSSD and the keytab as they are now, if no join attempt changed them")
-        })?;
+    }
+    let before: BeforeJoin = serde_json::from_value(value).with_context(|| {
+        format!("corrupt {PENDING_BEFORE}: remove it to record PAM, NSS, SSSD and the keytab as they are now, if no join attempt changed them")
+    })?;
+    Ok(Some((before, migrated)))
+}
+
+/// Join's first change, the record `before_first_attempt` describes: `earlier`
+/// ([`earlier_attempt`]) when there is one, else measured now and written.
+fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, bool)>) -> Result<BeforeJoin> {
+    if let Some((before, migrated)) = earlier {
         // Kept at format 2, so that a later attempt does not measure them again.
         if migrated && !sys.dry_run {
             sys.write_file(PENDING_BEFORE, &state::versioned_json(PENDING_BEFORE_FORMAT, &before)?, 0o600)?;
@@ -495,6 +579,22 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
     say!(out, "Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
+    // The refusals that need no network and read nothing the install changes
+    // come before the password prompt (#184): the computer name, an earlier
+    // attempt's join-before.json, which packages to install (Arch's adcli),
+    // and with --no-install the programs join runs.
+    let hostname = sys.read_string_opt("/proc/sys/kernel/hostname")?.unwrap_or_default().trim().to_owned();
+    let computer = args.computer_name.clone().map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| default_computer_name(&hostname));
+    if computer.is_empty() || computer.len() > 15 {
+        bail!("computer name {computer:?} must be 1-15 characters (use --computer-name)");
+    }
+    let short = hostname.split('.').next().unwrap_or(&hostname).to_ascii_lowercase();
+    let fqdn = if hostname.contains('.') { hostname.to_ascii_lowercase() } else { format!("{short}.{domain}") };
+    let earlier = earlier_attempt(sys)?;
+    let pkgs = if args.no_install || required_packages(distro.family).is_empty() { Vec::new() } else { packages_to_install(sys, &distro)? };
+    if args.no_install {
+        programs_present(sys)?;
+    }
     let user = login_name(&args.user);
     // Asked before the first change, while the admin is certainly there (#185):
     // a session that drops during the long package install would leave join at
@@ -507,7 +607,7 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // stop it only between two steps, up to just before the first refresh.
     // Let go only around the wait for the refresh lock.
     let steps = Steps::hold();
-    let before = before_first_attempt(sys, distro.family)?;
+    let before = record_first_attempt(sys, distro.family, earlier)?;
 
     if !args.no_install {
         if required_packages(distro.family).is_empty() {
@@ -516,17 +616,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
                 "    unknown distribution {:?}: install adcli, sssd (with the AD provider), MIT Kerberos clients, ldapsearch and smbclient yourself",
                 distro.id
             );
-        } else {
-            let pkgs = packages_to_install(sys, &distro)?;
-            if !pkgs.is_empty() {
-                step(out, &format!("Installing {}", pkgs.join(" ")));
-                distro.install_packages(sys, &pkgs)?;
-            }
+        } else if !pkgs.is_empty() {
+            step(out, &format!("Installing {}", pkgs.join(" ")));
+            distro.install_packages(sys, &pkgs)?;
         }
-    }
-    let missing: Vec<&str> = ["adcli", "kinit", "ldapsearch", "smbclient", "sssd"].into_iter().filter(|p| !sys.have(p)).collect();
-    if !missing.is_empty() && !sys.dry_run {
-        bail!("required programs are missing: {}", missing.join(", "));
+        programs_present(sys)?;
     }
 
     steps.check(JOIN_NOT_YET)?;
@@ -541,25 +635,17 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         bail!("cannot join through {dc}: {e:#}\nJoin through another domain controller with --dc <domain controller>.");
     }
 
-    let hostname = sys.read_string_opt("/proc/sys/kernel/hostname")?.unwrap_or_default().trim().to_owned();
-    let computer = args.computer_name.clone().map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| default_computer_name(&hostname));
-    if computer.is_empty() || computer.len() > 15 {
-        bail!("computer name {computer:?} must be 1-15 characters (use --computer-name)");
-    }
-    let short = hostname.split('.').next().unwrap_or(&hostname).to_ascii_lowercase();
-    let fqdn = if hostname.contains('.') { hostname.to_ascii_lowercase() } else { format!("{short}.{domain}") };
-
     steps.check(JOIN_NOT_YET)?;
     // No step runs while a refresh holds the lock: a signal there ends lgp at
-    // once, with nothing changed but the packages. The guard is back before the
-    // next change (join's record). From here join changes the state and the
-    // files a refresh reads.
+    // once, with nothing changed but the packages and join-before.json. The
+    // guard is back before the next change (join's record). From here join
+    // changes the state and the files a refresh reads.
     let lock = steps.let_go(|| crate::engine::lock(sys))?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
     save_record(sys, &mut st, &js)?;
 
-    join_step(&steps, out, &format!("Creating computer account {computer}$"))?;
+    join_step(&steps, out, JOIN_PART_WAY, &format!("Creating computer account {computer}$"))?;
     // Through the domain controller `adcli info` found (or `--dc`), whose LDAP
     // port was checked above: LDAPNETWORK_TIMEOUT does not bound adcli's
     // connection to a named domain controller, so a domain controller that
@@ -584,8 +670,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if !adcli.ok() {
         bail!("adcli could not join the domain: {}", adcli.error_text());
     }
+    // From here the computer account is in the domain: a stop names it, and
+    // what deletes it.
+    let part_way = join_part_way_with_account(&domain, &computer, false);
 
-    join_step(&steps, out, "Configuring Kerberos, SSSD and lgp")?;
+    join_step(&steps, out, &part_way, "Configuring Kerberos, SSSD and lgp")?;
     let desired = join_files(
         sys,
         &st,
@@ -607,14 +696,14 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // record holds the computer's own line), or it needed no edit.
     js.hosts = written.or(earlier);
 
-    steps.check(JOIN_PART_WAY)?;
+    steps.check(&part_way)?;
     install_binary(sys, &std::env::current_exe().context("cannot locate the lgp binary")?, out)?;
 
     // The pam_env line reads this file; without it pam_env logs an error at every session.
     if !sys.exists(PAM_ENV_FILE) {
         sys.write_file(PAM_ENV_FILE, environment::pam_env_placeholder().as_bytes(), 0o644)?;
     }
-    steps.check(JOIN_PART_WAY)?;
+    steps.check(&part_way)?;
     // Recorded before authselect selects lgp's profile: a failed attempt's record
     // then holds the computer's profile for the retry.
     let recorded = js.pam.clone();
@@ -626,11 +715,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // pam-auth-update and pam-config have run: a leave after a failure below
     // (the record without lgp.toml) takes SSSD and lgp out of PAM again.
     save_record(sys, &mut st, &js)?;
-    steps.check(JOIN_PART_WAY)?;
+    steps.check(&part_way)?;
     sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
     sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
 
-    steps.check(JOIN_PART_WAY)?;
+    steps.check(&part_way)?;
     Config {
         domain: domain.clone(),
         realm: realm.clone(),
@@ -667,7 +756,7 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // Before lgp.service starts, whose ExecStartPre (`lgp update`) takes the
     // refresh lock. The join lock is held to the end: a leave waits for all of it.
     drop(lock);
-    steps.check(JOIN_PART_WAY)?;
+    steps.check(&join_part_way_with_account(&domain, &computer, true))?;
 
     // The first refresh (another process, below) reads from the domain
     // controller the account was just created on: the others may not have it yet.
@@ -1051,7 +1140,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
     // The only stop: from here leave puts the computer's own configuration back,
     // and one stopped part way through that would be neither joined nor left.
-    steps.check(LEAVE_PART_WAY)?;
+    steps.check(&leave_part_way(args))?;
     steps.no_stop_ahead();
 
     let mut st = State::load(sys)?;

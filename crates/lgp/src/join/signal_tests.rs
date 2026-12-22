@@ -170,7 +170,8 @@ fn sighup_ac1_install_alone() {
     let out = String::from_utf8(out).unwrap();
     assert_eq!(
         format!("{err:#}"),
-        "stopped by Ctrl-C (SIGINT) between two steps: join changed nothing but the packages it installed; run `lgp join` again to join"
+        "stopped by Ctrl-C (SIGINT) between two steps: join changed nothing but the packages it installed and join-before.json \
+         (how the computer was before them, which the next join reuses); run `lgp join` again to join"
     );
     assert_eq!(Exit::of_error(&err), Exit::Interrupted);
     assert!(out.contains("\n==> Installing ") && !out.contains("Finding a domain controller"), "{out}");
@@ -240,7 +241,8 @@ fn sighup_ac2_alone() {
 /// AC3: Ctrl-C (twice) while `adcli join` runs lets that step finish (adcli
 /// writes the whole keytab); join stops before the next step, says the
 /// computer is part way joined and `lgp leave` puts it back, and lgp ends as
-/// on a Ctrl-C (the shell's 130). No file of the next step is touched.
+/// on a Ctrl-C (the shell's 130). No file of the next step is touched. #184
+/// AC3: the line names the computer account adcli made, and how to delete it.
 #[test]
 fn sigint_ac3_join_stops_between_steps() {
     let out = alone("sigint_ac3_alone");
@@ -267,7 +269,7 @@ fn sigint_ac3_alone() {
     let mut out = Vec::new();
     let err = join(&sys, &args(), &mut out).unwrap_err();
     let out = String::from_utf8(out).unwrap();
-    assert_eq!(format!("{err:#}"), "stopped by Ctrl-C (SIGINT) between two steps: this computer is part way joined: `lgp leave` puts it back");
+    assert_eq!(format!("{err:#}"), format!("stopped by Ctrl-C (SIGINT) between two steps: {AFTER_ADCLI}"));
     assert_eq!((Exit::of_error(&err), Exit::of_error(&err).code()), (Exit::Interrupted, 130));
     assert!(out.ends_with("==> Creating computer account LGP-UBU24$\n"), "the next step started: {out}");
     assert_eq!(read(&sys, "/etc/krb5.keytab"), b"the computer account's whole key", "adcli's step was cut");
@@ -344,7 +346,7 @@ fn sigint_ac3_leave_alone() {
     assert_eq!(
         format!("{err:#}"),
         "stopped by Ctrl-C (SIGINT) between two steps: this computer is still joined, with lgp.service stopped and its \
-         Group Policy reverted (unless --keep-policy): run `lgp leave` again to finish"
+         Group Policy reverted: run `lgp leave` again to finish"
     );
     assert_eq!(Exit::of_error(&err), Exit::Interrupted);
     assert_eq!(out, "==> Reverting Group Policy settings\n");
@@ -377,7 +379,7 @@ fn sigint_ac4_alone() {
         let (_d, sys, fake) = joinable();
         fake.on_run("systemctl enable sssd", move || raise(sig));
         let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
-        assert!(format!("{err:#}").ends_with("this computer is part way joined: `lgp leave` puts it back"), "{err:#}");
+        assert!(format!("{err:#}").ends_with(AFTER_ADCLI), "{err:#}");
         assert_eq!((Exit::of_error(&err), Exit::of_error(&err).code()), (exit, code));
         assert!(fake.ran("systemctl restart sssd") && Config::load(&sys).unwrap().is_none(), "{:?}", fake.commands());
         assert_ne!(read(&sys, HOSTS), CLOUD_HOSTS.as_bytes(), "join had not edited /etc/hosts yet");
@@ -386,6 +388,9 @@ fn sigint_ac4_alone() {
         leave(&sys, &REVERT, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("This computer is not joined to a domain: putting back what a failed `lgp join` changed\n"), "{out}");
+        // #184 AC3: as the stop line said, the account is left, and leave says so
+        // (its name comes from the keytab, which the fake adcli does not write).
+        assert!(out.contains("may still be in corp.example.com, and without lgp.toml leave cannot delete it"), "{out}");
         assert_eq!(read(&sys, HOSTS), CLOUD_HOSTS.as_bytes());
         assert_eq!(read(&sys, "/etc/krb5.conf"), OWN_KRB5.as_bytes());
         assert!(!sys.exists("/etc/sssd/sssd.conf") && !sys.exists(PENDING_BEFORE) && !sys.exists(STATE_FILE));
@@ -418,6 +423,12 @@ fn sigint_ac3_before_refresh_alone() {
     assert!(fake.ran("systemctl start --no-block lgp.service") && !fake.ran("systemctl start lgp.service"), "{:?}", fake.commands());
     println!("{CHECKED}");
 }
+
+/// #184 AC3: join's stop line once `adcli join` made the computer account,
+/// before lgp.toml is written: `lgp leave` cannot delete the account then.
+const AFTER_ADCLI: &str = "this computer is part way joined, and its computer account LGP-UBU24$ is in corp.example.com: `lgp leave` puts \
+                           this computer back but cannot delete the account; delete it by hand: \
+                           `adcli delete-computer --domain=corp.example.com LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows";
 
 /// Join's stop line once stopped just before its first refresh.
 const JOINED_LINE: &str = "stopped by Ctrl-C (SIGINT) between two steps: this computer is joined; lgp.service runs the first refresh in the \
@@ -571,6 +582,11 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "Join's stop points are between its steps, from after the package install up to just before its first refresh",
         "part way joined, and `lgp leave` puts it back",
         "Leave has one stop point",
+        // #184.
+        "join changed nothing but the packages it installed and `join-before.json` (how the computer was before them, which the next join reuses)",
+        "What needs no network is refused before the prompt: a computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a `join-before.json` that does not read, and with `--no-install` a missing program",
+        "Once `adcli join` has created the computer account, the line names it and what deletes it",
+        "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",
         "some steps have no time limit of lgp's own (`systemctl`",
         "never get the terminal's Ctrl-C or hang-up: each runs in a process group of its own",
@@ -595,6 +611,8 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         // #185 AC4.
         "asks for the password first, so a session that drops during the package install no longer ends the join at the prompt** (#185)",
         "It now asks before its first change, at the terminal or with `--password-stdin`; a dropped terminal after that does not stop join",
+        // #184.
+        "The stop line now names the command that finishes the leave, with the `-U`, `--keep-policy` and `--password-stdin` given",
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG entry does not say {said:?}");
     }
@@ -611,4 +629,162 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         assert!(!changelog.contains(caveat), "the CHANGELOG still says {caveat:?}");
     }
     assert!(!flat(include_str!("../join.rs")).contains("SIGHUP still does"), "join.rs's say! comment still has the caveat");
+}
+
+/// #184 AC1: Ctrl-C during `lgp leave -U admin --keep-policy` stops leave with
+/// a line that repeats that command, and running the command the line names
+/// finishes the leave: the computer account is deleted (adcli delete-computer
+/// runs) and Group Policy is not reverted. The stop comes before leave deletes
+/// the account or removes lgp.toml, so the rerun still can.
+#[test]
+fn rev184_ac1_leave_stop_line_repeats_the_command_that_finishes_it() {
+    let out = alone("rev184_ac1_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+/// The options of `line`, a command line `lgp leave ...` of plain words, as
+/// lgp's command line parser reads them.
+fn leave_args_of(line: &str) -> LeaveArgs {
+    #[derive(clap::Parser)]
+    struct Leave {
+        #[command(flatten)]
+        args: LeaveArgs,
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(words[..2], ["lgp", "leave"], "{line}");
+    // The first word is the program's name.
+    <Leave as clap::Parser>::try_parse_from(&words[1..]).unwrap_or_else(|e| panic!("{line}: {e}")).args
+}
+
+#[test]
+#[ignore = "run alone by rev184_ac1_leave_stop_line_repeats_the_command_that_finishes_it"]
+fn rev184_ac1_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    join(&sys, &args(), &mut std::io::sink()).unwrap();
+    fake.on_run("systemctl stop lgp.service", || raise(libc::SIGINT));
+    let asked = LeaveArgs { user: Some("admin".into()), password_stdin: false, keep_policy: true };
+    let mut first = Vec::new();
+    let err = leave(&sys, &asked, &mut first).unwrap_err();
+    let line = format!("{err:#}");
+    assert_eq!(Exit::of_error(&err), Exit::Interrupted);
+    assert_eq!(
+        line,
+        "stopped by Ctrl-C (SIGINT) between two steps: this computer is still joined, with lgp.service stopped and its \
+         Group Policy kept: run `lgp leave -U admin --keep-policy` again to finish"
+    );
+    assert!(!fake.ran("adcli delete-computer") && Config::load(&sys).unwrap().is_some(), "{:?}", fake.commands());
+    // The command the line names, run as the admin would run it.
+    let again = leave_args_of(line.split('`').nth(1).unwrap());
+    fake.hooks.lock().unwrap().clear();
+    let mut second = Vec::new();
+    leave(&sys, &again, &mut second).unwrap();
+    let deletes = fake.cmds_of("adcli delete-computer");
+    assert_eq!(deletes.len(), 1, "{:?}", fake.commands());
+    assert!(deletes[0].display().contains("--login-user=admin") && deletes[0].display().ends_with("-- LGP-UBU24"), "{}", deletes[0].display());
+    // Not reverted: no revert step either time, and the state is kept for a later revert.
+    for out in [first, second] {
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("Reverting Group Policy settings"), "{out}");
+    }
+    assert!(Config::load(&sys).unwrap().is_none() && sys.exists(STATE_FILE));
+    println!("{CHECKED}");
+}
+
+/// #184 AC2: without options the stop line says plain `lgp leave`; with them,
+/// each option given and only those, a user name quoted where a shell would
+/// change it.
+#[test]
+fn rev184_ac2_the_leave_command_has_the_options_given() {
+    assert_eq!(
+        leave_part_way(&REVERT),
+        "this computer is still joined, with lgp.service stopped and its Group Policy reverted: run `lgp leave` again to finish"
+    );
+    let command = |user: Option<&str>, password_stdin, keep_policy| leave_command(&LeaveArgs { user: user.map(Into::into), password_stdin, keep_policy });
+    assert_eq!(command(None, false, false), "lgp leave");
+    assert_eq!(command(None, false, true), "lgp leave --keep-policy");
+    assert_eq!(command(Some("admin"), true, false), "lgp leave -U admin --password-stdin");
+    assert_eq!(command(Some("admin@corp.example.com"), true, true), "lgp leave -U admin@corp.example.com --keep-policy --password-stdin");
+    assert_eq!(command(Some(r"CORP\admin"), false, false), r"lgp leave -U 'CORP\admin'");
+    assert_eq!(command(Some("Jane Doe"), false, false), "lgp leave -U 'Jane Doe'");
+    assert_eq!(command(Some("o'neil"), false, false), r"lgp leave -U 'o'\''neil'");
+    // A plain line reads back as the options it came from.
+    for (user, password_stdin, keep_policy) in [(None, false, false), (Some("admin"), true, true), (Some("admin@corp.example.com"), false, true)] {
+        let read = leave_args_of(&command(user, password_stdin, keep_policy));
+        assert_eq!((read.user.as_deref(), read.password_stdin, read.keep_policy), (user, password_stdin, keep_policy));
+    }
+}
+
+/// #184 AC3: a join stopped once `adcli join` made the computer account names
+/// it and what removes it: before lgp.toml, deleting it by hand (a failed
+/// join's leave cannot); after, `lgp leave -U`. Before adcli, no account.
+#[test]
+fn rev184_ac3_join_stopped_after_adcli_names_the_account_and_what_removes_it() {
+    assert_eq!(join_part_way_with_account("corp.example.com", "LGP-UBU24", false), AFTER_ADCLI);
+    assert_eq!(
+        join_part_way_with_account("corp.example.com", "LGP-UBU24", true),
+        "this computer is part way joined, and its computer account LGP-UBU24$ is in corp.example.com: \
+         `lgp leave -U <user>` puts this computer back and deletes the account (`lgp leave` keeps it)"
+    );
+    assert!(!JOIN_PART_WAY.contains("account"), "{JOIN_PART_WAY}");
+}
+
+/// #184 AC4: the RealRunner comment no longer says signals are passed on to
+/// the running command during join and leave.
+#[test]
+fn rev184_ac4_the_real_runner_comment_excepts_join_and_leave() {
+    let sys_rs = include_str!("../sys.rs");
+    let end = sys_rs.find("pub struct RealRunner;").unwrap();
+    let start = sys_rs[..end].rfind("\n\n").unwrap();
+    let doc = sys_rs[start..end].lines().map(|l| l.trim_start_matches("///").trim()).collect::<Vec<_>>().join(" ");
+    assert!(
+        doc.contains("are passed on to the command's group")
+            && doc.contains("except while `lgp join` or `lgp leave` holds its step guard ([`crate::exit::Steps`]): then none is passed on"),
+        "{doc}"
+    );
+}
+
+/// #184 AC5: the refusals that need no network and read nothing the install
+/// changes come before the password prompt, and so before join-before.json
+/// and the install: a bad computer name (given, or from the host name), a
+/// join-before.json that does not read, and with --no-install a missing program.
+#[test]
+fn rev184_ac5_cheap_refusals_come_before_the_password_and_the_install() {
+    type Setup = fn(&Sys, &mut JoinArgs);
+    let cases: [(&str, Setup, &str); 5] = [
+        ("long --computer-name", |_, a| a.computer_name = Some("SIXTEEN-CHARS-XY".into()), "must be 1-15 characters"),
+        ("empty --computer-name", |_, a| a.computer_name = Some(String::new()), "must be 1-15 characters"),
+        ("empty host name", |s, _| s.write_file("/proc/sys/kernel/hostname", b"\n", 0o644).unwrap(), "must be 1-15 characters"),
+        ("corrupt join-before.json", |s, _| s.write_file(PENDING_BEFORE, b"{", 0o600).unwrap(), "corrupt"),
+        (
+            "--no-install without adcli",
+            |s, a| {
+                a.no_install = true;
+                std::fs::remove_file(s.path("/usr/bin/adcli")).unwrap();
+            },
+            "required programs are missing: adcli",
+        ),
+    ];
+    for (what, setup, says) in cases {
+        let (_d, sys, fake) = joinable();
+        sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+        let mut installing = JoinArgs { no_install: false, ..args() };
+        setup(&sys, &mut installing);
+        let before = sys.read_opt(PENDING_BEFORE).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ask = asked.clone();
+        READ_PASSWORD.with(|r| {
+            *r.borrow_mut() = Some(Box::new(move || {
+                ask.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok("pw".into())
+            }))
+        });
+        let err = format!("{:#}", join(&sys, &installing, &mut std::io::sink()).unwrap_err());
+        assert!(err.contains(says), "{what}: {err}");
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst), "{what}: the password was asked first");
+        assert_eq!(sys.read_opt(PENDING_BEFORE).unwrap(), before, "{what}: join-before.json changed");
+        assert!(fake.commands().iter().all(|c| !c.starts_with("apt-get") && !c.starts_with("adcli")), "{what}: {:?}", fake.commands());
+    }
 }
