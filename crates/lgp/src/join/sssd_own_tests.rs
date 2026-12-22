@@ -297,3 +297,76 @@ fn ac3_a_format_1_record_migrates_sssd_by_its_configuration() {
         assert_eq!(left.iter().any(|c| c == "systemctl disable --now sssd"), !configured, "configured: {configured}: {left:?}");
     }
 }
+
+/// What 0.1.0-alpha.8 left in join-before.json on Ubuntu when its join failed
+/// before saving join's record (issue #183, from the blind review of #178): the
+/// .deb's install had put `sss` on six databases and turned on the `sss` PAM
+/// profile, with no sssd.conf, and alpha.8 wrote no `format` (format 0).
+const ALPHA8_UBUNTU_RECORD: &str = r#"{"nsswitch_sss":["passwd","group","shadow","services","netgroup","automount"],"pam_profiles":["sss"]}"#;
+
+fn alpha8_ubuntu_record(sys: &Sys) {
+    sys.write_file(PENDING_BEFORE, ALPHA8_UBUNTU_RECORD.as_bytes(), 0o600).unwrap();
+}
+
+fn alpha8_ubuntu_record_with_sssd_conf(sys: &Sys) {
+    alpha8_ubuntu_record(sys);
+    own_sssd_conf(sys);
+}
+
+/// AC1, AC2 (issue #183): an alpha.8 record migrates as a new record is
+/// measured. Without an SSSD configuration the packages' `sss` entries and PAM
+/// profile are dropped along with SSSD, and leave after the failed retry
+/// removes all three; with sssd.conf the record keeps what it measured, and
+/// leave keeps all three. Reading the record ([`earlier_attempt`]) changes
+/// nothing; join's first change ([`record_first_attempt`]) writes it at format 2.
+#[test]
+fn an_alpha8_record_migrates_the_packages_sss_by_the_configuration() {
+    for configured in [false, true] {
+        let (_d, sys, _fake) = testing::sys();
+        if configured {
+            alpha8_ubuntu_record_with_sssd_conf(&sys);
+        } else {
+            alpha8_ubuntu_record(&sys);
+        }
+        let earlier = earlier_attempt(&sys, Family::Debian).unwrap();
+        assert_eq!(sys.read_string_opt(PENDING_BEFORE).unwrap().as_deref(), Some(ALPHA8_UBUNTU_RECORD), "configured: {configured}");
+        let before = record_first_attempt(&sys, Family::Debian, earlier).unwrap();
+        let (sss, profiles): (Vec<String>, Vec<String>) =
+            if configured { (PACKAGE_SSS.map(String::from).to_vec(), vec!["sss".into()]) } else { (vec![], vec![]) };
+        let pam_nss = Before { nsswitch_sss: sss.clone(), pam_profiles: profiles.clone() };
+        assert_eq!(before, BeforeJoin { pam_nss, sssd_was_enabled: configured, keytab_existed: false }, "configured: {configured}");
+        let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
+        let expected = serde_json::json!({"format": 2, "nsswitch_sss": sss, "pam_profiles": profiles, "sssd_was_enabled": configured, "keytab_existed": false});
+        assert_eq!(written, expected, "configured: {configured}");
+    }
+
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, alpha8_ubuntu_record, |_| ());
+    assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
+    assert!(left.iter().any(|c| c == "pam-auth-update --disable sss"), "{left:?}");
+    assert_eq!(sss_databases(&sys), Vec::<String>::new());
+
+    let (_d, sys, left) = package_install_failed_join_leave(UBUNTU, alpha8_ubuntu_record_with_sssd_conf, |_| ());
+    assert!(!left.iter().any(|c| c.starts_with("systemctl disable --now sssd")), "{left:?}");
+    assert!(!left.iter().any(|c| c.starts_with("pam-auth-update --disable")), "{left:?}");
+    assert_eq!(sss_databases(&sys), PACKAGE_SSS);
+}
+
+/// AC3 (issue #183): on Rocky the SSSD packages add nothing to NSS, so an
+/// alpha.8 record of glibc's own `sss` lines migrates with them, and leave
+/// after the failed retry disables SSSD and keeps nsswitch.conf byte for byte.
+#[test]
+fn an_alpha8_record_on_rocky_keeps_glibcs_sss() {
+    fn rocky_record(sys: &Sys) {
+        rocky_stock_nsswitch(sys);
+        sys.write_file(PENDING_BEFORE, br#"{"nsswitch_sss":["passwd","group","services","netgroup","automount"],"pam_profiles":[]}"#, 0o600).unwrap();
+    }
+    let (_d, sys, _fake) = testing::sys();
+    rocky_record(&sys);
+    let before = before_first_attempt(&sys, Family::RedHat).unwrap();
+    assert_eq!(before.pam_nss.nsswitch_sss, ROCKY_9_SSS);
+    assert!(!before.sssd_was_enabled);
+
+    let (_d, sys, left) = package_install_failed_join_leave(ROCKY, rocky_record, |_| ());
+    assert!(left.iter().any(|c| c == "systemctl disable --now sssd"), "{left:?}");
+    assert_eq!(sys.read_string_opt("/etc/nsswitch.conf").unwrap().as_deref(), Some(ROCKY_9_NSSWITCH));
+}

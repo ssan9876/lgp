@@ -43,8 +43,8 @@ fn validate(sys: &Sys, what: &str) -> Result<()> {
 /// active there is nothing to reload: sshd reads the files when it starts.
 fn reload(ctx: &mut CseCtx) -> Result<()> {
     for unit in ["sshd", "ssh"] {
-        if ctx.sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok() {
-            ctx.sys.exec_ok(Cmd::new("systemctl").args(["reload", unit]))?;
+        if ctx.sys.query(crate::sys::systemctl(["is-active", "--quiet", unit]))?.ok() {
+            ctx.sys.exec_ok(crate::sys::systemctl(["reload", unit]))?;
             ctx.changes.push(format!("reloaded {unit}"));
             break;
         }

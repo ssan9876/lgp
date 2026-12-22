@@ -18,7 +18,7 @@
 
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
-use crate::sys::{sh_quote, Cmd};
+use crate::sys::{sh_quote, systemctl};
 use anyhow::Result;
 use lgp_core::gpo::Scope;
 
@@ -176,7 +176,7 @@ impl Cse for Environment {
         ctx.sync_files(&desired)?;
         if ctx.sys.read_opt(SYSTEMD_CONF)? != before && ctx.sys.have("systemctl") {
             // The manager re-reads system.conf.d on reload: services started from now on get the variables.
-            if let Err(e) = ctx.sys.exec_ok(Cmd::new("systemctl").arg("daemon-reload")) {
+            if let Err(e) = ctx.sys.exec_ok(systemctl(["daemon-reload"])) {
                 ctx.warnings.push(format!("system services get the new environment after the next reboot: {e:#}"));
             }
         }

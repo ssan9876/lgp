@@ -645,16 +645,16 @@ fn resolve_user(ctx: &CseCtx, name: &str) -> Result<std::result::Result<String, 
 }
 
 fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
-    sys.exec_ok(Cmd::new("systemctl").args(args.iter().copied()).timeout_secs(120))?;
+    sys.exec_ok(crate::sys::systemctl(args.iter().copied()))?;
     Ok(())
 }
 
 fn is_enabled(sys: &Sys, unit: &str) -> bool {
-    sys.query(Cmd::new("systemctl").args(["is-enabled", unit])).is_ok_and(|o| o.stdout.trim() == "enabled")
+    sys.query(crate::sys::systemctl(["is-enabled", unit])).is_ok_and(|o| o.stdout.trim() == "enabled")
 }
 
 fn is_active(sys: &Sys, unit: &str) -> bool {
-    sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit])).is_ok_and(|o| o.ok())
+    sys.query(crate::sys::systemctl(["is-active", "--quiet", unit])).is_ok_and(|o| o.ok())
 }
 
 fn stop_timer(sys: &Sys, unit: &str) -> Result<()> {
@@ -768,7 +768,7 @@ pub fn remove_all(sys: &Sys) -> Result<Vec<String>> {
         return Ok(changes);
     }
     if sys.have("systemctl") {
-        let _ = sys.exec(Cmd::new("systemctl").args(["stop", "lgp-task-*-registered.timer"]).timeout_secs(60));
+        let _ = sys.exec(crate::sys::systemctl(["stop", "lgp-task-*-registered.timer"]));
         let mut scratch = files.clone();
         remove_files(sys, &mut scratch, &files, &mut changes)?;
     } else {

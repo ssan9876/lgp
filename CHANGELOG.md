@@ -263,6 +263,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before 2.10, which skips the others, also owned by root:root and not readable by group
   or others), so a drop-in alone sets the group-name case and a hidden file is never
   read. lgp's own drop-ins alone are no SSSD configuration: group names stay as typed.
+- **Leave after a retried join kept the SSSD packages' `sss` in NSS and PAM when an
+  alpha's failed attempt had left `join-before.json`** ([#183](https://github.com/ssan9876/lgp/issues/183)):
+  on Debian and Ubuntu, a file 0.1.0-alpha.8 (or a build before format 2) wrote after the .deb's install
+  records `sss` on six databases and the `sss` PAM profile. Read again without an SSSD
+  configuration, it had SSSD recorded as not enabled but kept those entries, so leave
+  disabled SSSD and left `sss` in nsswitch.conf and `pam_sss` in PAM. Such a file now
+  leaves out what the SSSD packages add, as a new one does. A file a development build
+  wrote at format 2 is kept as it is.
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
   docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with
@@ -307,7 +315,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cat` reads it to /dev/null until the program closes it). Each of a command's stdout
   and stderr keeps at most 16 MiB; a command whose output went past that counts as
   failed. Ctrl-C (SIGINT) and SIGTERM that lgp gets while a command runs are passed on
-  to the command, so it stops with lgp rather than carrying on alone.
+  to the command, so it stops with lgp rather than carrying on alone (except during
+  `lgp join` and `lgp leave`, which let the step's command finish: see below).
 - **`lgp join --dc` no longer holds every refresh to that domain controller**
   ([#69](https://github.com/ssan9876/lgp/issues/69), docs/LAB.md row M5c): join wrote
   `--dc` to `/etc/lgp/lgp.toml` as `domain_controller`, so when that domain controller
@@ -417,10 +426,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection closed during a join, the next progress line panicked ("failed printing to
   stdout: Broken pipe", exit 101), which could leave a join or leave half done (packages
   installed, keytab written, PAM or SSSD half configured). Both now drop the lines they
-  cannot print and run to the end with their own exit code. An interactive ssh session
-  that drops still sends SIGHUP, which ends lgp where it is: run a long join in `tmux`,
-  `screen` or `nohup`. A closed standard error no longer turns a command's exit code into
-  101 either: the `lgp: <message>` line is dropped and the command exits 1.
+  cannot print and run to the end with their own exit code; for an interactive ssh
+  session that drops (SIGHUP), see the entry below. A closed standard error no longer
+  turns a command's exit code into 101 either: the `lgp: <message>` line is dropped and
+  the command exits 1.
+- **`lgp join` and `lgp leave` no longer stop part way when an interactive ssh session
+  drops, and Ctrl-C no longer cuts a step in half**: the session's SIGHUP ended lgp where
+  it was, which could leave a join half done (packages installed, keytab written, PAM or
+  SSSD half configured). From their first change to the computer (for join, noting how
+  PAM, NSS, SSSD and the keytab were in `join-before.json`, then the package install) to
+  their end, the first refresh join starts included, both now ignore SIGHUP and run to
+  the end, dropping what they cannot print. Over that span Ctrl-C (SIGINT) and SIGTERM
+  let the step under way finish, which can take up to that step's time limit (the
+  package install: up to 10 minutes for `apt-get update`, then 30 for the install;
+  `adcli join`: 180 s; each `systemctl` call: 300 s, the stop of `lgp-scripts.service`
+  35 minutes), and stop the command at the next
+  stop point, with exit code 130 or 143 and a line saying what is left. Join stops
+  between its steps from after the package install up to just before its first refresh:
+  stopped there, the computer is joined and `lgp.service` runs the first refresh
+  (if systemctl cannot start it, a warning names the error; otherwise `systemctl status
+  lgp.service` shows how it went); stopped after its record is saved, `lgp leave` undoes the join; stopped
+  before, only packages and `join-before.json` were written. Leave stops only once,
+  before it puts back PAM, SSSD and join's files, and `lgp leave` run again finishes it.
+  With no stop point left (the first refresh, leave putting things back, a failed join's
+  leave), lgp says it cannot stop now and exits with the command's own result. A second
+  Ctrl-C changes nothing. The commands lgp runs never get the terminal's Ctrl-C (each
+  runs in a process group of its own), and lgp does not pass it on during join and
+  leave. While they wait with no step running (the password prompt, the wait for the
+  refresh lock) Ctrl-C and a dropped terminal still end lgp at once; in its wait for the
+  lock, join first says it changed nothing but the packages it installed and
+  `join-before.json` ([docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line)).
+- **`lgp join` asks for the password first, so a session that drops during the package
+  install no longer ends the join at the prompt** (#185): join asked for it after the
+  install and failed there with no terminal ("cannot read the password"), leaving the
+  packages installed and the computer not joined. It now asks before its first change,
+  at the terminal or with `--password-stdin`; a dropped terminal after that does not stop
+  join. A wrong domain or a domain controller that does not answer is now said after the
+  password is typed.
+- **A `systemctl` call that systemd did not finish could hold a refresh, `lgp join` or
+  `lgp leave` for as long as systemd let it**, which can be without end
+  (`TimeoutStartSec=infinity`, a stuck `daemon-reload`): every `systemctl` call lgp runs
+  now has a time limit, 300 s unless
+  [docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line) names
+  another. A call past it fails as any failed call. `lgp leave` waits up to 35 minutes
+  for `lgp-scripts.service` to stop (its shutdown scripts may take the unit's 15), and
+  keeps `/var/lib/lgp/scripts` if it has not stopped by then.
+- **After a Ctrl-C, `lgp leave` said to run plain `lgp leave` again, dropping `-U` and
+  `--keep-policy`** (#184): run as said, the second leave never deleted the computer
+  account `-U` asked for, and then removed `lgp.toml`, so no later `lgp leave -U` could;
+  with `--keep-policy` it reverted the Group Policy that was to be kept. The stop line now
+  names the command that finishes the leave, with the `-U`, `--keep-policy` and
+  `--password-stdin` given. A join stopped after `adcli join` now names the computer
+  account it left in the domain and how to delete it. As before the change above, a bad
+  `--computer-name`, a `join-before.json` that does not read and, with `--no-install`, a
+  missing program are refused before the password prompt.
 - **A refresh that could not read the domain undid every domain GPO when the saved result
   was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
   no result. That covers a damaged one, and one a newer lgp wrote (a higher

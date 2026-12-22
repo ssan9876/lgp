@@ -419,7 +419,7 @@ pub fn configure(sys: &Sys, distro: &Distro, recorded: &str, record: &mut dyn Fn
                 }
             }
             sys.exec_ok(Cmd::new("authselect").args(["select", "custom/lgp", "with-mkhomedir", "--force"]))?;
-            let _ = sys.exec(Cmd::new("systemctl").args(["enable", "--now", "oddjobd"]));
+            let _ = sys.exec(crate::sys::systemctl(["enable", "--now", "oddjobd"]));
             Ok(how)
         }
         // lgp's session lines: edit_stack, after join has recorded what it edits.

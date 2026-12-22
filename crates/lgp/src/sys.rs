@@ -63,6 +63,29 @@ impl Cmd {
     }
 }
 
+/// How long a `systemctl` call lgp runs may take ([`systemctl`]), unless its
+/// caller gives it another limit. Chosen above systemd's own worst case for a
+/// restart (the default 90 s to stop, then 90 s to start), so lgp does not cut a
+/// job that systemd still allows; not measured. Without a limit only systemd's
+/// job timeouts bound the call, which can be none (`TimeoutStartSec=infinity`,
+/// a stuck `daemon-reload`), and a Ctrl-C held by join's or leave's step guard
+/// waits for it.
+pub const SYSTEMCTL_SECS: u64 = 300;
+
+/// `systemctl <args>` within [`SYSTEMCTL_SECS`]: every systemctl lgp runs
+/// itself is built here. One that takes longer fails as any failed call
+/// ([`CmdOut::timed_out`]).
+pub fn systemctl<I, S>(args: I) -> Cmd
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    Cmd::new("systemctl").args(args).timeout_secs(SYSTEMCTL_SECS)
+}
+
+/// The exit code [`RealRunner`] gives a command it stopped at its time limit (as `timeout(1)` does).
+pub const TIMED_OUT: i32 = 124;
+
 #[derive(Debug, Clone, Default)]
 pub struct CmdOut {
     pub code: i32,
@@ -76,6 +99,11 @@ impl CmdOut {
     }
     pub fn success() -> Self {
         Self::default()
+    }
+    /// Whether the runner stopped the command at its time limit: what it
+    /// started may still be running (a systemd job goes on without systemctl).
+    pub fn timed_out(&self) -> bool {
+        self.code == TIMED_OUT
     }
     /// Short error text for messages.
     pub fn error_text(&self) -> String {
@@ -109,7 +137,10 @@ pub trait Runner: Send + Sync {
 /// [`OUTPUT_CAP`] bytes; a command whose output went past that counts as
 /// failed, so a cut output is never read as a whole one. SIGINT and SIGTERM
 /// that lgp gets while a command runs are passed on to the command's group,
-/// and lgp then ends as it would without it (see [`forward_signal`]).
+/// and lgp then ends as it would without it (see [`forward_signal`]), except
+/// while `lgp join` or `lgp leave` holds its step guard ([`crate::exit::Steps`]):
+/// then none is passed on, the command finishes, and join or leave stops at its
+/// next stop point, if any.
 pub struct RealRunner;
 
 /// The most bytes kept of each of a command's stdout and stderr.
@@ -163,6 +194,9 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 /// Installs [`forward_signal`] for each of [`FORWARDED`] that has its default
 /// action; one lgp ignores (`nohup`, a handler of its own) is left alone.
 fn forward_signals() {
+    // Used up even when the first command runs under join's or leave's
+    // exit::Steps (the actions are not the defaults then, so none is set):
+    // harmless only because lgp exits once join or leave returns.
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         for sig in FORWARDED {
@@ -453,7 +487,7 @@ impl Runner for RealRunner {
             Some(st) => st.code().unwrap_or(-1),
             None => {
                 stderr.push_str(&format!("\n{} timed out after {:?}", cmd.program, cmd.timeout.unwrap_or_default()));
-                124
+                TIMED_OUT
             }
         };
         if !(out.complete && err.complete) {
