@@ -2,7 +2,7 @@
 //! each unit to its original state when it leaves the policy.
 
 use super::{valid_name, Cse, CseCtx, Outcome};
-use crate::sys::{Cmd, Sys};
+use crate::sys::Sys;
 use anyhow::{bail, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
@@ -29,15 +29,15 @@ struct SvcState {
 }
 
 fn enablement(sys: &Sys, unit: &str) -> Result<String> {
-    Ok(sys.query(Cmd::new("systemctl").args(["is-enabled", unit]))?.stdout.trim().to_owned())
+    Ok(sys.query(crate::sys::systemctl(["is-enabled", unit]))?.stdout.trim().to_owned())
 }
 
 fn active(sys: &Sys, unit: &str) -> Result<bool> {
-    Ok(sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok())
+    Ok(sys.query(crate::sys::systemctl(["is-active", "--quiet", unit]))?.ok())
 }
 
 fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
-    sys.exec_ok(Cmd::new("systemctl").args(args.iter().copied()))?;
+    sys.exec_ok(crate::sys::systemctl(args.iter().copied()))?;
     Ok(())
 }
 

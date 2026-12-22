@@ -26,7 +26,7 @@ mod tests;
 use super::{header, Cse, CseCtx, Outcome};
 use crate::distro::{Distro, Family};
 use crate::state::DesiredFile;
-use crate::sys::{Cmd, Sys};
+use crate::sys::Sys;
 use anyhow::{bail, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
@@ -156,7 +156,7 @@ fn timer_dropin(path: &str, time: &str) -> DesiredFile {
 }
 
 fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
-    sys.exec_ok(Cmd::new("systemctl").args(args.iter().copied()))?;
+    sys.exec_ok(crate::sys::systemctl(args.iter().copied()))?;
     Ok(())
 }
 
@@ -342,7 +342,7 @@ fn dnf(ctx: &mut CseCtx, w: Option<&Wanted>) -> Result<Outcome> {
     }
     // dnf5's timer by its own name: `systemctl enable` refuses the alias dnf-automatic.timer.
     let unit = if st.dnf5 { DNF5_TIMER } else { DNF_TIMER };
-    let now = ctx.sys.query(Cmd::new("systemctl").args(["is-enabled", unit]))?.stdout.trim().to_owned();
+    let now = ctx.sys.query(crate::sys::systemctl(["is-enabled", unit]))?.stdout.trim().to_owned();
     let on = now == "enabled";
     // lgp sets the timer's enablement, or puts it back, on a unit that exists.
     let managed = timer.is_some() || !st.timer_was.is_empty();

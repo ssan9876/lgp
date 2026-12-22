@@ -14,7 +14,7 @@ use crate::pam_setup::{self, Before};
 use crate::sssd_config;
 use crate::state::{self, DesiredFile, State};
 use crate::state_paths::{self, MACHINE_CCACHE, PENDING_BEFORE, STATE_FILE, WATCH_CCACHE};
-use crate::sys::{Cmd, CmdOut, Sys};
+use crate::sys::{systemctl, Cmd, CmdOut, Sys};
 use crate::units;
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
@@ -340,27 +340,18 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
 /// The `network_timeout_secs` join writes to lgp.toml, and uses itself.
 const NETWORK_TIMEOUT_SECS: u64 = 20;
 
-/// How long each `systemctl` call of join and leave may take (the first
-/// refresh's `start lgp.service` excepted, which has [`FIRST_REFRESH_SECS`]).
-/// systemd's own job timeouts may be long or none (`TimeoutStartSec=infinity`,
-/// a stuck `daemon-reload`), and while join or leave holds its step guard a
-/// Ctrl-C waits for the step. Not measured: 120 s leaves room for a slow
-/// `restart sssd` on a busy computer. A call that times out fails as any other
-/// failed call of its kind: an `exec_ok` fails the step, an ignored result
-/// stays ignored.
-const SYSTEMCTL_SECS: u64 = 120;
-
-/// How long join waits for `systemctl start lgp.service`, which runs the first refresh.
+/// How long join waits for `systemctl start lgp.service`, which runs the
+/// first refresh (the unit's `TimeoutStartSec=30min`). Every other systemctl
+/// call has [`crate::sys::SYSTEMCTL_SECS`], or [`SCRIPTS_STOP_SECS`].
 const FIRST_REFRESH_SECS: u64 = 1800;
 
-/// `systemctl <args>`, within [`SYSTEMCTL_SECS`]: every systemctl join and leave run.
-fn systemctl<I, S>(args: I) -> Cmd
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    Cmd::new("systemctl").args(args).timeout_secs(SYSTEMCTL_SECS)
-}
+/// How long leave waits for `systemctl disable --now` of lgp.service and
+/// lgp-scripts.service, whose stop runs the computer's shutdown scripts: the
+/// unit's `TimeoutStopSec` (15 min) for them, then as long again for them to
+/// end after systemd's SIGTERM, and 5 minutes more. Leave removes the scripts
+/// folder only once that call has returned within this limit, never while the
+/// stop may still run them.
+const SCRIPTS_STOP_SECS: u64 = 2 * 15 * 60 + 5 * 60;
 
 /// How long `lgp leave -U` gives to deleting the computer account, the
 /// preferred domain controller's `adcli info` included.
@@ -1167,7 +1158,10 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             say!(out, "    {line}");
         }
     }
-    let _ = sys.exec(systemctl(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
+    // Its stop runs the shutdown scripts (lgp-scripts.service): a call that
+    // timed out may have left them running, so their folder stays.
+    let stopped = sys.exec(systemctl(["disable", "--now", "lgp.service", "lgp-scripts.service"]).timeout_secs(SCRIPTS_STOP_SECS));
+    let scripts_running = stopped.as_ref().is_ok_and(CmdOut::timed_out);
     // The only stop: from here leave puts the computer's own configuration back,
     // and one stopped part way through that would be neither joined nor left.
     steps.check(&leave_part_way(args))?;
@@ -1283,13 +1277,23 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     if !sys.dry_run {
         // Only when empty: /etc/lgp/local (Local Group Policy) stays.
         let _ = std::fs::remove_dir(sys.path("/etc/lgp"));
-        state_paths::remove_rsop_and_scripts(sys);
+        state_paths::remove_rsop_and_scripts(sys, !scripts_running);
         let _ = std::fs::remove_dir_all(sys.path(CACHE_DIR));
         for ccache in [MACHINE_CCACHE, WATCH_CCACHE] {
             let _ = std::fs::remove_file(sys.path(ccache));
         }
         // Only when nothing else is left in it (a kept state.json, a file of the admin's).
         state_paths::remove_dir_if_empty(sys);
+    }
+    if scripts_running {
+        // The folder that holds the shutdown scripts' (machine/) and the users'.
+        let machine = state_paths::machine_scripts();
+        let folder = machine.rsplit_once('/').map_or(machine.as_str(), |(dir, _)| dir);
+        warnings.push(format!(
+            "lgp-scripts.service was still stopping (running the shutdown scripts) after {} minutes, so {folder} was kept: \
+             remove it once `systemctl is-active lgp-scripts.service` no longer says deactivating",
+            SCRIPTS_STOP_SECS / 60
+        ));
     }
     for w in &warnings {
         say!(out, "    warning: {w}");

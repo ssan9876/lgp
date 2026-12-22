@@ -411,7 +411,7 @@ impl Cse for TrustedRoots {
             }
         }
         match state::sync_files(ctx.sys, ctx.state, NTAUTH_OWNER, &smartcard, &mut ctx.changes, None) {
-            Ok(true) if sssd => match ctx.sys.exec(Cmd::new("systemctl").args(["try-restart", "sssd"])) {
+            Ok(true) if sssd => match ctx.sys.exec(crate::sys::systemctl(["try-restart", "sssd"])) {
                 Ok(out) if out.ok() => ctx.changes.push("restarted sssd".into()),
                 Ok(out) => ctx.warnings.push(format!("cannot restart sssd: {}", out.error_text())),
                 Err(e) => ctx.warnings.push(format!("cannot restart sssd: {e:#}")),

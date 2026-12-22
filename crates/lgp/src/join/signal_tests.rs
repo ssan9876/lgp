@@ -589,8 +589,11 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",
         // systemctl-time-limits AC3.
-        "each `systemctl` call, such as enabling and restarting SSSD, reloading systemd, and enabling, starting and stopping `lgp.service`: 120 s",
+        "every `systemctl` call lgp runs: 300 s (enabling and restarting SSSD, reloading systemd, enabling and starting `lgp.service`, and those of the Group Policy revert)",
+        "stopping `lgp.service` and `lgp-scripts.service`, whose stop runs the shutdown scripts for up to the unit's 15 minutes: 35 minutes",
+        "the first refresh's start of `lgp.service`: 30 minutes",
         "A `systemctl` call that takes longer is stopped and counts as failed, as any failed call of that step would",
+        "keeps `/var/lib/lgp/scripts` and says so",
         "never get the terminal's Ctrl-C or hang-up: each runs in a process group of its own",
         crate::exit::STOPPING.trim(),
         crate::exit::NOT_STOPPING.trim(),
@@ -622,12 +625,17 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     assert!(section3.contains(
         "If systemctl cannot start it, a `warning:` line names the error; otherwise `systemctl status lgp.service` shows how it went. Either way join stops with 130 or 143"
     ));
-    // systemctl-time-limits AC3: the limit, and no "no time limit" left.
-    assert!(unreleased.contains("`adcli join`: 180 s; each `systemctl` call: 120 s"), "the CHANGELOG entry does not name the systemctl limit");
-    for gone in ["no time limit", "`systemctl` has none of lgp's"] {
+    // systemctl-time-limits AC3: the limits, and no "no time limit" left.
+    for said in [
+        "`adcli join`: 180 s; each `systemctl` call: 300 s, the stop of `lgp-scripts.service` 35 minutes",
+        "every `systemctl` call lgp runs now has a time limit",
+    ] {
+        assert!(unreleased.contains(said), "the CHANGELOG does not say {said:?}");
+    }
+    for gone in ["no time limit", "`systemctl` has none of lgp's", "each `systemctl` call: 120 s"] {
         assert!(!section3.contains(gone) && !unreleased.contains(gone), "{gone:?}");
     }
-    assert_eq!(SYSTEMCTL_SECS, 120, "the docs say 120 s");
+    assert_eq!((crate::sys::SYSTEMCTL_SECS, SCRIPTS_STOP_SECS, FIRST_REFRESH_SECS), (300, 35 * 60, 1800), "the docs say 300 s, 35 and 30 minutes");
     // Review 3: no promise of a warning for a refresh that fails after systemctl queued the start.
     for loose in ["if the service does not start", "if the service did not start"] {
         assert!(!section3.contains(loose) && !unreleased.contains(loose), "{loose:?}");
@@ -841,16 +849,34 @@ fn rev184_ac5_cheap_refusals_come_before_the_password_and_the_install() {
     }
 }
 
-/// systemctl-time-limits AC1: every systemctl that join and leave run has a
-/// time limit, so a Ctrl-C held for the step waits at most that long: in the
-/// source, systemctl is built only by `systemctl()`, which sets
-/// [`SYSTEMCTL_SECS`]; and every systemctl a join, its leave and a failed
-/// join's leave run has it (the first refresh's start has its 1800 s).
+/// systemctl-time-limits AC1: every systemctl lgp runs has a time limit, so
+/// a Ctrl-C held for join's or leave's step (and a refresh) waits at most that
+/// long. In the source, the crate builds systemctl only in
+/// [`crate::sys::systemctl`], which sets [`crate::sys::SYSTEMCTL_SECS`]. At run
+/// time, every systemctl a join, its leave, a failed join and its leave run has
+/// it, except the first refresh's start (1800 s) and the stop of lgp.service
+/// and lgp-scripts.service ([`SCRIPTS_STOP_SECS`]).
 #[test]
-fn systemctl_ac1_every_systemctl_of_join_and_leave_has_a_time_limit() {
-    let source = include_str!("../join.rs");
-    assert_eq!(source.matches("\"systemctl\"").count(), 1, "systemctl built other than by systemctl()");
-    assert!(source.contains("    Cmd::new(\"systemctl\").args(args).timeout_secs(SYSTEMCTL_SECS)\n"));
+fn systemctl_ac1_every_systemctl_lgp_runs_has_a_time_limit() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                out.push((path.display().to_string(), std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    assert!(files.len() > 50, "{} files", files.len());
+    let building: Vec<&str> = files.iter().filter(|(_, text)| text.contains("Cmd::new(\"systemctl\")")).map(|(f, _)| f.as_str()).collect();
+    assert_eq!(building.len(), 1, "systemctl built other than by sys::systemctl: {building:?}");
+    let sys_rs = &files.iter().find(|(f, _)| f.ends_with("/src/sys.rs")).unwrap().1;
+    assert_eq!(sys_rs.matches("Cmd::new(\"systemctl\")").count(), 1);
+    assert!(sys_rs.contains("    Cmd::new(\"systemctl\").args(args).timeout_secs(SYSTEMCTL_SECS)\n"));
+
     let (_d, sys, fake) = joinable();
     join(&sys, &args(), &mut std::io::sink()).unwrap();
     leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
@@ -859,7 +885,11 @@ fn systemctl_ac1_every_systemctl_of_join_and_leave_has_a_time_limit() {
     leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
     let ran = fake.cmds_of("systemctl ");
     for c in &ran {
-        let limit = if c.display() == "systemctl start lgp.service" { FIRST_REFRESH_SECS } else { SYSTEMCTL_SECS };
+        let limit = match c.display().as_str() {
+            "systemctl start lgp.service" => FIRST_REFRESH_SECS,
+            "systemctl disable --now lgp.service lgp-scripts.service" => SCRIPTS_STOP_SECS,
+            _ => crate::sys::SYSTEMCTL_SECS,
+        };
         assert_eq!(c.timeout, Some(std::time::Duration::from_secs(limit)), "{}", c.display());
     }
     let shown: Vec<String> = ran.iter().map(Cmd::display).collect();
@@ -875,12 +905,12 @@ fn systemctl_ac1_every_systemctl_of_join_and_leave_has_a_time_limit() {
     ] {
         assert!(shown.iter().any(|s| s == each), "{each} did not run: {shown:?}");
     }
-    assert_eq!(SYSTEMCTL_SECS, 120);
+    assert_eq!((crate::sys::SYSTEMCTL_SECS, FIRST_REFRESH_SECS), (300, 1800), "the docs say 300 s and 30 minutes");
 }
 
 /// What the runner gives back for a systemctl that outlived its time limit.
 fn timed_out(fake: &testing::FakeRunner, prefix: &str) {
-    let out = CmdOut { code: 124, stdout: String::new(), stderr: format!("\nsystemctl timed out after {SYSTEMCTL_SECS}s") };
+    let out = CmdOut { code: crate::sys::TIMED_OUT, stdout: String::new(), stderr: "\nsystemctl timed out after 300s".into() };
     fake.rules.lock().unwrap().push((prefix.into(), out));
 }
 
@@ -894,14 +924,14 @@ fn systemctl_ac2_a_systemctl_past_its_limit_fails_as_any_failed_call() {
     let (_d, sys, fake) = joinable();
     timed_out(&fake, "systemctl restart sssd");
     let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
-    assert_eq!(err, "`systemctl restart sssd` failed: systemctl timed out after 120s");
+    assert_eq!(err, "`systemctl restart sssd` failed: systemctl timed out after 300s");
     assert!(Config::load(&sys).unwrap().is_none() && !fake.ran("systemctl daemon-reload"), "{:?}", fake.commands());
     leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
     assert_eq!((read(&sys, HOSTS), read(&sys, "/etc/krb5.conf")), (CLOUD_HOSTS.into(), OWN_KRB5.into()));
 
     let (_d, sys, fake) = joinable();
     join(&sys, &args(), &mut std::io::sink()).unwrap();
-    for hangs in ["systemctl stop lgp.service", "systemctl disable --now", "systemctl daemon-reload", "systemctl stop sssd"] {
+    for hangs in ["systemctl stop lgp.service", "systemctl daemon-reload", "systemctl stop sssd", "systemctl disable --now sssd"] {
         timed_out(&fake, hangs);
     }
     let mut out = Vec::new();
@@ -910,4 +940,71 @@ fn systemctl_ac2_a_systemctl_past_its_limit_fails_as_any_failed_call() {
     assert!(out.ends_with("Left corp.example.com. /usr/sbin/lgp was kept so the computer can join again.\n"), "{out}");
     assert!(Config::load(&sys).unwrap().is_none());
     assert_eq!((read(&sys, HOSTS), read(&sys, "/etc/krb5.conf")), (CLOUD_HOSTS.into(), OWN_KRB5.into()));
+}
+
+/// A runner that answers as `fake` does, except that `systemctl disable --now
+/// lgp.service ...` (whose stop runs the shutdown scripts) takes `secs`: past
+/// the call's limit the runner stops it there, as [`crate::sys::RealRunner`]
+/// does. It notes whether the scripts were still on disk while it ran.
+struct SlowScriptsStop {
+    fake: testing::FakeRunner,
+    secs: u64,
+    scripts: std::path::PathBuf,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl crate::sys::Runner for SlowScriptsStop {
+    fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
+        if cmd.display().starts_with("systemctl disable --now lgp.service") {
+            self.seen.lock().unwrap().push(self.scripts.exists());
+            let limit = cmd.timeout.map_or(u64::MAX, |t| t.as_secs());
+            if self.secs > limit {
+                return Ok(CmdOut { code: crate::sys::TIMED_OUT, stdout: String::new(), stderr: format!("\nsystemctl timed out after {limit}s") });
+            }
+        }
+        crate::sys::Runner::run(&self.fake, cmd)
+    }
+}
+
+/// systemctl-time-limits AC4: `lgp leave --keep-policy` waits for the stop of
+/// lgp-scripts.service (the shutdown scripts) up to [`SCRIPTS_STOP_SECS`], not
+/// the 300 s of other calls, and removes the scripts folder only once that
+/// stop has returned: a stop of 10 minutes finishes and the folder goes; one
+/// past the limit leaves the folder, with a warning that says so.
+#[test]
+fn systemctl_ac4_leave_waits_for_the_scripts_stop_and_keeps_the_scripts_while_it_runs() {
+    // The 600 s stop below is past the default limit and within the scripts stop limit.
+    const { assert!(crate::sys::SYSTEMCTL_SECS < 600 && 600 < SCRIPTS_STOP_SECS) };
+    for (secs, kept) in [(600, false), (SCRIPTS_STOP_SECS + 1, true)] {
+        let (d, sys, fake) = joinable();
+        join(&sys, &args(), &mut std::io::sink()).unwrap();
+        let script = sys.path(format!("{}/Shutdown/001-bye.sh", state_paths::machine_scripts()));
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let slow = SlowScriptsStop { fake: fake.clone(), secs, scripts: script.clone(), seen: seen.clone() };
+        let slow = Sys::new(d.path().to_path_buf(), false, Box::new(slow));
+        let mut out = Vec::new();
+        leave(&slow, &LeaveArgs { user: None, password_stdin: false, keep_policy: true }, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [true], "{secs} s: the stop ran once, with the scripts there");
+        assert_eq!(script.exists(), kept, "{secs} s: {out}");
+        let warned = out
+            .contains("    warning: lgp-scripts.service was still stopping (running the shutdown scripts) after 35 minutes, so /var/lib/lgp/scripts was kept");
+        assert_eq!(warned, kept, "{secs} s: {out}");
+        assert!(Config::load(&sys).unwrap().is_none(), "{secs} s: leave did not finish");
+    }
+}
+
+/// systemctl-time-limits: leave's limit for the lgp-scripts.service stop is
+/// above what the unit lets its stop take: `TimeoutStopSec` for the shutdown
+/// scripts, then as long again after systemd's SIGTERM.
+#[test]
+fn systemctl_scripts_stop_limit_is_above_the_units_stop_timeout() {
+    let value = units::SCRIPTS_SERVICE.lines().find_map(|l| l.strip_prefix("TimeoutStopSec=")).expect("lgp-scripts.service has TimeoutStopSec").trim();
+    let unit_secs: u64 = match value.strip_suffix("min") {
+        Some(m) => m.parse::<u64>().unwrap() * 60,
+        None => value.trim_end_matches('s').parse().unwrap(),
+    };
+    assert!(SCRIPTS_STOP_SECS > 2 * unit_secs, "{SCRIPTS_STOP_SECS} s is not above twice TimeoutStopSec={value}");
 }
