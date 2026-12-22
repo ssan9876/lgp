@@ -442,29 +442,45 @@ fn sssd_packages_add(family: Family) -> PackageSss {
 /// [`record_first_attempt`] after.
 #[cfg(test)]
 fn before_first_attempt(sys: &Sys, family: Family) -> Result<BeforeJoin> {
-    record_first_attempt(sys, family, earlier_attempt(sys)?)
+    record_first_attempt(sys, family, earlier_attempt(sys, family)?)
 }
 
 /// An earlier attempt's [`PENDING_BEFORE`], read and checked, and whether it
 /// is of an older format, to be written again at this one; None when there is
 /// none. Changes nothing, so join reads it before the password prompt (#184):
-/// one that does not read is refused there.
-fn earlier_attempt(sys: &Sys) -> Result<Option<(BeforeJoin, bool)>> {
+/// one that does not read is refused there. An older format's record is judged
+/// as a new one is: without an SSSD configuration, SSSD and what the SSSD
+/// packages add to NSS and PAM on `family` are the packages' (#168, #183).
+fn earlier_attempt(sys: &Sys, family: Family) -> Result<Option<(BeforeJoin, bool)>> {
     let Some(b) = sys.read_opt(PENDING_BEFORE)? else { return Ok(None) };
     let mut value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
     // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
     let migrated = written_format(&b) < 2;
+    let set_up = migrated && sssd_set_up(sys);
     if migrated {
-        // As for a new record: SSSD without a configuration is the packages' (AC3).
-        let sssd_was_enabled = sssd_set_up(sys) && sssd_enabled(sys)?;
+        let sssd_was_enabled = set_up && sssd_enabled(sys)?;
         for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_was_enabled, sys.exists("/etc/krb5.keytab")]) {
             value[field] = now.into();
         }
     }
-    let before: BeforeJoin = serde_json::from_value(value).with_context(|| {
+    let mut before: BeforeJoin = serde_json::from_value(value).with_context(|| {
         format!("corrupt {PENDING_BEFORE}: remove it to record PAM, NSS, SSSD and the keytab as they are now, if no join attempt changed them")
     })?;
+    if migrated && !set_up {
+        drop_packages_sss(&mut before.pam_nss, family);
+    }
     Ok(Some((before, migrated)))
+}
+
+/// Takes out of `pam_nss` the `sss` entries and PAM profile that installing the
+/// SSSD packages adds on `family` ([`sssd_packages_add`]): without an SSSD
+/// configuration they are the packages', not the computer's, and leave removes
+/// them. Every other `sss` entry stays the computer's own. A new record and a
+/// migrated one both go through here.
+fn drop_packages_sss(pam_nss: &mut Before, family: Family) {
+    let added = sssd_packages_add(family);
+    pam_nss.nsswitch_sss.retain(|db| !added.nsswitch.contains(&db.as_str()));
+    pam_nss.pam_profiles.retain(|p| !added.pam_profiles.contains(&p.as_str()));
 }
 
 /// Join's first change, the record `before_first_attempt` describes: `earlier`
@@ -480,11 +496,7 @@ fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, 
     let mut pam_nss = pam_setup::record_before(sys, family)?;
     let set_up = sssd_set_up(sys);
     if !set_up {
-        // The SSSD packages' own `sss` entries and PAM profile, not the computer's: leave
-        // removes them. Every other `sss` entry stays the computer's own (AC1, AC2).
-        let added = sssd_packages_add(family);
-        pam_nss.nsswitch_sss.retain(|db| !added.nsswitch.contains(&db.as_str()));
-        pam_nss.pam_profiles.retain(|p| !added.pam_profiles.contains(&p.as_str()));
+        drop_packages_sss(&mut pam_nss, family);
     }
     let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab") };
     if !sys.dry_run {
@@ -609,7 +621,7 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     }
     let short = hostname.split('.').next().unwrap_or(&hostname).to_ascii_lowercase();
     let fqdn = if hostname.contains('.') { hostname.to_ascii_lowercase() } else { format!("{short}.{domain}") };
-    let earlier = earlier_attempt(sys)?;
+    let earlier = earlier_attempt(sys, distro.family)?;
     let pkgs = if args.no_install || required_packages(distro.family).is_empty() { Vec::new() } else { packages_to_install(sys, &distro)? };
     if args.no_install {
         programs_present(sys)?;
