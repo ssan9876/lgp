@@ -20,12 +20,24 @@ const CHECKED: &str = "lgp-signal-test: checked";
 /// Set in the environment of a test process started by [`alone`].
 const ALONE: &str = "LGP_SIGNAL_TEST_ALONE";
 
+const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n";
+
 /// Runs the ignored test `name` in a test process of its own, for 60 s at most
 /// (a Ctrl-C noted rather than acted on would leave it waiting).
 fn alone(name: &str) -> Output {
+    alone_in_tmp(name).0
+}
+
+/// [`alone`], and the TMPDIR the test process made its computer roots in. A
+/// test process ended by a signal does not remove them (each holds a copy of
+/// lgp, and left behind they filled /tmp); the returned directory removes
+/// them when it drops.
+fn alone_in_tmp(name: &str) -> (Output, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([&format!("join::signal_tests::{name}"), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
         .env(ALONE, "1")
+        .env("TMPDIR", tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -39,7 +51,7 @@ fn alone(name: &str) -> Output {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    child.wait_with_output().unwrap()
+    (child.wait_with_output().unwrap(), tmp)
 }
 
 /// True in the process [`alone`] started: an ignored test run by hand
@@ -110,7 +122,9 @@ fn sighup_ac1_alone() {
 
 /// AC1: join's first change is its package install: a SIGHUP while apt runs
 /// does not end join either, and a Ctrl-C there stops join once the install
-/// is done, before it looks for a domain controller.
+/// is done, before it looks for a domain controller. #185 AC1: the session
+/// that sent the SIGHUP has no terminal left, so a password prompt after the
+/// install would fail ("cannot read the password"); join asked before it.
 #[test]
 fn sighup_ac1_package_install_does_not_end_join() {
     let out = alone("sighup_ac1_install_alone");
@@ -123,15 +137,30 @@ fn sighup_ac1_install_alone() {
     if !in_alone() {
         return;
     }
-    const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n";
     let installing = JoinArgs { no_install: false, ..args() };
     let (_d, sys, fake) = joinable();
     sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
-    fake.on_run("apt-get install", || raise(libc::SIGHUP));
+    // The terminal closes during the install: a prompt read after it fails, as
+    // rpassword does with no /dev/tty.
+    let hung_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hang_up = hung_up.clone();
+    fake.on_run("apt-get install", move || {
+        hang_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        raise(libc::SIGHUP);
+    });
+    READ_PASSWORD.with(|r| {
+        *r.borrow_mut() = Some(Box::new(move || {
+            if hung_up.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("cannot read the password: No such device or address (os error 6)");
+            }
+            Ok("pw".into())
+        }))
+    });
     let mut out = Vec::new();
     join(&sys, &installing, &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("\n==> Installing ") && out.contains("\nJoined corp.example.com as LGP-UBU24$.\n"), "{out}");
+    assert!(fake.ran("adcli join") && Config::load(&sys).unwrap().is_some(), "{:?}", fake.commands());
 
     let (_d, sys, fake) = joinable();
     sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
@@ -147,6 +176,30 @@ fn sighup_ac1_install_alone() {
     assert!(out.contains("\n==> Installing ") && !out.contains("Finding a domain controller"), "{out}");
     assert!(!fake.ran("adcli"), "{:?}", fake.commands());
     println!("{CHECKED}");
+}
+
+/// #185 AC2: join reads the password before its first change: the prompt,
+/// then join's record of the computer (join-before.json), then the package
+/// install. `--password-stdin` is read at the same point.
+#[test]
+fn the_password_is_read_before_join_before_json_and_the_install() {
+    for password_stdin in [false, true] {
+        let (_d, sys, fake) = joinable();
+        sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = sys.path(PENDING_BEFORE);
+        let (seen, at) = (events.clone(), record.clone());
+        READ_PASSWORD.with(|r| {
+            *r.borrow_mut() = Some(Box::new(move || {
+                seen.lock().unwrap().push(format!("prompt, record {}", at.exists()));
+                Ok("pw".into())
+            }))
+        });
+        let seen = events.clone();
+        fake.on_run("apt-get install", move || seen.lock().unwrap().push(format!("install, record {}", record.exists())));
+        join(&sys, &JoinArgs { no_install: false, password_stdin, ..args() }, &mut std::io::sink()).unwrap();
+        assert_eq!(*events.lock().unwrap(), ["prompt, record false", "install, record true"], "--password-stdin {password_stdin}");
+    }
 }
 
 /// AC2: the same for leave, of a join and of a failed join.
@@ -226,14 +279,23 @@ fn sigint_ac3_alone() {
     Exit::of_error(&err).exit();
 }
 
-/// AC3: Ctrl-C at the password prompt (no change made yet) ends lgp there, as
-/// before: the prompt does not wait for a line typed after it.
+/// AC3: Ctrl-C at the password prompt ends lgp there, as before: the prompt
+/// does not wait for a line typed after it. #185 AC3: the prompt comes before
+/// join's first change, so nothing is changed: no join-before.json, no package
+/// installed, and no line saying packages were.
 #[test]
 fn sigint_ac3_at_the_password_prompt_ends_lgp_there() {
-    let out = alone("sigint_ac3_prompt_alone");
+    let (out, tmp) = alone_in_tmp("sigint_ac3_prompt_alone");
     assert_eq!(out.status.signal(), Some(libc::SIGINT), "{}", text(&out));
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("after the prompt"), "{}", text(&out));
-    assert!(String::from_utf8_lossy(&out.stderr).contains(crate::exit::ENDED_WAITING), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("at the prompt") && !stdout.contains("after the prompt"), "{}", text(&out));
+    assert!(!stdout.contains("apt-get ran"), "{}", text(&out));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(crate::exit::ENDED_WAITING), "{}", text(&out));
+    // The computer root the test process made (and, ended by the signal, left).
+    let roots: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(roots.iter().any(|r| r.join("etc/os-release").exists()), "no computer root in {roots:?}");
+    let record = PENDING_BEFORE.trim_start_matches('/');
+    assert!(roots.iter().all(|r| !r.join(record).exists()), "join wrote {record}: {roots:?}");
 }
 
 #[test]
@@ -242,15 +304,19 @@ fn sigint_ac3_prompt_alone() {
     if !in_alone() {
         return;
     }
-    let (_d, sys, _fake) = joinable();
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+    fake.on_run("apt-get", || println!("apt-get ran"));
+    let installing = JoinArgs { no_install: false, ..args() };
     READ_PASSWORD.with(|r| {
         *r.borrow_mut() = Some(Box::new(|| {
+            println!("at the prompt");
             raise(libc::SIGINT);
             println!("after the prompt");
             Ok("pw".into())
         }))
     });
-    let _ = join(&sys, &args(), &mut std::io::sink());
+    let _ = join(&sys, &installing, &mut std::io::sink());
     println!("after the prompt");
 }
 
@@ -495,7 +561,11 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     for said in [
         "Signals during `lgp join` and `lgp leave`, from their first change to the computer to their end",
         "Join's first change is noting how PAM, NSS, SSSD and the keytab were (`join-before.json`) and installing packages",
-        "during join's password prompt and its wait for the lock; there, on Ctrl-C or SIGTERM, lgp first says that join changed nothing but the packages it installed",
+        // #185 AC4: the password first, and no stop by a dropped terminal after it.
+        "Join asks for the password (at the terminal, or from standard input with `--password-stdin`) before its first change, so that no step after it needs the terminal",
+        "end lgp at once during join's and leave's password prompts, with nothing changed",
+        "Join's password was asked before, so a session that drops during the package install does not leave join waiting at a prompt",
+        "during join's wait for the lock; there, on Ctrl-C or SIGTERM, lgp first says that join changed nothing but the packages it installed",
         "Over the rest: - A dropped terminal does not stop them",
         "Ctrl-C (SIGINT) and SIGTERM never stop them in the middle of a step",
         "Join's stop points are between its steps, from after the package install up to just before its first refresh",
@@ -522,6 +592,9 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "for join, noting how PAM, NSS, SSSD and the keytab were in `join-before.json`, then the package install",
         "up to 10 minutes for `apt-get update`, then 30 for the install",
         "if systemctl cannot start it, a warning names the error; otherwise `systemctl status lgp.service` shows how it went",
+        // #185 AC4.
+        "asks for the password first, so a session that drops during the package install no longer ends the join at the prompt** (#185)",
+        "It now asks before its first change, at the terminal or with `--password-stdin`; a dropped terminal after that does not stop join",
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG entry does not say {said:?}");
     }

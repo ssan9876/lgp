@@ -138,7 +138,8 @@ extern "C" fn note_signal(sig: libc::c_int) {
 
 /// join-leave-sighup: join and leave from their first change to their end, and
 /// never over a wait while no step runs (leave's prompt and lock come before
-/// its first change; join lets go around its own, [`Steps::let_go`]): there
+/// its first change, as join's prompt does; join lets go around its wait for
+/// the lock, [`Steps::let_go`]): there
 /// Ctrl-C ends lgp at once. While held, SIGHUP (an interactive ssh session
 /// that dropped) does not stop the process, and SIGINT and SIGTERM stop it only
 /// at the next [`Steps::check`], between two steps, never in the middle of one
@@ -180,8 +181,8 @@ impl Steps {
         Err(Stopped { exit, left })
     }
 
-    /// Runs `wait` (join's password prompt and its wait for the refresh lock,
-    /// where no step runs and nothing changes) with the guard let go: a SIGHUP
+    /// Runs `wait` (join's wait for the refresh lock, where no step runs and
+    /// nothing changes) with the guard let go: a SIGHUP
     /// takes its earlier action, and a SIGINT or SIGTERM says [`ENDED_WAITING`]
     /// and ends lgp at once by the signal. The guard is taken again when `wait`
     /// returns or unwinds, before the next change.

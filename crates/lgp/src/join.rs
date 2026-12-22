@@ -479,9 +479,10 @@ fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
 /// and writes only [`PENDING_BEFORE`], which refreshes never read. Nothing under
 /// the refresh lock takes it again (flock is per open file: that would wait
 /// forever); it is released before lgp.service starts, whose first refresh
-/// (`lgp update`) takes it. From its first change to its end it holds
-/// [`Steps`], let go only around the password prompt and the wait for the
-/// refresh lock: a SIGHUP does not stop it, and Ctrl-C or SIGTERM stop it only
+/// (`lgp update`) takes it. It reads the password before its first change, so
+/// that no step after that needs the terminal (#185). From its first change to
+/// its end it holds [`Steps`], let go only around the wait for the refresh
+/// lock: a SIGHUP does not stop it, and Ctrl-C or SIGTERM stop it only
 /// between two steps up to just before the first refresh, with an error
 /// ([`crate::exit::Stopped`]) that says what is left.
 pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
@@ -494,10 +495,17 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let realm = domain.to_ascii_uppercase();
     say!(out, "Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
+    let user = login_name(&args.user);
+    // Asked before the first change, while the admin is certainly there (#185):
+    // a session that drops during the long package install would leave join at
+    // a prompt with no terminal. So a wrong domain or a domain controller that
+    // does not answer is said after the password is typed. A signal here ends
+    // lgp at once, with nothing changed.
+    let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
     // From the first change (join-before.json, then the packages) to the end,
     // the first refresh included: no SIGHUP stops join, and Ctrl-C and SIGTERM
     // stop it only between two steps, up to just before the first refresh.
-    // Let go only around the prompt and the wait for the refresh lock.
+    // Let go only around the wait for the refresh lock.
     let steps = Steps::hold();
     let before = before_first_attempt(sys, distro.family)?;
 
@@ -528,7 +536,7 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     say!(out, "    domain controller {dc}, site {}", info.computer_site.as_deref().unwrap_or("(none)"));
     // adcli connects to the domain controller it is named without a bound of
     // its own: one that answered `adcli info` and then stopped answering would
-    // hold `adcli join` to its time limit. Checked before the password is asked.
+    // hold `adcli join` to its time limit. Checked before join's record is saved.
     if let Err(e) = discover::ldap_port_accepts(&dc, NETWORK_TIMEOUT_SECS) {
         bail!("cannot join through {dc}: {e:#}\nJoin through another domain controller with --dc <domain controller>.");
     }
@@ -541,16 +549,12 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let short = hostname.split('.').next().unwrap_or(&hostname).to_ascii_lowercase();
     let fqdn = if hostname.contains('.') { hostname.to_ascii_lowercase() } else { format!("{short}.{domain}") };
 
-    let user = login_name(&args.user);
     steps.check(JOIN_NOT_YET)?;
-    // No step runs while the admin types or a refresh holds the lock: a signal
-    // there ends lgp at once, with nothing changed but the packages. The guard
-    // is back before the next change (join's record).
-    let (password, lock) = steps.let_go(|| -> Result<_> {
-        let password = read_password(&format!("Password for {user}@{realm}: "), args.password_stdin)?;
-        // From here join changes the state and the files a refresh reads.
-        Ok((password, crate::engine::lock(sys)?))
-    })?;
+    // No step runs while a refresh holds the lock: a signal there ends lgp at
+    // once, with nothing changed but the packages. The guard is back before the
+    // next change (join's record). From here join changes the state and the
+    // files a refresh reads.
+    let lock = steps.let_go(|| crate::engine::lock(sys))?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
     save_record(sys, &mut st, &js)?;
@@ -571,6 +575,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         .args(["--host-keytab=/etc/krb5.keytab"])
         .stdin(format!("{password}\n"))
         .timeout_secs(180);
+    // adcli's standard input has its copy; the steps below need none.
+    drop(password);
     if let Some(ou) = &args.ou {
         cmd = cmd.arg(format!("--domain-ou={ou}"));
     }

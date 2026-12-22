@@ -452,7 +452,7 @@ fn leave_finishes_when_adcli_cannot_be_started() {
 }
 
 /// `lgp join` checks the LDAP port of the domain controller it names to
-/// adcli, before it asks for the password: one that answered `adcli info`
+/// adcli, before it saves its record: one that answered `adcli info`
 /// and then stopped answering fails the join in seconds, without `adcli
 /// join` (which would wait at its blocking connect), saying to name another
 /// with `--dc`.
