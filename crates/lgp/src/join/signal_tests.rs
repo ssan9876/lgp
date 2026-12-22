@@ -973,7 +973,6 @@ impl crate::sys::Runner for SlowScriptsStop {
 /// past the limit leaves the folder, with a warning that says so.
 #[test]
 fn systemctl_ac4_leave_waits_for_the_scripts_stop_and_keeps_the_scripts_while_it_runs() {
-    // The 600 s stop below is past the default limit and within the scripts stop limit.
     const { assert!(crate::sys::SYSTEMCTL_SECS < 600 && 600 < SCRIPTS_STOP_SECS) };
     for (secs, kept) in [(600, false), (SCRIPTS_STOP_SECS + 1, true)] {
         let (d, sys, fake) = joinable();
