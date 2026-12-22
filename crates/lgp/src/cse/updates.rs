@@ -121,6 +121,17 @@ fn wanted(ctx: &mut CseCtx) -> Option<Wanted> {
             return None;
         }
     };
+    let installs = matches!(mode, Mode::Security | Mode::All);
+    // Only a mode that installs updates restarts; a value that is none of the
+    // items never restarts, as the default does.
+    let restarts = installs
+        && match p.choice("Reboot") {
+            Ok(v) => v == "when-needed",
+            Err(v) => {
+                ctx.warnings.push(format!("unknown reboot setting {v:?}: using \"never\""));
+                false
+            }
+        };
     let mut time_of = |id: &str, what: &str| {
         let t = p.text(id);
         let r = hhmm(&t);
@@ -130,8 +141,7 @@ fn wanted(ctx: &mut CseCtx) -> Option<Wanted> {
         r
     };
     let time = if mode == Mode::Off { None } else { time_of("Time", "run time") };
-    let installs = matches!(mode, Mode::Security | Mode::All);
-    let reboot = if installs && p.choice("Reboot").as_deref() == Ok("when-needed") { time_of("RebootTime", "restart time") } else { None };
+    let reboot = if restarts { time_of("RebootTime", "restart time") } else { None };
     Some(Wanted { mode, time, reboot })
 }
 

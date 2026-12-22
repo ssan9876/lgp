@@ -343,15 +343,12 @@ impl<'a> PolicyView<'a> {
         }
     }
 
-    /// Text and enum elements. An enum value that is none of the element's
-    /// items (Registry.pol is not checked by anything) reads as the default
-    /// item's: see [`PolicyView::choice`] to tell the two apart.
+    /// Text elements: the stored value, the default, or "". An enum element is
+    /// read with [`PolicyView::choice`] only (issue #193): its stored value may
+    /// be none of the element's items, and the extension must warn about that.
     pub fn text(&self, id: &str) -> String {
-        match (self.element(id), self.choice(id)) {
-            (Element::Enum { items, default, .. }, Err(_)) => items[*default].value.clone(),
-            (_, Ok(v)) => v,
-            (_, Err(_)) => String::new(),
-        }
+        debug_assert!(!matches!(self.element(id), Element::Enum { .. }), "enum element {id} of {} is read with choice(), not text()", self.def.id);
+        self.choice(id).unwrap_or_default()
     }
 
     /// Enum elements: the stored value when it is one of the element's items,
@@ -503,19 +500,16 @@ mod tests {
         let s = Settings::new(d, &reg);
         let v = s.policy("SshPermitRootLogin");
         assert!(v.enabled());
-        assert_eq!(v.text("Mode"), "prohibit-password");
         assert_eq!(v.choice("Mode"), Ok("prohibit-password".into()));
         assert_eq!(v.source().unwrap().gpo_name, "Linux Baseline");
 
         // An enum value that is none of the items (Registry.pol is not checked by
-        // anything, and the value may carry a newline): the default item's value.
+        // anything, and the value may carry a newline): an error with the value.
         let injected = "no\nPasswordAuthentication yes";
         reg.apply(&[PolEntry::new(&key, "SshPermitRootLogin_Mode", &RegValue::String(injected.into()))], &src);
         let s = Settings::new(d, &reg);
         let v = s.policy("SshPermitRootLogin");
         assert_eq!(v.choice("Mode"), Err(injected.into()));
-        let Element::Enum { items, default, .. } = &p.elements[0] else { panic!("Mode is an enum") };
-        assert_eq!(v.text("Mode"), items[*default].value);
 
         let sudo = d.policy("SudoAdmins").unwrap();
         let list_key = d.list_key(sudo, &sudo.elements[0]);
@@ -556,6 +550,17 @@ mod tests {
         assert_eq!(shown(Some("yes")), "yes", "AC4: a known item shows as stored");
         assert_ne!(items[*default].value, "yes", "the AC4 case must differ from the default");
         assert_eq!(shown(Some("bogus")), "bogus", "an unknown value shows as stored");
+    }
+
+    /// REV-enum-stored-1 (issue #193), AC4: an enum element is read with
+    /// `choice()` only, so an enum read through `text()` fails any test that
+    /// runs it instead of applying the default without a warning.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "enum element Mode of SshPermitRootLogin is read with choice(), not text()")]
+    fn enum_reads_ac4_text_on_an_enum_element_panics_in_debug_builds() {
+        let reg = PolicyRegistry::new();
+        Settings::new(Definitions::builtin(), &reg).policy("SshPermitRootLogin").text("Mode");
     }
 
     /// The value names policies/frozen.txt freezes for `policy`'s elements.

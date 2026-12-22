@@ -116,7 +116,12 @@ impl Cse for Ssh {
 
         let p = s.policy("SshPermitRootLogin");
         if p.enabled() {
-            lines.push(format!("PermitRootLogin {}", p.text("Mode")));
+            // A value that is none of the items denies root login, as the default does.
+            let mode = p.choice("Mode").unwrap_or_else(|v| {
+                ctx.warnings.push(format!("unknown root login mode {v:?}: using \"no\""));
+                "no".into()
+            });
+            lines.push(format!("PermitRootLogin {mode}"));
         } else if p.disabled() {
             lines.push("PermitRootLogin no".into());
         }
@@ -236,6 +241,29 @@ mod tests {
         let r = h.run(&Ssh);
         assert_eq!(r.status, CseStatus::Ok);
         assert!(h.file(DROPIN).is_none() && h.file(BANNER).is_none());
+    }
+
+    /// REV-enum-stored-1 (issue #193). AC1: a root login mode that is none of
+    /// the items writes the default, "no", and warns naming it. AC5: a known
+    /// mode and no mode stored are applied as before, with no warning.
+    #[test]
+    fn enum_reads_ac1_ac5_an_unknown_root_login_mode_is_denied_with_a_warning() {
+        for (stored, applied) in [(Some("bogus"), "no"), (Some("yes"), "yes"), (Some("prohibit-password"), "prohibit-password"), (None, "no")] {
+            let mut h = harness();
+            match stored {
+                Some(m) => h.enable("SshPermitRootLogin", &[("Mode", Val::Str(m))]),
+                None => h.enable("SshPermitRootLogin", &[]),
+            }
+            let r = h.run(&Ssh);
+            assert_eq!(r.status, CseStatus::Ok, "{stored:?}: {:?}", r.detail);
+            let conf = h.file(DROPIN).unwrap();
+            assert!(conf.contains(&format!("\nPermitRootLogin {applied}\n")), "{stored:?}: {conf}");
+            if stored == Some("bogus") {
+                assert_eq!(r.warnings, ["unknown root login mode \"bogus\": using \"no\""], "AC1");
+            } else {
+                assert!(r.warnings.is_empty(), "AC5 {stored:?}: {:?}", r.warnings);
+            }
+        }
     }
 
     #[test]

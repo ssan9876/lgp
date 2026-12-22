@@ -124,6 +124,44 @@ fn apt_disabled_debian_origins_and_bad_times() {
     assert!(h.file(APT_UPGRADE_TIMER_DROPIN).is_none(), "the distribution's schedule stays");
 }
 
+/// REV-enum-stored-1 (issue #193). AC3: a reboot setting that is none of the
+/// items (here the wrong case) never restarts and warns naming it. AC5: a
+/// known setting and none stored are applied as before, with no warning. A
+/// mode that installs nothing never restarts, so its reboot setting is not read.
+#[test]
+fn enum_reads_ac3_ac5_an_unknown_reboot_setting_never_restarts_with_a_warning() {
+    for (mode, stored, restarts) in [
+        ("security", Some("When-Needed"), false),
+        ("security", Some("when-needed"), true),
+        ("all", Some("never"), false),
+        ("all", None, false),
+        ("download", Some("When-Needed"), false),
+    ] {
+        let mut h = ubuntu();
+        let mut elements = vec![("Mode", Val::Str(mode)), ("Time", Val::Str("02:30")), ("RebootTime", Val::Str("4:15"))];
+        elements.extend(stored.map(|v| ("Reboot", Val::Str(v))));
+        h.enable("AutomaticUpdates", &elements);
+        let r = h.run(&AutomaticUpdates);
+        assert_eq!(r.status, CseStatus::Ok, "{mode} {stored:?}: {:?}", r.detail);
+        let f = h.file(APT_CONF).unwrap();
+        let reboot = match (mode, restarts) {
+            ("download", _) => None,
+            (_, true) => Some("Unattended-Upgrade::Automatic-Reboot \"true\";\nUnattended-Upgrade::Automatic-Reboot-Time \"04:15\";\n"),
+            (_, false) => Some("Unattended-Upgrade::Automatic-Reboot \"false\";\n"),
+        };
+        match reboot {
+            Some(line) => assert!(f.contains(line), "{mode} {stored:?}: {f}"),
+            None => assert!(!f.contains("Automatic-Reboot"), "{mode} {stored:?}: {f}"),
+        }
+        assert_eq!(f.contains("Automatic-Reboot-Time"), restarts, "{mode} {stored:?}: {f}");
+        if (mode, stored) == ("security", Some("When-Needed")) {
+            assert_eq!(r.warnings, ["unknown reboot setting \"When-Needed\": using \"never\""], "AC3");
+        } else {
+            assert!(r.warnings.is_empty(), "AC5 {mode} {stored:?}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// AC5: automatic.conf keys and the timer; revert restores the original file
 /// byte for byte and disables the timer lgp enabled.
 #[test]
