@@ -10,18 +10,26 @@
 //! A path derived from one of this module's paths is built here too: a
 //! suffix, another name next to it or in it (issue #175). Outside this
 //! module, the scan in `compat_doc_tests` refuses an item that builds a path
-//! (or a name it is imported as) used in `format!`, `format_args!`, `write!`,
-//! `writeln!` or `concat!` (as an argument or as a `{name}` in the format
-//! string), or in one statement with `.join(`, `.with_extension(`,
-//! `.with_file_name(`, `.set_extension(`, `.set_file_name(`, `push_str(` or
-//! `+`. There is no allowlist: a message names a path through a variable.
-//! And the builders refuse an argument that is not one plain file-name
-//! [`component`], so none leaves its folder.
+//! (or a name it is imported as):
+//! - glued to other text by `format!`, `format_args!`, `write!`, `writeln!`
+//!   (its placeholder next to a name character or another placeholder, as in
+//!   `"{}.prev"`; a message's `"in {}: ..."` or a sentence's closing `"{}."`
+//!   is not glued) or `concat!`;
+//! - in the receiver or the arguments of `.join`, `.with_extension`,
+//!   `.with_file_name`, `.set_extension`, `.set_file_name`, `.push_str`,
+//!   `.insert_str`, `.replace`, `.replacen`, `.concat`, `.extend` or
+//!   `.from_iter`, or the arguments of one called as `Type::name(..)`;
+//! - on either side of a `+` or `+=`, unless it adds numbers (a number
+//!   literal, or an operand ending in `.len()` or `.count()`).
+//!
+//! There is no allowlist. And the builders refuse an argument that is not one
+//! plain file-name [`component`], so none leaves its folder.
 //!
 //! The checks are plain searches and a table, so deliberate evasion (`concat!`
 //! of the directory, a path bound to a variable first and derived from that,
-//! `PathBuf::push` or `Path::parent` on a file's path, an element of
-//! [`GUARDED`]) gets past them; that is accepted and left to review. So is a
+//! `PathBuf::push`, `Path::parent` or `collect::<PathBuf>()` on a file's path,
+//! an element of [`GUARDED`]) gets past them; that is accepted and left to
+//! review. So is a
 //! `pub struct` here that hands out a path only through a trait impl
 //! (`Default`, `Display`, `AsRef`). Macros, child modules and included
 //! source files are refused.
@@ -125,7 +133,9 @@ pub fn rsop_keys(sys: &Sys) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in entries {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(key) = name.strip_suffix(".json") {
+        // A name `rsop_file` would refuse (`.json`, `..json`, `...json`) is
+        // no saved result: lgp never writes one there.
+        if let Some(key) = name.strip_suffix(".json").filter(|k| component("result key", k).is_ok()) {
             out.push(key.to_owned());
         }
     }

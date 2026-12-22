@@ -351,4 +351,26 @@ mod tests {
         assert!(written.contains(&format!("{dir}/Logon/001-map.sh")), "{written:?}");
         assert!(written.iter().all(|p| dir.starts_with(p.as_str()) || p.starts_with(&format!("{dir}/"))), "{written:?}");
     }
+
+    /// REV-state-paths-1 AC3: the scripts an earlier lgp wrote for a user whose
+    /// name is now refused (`scripts/user/..`, which is `scripts/`) are
+    /// released at that user's next refresh, not kept managed forever.
+    #[test]
+    fn user_scripts_an_earlier_lgp_wrote_for_a_refused_name_are_released() {
+        let mut h = Harness::new();
+        gpo_with_scripts(&mut h, "User", "[Logon]\r\n0CmdLine=map.sh\r\n0Parameters=\r\n", &[("Logon/map.sh", "#!/bin/sh\ntrue\n")]);
+        let owner = "user-scripts:..";
+        // What lgp before #175 wrote for the user `..`, as it named the files.
+        let earlier = ["/var/lib/lgp/scripts/user/../Logon/001-map.sh", "/var/lib/lgp/scripts/user/../manifest.json"];
+        let files: Vec<DesiredFile> = earlier.iter().map(|p| DesiredFile::new(p.to_string(), b"#!/bin/sh\ntrue\n".to_vec(), 0o755)).collect();
+        crate::state::sync_files(&h.sys, &mut h.state, owner, &files, &mut Vec::new(), None).unwrap();
+        assert!(h.sys.exists("/var/lib/lgp/scripts/Logon/001-map.sh") && h.state.owned_by(owner).len() == 2);
+        let u = UserInfo { name: "..".into(), uid: 1500, gid: 1500, home: "/home/x".into() };
+        let r = h.run_owned(&UserScripts, Some(&u), owner);
+        assert_eq!(r.status, crate::cse::CseStatus::Ok, "{r:?}");
+        assert!(h.state.owned_by(owner).is_empty(), "{:?}", h.state.owned_by(owner));
+        for p in earlier {
+            assert!(!h.sys.exists(p), "{p} is still there");
+        }
+    }
 }

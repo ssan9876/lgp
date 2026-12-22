@@ -458,4 +458,21 @@ mod tests {
         let shown = render(&r, false);
         assert!(!shown.contains("Link to DC"), "{shown}");
     }
+
+    /// REV-state-paths-1: a file in the results folder whose key `rsop_file`
+    /// refuses (`.json`, `..json`, `...json`) is no result: `keys` and
+    /// `load_all` pass over it instead of failing on it.
+    #[test]
+    fn a_result_name_rsop_file_refuses_is_skipped() {
+        let (_d, sys, _fake) = crate::sys::testing::sys();
+        let machine = r#"{"scope":"machine","principal":"LINUX01$","time":"2026-12-10 09:00:00 +00:00","online":true,"applied":[],"denied":[],"extensions":[],"settings":[]}"#;
+        sys.write_file(format!("{STATE_DIR}/rsop/machine.json"), machine.as_bytes(), 0o644).unwrap();
+        for stray in [".json", "..json", "...json"] {
+            sys.write_file(format!("{STATE_DIR}/rsop/{stray}"), b"{", 0o644).unwrap();
+        }
+        assert_eq!(keys(&sys).unwrap(), ["machine"]);
+        let all = load_all(&sys).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].principal, "LINUX01$");
+    }
 }

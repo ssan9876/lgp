@@ -302,9 +302,9 @@ a test holds to this table both ways.
 
 lgp writes each file here through a temporary dot-file in the same folder, renamed over
 the file once complete. The exceptions are the originals in `backup/` (not in
-`backup/gpp/`), each created at a name nothing had, and the credential caches, which
-`kinit` writes. A crash can leave a temporary dot-file
-behind; it is safe to delete.
+`backup/gpp/`), each created at a name nothing had; a backup set aside in `kept/`, a hard
+link to it made at a name nothing had; and the credential caches, which `kinit` writes.
+A crash can leave a temporary dot-file behind; it is safe to delete.
 
 | Path | What | Format | Code |
 |---|---|---|---|
