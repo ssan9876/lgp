@@ -132,7 +132,15 @@ impl Cse for Firewall {
         };
         let tcp = rules("FirewallAllowTcp", &mut ctx.warnings);
         let udp = rules("FirewallAllowUdp", &mut ctx.warnings);
-        let ruleset = build_ruleset(p.text("DefaultInbound") == "accept", p.bool("AllowPing"), p.bool("AlwaysAllowSsh"), &tcp, &udp);
+        // A value that is none of the items blocks, as the default does.
+        let accept = match p.choice("DefaultInbound") {
+            Ok(v) => v == "accept",
+            Err(v) => {
+                ctx.warnings.push(format!("unknown inbound default {v:?}: using \"drop\""));
+                false
+            }
+        };
+        let ruleset = build_ruleset(accept, p.bool("AllowPing"), p.bool("AlwaysAllowSsh"), &tcp, &udp);
         if st.ruleset.as_deref() == Some(ruleset.as_str()) && table_exists(sys)? {
             return Ok(Outcome::Applied);
         }
@@ -159,6 +167,33 @@ mod tests {
         assert_eq!(parse_rule("22 2001:db8::/32").unwrap().source, Some(("ip6", "2001:db8::/32".into())));
         for bad in ["0", "70000", "9-1", "22 nothost", "22 10.0.0.0/33", "22 1.2.3.4 x", "22;drop"] {
             assert!(parse_rule(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// REV-enum-stored-1 (issue #193). AC2: an inbound default that is none of
+    /// the items (here the wrong case) loads the default, drop, and warns
+    /// naming it. AC5: a known default and none stored load as before.
+    #[test]
+    fn enum_reads_ac2_ac5_an_unknown_inbound_default_drops_with_a_warning() {
+        for (stored, policy) in [(Some("Accept"), "drop"), (Some("accept"), "accept"), (Some("drop"), "drop"), (None, "drop")] {
+            let mut h = Harness::new();
+            install(&h.sys, "nft");
+            match stored {
+                Some(v) => h.enable("FirewallEnable", &[("DefaultInbound", Val::Str(v))]),
+                None => h.enable("FirewallEnable", &[]),
+            }
+            h.fake.respond("nft list table inet lgp", 1, "");
+            let r = h.run(&Firewall);
+            assert_eq!(r.status, CseStatus::Ok, "{stored:?}: {:?}", r.detail);
+            let loads = h.fake.cmds_of("nft -f -");
+            let [load] = loads.as_slice() else { panic!("{stored:?}: one ruleset load: {loads:?}") };
+            let ruleset = String::from_utf8(load.stdin.clone().unwrap()).unwrap();
+            assert!(ruleset.contains(&format!("policy {policy};")), "{stored:?}: {ruleset}");
+            if stored == Some("Accept") {
+                assert_eq!(r.warnings, ["unknown inbound default \"Accept\": using \"drop\""], "AC2");
+            } else {
+                assert!(r.warnings.is_empty(), "AC5 {stored:?}: {:?}", r.warnings);
+            }
         }
     }
 
