@@ -10,17 +10,28 @@
 //! A path derived from one of this module's paths is built here too: a
 //! suffix, another name next to it or in it (issue #175). Outside this
 //! module, the scan in `compat_doc_tests` refuses an item that builds a path
-//! (or a name it is imported as):
+//! (or a name it is imported as) when it is the value:
 //! - glued to other text by `format!`, `format_args!`, `write!`, `writeln!`
 //!   (its placeholder next to a name character or another placeholder, as in
 //!   `"{}.prev"`; a message's `"in {}: ..."` or a sentence's closing `"{}."`
 //!   is not glued) or `concat!`;
-//! - in the receiver or the arguments of `.join`, `.with_extension`,
-//!   `.with_file_name`, `.set_extension`, `.set_file_name`, `.push_str`,
-//!   `.insert_str`, `.replace`, `.replacen`, `.concat`, `.extend` or
-//!   `.from_iter`, or the arguments of one called as `Type::name(..)`;
+//! - that `.join`, `.with_extension`, `.with_file_name`, `.set_extension`,
+//!   `.set_file_name`, `.push_str`, `.insert_str` or `.extend` is called on
+//!   or given; that `.replace`, `.replacen` or `.concat` is called on; that
+//!   `from_iter` is given (`Type::name(a, ..)` counts `a` as the receiver);
 //! - on either side of a `+` or `+=`, unless it adds numbers (a number
 //!   literal, or an operand ending in `.len()` or `.count()`).
+//!
+//! "The value" is an item outside the brackets of the receiver or argument
+//! (`&rsop_file(key)?`, `STATE_FILE.to_string()`), or inside `Path::new`,
+//! `PathBuf::from`, `String::from`, `OsStr::new`, `OsString::from` or
+//! `sys.path` there, which hand on the path as it is; one passed along to
+//! any other call is not (`out.extend(load(&rsop_file(key)?)?)`). In an
+//! array or `vec!`, a direct element counts only when another element is a
+//! string literal (`[STATE_FILE, ".bak"]`): an array of paths and other values
+//! is taken for a list of paths (`paths.extend([STATE_FILE, WATCH_CCACHE])`),
+//! so `[STATE_FILE, suffix].concat()` passes, as does a path given to
+//! `.replace` (`"x/{}".replace("{}", STATE_FILE)`), taken for a message.
 //!
 //! There is no allowlist. And the builders refuse an argument that is not one
 //! plain file-name [`component`], so none leaves its folder.

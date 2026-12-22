@@ -323,9 +323,11 @@ fn word_at(code: &str, word: &str) -> Vec<usize> {
 const DERIVING_MACROS: &[&str] = &["format!", "format_args!", "write!", "writeln!", "concat!"];
 
 /// The methods that derive another path or name from a path built in
-/// state_paths.rs, called on it (`.name(`: the receiver and the arguments)
-/// or given it (`.name(` or `Type::name(`: the arguments) (issue #175).
-/// `+` and `+=` are checked apart ([`arithmetic`]).
+/// state_paths.rs, called on it or given it (issue #175): the receiver of
+/// `.name(..)` or the first argument of `Type::name(..)`, and the other
+/// arguments, each where [`value_at`] finds a path item. But for the
+/// [`RECEIVER_ONLY`] and [`ARGUMENTS_ONLY`] ones. `+` and `+=` are checked
+/// apart ([`arithmetic`]).
 const DERIVING_CALLS: &[&str] = &[
     "join",
     "with_extension",
@@ -340,6 +342,94 @@ const DERIVING_CALLS: &[&str] = &[
     "extend",
     "from_iter",
 ];
+
+/// The [`DERIVING_CALLS`] whose arguments are no part of what they make: a
+/// path given to `replace` is what replaces (a message's `{file}`, or
+/// `Option::replace`, `mem::replace`), and `concat` takes none.
+const RECEIVER_ONLY: &[&str] = &["replace", "replacen", "concat"];
+
+/// The [`DERIVING_CALLS`] that have no receiver: `PathBuf::from_iter(..)`.
+const ARGUMENTS_ONLY: &[&str] = &["from_iter"];
+
+/// The calls that hand on the path they are given as it is: a path item in
+/// their argument is the value of the call (`Path::new(STATE_FILE).join(..)`,
+/// `sys.path(rsop_file(key)?)`).
+const PATH_WRAPPERS: &[&str] = &["Path::new", "PathBuf::from", "String::from", "OsStr::new", "OsString::from", ".path"];
+
+/// The byte ranges of the parts of `code[from..to]` between the commas
+/// outside brackets.
+fn split_top(code: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
+    let (mut parts, mut start, mut depth) = (Vec::new(), from, 0usize);
+    for (i, c) in code[from..to].bytes().enumerate().map(|(i, c)| (from + i, c)) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push((start, to));
+    parts
+}
+
+/// Where, in the expression `code[from..to]` (and `text`, the source it is
+/// the [`code_only`] of), one of `words` is the value itself rather than
+/// something passed along to another call: a word outside the expression's
+/// brackets (`&rsop_file(key)?`, `STATE_FILE.to_string()`), or in the
+/// argument of one of [`PATH_WRAPPERS`] there. In an array or `vec!`, a
+/// direct element, and only when another element is a string literal: text
+/// glued to the path (`[STATE_FILE, ".bak"]`), where an array of paths and
+/// other values is a list of them (`[STATE_FILE, WATCH_CCACHE]`).
+fn value_at(text: &str, code: &str, from: usize, to: usize, words: &[String]) -> Option<usize> {
+    let from = from + (code[from..to].len() - code[from..to].trim_start().len());
+    let to = from + code[from..to].trim().len();
+    if from >= to {
+        return None;
+    }
+    let e = &code[from..to];
+    let open = if e.starts_with('[') {
+        Some(from)
+    } else if e.starts_with("vec![") || e.starts_with("vec!(") {
+        Some(from + 4)
+    } else {
+        None
+    };
+    if let Some(open) = open.filter(|&o| closing(code, o) == to - 1) {
+        let elements = split_top(code, open + 1, to - 1);
+        let literal = elements.iter().any(|&(a, b)| {
+            let t = text[a..b].trim();
+            t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#")
+        });
+        return elements.iter().filter(|_| literal).filter_map(|&(a, b)| value_at(text, code, a, b, words)).min();
+    }
+    let hits: Vec<usize> = words.iter().flat_map(|w| word_at(e, w)).collect();
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    for (i, c) in e.bytes().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => {
+                if depth == 0 && c == b'(' {
+                    let callee_at = e[..i].rfind(|c: char| !(c.is_alphanumeric() || "_:.".contains(c))).map_or(0, |k| k + 1);
+                    let callee = &e[callee_at..i];
+                    let wraps = PATH_WRAPPERS
+                        .iter()
+                        .any(|w| callee.ends_with(w) && (w.starts_with('.') || callee.len() == w.len() || callee[..callee.len() - w.len()].ends_with(':')));
+                    if wraps {
+                        found.extend(value_at(text, code, from + i + 1, closing(code, from + i), words));
+                    }
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && hits.contains(&i) => found.push(from + i),
+            _ => {}
+        }
+    }
+    found.into_iter().min()
+}
 
 /// Whether the `+` between the operands `left` and `right` (code) adds
 /// numbers: one is a number literal or ends in `.len()` or `.count()`, which
@@ -494,25 +584,11 @@ fn placeholders(lit: &str) -> Vec<(String, usize, bool)> {
 /// one a glued placeholder of the format string takes (an expression, or a
 /// name in the string); every one when the format string is not a literal.
 fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, words: &[String]) -> Option<usize> {
-    let first_word = |from: usize, to: usize| words.iter().flat_map(|w| word_at(&code[from..to], w)).min().map(|i| from + i);
-    // The arguments, split at the commas outside brackets.
-    let (mut args, mut from, mut depth) = (Vec::new(), open + 1, 0usize);
-    for (i, c) in code[open + 1..close].char_indices().map(|(i, c)| (open + 1 + i, c)) {
-        match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                args.push((from, i));
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    args.push((from, close));
+    let args = split_top(code, open + 1, close);
     let fmt = if mac.starts_with("write") { 1 } else { 0 };
     let literal = args.get(fmt).map(|&(a, b)| text[a..b].trim()).filter(|t| t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#"));
     let Some(literal) = literal.filter(|_| mac != "concat!") else {
-        return first_word(open, close + 1);
+        return args.iter().filter_map(|&(a, b)| value_at(text, code, a, b, words)).min();
     };
     let lit_at = text[args[fmt].0..].find(literal).map_or(0, |i| args[fmt].0 + i);
     let rest = &args[fmt + 1..];
@@ -538,7 +614,9 @@ fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, 
             continue;
         };
         if let (true, Some(&(a, b))) = (glued, target) {
-            at.extend(first_word(a, b));
+            // A named argument's value follows its `name =`.
+            let a = if arg.is_empty() || arg.parse::<usize>().is_ok() { a } else { code[a..b].find('=').map_or(a, |e| a + e + 1) };
+            at.extend(value_at(text, code, a, b, words));
         }
     }
     at.into_iter().min()
@@ -548,9 +626,9 @@ fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, 
 /// reads it) that derive a path from one `items` builds (the path items of
 /// state_paths.rs, or a name one is imported as): an item glued to other
 /// text by one of [`DERIVING_MACROS`] ([`glued_in_macro`]: `{}.prev`, not a
-/// message's `in {}: ...`), or an item in the receiver or the arguments of
-/// one of [`DERIVING_CALLS`], or on either side of its `+`. As
-/// `file:line: text`, at the item.
+/// message's `in {}: ...`), or an item that is the receiver or an argument
+/// of one of [`DERIVING_CALLS`], or either side of a `+` ([`value_at`] says
+/// when it is the value, not passed along). As `file:line: text`, at the item.
 fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec<String> {
     let mut files = Vec::new();
     rust_files(src, &mut files);
@@ -578,7 +656,7 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
                 }
             }
         }
-        let first_word = |from: usize, to: usize| words.iter().flat_map(|w| word_at(&code[from..to], w)).min().map(|i| from + i);
+        let value = |from: usize, to: usize| value_at(&text, &code, from, to, &words);
         let mut at = BTreeSet::new();
         // An item in the arguments of a deriving macro, or a `{item}` in its format string.
         for mac in DERIVING_MACROS {
@@ -590,26 +668,33 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
                 at.extend(glued_in_macro(&text, &code, mac, open, closing(&code, open), &words));
             }
         }
-        // An item in what a deriving call works on: its receiver and its
-        // arguments, or only its arguments called as `Type::name(`.
+        // An item that is what a deriving call works on: its receiver (or the
+        // first argument of `Type::name(`), or one of its arguments.
         for call in DERIVING_CALLS {
             for (i, _) in code.match_indices(&format!("{call}(")) {
                 let open = i + call.len();
-                let from = if code[..i].ends_with('.') {
-                    operand_start(&code, i - 1)
+                let mut args = split_top(&code, open + 1, closing(&code, open));
+                let receiver = if code[..i].ends_with('.') {
+                    Some((operand_start(&code, i - 1), i - 1))
                 } else if code[..i].ends_with("::") {
-                    open
+                    (!ARGUMENTS_ONLY.contains(call)).then(|| args.remove(0))
                 } else {
                     continue;
                 };
-                at.extend(first_word(from, closing(&code, open) + 1));
+                if !ARGUMENTS_ONLY.contains(call) {
+                    at.extend(receiver.and_then(|(a, b)| value(a, b)));
+                }
+                if !RECEIVER_ONLY.contains(call) {
+                    at.extend(args.iter().filter_map(|&(a, b)| value(a, b)).min());
+                }
             }
         }
-        // An item on either side of a `+` or `+=` that adds strings.
+        // An item that is either side of a `+` or `+=` adding strings.
         for (i, _) in code.match_indices('+') {
             let (from, to) = (operand_start(&code, i), operand_end(&code, i + 1));
-            if !arithmetic(&code[from..i], code[i + 1..=to].trim_start_matches('=')) {
-                at.extend(first_word(from, to + 1));
+            let right = i + 1 + (code[i + 1..=to].len() - code[i + 1..=to].trim_start_matches(|c: char| c == '=' || c.is_whitespace()).len());
+            if !arithmetic(&code[from..i], &code[right..=to]) {
+                at.extend(value(from, i).into_iter().chain(value(right, to + 1)).min());
             }
         }
         let lines: Vec<&str> = text.lines().collect();
@@ -725,6 +810,17 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let s = STATE_FILE as &str;\n",
         "    let j = names.join(\",\") + &other;\n",
         "    let joined = list.joined(STATE_FILE);\n",
+        "    out.extend(load(sys, &rsop_file(key)?)?);\n",
+        "    paths.extend([STATE_FILE, WATCH_CCACHE]);\n",
+        "    let set = HashSet::from_iter([STATE_FILE, PENDING_BEFORE]);\n",
+        "    let old = std::mem::replace(&mut x, STATE_FILE.to_string());\n",
+        "    let old = slot.replace(STATE_FILE);\n",
+        "    let old = Option::replace(&mut slot, STATE_FILE);\n",
+        "    let m = e.to_string().replace(STATE_FILE, \"\u{2026}\");\n",
+        "    let all = [vec![STATE_FILE], others].concat();\n",
+        "    let r = thread::spawn(move || load(STATE_FILE)).join();\n",
+        "    let m = format!(\"{}.bak\", load(STATE_FILE));\n",
+        "    let m = msg + &describe(STATE_FILE);\n",
         "}\n#[cfg(test)]\nmod tests {\n    const T: &str = format!(\"{}.t\", STATE_FILE);\n}\n",
     ));
     std::fs::write(dir.join("cse/new.rs"), &source).unwrap();
