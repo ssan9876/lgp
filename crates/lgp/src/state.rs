@@ -10,7 +10,7 @@
 //! migrated when it is read ([`migrate_state`]), a newer one is refused, and a
 //! CSE record that does not read is an error, never a default ([`State::cse_get`]).
 
-use crate::state_paths::{self, backup_file, backup_names, backups_full, kept_full, kept_names, STATE_FILE};
+use crate::state_paths::{self, backup_names, backups_full, kept_full, kept_names, STATE_FILE};
 use crate::sys::{write_atomic, Sys};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -698,30 +698,49 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
     Ok(true)
 }
 
-/// Saves `f`, the original of the managed file `path`, at the first of its
-/// [`backup_names`] that is free: nothing (a file, a folder, a link) has the
-/// name, and no record names it (its backup may have gone missing). Two paths
-/// can share the first name (`/etc/a/b` and `/etc/a%b`, #170), and the gpp
-/// backup folder has one. The file is made new (`O_EXCL`, so not through a
-/// link) and written through that handle, so even a race never replaces what
-/// another path's backup holds. A dry run picks the name and writes nothing.
+/// Saves `f`, the original of the managed file `path`, with its [`restorable`]
+/// mode at the first of its [`backup_names`] that [`create_backup`] finds
+/// free, skipping every name a record names. Two paths can share the first
+/// name (`/etc/a/b` and `/etc/a%b`, #170), and the gpp backup folder has one.
 /// Returns the name, which the record keeps: readers never rebuild it.
 fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String> {
-    use std::os::unix::fs::OpenOptionsExt;
     let recorded = |n: &str| state.files.values().any(|m| m.backup.as_deref() == Some(n));
+    create_backup(sys, path, backup_names(path), recorded, &f.content, restorable(f.mode))?.ok_or_else(|| backups_full(path))
+}
+
+/// Makes the backup of `path`, holding `content` with `mode`, at the first of
+/// `names` that is free: nothing (a file, a folder, a link, dangling or not)
+/// has the name, and `recorded` says no record names it (its backup may have
+/// gone missing, and another path may share the name). The folder of the first
+/// name is made first. The file is made new (`O_EXCL|O_NOFOLLOW`, so not
+/// through a link) and written through that handle, so even a race never
+/// replaces what another backup holds; a failed write removes it. A dry run
+/// picks the name and writes nothing. Returns the name, or `None` when every
+/// one is taken. lgp's own backups and those of GPP Files both pick their
+/// names here, each from its own sequence.
+pub(crate) fn create_backup(
+    sys: &Sys,
+    path: &str,
+    names: impl IntoIterator<Item = String>,
+    recorded: impl Fn(&str) -> bool,
+    content: &[u8],
+    mode: u32,
+) -> Result<Option<String>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut names = names.into_iter().peekable();
     if !sys.dry_run {
         // Made once, with its own error: a file or a dangling link there is not a taken name.
-        if let Some(dir) = sys.path(backup_file(path)).parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        if let Some(dir) = names.peek().and_then(|first| sys.path(first).parent().map(|d| d.to_path_buf())) {
+            std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
     }
-    for name in backup_names(path) {
+    for name in names {
         let real = sys.path(&name);
         if recorded(&name) || std::fs::symlink_metadata(&real).is_ok() {
             continue;
         }
         if sys.dry_run {
-            return Ok(name);
+            return Ok(Some(name));
         }
         let file = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&real) {
             Ok(file) => file,
@@ -729,19 +748,18 @@ fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("cannot create the backup of {path} at {}", real.display())),
         };
-        write_backup(file, &real, f).with_context(|| format!("cannot write the backup of {path} at {}", real.display()))?;
-        return Ok(name);
+        write_backup(file, &real, content, mode).with_context(|| format!("cannot write the backup of {path} at {}", real.display()))?;
+        return Ok(Some(name));
     }
-    Err(backups_full(path))
+    Ok(None)
 }
 
-/// Writes `f`'s content and its [`restorable`] mode into `file`, just made at
-/// `real`; a failed write removes it.
-fn write_backup(mut file: std::fs::File, real: &std::path::Path, f: &Found) -> std::io::Result<()> {
+/// Writes `content` and `mode` into `file`, just made at `real`; a failed
+/// write removes it.
+fn write_backup(mut file: std::fs::File, real: &std::path::Path, content: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    let written =
-        file.set_permissions(std::fs::Permissions::from_mode(restorable(f.mode))).and_then(|()| file.write_all(&f.content)).and_then(|()| file.sync_all());
+    let written = file.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|()| file.write_all(content)).and_then(|()| file.sync_all());
     if written.is_err() {
         drop(file);
         let _ = std::fs::remove_file(real);
@@ -870,6 +888,7 @@ mod tests {
     /// The folders state_paths keeps to itself, spelled out for the tests.
     const BACKUP_DIR: &str = "/var/lib/lgp/backup";
     const KEPT_DIR: &str = "/var/lib/lgp/kept";
+    use crate::state_paths::backup_file;
     use crate::sys::testing;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
