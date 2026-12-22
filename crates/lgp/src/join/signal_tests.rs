@@ -977,7 +977,7 @@ fn systemctl_ac4_leave_waits_for_the_scripts_stop_and_keeps_the_scripts_while_it
     for (secs, kept) in [(600, false), (SCRIPTS_STOP_SECS + 1, true)] {
         let (d, sys, fake) = joinable();
         join(&sys, &args(), &mut std::io::sink()).unwrap();
-        let script = sys.path(format!("{}/Shutdown/001-bye.sh", state_paths::machine_scripts()));
+        let script = sys.path(state_paths::machine_scripts().script_file("Shutdown", 1, "bye.sh").unwrap());
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
         std::fs::write(&script, b"#!/bin/sh\n").unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

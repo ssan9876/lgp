@@ -1298,14 +1298,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
         state_paths::remove_dir_if_empty(sys);
     }
     if scripts_running {
-        // The folder that holds the shutdown scripts' (machine/) and the users'.
-        let machine = state_paths::machine_scripts();
-        let folder = machine.rsplit_once('/').map_or(machine.as_str(), |(dir, _)| dir);
-        warnings.push(format!(
-            "lgp-scripts.service was still stopping (running the shutdown scripts) after {} minutes, so {folder} was kept: \
-             remove it once `systemctl is-active lgp-scripts.service` no longer says deactivating",
-            SCRIPTS_STOP_SECS / 60
-        ));
+        warnings.push(state_paths::scripts_kept(SCRIPTS_STOP_SECS / 60));
     }
     for w in &warnings {
         say!(out, "    warning: {w}");

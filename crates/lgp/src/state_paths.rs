@@ -304,6 +304,17 @@ pub fn remove_rsop_and_scripts(sys: &Sys, scripts: bool) {
     }
 }
 
+/// The warning of `lgp leave` when lgp-scripts.service was still running the
+/// shutdown scripts after `minutes`, so that it kept the scripts
+/// ([`remove_rsop_and_scripts`] without them): it names the folder that holds
+/// the computer's and the users' scripts, which no other item hands out.
+pub fn scripts_kept(minutes: u64) -> String {
+    format!(
+        "lgp-scripts.service was still stopping (running the shutdown scripts) after {minutes} minutes, so {SCRIPTS_DIR} was kept: \
+         remove it once `systemctl is-active lgp-scripts.service` no longer says deactivating"
+    )
+}
+
 /// Removes [`STATE_DIR`] if nothing is left in it (`lgp leave`); otherwise, or
 /// on an error, leaves it.
 pub fn remove_dir_if_empty(sys: &Sys) {
@@ -315,7 +326,8 @@ pub(crate) mod tests {
     use super::*;
 
     /// The public items that build no path: the directory itself, the list of
-    /// entries, and what creates, lists or removes a folder or says it is full.
+    /// entries, and what creates, lists or removes a folder or says it is full
+    /// or kept.
     const BUILD_NO_PATH: &[&str] = &[
         "STATE_DIR",
         "DOCUMENTED",
@@ -326,6 +338,7 @@ pub(crate) mod tests {
         "create_dir",
         "remove_backup_dirs_if_empty",
         "remove_rsop_and_scripts",
+        "scripts_kept",
         "remove_dir_if_empty",
         "remove_empty",
     ];
