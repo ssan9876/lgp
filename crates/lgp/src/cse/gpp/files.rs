@@ -31,15 +31,17 @@
 
 use super::fsops::{has_wildcard, may_have_changed, other_links, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
 use super::vars::ScopeVars;
-use super::{process, Handler, PrefItem};
+use super::{process, Handler, PrefItem, Records};
 use crate::config::Config;
 use crate::cse::{Cse, CseCtx, Outcome};
+use crate::state::{create_backup, State};
 use crate::state_paths::gpp_backup;
-use crate::sys::{write_atomic, Cmd, Sys};
+use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use lgp_core::gpo::Scope;
 use lgp_core::gpp::{Action, Item};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 
 pub const FILE: &str = "Files/Files.xml";
@@ -99,17 +101,57 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-fn save_backup(sys: &Sys, path: &str, content: &[u8]) -> Result<String> {
-    let mut name = gpp_backup(path, 0)?;
-    let mut i = 1;
-    while sys.exists(&name) {
-        name = gpp_backup(path, i)?;
-        i += 1;
+/// The backup names the records of [`FileRecord`]s hold (Files and Shortcuts,
+/// the computer's and every user's), as the state had them when the refresh
+/// began. A name stays taken while a record names it, even when its file has
+/// gone. A backup made later in the refresh is in the folder until its record
+/// goes, so it is taken by being there.
+///
+/// A record that does not read as [`FileRecord`]s (a newer lgp's shape, say)
+/// fails no one here: every string under a `backup` key in its JSON, at any
+/// depth, is taken, which at worst takes a name that was free. The JSON itself
+/// is always there: a state file that does not parse fails the whole refresh
+/// before any extension runs ([`State::load`]).
+fn held_backups(state: &State) -> BTreeSet<String> {
+    use super::shortcuts::{Shortcuts, ShortcutsUser};
+    let ours = [Files.id(), FilesUser.id(), Shortcuts.id(), ShortcutsUser.id()];
+    let mut held = BTreeSet::new();
+    // A user's records are kept under `<cse id>:<user>`.
+    for (owner, value) in state.cse.iter().filter(|(k, _)| ours.contains(&k.split(':').next().unwrap_or(k))) {
+        match state.cse_get::<Records<FileRecord>>(owner) {
+            Ok(records) => held.extend(records.items.into_values().flat_map(|r| r.record.files).filter_map(|w| w.backup)),
+            Err(_) => backups_in(value, &mut held),
+        }
     }
-    if !sys.dry_run {
-        write_atomic(&sys.path(&name), content, 0o600)?;
+    held
+}
+
+/// Adds every string under a `backup` key in `value`, at any depth, to `held`.
+fn backups_in(value: &serde_json::Value, held: &mut BTreeSet<String>) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                if let (true, Value::String(name)) = (key == "backup", v) {
+                    held.insert(name.clone());
+                }
+                backups_in(v, held);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| backups_in(v, held)),
+        _ => {}
     }
-    Ok(name)
+}
+
+/// Saves `content`, the original of `path`, in a new file (0600) at the first
+/// of its [`gpp_backup`] names that [`create_backup`] finds free, skipping
+/// every name a record holds ([`held_backups`]).
+fn save_backup(sys: &Sys, state: &State, path: &str, content: &[u8]) -> Result<String> {
+    let held = held_backups(state);
+    let first = gpp_backup(path, 0)?;
+    // Every name after the first has the same base, which `gpp_backup` took.
+    let names = std::iter::once(first).chain((1..).map_while(|i| gpp_backup(path, i).ok()));
+    create_backup(sys, path, names, |n| held.contains(n), content, 0o600)?.with_context(|| format!("no free name for a backup of {path}"))
 }
 
 /// Drops the backups of a record that will never be reverted (the item has no removePolicy).
@@ -203,7 +245,7 @@ pub(crate) fn put_file(
             }
             if track && !known {
                 let dir = fs.dir_id(split(&resolved)?.0)?;
-                let backup = save_backup(ctx.sys, &resolved, &old)?;
+                let backup = save_backup(ctx.sys, ctx.state, &resolved, &old)?;
                 record.files.push(Written {
                     path: resolved.clone(),
                     created: false,
@@ -1445,7 +1487,7 @@ mod tests {
         let h = Harness::new();
         let earlier = Written { path: "/srv/a".into(), created: true, ..Default::default() };
         let this_call = |h: &Harness| {
-            let backup = save_backup(&h.sys, "/srv/b", b"old").unwrap();
+            let backup = save_backup(&h.sys, &h.state, "/srv/b", b"old").unwrap();
             assert_eq!(h.file(&backup).as_deref(), Some("old"));
             (Written { path: "/srv/b".into(), backup: Some(backup.clone()), mode: Some(0o644), ..Default::default() }, backup)
         };
@@ -1472,6 +1514,159 @@ mod tests {
         assert!(unrecord_unchanged(&h.sys, &mut record, 1, r).is_err());
         assert_eq!(record.files, vec![earlier, w]);
         assert_eq!(h.file(&backup).as_deref(), Some("old"));
+    }
+
+    /// Each recorded file's path and backup name, in record order.
+    fn recorded_backups(h: &Harness) -> Vec<(String, Option<String>)> {
+        let st: Records<FileRecord> = h.state.cse_get("gpp-files").unwrap();
+        let mut items: Vec<_> = st.items.into_values().collect();
+        items.sort_by_key(|r| r.seq);
+        items.into_iter().flat_map(|r| r.record.files).map(|w| (w.path, w.backup)).collect()
+    }
+
+    /// GPP Files backup names follow the same rule as lgp's own backups (AC1):
+    /// a name a record holds stays taken when its file has gone. `/srv/a/b`
+    /// and `/srv/a%b` share the first name; the second path takes the next one,
+    /// so removing the first item never writes the second path's original
+    /// into `/srv/a/b`, and removing the second restores its own.
+    #[test]
+    fn backup_names_a_name_a_record_holds_is_taken_though_its_file_is_missing() {
+        let mut h = Harness::new();
+        h.put("/srv/a/b", "original of /srv/a/b\n");
+        h.put("/srv/a%b", "original of /srv/a%b\n");
+        serve(&h, &[("app.conf", "from gpo\n")]);
+        let one = file("1", SRC, "/srv/a/b", "R", RP, "");
+        let two = file("2", SRC, "/srv/a%b", "R", RP, "");
+        let first = format!("{GPP_BACKUP_DIR}/srv%a%b");
+
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(std::slice::from_ref(&one)));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(recorded_backups(&h), [("/srv/a/b".to_string(), Some(first.clone()))]);
+        std::fs::remove_file(h.sys.path(&first)).unwrap();
+
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[one, two.clone()]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        let second = format!("{first}~1");
+        assert_eq!(recorded_backups(&h), [("/srv/a/b".to_string(), Some(first.clone())), ("/srv/a%b".to_string(), Some(second.clone()))]);
+        assert_eq!(h.file(&second).as_deref(), Some("original of /srv/a%b\n"));
+        assert!(h.file(&first).is_none(), "the missing name is not made again");
+
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[two]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert!(!r.changes.iter().any(|c| c.contains("restored")), "{:?}", r.changes);
+        assert_eq!(h.file("/srv/a/b").as_deref(), Some("from gpo\n"), "its backup is missing: left as it is");
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.changes, ["restored the original /srv/a%b"]);
+        assert_eq!(h.file("/srv/a%b").as_deref(), Some("original of /srv/a%b\n"));
+        assert!(h.file(&second).is_none(), "the backup goes once restored");
+    }
+
+    /// AC2: a link at the first name, dangling or not, is a taken name: it is
+    /// neither replaced nor written through, and the next name is used.
+    #[test]
+    fn backup_names_a_link_at_the_first_name_is_left_and_the_next_name_used() {
+        for dangling in [true, false] {
+            let mut h = Harness::new();
+            h.put("/srv/a/b", "original\n");
+            h.put("/srv/other", "other\n");
+            serve(&h, &[("app.conf", "from gpo\n")]);
+            let first = format!("{GPP_BACKUP_DIR}/srv%a%b");
+            std::fs::create_dir_all(h.sys.path(GPP_BACKUP_DIR)).unwrap();
+            let to = if dangling { h.sys.path("/nowhere") } else { h.sys.path("/srv/other") };
+            std::os::unix::fs::symlink(&to, h.sys.path(&first)).unwrap();
+
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/a/b", "R", RP, "")]));
+            let r = h.run(&Files);
+            assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+            assert_eq!(recorded_backups(&h), [("/srv/a/b".to_string(), Some(format!("{first}~1")))], "dangling: {dangling}");
+            assert_eq!(std::fs::read_link(h.sys.path(&first)).unwrap(), to, "the link is left as it was");
+            assert!(!h.sys.path("/nowhere").exists(), "nothing written through the link");
+            assert_eq!(h.file("/srv/other").as_deref(), Some("other\n"));
+
+            h.gpo_dirs.clear();
+            h.run(&Files);
+            assert_eq!(h.file("/srv/a/b").as_deref(), Some("original\n"), "dangling: {dangling}");
+        }
+    }
+
+    /// AC3: with no collision, the names are the ones lgp always gave, spelled
+    /// out here: the path made a name, cut to 180 bytes at a character
+    /// boundary (a two-byte character across the cut goes whole).
+    #[test]
+    fn backup_names_without_a_collision_are_unchanged() {
+        let h = Harness::new();
+        let save = |path: &str| {
+            let name = save_backup(&h.sys, &h.state, path, b"old").unwrap();
+            assert_eq!(h.file(&name).as_deref(), Some("old"));
+            assert_eq!(std::fs::metadata(h.sys.path(&name)).unwrap().permissions().mode() & 0o7777, 0o600);
+            name
+        };
+        assert_eq!(save("/etc/app.conf"), "/var/lib/lgp/backup/gpp/etc%app.conf");
+        // "srv%" and 175 "x" are 179 bytes; "é" takes bytes 180 and 181.
+        let long = format!("/srv/{}é{}", "x".repeat(175), "y".repeat(20));
+        let cut = format!("/var/lib/lgp/backup/gpp/srv%{}", "x".repeat(175));
+        assert_eq!(save(&long), cut);
+        assert_eq!(save(&long), format!("{cut}~1"), "taken now: the next name");
+    }
+
+    /// The names other Files and Shortcuts records hold (a user's too) are
+    /// taken, whether or not their files are there.
+    #[test]
+    fn backup_names_every_files_and_shortcuts_record_counts() {
+        for owner in ["gpp-files-user:jdoe", "gpp-shortcuts", "gpp-shortcuts-user:jdoe"] {
+            let mut h = Harness::new();
+            let held = Written { path: "/srv/a%b".into(), backup: Some(format!("{GPP_BACKUP_DIR}/srv%a%b")), ..Default::default() };
+            let mut st: Records<FileRecord> = Records::default();
+            st.items.insert(
+                "K".into(),
+                crate::cse::gpp::Recorded {
+                    gpo: "G".into(),
+                    gpo_name: "G".into(),
+                    kind: "File".into(),
+                    name: "b".into(),
+                    seq: 1,
+                    tattoo: false,
+                    pending: None,
+                    record: FileRecord { target: "/srv/a%b".into(), files: vec![held], dirs: vec![] },
+                },
+            );
+            h.state.cse_set(owner, &st);
+            assert_eq!(save_backup(&h.sys, &h.state, "/srv/a/b", b"old").unwrap(), format!("{GPP_BACKUP_DIR}/srv%a%b~1"), "{owner}");
+        }
+    }
+
+    /// A user's Shortcuts record that does not read as FileRecords (here a
+    /// newer shape) fails no machine Files item: the backup names in its JSON
+    /// stay taken, and the record is left as it is.
+    #[test]
+    fn backup_names_an_unreadable_record_keeps_its_names_and_fails_no_one() {
+        let mut h = Harness::new();
+        h.put("/srv/a/b", "original\n");
+        serve(&h, &[("app.conf", "from gpo\n")]);
+        let first = format!("{GPP_BACKUP_DIR}/srv%a%b");
+        let unreadable = serde_json::json!({
+            "items": { "K": { "seq": "first", "record": { "parts": [{ "file": { "path": "/srv/a%b", "backup": first } }] } } },
+            "next": 1,
+        });
+        h.state.cse.insert("gpp-shortcuts-user:jdoe".into(), unreadable.clone());
+        assert!(h.state.cse_get::<Records<FileRecord>>("gpp-shortcuts-user:jdoe").is_err(), "the record must not read");
+
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/a/b", "R", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{:?}", r.items);
+        assert_eq!(recorded_backups(&h), [("/srv/a/b".to_string(), Some(format!("{first}~1")))]);
+        assert_eq!(h.state.cse["gpp-shortcuts-user:jdoe"], unreadable, "left as it is");
+
+        h.gpo_dirs.clear();
+        h.run(&Files);
+        assert_eq!(h.file("/srv/a/b").as_deref(), Some("original\n"));
     }
 
     #[test]
