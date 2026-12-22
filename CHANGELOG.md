@@ -257,6 +257,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before 2.10, which skips the others, also owned by root:root and not readable by group
   or others), so a drop-in alone sets the group-name case and a hidden file is never
   read. lgp's own drop-ins alone are no SSSD configuration: group names stay as typed.
+- **Leave after a retried join kept the SSSD packages' `sss` in NSS and PAM when an
+  alpha's failed attempt had left `join-before.json`** ([#183](https://github.com/ssan9876/lgp/issues/183)):
+  on Debian and Ubuntu, a file 0.1.0-alpha.8 (or a build before format 2) wrote after the .deb's install
+  records `sss` on six databases and the `sss` PAM profile. Read again without an SSSD
+  configuration, it had SSSD recorded as not enabled but kept those entries, so leave
+  disabled SSSD and left `sss` in nsswitch.conf and `pam_sss` in PAM. Such a file now
+  leaves out what the SSSD packages add, as a new one does. A file a development build
+  wrote at format 2 is kept as it is.
 - **`lgp leave -U` no longer keeps the computer account when the site's domain
   controller drops packets** ([#70](https://github.com/ssan9876/lgp/issues/70),
   docs/LAB.md row M5b): `adcli delete-computer` searched for a domain controller with
