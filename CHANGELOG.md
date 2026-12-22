@@ -425,13 +425,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the end, dropping what they cannot print. Over that span Ctrl-C (SIGINT) and SIGTERM
   let the step under way finish, which can take up to that step's time limit (the
   package install: up to 10 minutes for `apt-get update`, then 30 for the install;
-  `adcli join`: 180 s; `systemctl` has none of lgp's), and stop the command at the next
+  `adcli join`: 180 s; each `systemctl` call: 300 s, the stop of `lgp-scripts.service`
+  35 minutes), and stop the command at the next
   stop point, with exit code 130 or 143 and a line saying what is left. Join stops
   between its steps from after the package install up to just before its first refresh:
   stopped there, the computer is joined and `lgp.service` runs the first refresh
   (if systemctl cannot start it, a warning names the error; otherwise `systemctl status
   lgp.service` shows how it went); stopped after its record is saved, `lgp leave` undoes the join; stopped
-  before, only packages were installed. Leave stops only once,
+  before, only packages and `join-before.json` were written. Leave stops only once,
   before it puts back PAM, SSSD and join's files, and `lgp leave` run again finishes it.
   With no stop point left (the first refresh, leave putting things back, a failed join's
   leave), lgp says it cannot stop now and exits with the command's own result. A second
@@ -439,8 +440,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs in a process group of its own), and lgp does not pass it on during join and
   leave. While they wait with no step running (the password prompt, the wait for the
   refresh lock) Ctrl-C and a dropped terminal still end lgp at once; in its wait for the
-  lock, join first says it changed nothing but the packages it installed
-  ([docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line)).
+  lock, join first says it changed nothing but the packages it installed and
+  `join-before.json` ([docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line)).
 - **`lgp join` asks for the password first, so a session that drops during the package
   install no longer ends the join at the prompt** (#185): join asked for it after the
   install and failed there with no terminal ("cannot read the password"), leaving the
@@ -448,6 +449,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the terminal or with `--password-stdin`; a dropped terminal after that does not stop
   join. A wrong domain or a domain controller that does not answer is now said after the
   password is typed.
+- **A `systemctl` call that systemd did not finish could hold a refresh, `lgp join` or
+  `lgp leave` for as long as systemd let it**, which can be without end
+  (`TimeoutStartSec=infinity`, a stuck `daemon-reload`): every `systemctl` call lgp runs
+  now has a time limit, 300 s unless
+  [docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line) names
+  another. A call past it fails as any failed call. `lgp leave` waits up to 35 minutes
+  for `lgp-scripts.service` to stop (its shutdown scripts may take the unit's 15), and
+  keeps `/var/lib/lgp/scripts` if it has not stopped by then.
+- **After a Ctrl-C, `lgp leave` said to run plain `lgp leave` again, dropping `-U` and
+  `--keep-policy`** (#184): run as said, the second leave never deleted the computer
+  account `-U` asked for, and then removed `lgp.toml`, so no later `lgp leave -U` could;
+  with `--keep-policy` it reverted the Group Policy that was to be kept. The stop line now
+  names the command that finishes the leave, with the `-U`, `--keep-policy` and
+  `--password-stdin` given. A join stopped after `adcli join` now names the computer
+  account it left in the domain and how to delete it. As before the change above, a bad
+  `--computer-name`, a `join-before.json` that does not read and, with `--no-install`, a
+  missing program are refused before the password prompt.
 - **A refresh that could not read the domain undid every domain GPO when the saved result
   was unreadable**: a refresh took an unreadable saved result in `/var/lib/lgp/rsop/` for
   no result. That covers a damaged one, and one a newer lgp wrote (a higher

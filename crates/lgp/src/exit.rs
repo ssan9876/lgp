@@ -84,7 +84,7 @@ impl Exit {
 pub struct Stopped {
     pub exit: Exit,
     /// What the computer is left with, and what puts it right.
-    pub left: &'static str,
+    pub left: String,
 }
 
 impl std::fmt::Display for Stopped {
@@ -172,13 +172,13 @@ impl Steps {
 
     /// Err([`Stopped`]) when a SIGINT or SIGTERM came since [`Steps::hold`]:
     /// the command stops here. `left` says what the computer is left with.
-    pub fn check(&self, left: &'static str) -> Result<(), Stopped> {
+    pub fn check(&self, left: &str) -> Result<(), Stopped> {
         let exit = match STOP.load(std::sync::atomic::Ordering::SeqCst) {
             0 => return Ok(()),
             libc::SIGTERM => Exit::Terminated,
             _ => Exit::Interrupted,
         };
-        Err(Stopped { exit, left })
+        Err(Stopped { exit, left: left.to_owned() })
     }
 
     /// Runs `wait` (join's wait for the refresh lock, where no step runs and
@@ -213,7 +213,8 @@ impl Steps {
 }
 
 /// What a Ctrl-C or SIGTERM during [`Steps::let_go`] says before it ends lgp.
-pub const ENDED_WAITING: &str = "\nlgp: stopped while waiting: join changed nothing but the packages it installed; run `lgp join` again to join\n";
+pub const ENDED_WAITING: &str = "\nlgp: stopped while waiting: join changed nothing but the packages it installed and join-before.json \
+                                 (how the computer was before them, which the next join reuses); run `lgp join` again to join\n";
 
 /// The SIGINT and SIGTERM handler during [`Steps::let_go`]: says
 /// [`ENDED_WAITING`], then ends lgp by the signal's default action (the

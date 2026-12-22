@@ -4,7 +4,7 @@
 
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
-use crate::sys::Cmd;
+use crate::sys::systemctl;
 use anyhow::{anyhow, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,7 @@ impl Cse for Journald {
         };
         let changed = ctx.sync_files(&desired)?;
         if changed || st.reload_pending.is_some() {
-            let out = ctx.sys.exec(Cmd::new("systemctl").args(["restart", "systemd-journald"]))?;
+            let out = ctx.sys.exec(systemctl(["restart", "systemd-journald"]))?;
             let restarted = if out.ok() { Ok(()) } else { Err(anyhow!("cannot restart systemd-journald: {}", out.error_text())) };
             st.reload_pending = crate::state::reload_pending(&restarted);
             ctx.state.cse_set(ID, &st);

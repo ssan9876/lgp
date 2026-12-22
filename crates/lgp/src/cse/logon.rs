@@ -84,7 +84,7 @@ impl Cse for Logon {
             return Ok(Outcome::NotApplicable("SSSD is not installed".into()));
         }
         if ctx.sync_files(&desired)? {
-            ctx.sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
+            ctx.sys.exec_ok(crate::sys::systemctl(["restart", "sssd"]))?;
             let _ = ctx.sys.exec(Cmd::new("sss_cache").arg("-E"));
             ctx.changes.push("restarted sssd".into());
         }

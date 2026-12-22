@@ -238,7 +238,7 @@ fn chrony_installed(sys: &Sys) -> Option<(&'static str, &'static str)> {
 }
 
 fn active(sys: &Sys, unit: &str) -> Result<bool> {
-    Ok(sys.query(Cmd::new("systemctl").args(["is-active", "--quiet", unit]))?.ok())
+    Ok(sys.query(crate::sys::systemctl(["is-active", "--quiet", unit]))?.ok())
 }
 
 /// Asked after a `try-restart` of `unit` failed: whether the unit is not there or
@@ -247,7 +247,7 @@ fn active(sys: &Sys, unit: &str) -> Result<bool> {
 /// finishes (issue #43). systemd 259 answers `try-restart` of a missing unit with
 /// exit 5, "Unit ... not found.", and of a masked one with success; older ones may refuse it.
 pub(super) fn nothing_to_restart(sys: &Sys, unit: &str) -> Result<bool> {
-    let load = sys.query(Cmd::new("systemctl").args(["show", "-p", "LoadState", "--value", unit]))?;
+    let load = sys.query(crate::sys::systemctl(["show", "-p", "LoadState", "--value", unit]))?;
     Ok(matches!(load.stdout.trim(), "not-found" | "masked"))
 }
 
@@ -465,7 +465,7 @@ fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
         }
     }
     for unit in restart {
-        let out = ctx.sys.exec(Cmd::new("systemctl").args(["try-restart", unit]))?;
+        let out = ctx.sys.exec(crate::sys::systemctl(["try-restart", unit]))?;
         if !out.ok() && !nothing_to_restart(ctx.sys, unit)? {
             bail!("cannot restart {unit}: {}", out.error_text());
         }

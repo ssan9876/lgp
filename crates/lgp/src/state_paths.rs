@@ -208,11 +208,15 @@ pub fn remove_backup_dirs_if_empty(sys: &Sys) {
     let _ = std::fs::remove_dir(sys.path(KEPT_DIR));
 }
 
-/// Removes the saved results and the scripts with all they hold (`lgp leave`:
-/// each refresh writes them again); errors are ignored.
-pub fn remove_rsop_and_scripts(sys: &Sys) {
+/// Removes the saved results and, with `scripts`, the scripts with all they
+/// hold (`lgp leave`: each refresh writes them again; it keeps the scripts while
+/// lgp-scripts.service may still be running the shutdown scripts); errors are
+/// ignored.
+pub fn remove_rsop_and_scripts(sys: &Sys, scripts: bool) {
     let _ = std::fs::remove_dir_all(sys.path(RSOP_DIR));
-    let _ = std::fs::remove_dir_all(sys.path(SCRIPTS_DIR));
+    if scripts {
+        let _ = std::fs::remove_dir_all(sys.path(SCRIPTS_DIR));
+    }
 }
 
 /// Removes [`STATE_DIR`] if nothing is left in it (`lgp leave`); otherwise, or
