@@ -375,7 +375,7 @@ A crash can leave a temporary dot-file behind; it is safe to delete.
 
 | Path | What | Format | Code |
 |---|---|---|---|
-| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original, and the link text when the original was a link, put back as that link), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state_paths.rs` (`STATE_FILE`), `state.rs` (`STATE_FORMAT`) |
+| `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original, and the link text when the original was a link, put back as that link: in `link`, or byte for byte in `link_bytes` when it is not UTF-8), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state_paths.rs` (`STATE_FILE`), `state.rs` (`STATE_FORMAT`) |
 | `/var/lib/lgp/backup/` | Originals of the files lgp replaced, restored when the policy stops applying | not parsed: copies of files, named in `state.json` | `state.rs` |
 | `/var/lib/lgp/backup/gpp/` | Originals that Files preferences replaced | not parsed: copies of files, named in `state.json` | `cse/gpp/files.rs` |
 | `/var/lib/lgp/kept/` | The content a file had before a failed policy write that lgp could not put back, named in that write's error: a copy, or the write's backup moved there when no copy could be written. Each takes a name nothing there has yet, and no backup is written there. lgp never reads or removes them; `lgp leave` removes the folder only when it is empty | not parsed: copies of files, written only | `state_paths.rs` (`KEPT_DIR`), `state.rs` |

@@ -139,6 +139,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file; a failed sync and a release now make the same link again (through a new name
   renamed over the path, never writing through it), even when its target or its backup
   is gone. `state.json` records the link in a new optional `link` field.
+- **A managed link whose text is not UTF-8 goes back as that link** (#190): lgp did not
+  record such a link. One that pointed to nothing was deleted when its policy was
+  removed, and one that pointed to a file came back as a regular file holding that
+  file's content. lgp now records the text, byte for byte, in a new optional
+  `link_bytes` field of `state.json` (an array of numbers), and a release makes the same
+  link again. Records without it read and save unchanged. Upgrade note: going back to
+  0.1.0-alpha.8, or to any build before #171, drops `link` and `link_bytes`: such a link
+  then comes back as a regular file, or is deleted if it pointed to nothing, and
+  upgrading again does not bring the fields back
+  ([docs/upgrading.md](docs/upgrading.md#unreleased)).
 - **Two managed files no longer share one backup** (#170): a backup's name is the path with
   each `/` made `%`, so `/etc/a/b` and `/etc/a%b` had the same one, and managing the
   second wrote its original over the first's; releasing either then put back the other
