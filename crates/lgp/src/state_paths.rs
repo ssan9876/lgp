@@ -40,8 +40,7 @@
 //! of the directory, a path bound to a variable first and derived from that,
 //! `PathBuf::push`, `Path::parent` or `collect::<PathBuf>()` on a file's path,
 //! an element of [`GUARDED`]) gets past them; that is accepted and left to
-//! review. So is a
-//! `pub struct` here that hands out a path only through a trait impl
+//! review. So is a `pub struct` here that hands out a path only through a trait impl
 //! (`Default`, `Display`, `AsRef`). Macros, child modules and included
 //! source files are refused.
 //!
@@ -133,7 +132,9 @@ pub fn rsop_file(key: &str) -> Result<String> {
 }
 
 /// The keys of every saved result ("machine", "user-jdoe", ...: each
-/// [`rsop_file`] there), unsorted; none when the folder is not there.
+/// [`rsop_file`] there), unsorted; none when the folder is not there. A
+/// name whose key `rsop_file` refuses (`.json`, `..json`, `...json`) is no
+/// result lgp wrote: it is passed over, so a stray one fails no refresh.
 pub fn rsop_keys(sys: &Sys) -> Result<Vec<String>> {
     let dir = sys.path(RSOP_DIR);
     let entries = match std::fs::read_dir(&dir) {
@@ -144,8 +145,6 @@ pub fn rsop_keys(sys: &Sys) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in entries {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        // A name `rsop_file` would refuse (`.json`, `..json`, `...json`) is
-        // no saved result: lgp never writes one there.
         if let Some(key) = name.strip_suffix(".json").filter(|k| component("result key", k).is_ok()) {
             out.push(key.to_owned());
         }

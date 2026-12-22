@@ -180,7 +180,8 @@ impl std::fmt::Display for NewerResult {
 impl std::error::Error for NewerResult {}
 
 /// The result saved under `key`: `None` when there is none; an error when it
-/// is damaged, or a [`NewerResult`] (the error itself, not wrapped).
+/// is damaged or `key` is no file name ([`rsop_file`]), or a [`NewerResult`]
+/// (the error itself, not wrapped).
 pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     #[derive(Deserialize)]
     struct Version {

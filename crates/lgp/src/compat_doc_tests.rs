@@ -658,7 +658,6 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
         }
         let value = |from: usize, to: usize| value_at(&text, &code, from, to, &words);
         let mut at = BTreeSet::new();
-        // An item in the arguments of a deriving macro, or a `{item}` in its format string.
         for mac in DERIVING_MACROS {
             for start in word_at(&code, mac.trim_end_matches('!')).into_iter().filter(|&i| code[i..].starts_with(mac)) {
                 let open = start + mac.len() + code[start + mac.len()..].len() - code[start + mac.len()..].trim_start().len();
@@ -668,8 +667,6 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
                 at.extend(glued_in_macro(&text, &code, mac, open, closing(&code, open), &words));
             }
         }
-        // An item that is what a deriving call works on: its receiver (or the
-        // first argument of `Type::name(`), or one of its arguments.
         for call in DERIVING_CALLS {
             for (i, _) in code.match_indices(&format!("{call}(")) {
                 let open = i + call.len();
@@ -689,7 +686,6 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
                 }
             }
         }
-        // An item that is either side of a `+` or `+=` adding strings.
         for (i, _) in code.match_indices('+') {
             let (from, to) = (operand_start(&code, i), operand_end(&code, i + 1));
             let right = i + 1 + (code[i + 1..=to].len() - code[i + 1..=to].trim_start_matches(|c: char| c == '=' || c.is_whitespace()).len());
