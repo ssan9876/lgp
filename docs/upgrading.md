@@ -50,6 +50,11 @@ From [Unreleased](../CHANGELOG.md#unreleased):
   the refusal protects downgrades to this release or a later one. An alpha has no
   format check: it reads a format 1 file as its own (it ignores the field) and writes it
   back without one, so going back to an alpha works as before, with no protection.
+* `state.json` records a managed path that was a link in `link` or `link_bytes` (#171,
+  #190). Going back to 0.1.0-alpha.8, or to any build before #171, drops both fields:
+  when its policy is removed, a link that pointed to a file comes back as a regular file
+  holding that file's content, and one that pointed to nothing is deleted. Upgrading
+  again does not bring the fields back.
 
 ### 0.1.0-alpha.8
 
