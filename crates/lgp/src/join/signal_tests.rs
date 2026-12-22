@@ -588,7 +588,9 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "Once `adcli join` has created the computer account, the line names it and what deletes it",
         "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",
-        "some steps have no time limit of lgp's own (`systemctl`",
+        // systemctl-time-limits AC3.
+        "each `systemctl` call, such as enabling and restarting SSSD, reloading systemd, and enabling, starting and stopping `lgp.service`: 120 s",
+        "A `systemctl` call that takes longer is stopped and counts as failed, as any failed call of that step would",
         "never get the terminal's Ctrl-C or hang-up: each runs in a process group of its own",
         crate::exit::STOPPING.trim(),
         crate::exit::NOT_STOPPING.trim(),
@@ -620,6 +622,12 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     assert!(section3.contains(
         "If systemctl cannot start it, a `warning:` line names the error; otherwise `systemctl status lgp.service` shows how it went. Either way join stops with 130 or 143"
     ));
+    // systemctl-time-limits AC3: the limit, and no "no time limit" left.
+    assert!(unreleased.contains("`adcli join`: 180 s; each `systemctl` call: 120 s"), "the CHANGELOG entry does not name the systemctl limit");
+    for gone in ["no time limit", "`systemctl` has none of lgp's"] {
+        assert!(!section3.contains(gone) && !unreleased.contains(gone), "{gone:?}");
+    }
+    assert_eq!(SYSTEMCTL_SECS, 120, "the docs say 120 s");
     // Review 3: no promise of a warning for a refresh that fails after systemctl queued the start.
     for loose in ["if the service does not start", "if the service did not start"] {
         assert!(!section3.contains(loose) && !unreleased.contains(loose), "{loose:?}");
@@ -787,4 +795,75 @@ fn rev184_ac5_cheap_refusals_come_before_the_password_and_the_install() {
         assert_eq!(sys.read_opt(PENDING_BEFORE).unwrap(), before, "{what}: join-before.json changed");
         assert!(fake.commands().iter().all(|c| !c.starts_with("apt-get") && !c.starts_with("adcli")), "{what}: {:?}", fake.commands());
     }
+}
+
+/// systemctl-time-limits AC1: every systemctl that join and leave run has a
+/// time limit, so a Ctrl-C held for the step waits at most that long: in the
+/// source, systemctl is built only by `systemctl()`, which sets
+/// [`SYSTEMCTL_SECS`]; and every systemctl a join, its leave and a failed
+/// join's leave run has it (the first refresh's start has its 1800 s).
+#[test]
+fn systemctl_ac1_every_systemctl_of_join_and_leave_has_a_time_limit() {
+    let source = include_str!("../join.rs");
+    assert_eq!(source.matches("\"systemctl\"").count(), 1, "systemctl built other than by systemctl()");
+    assert!(source.contains("    Cmd::new(\"systemctl\").args(args).timeout_secs(SYSTEMCTL_SECS)\n"));
+    let (_d, sys, fake) = joinable();
+    join(&sys, &args(), &mut std::io::sink()).unwrap();
+    leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
+    fake.respond("systemctl restart sssd", 1, "");
+    join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
+    let ran = fake.cmds_of("systemctl ");
+    for c in &ran {
+        let limit = if c.display() == "systemctl start lgp.service" { FIRST_REFRESH_SECS } else { SYSTEMCTL_SECS };
+        assert_eq!(c.timeout, Some(std::time::Duration::from_secs(limit)), "{}", c.display());
+    }
+    let shown: Vec<String> = ran.iter().map(Cmd::display).collect();
+    for each in [
+        "systemctl enable sssd",
+        "systemctl restart sssd",
+        "systemctl daemon-reload",
+        "systemctl enable lgp.service lgp-scripts.service",
+        "systemctl start lgp.service",
+        "systemctl stop lgp.service",
+        "systemctl disable --now lgp.service lgp-scripts.service",
+        "systemctl stop sssd",
+    ] {
+        assert!(shown.iter().any(|s| s == each), "{each} did not run: {shown:?}");
+    }
+    assert_eq!(SYSTEMCTL_SECS, 120);
+}
+
+/// What the runner gives back for a systemctl that outlived its time limit.
+fn timed_out(fake: &testing::FakeRunner, prefix: &str) {
+    let out = CmdOut { code: 124, stdout: String::new(), stderr: format!("\nsystemctl timed out after {SYSTEMCTL_SECS}s") };
+    fake.rules.lock().unwrap().push((prefix.into(), out));
+}
+
+/// systemctl-time-limits AC2: a systemctl that hangs past its limit fails
+/// the step where join checks the result (restarting SSSD: join stops with the
+/// error, as for any failed restart, and its leave puts the computer back),
+/// and is passed over where leave ignores it (stopping and disabling
+/// lgp.service, reloading systemd, stopping SSSD): leave finishes.
+#[test]
+fn systemctl_ac2_a_systemctl_past_its_limit_fails_as_any_failed_call() {
+    let (_d, sys, fake) = joinable();
+    timed_out(&fake, "systemctl restart sssd");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert_eq!(err, "`systemctl restart sssd` failed: systemctl timed out after 120s");
+    assert!(Config::load(&sys).unwrap().is_none() && !fake.ran("systemctl daemon-reload"), "{:?}", fake.commands());
+    leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
+    assert_eq!((read(&sys, HOSTS), read(&sys, "/etc/krb5.conf")), (CLOUD_HOSTS.into(), OWN_KRB5.into()));
+
+    let (_d, sys, fake) = joinable();
+    join(&sys, &args(), &mut std::io::sink()).unwrap();
+    for hangs in ["systemctl stop lgp.service", "systemctl disable --now", "systemctl daemon-reload", "systemctl stop sssd"] {
+        timed_out(&fake, hangs);
+    }
+    let mut out = Vec::new();
+    leave(&sys, &REVERT, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.ends_with("Left corp.example.com. /usr/sbin/lgp was kept so the computer can join again.\n"), "{out}");
+    assert!(Config::load(&sys).unwrap().is_none());
+    assert_eq!((read(&sys, HOSTS), read(&sys, "/etc/krb5.conf")), (CLOUD_HOSTS.into(), OWN_KRB5.into()));
 }

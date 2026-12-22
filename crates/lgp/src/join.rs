@@ -67,7 +67,7 @@ struct BeforeJoin {
 }
 
 fn sssd_enabled(sys: &Sys) -> Result<bool> {
-    Ok(sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "sssd"]))?.ok())
+    Ok(sys.query(systemctl(["is-enabled", "--quiet", "sssd"]))?.ok())
 }
 
 /// Whether the computer had SSSD set up for its own use: a file SSSD reads its
@@ -336,6 +336,28 @@ pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -
 
 /// The `network_timeout_secs` join writes to lgp.toml, and uses itself.
 const NETWORK_TIMEOUT_SECS: u64 = 20;
+
+/// How long each `systemctl` call of join and leave may take (the first
+/// refresh's `start lgp.service` excepted, which has [`FIRST_REFRESH_SECS`]).
+/// systemd's own job timeouts may be long or none (`TimeoutStartSec=infinity`,
+/// a stuck `daemon-reload`), and while join or leave holds its step guard a
+/// Ctrl-C waits for the step. Not measured: 120 s leaves room for a slow
+/// `restart sssd` on a busy computer. A call that times out fails as any other
+/// failed call of its kind: an `exec_ok` fails the step, an ignored result
+/// stays ignored.
+const SYSTEMCTL_SECS: u64 = 120;
+
+/// How long join waits for `systemctl start lgp.service`, which runs the first refresh.
+const FIRST_REFRESH_SECS: u64 = 1800;
+
+/// `systemctl <args>`, within [`SYSTEMCTL_SECS`]: every systemctl join and leave run.
+fn systemctl<I, S>(args: I) -> Cmd
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    Cmd::new("systemctl").args(args).timeout_secs(SYSTEMCTL_SECS)
+}
 
 /// How long `lgp leave -U` gives to deleting the computer account, the
 /// preferred domain controller's `adcli info` included.
@@ -716,8 +738,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     // (the record without lgp.toml) takes SSSD and lgp out of PAM again.
     save_record(sys, &mut st, &js)?;
     steps.check(&part_way)?;
-    sys.exec_ok(Cmd::new("systemctl").args(["enable", "sssd"]))?;
-    sys.exec_ok(Cmd::new("systemctl").args(["restart", "sssd"]))?;
+    sys.exec_ok(systemctl(["enable", "sssd"]))?;
+    sys.exec_ok(systemctl(["restart", "sssd"]))?;
 
     steps.check(&part_way)?;
     Config {
@@ -769,22 +791,22 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     }
 
     step(out, "Applying Group Policy");
-    sys.exec_ok(Cmd::new("systemctl").arg("daemon-reload"))?;
-    sys.exec_ok(Cmd::new("systemctl").args(["enable", "lgp.service", "lgp-scripts.service"]))?;
+    sys.exec_ok(systemctl(["daemon-reload"]))?;
+    sys.exec_ok(systemctl(["enable", "lgp.service", "lgp-scripts.service"]))?;
     // The last stop. The computer is joined: stopped here, join leaves the first
     // refresh to lgp.service without waiting for it. Past here the refresh,
     // once started, runs to its end, and so does join.
     if let Err(stop) = steps.check(JOINED_REFRESH_IN_BACKGROUND) {
         // The stop and its line win over a failed start: the computer is joined
         // either way, and the warning says what to run.
-        if let Err(e) = sys.exec_ok(Cmd::new("systemctl").args(["start", "--no-block", "lgp.service"])) {
+        if let Err(e) = sys.exec_ok(systemctl(["start", "--no-block", "lgp.service"])) {
             say!(out, "    warning: lgp.service did not start ({e:#}): start it with `systemctl start lgp.service`");
         }
         return Err(stop.into());
     }
     steps.no_stop_ahead();
     // Starting the service runs the first refresh (ExecStartPre=lgp update).
-    let started = sys.exec(Cmd::new("systemctl").args(["start", "lgp.service"]).timeout_secs(1800))?;
+    let started = sys.exec(systemctl(["start", "lgp.service"]).timeout_secs(FIRST_REFRESH_SECS))?;
     if !started.ok() {
         say!(out, "    lgp.service did not start: {}", started.error_text());
     }
@@ -942,7 +964,7 @@ fn clear_sssd(sys: &Sys, domain: Option<&str>, all: bool, warnings: &mut Vec<Str
     if sys.have("sss_cache") {
         let _ = sys.exec(Cmd::new("sss_cache").arg("-E"));
     }
-    let _ = sys.exec(Cmd::new("systemctl").args(["stop", "sssd"]));
+    let _ = sys.exec(systemctl(["stop", "sssd"]));
     if sys.dry_run {
         return;
     }
@@ -1108,7 +1130,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     let steps = Steps::hold();
     // Under the lock, before anything stops: a drive record that does not read ends leave here.
     let drives = if args.keep_policy { Vec::new() } else { drive_records(sys)? };
-    let _ = sys.exec(Cmd::new("systemctl").args(["stop", "lgp.service"]));
+    let _ = sys.exec(systemctl(["stop", "lgp.service"]));
     let mut unreadable = BTreeSet::new();
     if !args.keep_policy {
         step(out, "Reverting Group Policy settings");
@@ -1137,7 +1159,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             say!(out, "    {line}");
         }
     }
-    let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
+    let _ = sys.exec(systemctl(["disable", "--now", "lgp.service", "lgp-scripts.service"]));
     // The only stop: from here leave puts the computer's own configuration back,
     // and one stopped part way through that would be neither joined nor left.
     steps.check(&leave_part_way(args))?;
@@ -1345,11 +1367,11 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
     if let Err(e) = sys.remove_file(crate::ad::join_dc::JOIN_DC) {
         warnings.push(format!("{e:#}"));
     }
-    let _ = sys.exec(Cmd::new("systemctl").arg("daemon-reload"));
+    let _ = sys.exec(systemctl(["daemon-reload"]));
     if js.sssd_was_enabled {
-        let _ = sys.exec(Cmd::new("systemctl").args(["restart", "sssd"]));
+        let _ = sys.exec(systemctl(["restart", "sssd"]));
     } else {
-        let _ = sys.exec(Cmd::new("systemctl").args(["disable", "--now", "sssd"]));
+        let _ = sys.exec(systemctl(["disable", "--now", "sssd"]));
     }
     Ok(())
 }
@@ -1477,7 +1499,7 @@ fn domain_policy_applied(sys: &Sys) -> Option<String> {
         return Some(format!("GPOs are cached in {cache}"));
     }
     // No systemctl to ask: no unit enabled.
-    let enabled = sys.query(Cmd::new("systemctl").args(["is-enabled", "--quiet", "lgp.service"])).is_ok_and(|o| o.ok());
+    let enabled = sys.query(systemctl(["is-enabled", "--quiet", "lgp.service"])).is_ok_and(|o| o.ok());
     enabled.then(|| "lgp.service is enabled".into())
 }
 
