@@ -425,7 +425,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the end, dropping what they cannot print. Over that span Ctrl-C (SIGINT) and SIGTERM
   let the step under way finish, which can take up to that step's time limit (the
   package install: up to 10 minutes for `apt-get update`, then 30 for the install;
-  `adcli join`: 180 s; each `systemctl` call: 120 s), and stop the command at the next
+  `adcli join`: 180 s; each `systemctl` call: 300 s, the stop of `lgp-scripts.service`
+  35 minutes), and stop the command at the next
   stop point, with exit code 130 or 143 and a line saying what is left. Join stops
   between its steps from after the package install up to just before its first refresh:
   stopped there, the computer is joined and `lgp.service` runs the first refresh
@@ -448,6 +449,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the terminal or with `--password-stdin`; a dropped terminal after that does not stop
   join. A wrong domain or a domain controller that does not answer is now said after the
   password is typed.
+- **A `systemctl` call that systemd did not finish could hold a refresh, `lgp join` or
+  `lgp leave` for as long as systemd let it**, which can be without end
+  (`TimeoutStartSec=infinity`, a stuck `daemon-reload`): every `systemctl` call lgp runs
+  now has a time limit, 300 s unless
+  [docs/COMPATIBILITY.md, section 3](docs/COMPATIBILITY.md#3-command-line) names
+  another. A call past it fails as any failed call. `lgp leave` waits up to 35 minutes
+  for `lgp-scripts.service` to stop (its shutdown scripts may take the unit's 15), and
+  keeps `/var/lib/lgp/scripts` if it has not stopped by then.
 - **After a Ctrl-C, `lgp leave` said to run plain `lgp leave` again, dropping `-U` and
   `--keep-policy`** (#184): run as said, the second leave never deleted the computer
   account `-U` asked for, and then removed `lgp.toml`, so no later `lgp leave -U` could;
