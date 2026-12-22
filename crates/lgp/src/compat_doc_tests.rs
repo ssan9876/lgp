@@ -857,10 +857,16 @@ fn compat_doc_state_paths_ac4_name_the_temporary_dot_file() {
     let text = state.split("\n\n").find(|p| p.contains("temporary dot-file")).expect("section 5 does not describe the temporary dot-file");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     // The exceptions too: what lgp writes there without one (state.rs's
-    // write_backup at a new name, set_aside's hard link, kinit's caches).
-    for says in
-        ["in the same folder", "renamed over", "A crash can leave", "safe to delete", "originals in `backup/`", "`kept/`, a hard link", "`kinit` writes"]
-    {
+    // create_backup at a new name, set_aside's hard link, kinit's caches).
+    for says in [
+        "in the same folder",
+        "renamed over",
+        "A crash can leave",
+        "safe to delete",
+        "originals in `backup/` and `backup/gpp/`",
+        "`kept/`, a hard link",
+        "`kinit` writes",
+    ] {
         assert!(text.contains(says), "the temporary dot-file paragraph does not say {says:?}: {text}");
     }
     assert!(!text.contains("lgp-tmp"), "the paragraph names the temporary file's format: {text}");
