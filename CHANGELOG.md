@@ -425,7 +425,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the end, dropping what they cannot print. Over that span Ctrl-C (SIGINT) and SIGTERM
   let the step under way finish, which can take up to that step's time limit (the
   package install: up to 10 minutes for `apt-get update`, then 30 for the install;
-  `adcli join`: 180 s; `systemctl` has none of lgp's), and stop the command at the next
+  `adcli join`: 180 s; each `systemctl` call: 120 s), and stop the command at the next
   stop point, with exit code 130 or 143 and a line saying what is left. Join stops
   between its steps from after the package install up to just before its first refresh:
   stopped there, the computer is joined and `lgp.service` runs the first refresh

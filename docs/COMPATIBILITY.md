@@ -253,9 +253,9 @@ reuses), and that `lgp join` run again joins. Over the rest:
   to its 30-minute limit).
 - The wait for the running step can be as long as that step's time limit (the package
   install: up to 10 minutes for `apt-get update`, then 30 for the install; `adcli join`:
-  180 s); some steps have no
-  time limit of lgp's own (`systemctl`: enabling and restarting SSSD, reloading systemd,
-  enabling and stopping `lgp.service`).
+  180 s; each `systemctl` call, such as enabling and restarting SSSD, reloading systemd,
+  and enabling, starting and stopping `lgp.service`: 120 s). A `systemctl` call that
+  takes longer is stopped and counts as failed, as any failed call of that step would.
 - The commands lgp runs (adcli, apt, dnf, systemctl) never get the terminal's Ctrl-C or
   hang-up: each runs in a process group of its own, which the terminal does not signal,
   and lgp passes neither on during join and leave. The running command finishes.
