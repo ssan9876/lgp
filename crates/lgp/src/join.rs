@@ -1079,8 +1079,8 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// for first (the join lock, #142); the refresh lock is taken only after the
 /// password is read. From the refresh lock on it holds [`Steps`]: a SIGHUP
 /// does not stop it, and Ctrl-C or SIGTERM stop it only before it puts back
-/// PAM, SSSD and join's files (a leave run again finishes it); a failed join's
-/// leave runs to the end.
+/// PAM, SSSD and join's files (the same command run again, [`leave_command`],
+/// finishes it); a failed join's leave runs to the end.
 pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     // A join or leave in progress is waited for, all of it (#142): lgp.toml and
     // join's record are read under the join lock (only join and leave create or
