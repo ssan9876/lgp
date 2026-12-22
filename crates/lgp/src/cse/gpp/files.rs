@@ -106,23 +106,48 @@ fn join(dir: &str, name: &str) -> String {
 /// began. A name stays taken while a record names it, even when its file has
 /// gone. A backup made later in the refresh is in the folder until its record
 /// goes, so it is taken by being there.
-fn held_backups(state: &State) -> Result<BTreeSet<String>> {
+///
+/// A record that does not read as [`FileRecord`]s (a newer lgp's shape, say)
+/// fails no one here: every string under a `backup` key in its JSON, at any
+/// depth, is taken, which at worst takes a name that was free. The JSON itself
+/// is always there: a state file that does not parse fails the whole refresh
+/// before any extension runs ([`State::load`]).
+fn held_backups(state: &State) -> BTreeSet<String> {
     use super::shortcuts::{Shortcuts, ShortcutsUser};
     let ours = [Files.id(), FilesUser.id(), Shortcuts.id(), ShortcutsUser.id()];
     let mut held = BTreeSet::new();
     // A user's records are kept under `<cse id>:<user>`.
-    for owner in state.cse.keys().filter(|k| ours.contains(&k.split(':').next().unwrap_or(k))) {
-        let records: Records<FileRecord> = state.cse_get(owner)?;
-        held.extend(records.items.into_values().flat_map(|r| r.record.files).filter_map(|w| w.backup));
+    for (owner, value) in state.cse.iter().filter(|(k, _)| ours.contains(&k.split(':').next().unwrap_or(k))) {
+        match state.cse_get::<Records<FileRecord>>(owner) {
+            Ok(records) => held.extend(records.items.into_values().flat_map(|r| r.record.files).filter_map(|w| w.backup)),
+            Err(_) => backups_in(value, &mut held),
+        }
     }
-    Ok(held)
+    held
+}
+
+/// Adds every string under a `backup` key in `value`, at any depth, to `held`.
+fn backups_in(value: &serde_json::Value, held: &mut BTreeSet<String>) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                if let (true, Value::String(name)) = (key == "backup", v) {
+                    held.insert(name.clone());
+                }
+                backups_in(v, held);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| backups_in(v, held)),
+        _ => {}
+    }
 }
 
 /// Saves `content`, the original of `path`, in a new file (0600) at the first
 /// of its [`gpp_backup`] names that [`create_backup`] finds free, skipping
 /// every name a record holds ([`held_backups`]).
 fn save_backup(sys: &Sys, state: &State, path: &str, content: &[u8]) -> Result<String> {
-    let held = held_backups(state)?;
+    let held = held_backups(state);
     let first = gpp_backup(path, 0)?;
     // Every name after the first has the same base, which `gpp_backup` took.
     let names = std::iter::once(first).chain((1..).map_while(|i| gpp_backup(path, i).ok()));
@@ -1614,6 +1639,34 @@ mod tests {
             h.state.cse_set(owner, &st);
             assert_eq!(save_backup(&h.sys, &h.state, "/srv/a/b", b"old").unwrap(), format!("{GPP_BACKUP_DIR}/srv%a%b~1"), "{owner}");
         }
+    }
+
+    /// A user's Shortcuts record that does not read as FileRecords (here a
+    /// newer shape) fails no machine Files item: the backup names in its JSON
+    /// stay taken, and the record is left as it is.
+    #[test]
+    fn backup_names_an_unreadable_record_keeps_its_names_and_fails_no_one() {
+        let mut h = Harness::new();
+        h.put("/srv/a/b", "original\n");
+        serve(&h, &[("app.conf", "from gpo\n")]);
+        let first = format!("{GPP_BACKUP_DIR}/srv%a%b");
+        let unreadable = serde_json::json!({
+            "items": { "K": { "seq": "first", "record": { "parts": [{ "file": { "path": "/srv/a%b", "backup": first } }] } } },
+            "next": 1,
+        });
+        h.state.cse.insert("gpp-shortcuts-user:jdoe".into(), unreadable.clone());
+        assert!(h.state.cse_get::<Records<FileRecord>>("gpp-shortcuts-user:jdoe").is_err(), "the record must not read");
+
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/a/b", "R", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{:?}", r.items);
+        assert_eq!(recorded_backups(&h), [("/srv/a/b".to_string(), Some(format!("{first}~1")))]);
+        assert_eq!(h.state.cse["gpp-shortcuts-user:jdoe"], unreadable, "left as it is");
+
+        h.gpo_dirs.clear();
+        h.run(&Files);
+        assert_eq!(h.file("/srv/a/b").as_deref(), Some("original\n"));
     }
 
     #[test]
