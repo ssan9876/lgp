@@ -205,15 +205,19 @@ Signals during `lgp join` and `lgp leave`, from their first change to the comput
 their end. Join asks for the password (at the terminal, or from standard input with
 `--password-stdin`) before its first change, so that no step after it needs the
 terminal; a wrong domain or a domain controller that does not answer is therefore said
-after the password is typed. Join's first change is noting how PAM, NSS, SSSD and the
-keytab were (`join-before.json`) and installing packages; leave changes nothing before
+after the password is typed. What needs no network is refused before the prompt: a
+computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a
+`join-before.json` that does not read, and with `--no-install` a missing program.
+Join's first change is noting how PAM, NSS, SSSD and the keytab were
+(`join-before.json`) and installing packages; leave changes nothing before
 the refresh lock, which it takes after its password prompt. Both let signals act at
 once while they wait with no step running: Ctrl-C (SIGINT), SIGTERM and a dropped
 terminal (an interactive ssh session that closed, which sends SIGHUP) end lgp at once
 during join's and leave's password prompts, with nothing changed, and during leave's
 wait for the refresh lock, as before, and during join's wait for the lock; there, on
 Ctrl-C or SIGTERM, lgp first says that join changed nothing but the packages it
-installed and that `lgp join` run again joins. Over the rest:
+installed and `join-before.json` (how the computer was before them, which the next join
+reuses), and that `lgp join` run again joins. Over the rest:
 
 - A dropped terminal does not stop them: they run to the end, the first refresh join
   starts included, and what they print is dropped; check the result with `lgp result`
@@ -226,16 +230,22 @@ installed and that `lgp join` run again joins. Over the rest:
   that fails meanwhile fails as before (exit 1). A second Ctrl-C changes nothing.
 - Join's stop points are between its steps, from after the package install up to just
   before its first refresh. Stopped before it saves its record (before it creates the
-  computer account), join changed nothing but the packages it installed, and `lgp join`
-  run again joins. Stopped before
-  the first refresh, the computer is joined: join starts `lgp.service` without waiting
+  computer account), join changed nothing but the packages it installed and
+  `join-before.json`, which the next join reuses, and `lgp join` run again joins.
+  Stopped before the first refresh, the computer is joined: join starts `lgp.service` without waiting
   for it, and the service runs the first refresh. If systemctl cannot start it, a
   `warning:` line names the error; otherwise `systemctl status lgp.service` shows how it
   went. Either way join stops with 130 or 143 and its line. Stopped in between, the computer is
-  part way joined, and `lgp leave` puts it back.
-- Leave has one stop point, after it has reverted Group Policy and stopped
-  `lgp.service`, before it puts back PAM, SSSD and join's files; stopped there, the
-  computer is still joined, and `lgp leave` run again finishes it.
+  part way joined, and `lgp leave` puts it back. Once `adcli join` has created the
+  computer account, the line names it and what deletes it: before join has written
+  `lgp.toml`, deleting it by hand (the leave of a failed join cannot), and after,
+  `lgp leave -U <user>`.
+- Leave has one stop point, after it has reverted Group Policy (unless
+  `--keep-policy`) and stopped `lgp.service`, before it puts back PAM, SSSD and join's files; stopped there, the
+  computer is still joined, and the line names the command that finishes it: `lgp leave`
+  with the `-U`, `--keep-policy` and `--password-stdin` it was given. Run again, it
+  still deletes the computer account `-U` asked for, and keeps Group Policy if
+  `--keep-policy` asked for that.
 - With no stop point left (join's first refresh, leave putting things back, and the
   leave of a failed join, which has none), Ctrl-C and SIGTERM do not stop the command:
   lgp says `lgp: cannot stop now: this part runs to its end, then lgp exits with its
