@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An enum value the policy does not define is no longer applied without a warning**
+  (#193): SSH root login, the firewall's inbound default and the automatic-updates reboot
+  setting applied their default (`PermitRootLogin no`, `policy drop`, no restart) for such
+  a value with no warning, while `lgp result` showed the stored value. They apply the same
+  default and now warn, naming the stored value and the value used.
 - **Logon and logoff scripts stay in their user's folder** (#175): a user named `.` or
   `..` got the scripts folder of no user (`..` wrote them into
   `/var/lib/lgp/scripts/` itself). Such a user now gets no logon or logoff scripts, and a
