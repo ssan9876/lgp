@@ -202,7 +202,10 @@ fn join_part_way_with_account(domain: &str, computer: &str, configured: bool) ->
 fn leave_command(args: &LeaveArgs) -> String {
     let mut cmd = String::from("lgp leave");
     if let Some(user) = &args.user {
-        cmd.push_str(" -U ");
+        // A name that starts with `-` would be read as an option after `-U `
+        // (clap refuses `-U -x`); joined to `--user=` it is the value.
+        let flag = if user.starts_with('-') { " --user=" } else { " -U " };
+        cmd.push_str(flag);
         cmd.push_str(&shell_word(user));
     }
     if args.keep_policy {
@@ -556,6 +559,9 @@ type PasswordRead = Box<dyn Fn() -> Result<String>>;
 #[cfg(test)]
 thread_local! {
     static READ_PASSWORD: std::cell::RefCell<Option<PasswordRead>> = const { std::cell::RefCell::new(None) };
+    /// Tests: run once join has written lgp.toml, on this thread. No command
+    /// runs from there to join's next stop, so a test sends its signal here.
+    static LGP_TOML_WRITTEN: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn read_password(prompt: &str, from_stdin: bool) -> Result<String> {
@@ -756,6 +762,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         network_timeout_secs: NETWORK_TIMEOUT_SECS,
     }
     .save(sys)?;
+    #[cfg(test)]
+    LGP_TOML_WRITTEN.with(|h| h.borrow().as_ref().map(|h| h()));
     // lgp's own lines last, with lgp.toml written: a join that fails before here
     // leaves them out, and one that fails while writing them can be left (leave
     // needs lgp.toml), with the files recorded before the first write.

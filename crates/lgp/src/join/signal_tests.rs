@@ -718,8 +718,17 @@ fn rev184_ac2_the_leave_command_has_the_options_given() {
     assert_eq!(command(Some(r"CORP\admin"), false, false), r"lgp leave -U 'CORP\admin'");
     assert_eq!(command(Some("Jane Doe"), false, false), "lgp leave -U 'Jane Doe'");
     assert_eq!(command(Some("o'neil"), false, false), r"lgp leave -U 'o'\''neil'");
+    // Review 1: a name that starts with `-` is joined to `--user=`, where `-U -x` would be refused.
+    assert_eq!(command(Some("-x"), false, true), "lgp leave --user=-x --keep-policy");
+    assert_eq!(command(Some("-a b"), false, false), "lgp leave --user='-a b'");
     // A plain line reads back as the options it came from.
-    for (user, password_stdin, keep_policy) in [(None, false, false), (Some("admin"), true, true), (Some("admin@corp.example.com"), false, true)] {
+    for (user, password_stdin, keep_policy) in [
+        (None, false, false),
+        (Some("admin"), true, true),
+        (Some("admin@corp.example.com"), false, true),
+        (Some("-x"), false, true),
+        (Some("--keep-policy"), true, false),
+    ] {
         let read = leave_args_of(&command(user, password_stdin, keep_policy));
         assert_eq!((read.user.as_deref(), read.password_stdin, read.keep_policy), (user, password_stdin, keep_policy));
     }
@@ -737,6 +746,41 @@ fn rev184_ac3_join_stopped_after_adcli_names_the_account_and_what_removes_it() {
          `lgp leave -U <user>` puts this computer back and deletes the account (`lgp leave` keeps it)"
     );
     assert!(!JOIN_PART_WAY.contains("account"), "{JOIN_PART_WAY}");
+}
+
+/// #184 AC3, review 1: a join stopped once lgp.toml is written says
+/// `lgp leave -U <user>` removes its computer account, and it does: that leave
+/// deletes it (a failed join's leave, before lgp.toml, cannot).
+#[test]
+fn rev184_ac3_join_stopped_after_lgp_toml_says_leave_u_deletes_the_account() {
+    let out = alone("rev184_ac3_after_lgp_toml_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by rev184_ac3_join_stopped_after_lgp_toml_says_leave_u_deletes_the_account"]
+fn rev184_ac3_after_lgp_toml_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    LGP_TOML_WRITTEN.with(|h| *h.borrow_mut() = Some(Box::new(|| raise(libc::SIGINT))));
+    let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    LGP_TOML_WRITTEN.with(|h| *h.borrow_mut() = None);
+    assert_eq!(
+        format!("{err:#}"),
+        "stopped by Ctrl-C (SIGINT) between two steps: this computer is part way joined, and its computer account LGP-UBU24$ \
+         is in corp.example.com: `lgp leave -U <user>` puts this computer back and deletes the account (`lgp leave` keeps it)"
+    );
+    assert_eq!(Exit::of_error(&err), Exit::Interrupted);
+    assert!(Config::load(&sys).unwrap().is_some() && !fake.ran("systemctl daemon-reload"), "{:?}", fake.commands());
+    // What the line says removes the account.
+    let mut out = Vec::new();
+    leave(&sys, &LeaveArgs { user: Some("admin".into()), password_stdin: false, keep_policy: false }, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(fake.cmds_of("adcli delete-computer").len(), 1, "{:?}", fake.commands());
+    assert!(out.ends_with("Left corp.example.com. /usr/sbin/lgp was kept so the computer can join again.\n"), "{out}");
+    println!("{CHECKED}");
 }
 
 /// #184 AC4: the RealRunner comment no longer says signals are passed on to
