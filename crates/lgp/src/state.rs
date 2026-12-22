@@ -132,17 +132,60 @@ impl std::fmt::Display for UnreadableRecord {
 impl std::error::Error for UnreadableRecord {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ManagedFileRecord", into = "ManagedFileRecord")]
 pub struct ManagedFile {
     pub owner: String,
     /// Where the pre-existing original was saved, if there was one.
     pub backup: Option<String>,
-    /// The original was this link (its text, as `readlink` gave it): releasing
-    /// the file puts the link back (#171). The backup still holds what it
-    /// pointed to, which `CseCtx::original` reads. None for a regular file, in
-    /// a record an older lgp wrote, and for a link text that is not UTF-8 (that
-    /// one goes back as a file, as before).
+    /// The original was this link (its text, exactly as `readlink` gave it,
+    /// UTF-8 or not): releasing the file puts the same link back (#171, #190).
+    /// The backup still holds what it pointed to, which `CseCtx::original`
+    /// reads; a link that pointed to nothing has no backup. None for a regular
+    /// file and in a record an older lgp wrote. `state.json` keeps the text in
+    /// one of two fields (`ManagedFileRecord`).
+    pub link: Option<std::path::PathBuf>,
+}
+
+/// A [`ManagedFile`] as `state.json` holds it: the link text that is UTF-8
+/// (every real one) in `link`, as since #171, and any other in `link_bytes`, an
+/// array of its bytes (#190). The two conversions below are the only way
+/// between the two, so a record never holds both: the one it writes has
+/// one, and one read with both is refused as corrupt.
+#[derive(Serialize, Deserialize)]
+struct ManagedFileRecord {
+    owner: String,
+    backup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<String>,
+    link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_bytes: Option<Vec<u8>>,
+}
+
+impl From<ManagedFile> for ManagedFileRecord {
+    fn from(m: ManagedFile) -> Self {
+        use std::os::unix::ffi::OsStringExt;
+        let (link, link_bytes) = match m.link.map(|l| l.into_os_string().into_string()) {
+            None => (None, None),
+            Some(Ok(text)) => (Some(text), None),
+            Some(Err(raw)) => (None, Some(raw.into_vec())),
+        };
+        ManagedFileRecord { owner: m.owner, backup: m.backup, link, link_bytes }
+    }
+}
+
+impl TryFrom<ManagedFileRecord> for ManagedFile {
+    type Error = String;
+
+    fn try_from(r: ManagedFileRecord) -> std::result::Result<Self, String> {
+        use std::os::unix::ffi::OsStringExt;
+        let link = match (r.link, r.link_bytes) {
+            (Some(_), Some(_)) => return Err(format!("the record of {}'s file holds both link and link_bytes", r.owner)),
+            (Some(text), None) => Some(text.into()),
+            (None, Some(raw)) => Some(std::ffi::OsString::from_vec(raw).into()),
+            (None, None) => None,
+        };
+        Ok(ManagedFile { owner: r.owner, backup: r.backup, link })
+    }
 }
 
 impl State {
@@ -621,7 +664,7 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
             Some(f) if !f.dangling => Some(save_backup(sys, state, &d.path, f)?),
             _ => None,
         };
-        let link = current.and_then(|f| f.link.as_deref()).and_then(|l| l.to_str()).map(str::to_owned);
+        let link = current.and_then(|f| f.link.clone());
         state.files.insert(d.path.clone(), ManagedFile { owner: owner.to_owned(), backup, link });
         // The directories writing it creates: removed with it.
         let mut made = Vec::new();
@@ -778,7 +821,7 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String
         // putback-symlink AC2, AC4: the link text is the original, so a missing
         // backup (or target) does not stop it; the backup only copies the target.
         if !sys.dry_run {
-            relink(&real, std::path::Path::new(&link))?;
+            relink(&real, &link)?;
             restored_from.extend(m.backup);
         }
         return Ok(Released::Restored);
@@ -1652,7 +1695,7 @@ mod tests {
         let want = [DesiredFile::new("/etc/issue", "policy\n", 0o644)];
         let mut st = State::default();
         sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
-        assert_eq!(st.files["/etc/issue"].link.as_deref(), Some("../usr/lib/issue"));
+        assert_eq!(st.files["/etc/issue"].link.as_deref(), Some(std::path::Path::new("../usr/lib/issue")));
         assert_eq!(holds(&sys, &recorded(&st, "/etc/issue")), "original of /usr/lib/issue\n", "the backup still copies the target");
         assert!(link_at(&sys, "/etc/issue").is_none(), "the managed write replaces the link with a file");
 
@@ -1660,7 +1703,7 @@ mod tests {
         assert!(sync_files(&sys, &mut st, "messages", &[], &mut Vec::new(), Some(&fail)).is_err());
         assert!(link_at(&sys, "/etc/issue").is_none());
         assert_eq!(holds(&sys, "/etc/issue"), "policy\n");
-        assert_eq!(st.files["/etc/issue"].link.as_deref(), Some("../usr/lib/issue"));
+        assert_eq!(st.files["/etc/issue"].link.as_deref(), Some(std::path::Path::new("../usr/lib/issue")));
         assert!(sys.path(recorded(&st, "/etc/issue")).exists(), "the record's backup is kept");
 
         let mut changes = Vec::new();
@@ -1732,6 +1775,156 @@ mod tests {
         assert_eq!(link_at(&sys, "/etc/issue").as_deref(), Some("../usr/lib/issue"), "after release");
         assert!(std::fs::symlink_metadata(sys.path("/usr/lib")).is_err(), "the target is not made");
         no_temp_names(&sys, "/etc");
+    }
+
+    /// The link at `path` (its text, byte for byte), or None when the path is not a link.
+    fn raw_link_at(sys: &Sys, path: &str) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStringExt;
+        std::fs::read_link(sys.path(path)).ok().map(|l| l.into_os_string().into_vec())
+    }
+
+    /// Link texts that are not UTF-8 (#190), in Latin-1 as an old tool wrote
+    /// them: one that points to nothing, and one to a time zone that exists.
+    const RAW_DANGLING: &[u8] = b"../usr/lib/iss\xfce";
+    const RAW_LIVE: &[u8] = b"../usr/share/zoneinfo/M\xfcnchen";
+
+    /// `/etc/issue` and `/etc/localtime` as the links [`RAW_DANGLING`] and [`RAW_LIVE`].
+    fn raw_links(sys: &Sys) {
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::create_dir_all(sys.path("/usr/share/zoneinfo")).unwrap();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        std::fs::write(sys.path("/usr/share/zoneinfo").join(std::ffi::OsStr::from_bytes(b"M\xfcnchen")), "tz\n").unwrap();
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(RAW_DANGLING), sys.path("/etc/issue")).unwrap();
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(RAW_LIVE), sys.path("/etc/localtime")).unwrap();
+    }
+
+    const RAW_WANT: [(&str, &[u8]); 2] = [("/etc/issue", RAW_DANGLING), ("/etc/localtime", RAW_LIVE)];
+
+    fn raw_want() -> Vec<DesiredFile> {
+        RAW_WANT.iter().map(|(p, _)| DesiredFile::new(*p, "policy\n", 0o644)).collect()
+    }
+
+    /// Each of [`RAW_WANT`] is its link again, byte for byte, and the live one's
+    /// target is unchanged; the dangling one's is not made.
+    fn raw_links_are_back(sys: &Sys, when: &str) {
+        for (path, raw) in RAW_WANT {
+            assert_eq!(raw_link_at(sys, path).as_deref(), Some(raw), "{path} {when}");
+        }
+        assert_eq!(std::fs::read_dir(sys.path("/usr/share/zoneinfo")).unwrap().count(), 1, "{when}");
+        assert_eq!(holds(sys, "/etc/localtime"), "tz\n", "{when}: read through the link");
+        assert!(std::fs::symlink_metadata(sys.path("/usr/lib")).is_err(), "{when}: the dangling link's target is not made");
+        no_temp_names(sys, "/etc");
+    }
+
+    /// REV-state-links-1 AC1, AC2 (#190): a link whose text is not UTF-8 is
+    /// recorded through state.json (in `link_bytes`), and a release puts it back
+    /// as the same link, byte for byte: one that pointed to nothing at first
+    /// take is restored, not removed (AC1); a live one goes back as the link,
+    /// not as a regular file holding what it pointed to (AC2).
+    #[test]
+    fn link_bytes_ac1_ac2_a_link_whose_text_is_not_utf8_is_put_back_at_release() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_d, sys, _) = testing::sys();
+        raw_links(&sys);
+        let mut st = State::default();
+        sync_files(&sys, &mut st, "messages", &raw_want(), &mut Vec::new(), None).unwrap();
+        assert_eq!(st.files["/etc/issue"].backup, None, "a link to nothing has nothing to back up");
+        assert_eq!(holds(&sys, &recorded(&st, "/etc/localtime")), "tz\n", "the backup copies the live link's target");
+        for (path, _) in RAW_WANT {
+            assert_eq!(raw_link_at(&sys, path), None, "{path}: the managed write replaces the link with a file");
+            assert_eq!(holds(&sys, path), "policy\n");
+        }
+
+        st.save(&sys).unwrap();
+        let saved = std::fs::read_to_string(sys.path(STATE_FILE)).unwrap();
+        assert!(saved.matches("\"link_bytes\"").count() == 2 && !saved.contains("\"link\""), "{saved}");
+        let mut st = State::load(&sys).unwrap();
+        for (path, raw) in RAW_WANT {
+            assert_eq!(st.files[path].link.as_deref().map(|l| l.as_os_str().as_bytes()), Some(raw), "{path}: read back");
+        }
+
+        let mut changes = Vec::new();
+        sync_files(&sys, &mut st, "messages", &[], &mut changes, None).unwrap();
+        changes.sort();
+        assert_eq!(changes, ["restored original /etc/issue", "restored original /etc/localtime"]);
+        raw_links_are_back(&sys, "after release");
+        assert!(st.files.is_empty());
+    }
+
+    /// REV-state-links-1 AC3: a sync that fails puts each link whose text is
+    /// not UTF-8 back, at the first take and after a release; the records of
+    /// the failed release still name the links.
+    #[test]
+    fn link_bytes_ac3_a_failed_sync_puts_each_link_back() {
+        let (_d, sys, _) = testing::sys();
+        raw_links(&sys);
+        let fail = || -> Result<()> { bail!("a later step failed") };
+        let mut st = State::default();
+        let err = sync_files(&sys, &mut st, "messages", &raw_want(), &mut Vec::new(), Some(&fail)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "a later step failed", "everything was put back");
+        raw_links_are_back(&sys, "after a failed first take");
+        assert!(st.files.is_empty());
+
+        sync_files(&sys, &mut st, "messages", &raw_want(), &mut Vec::new(), None).unwrap();
+        let taken = st.files.clone();
+        assert!(sync_files(&sys, &mut st, "messages", &[], &mut Vec::new(), Some(&fail)).is_err());
+        assert_eq!(st.files, taken, "the failed release keeps the records");
+        for (path, _) in RAW_WANT {
+            assert_eq!(holds(&sys, path), "policy\n", "{path}: lgp's file is back");
+        }
+        sync_files(&sys, &mut st, "messages", &[], &mut Vec::new(), None).unwrap();
+        raw_links_are_back(&sys, "after release");
+    }
+
+    /// REV-state-links-1 AC4: a state.json with records holding neither field,
+    /// a UTF-8 `link` and `link_bytes` reads and saves byte-identical (the
+    /// alpha's file, with neither, is `state_version_ac1`'s).
+    #[test]
+    fn link_bytes_ac4_a_state_with_link_fields_saves_byte_identical() {
+        const TEXT: &str = r#"{
+  "format": 1,
+  "files": {
+    "/etc/issue": {
+      "owner": "messages",
+      "backup": "/var/lib/lgp/backup/etc%issue",
+      "link": "../usr/lib/issue"
+    },
+    "/etc/localtime": {
+      "owner": "time",
+      "backup": null,
+      "link_bytes": [
+        77,
+        252
+      ]
+    },
+    "/etc/motd": {
+      "owner": "messages",
+      "backup": null
+    }
+  },
+  "cse": {}
+}"#;
+        let (_d, sys, _) = testing::sys();
+        sys.write_file(STATE_FILE, TEXT.as_bytes(), 0o600).unwrap();
+        State::load(&sys).unwrap().save(&sys).unwrap();
+        assert_eq!(std::fs::read_to_string(sys.path(STATE_FILE)).unwrap(), TEXT);
+    }
+
+    /// REV-state-links-1 AC5: a record is written with `link` or `link_bytes`,
+    /// never both, and reads back as itself; one with both is refused as corrupt.
+    #[test]
+    fn link_bytes_ac5_a_record_never_holds_both_fields() {
+        use std::os::unix::ffi::OsStrExt;
+        for (raw, field) in [(&b"../usr/lib/issue"[..], Some("link")), (b"M\xfc", Some("link_bytes")), (b"", None)] {
+            let m = ManagedFile { owner: "messages".into(), backup: None, link: field.map(|_| std::ffi::OsStr::from_bytes(raw).into()) };
+            let v = serde_json::to_value(&m).unwrap();
+            let held: Vec<&str> = ["link", "link_bytes"].into_iter().filter(|f| v.get(f).is_some()).collect();
+            assert_eq!(held, Vec::from_iter(field), "{v}");
+            assert_eq!(serde_json::from_value::<ManagedFile>(v).unwrap(), m);
+        }
+        let both = r#"{"format": 1, "files": {"/etc/issue": {"owner": "messages", "backup": null, "link": "a", "link_bytes": [97]}}}"#;
+        let e = format!("{:#}", State::parse(both.as_bytes()).unwrap_err());
+        assert!(e.contains("corrupt") && e.contains("holds both link and link_bytes"), "{e}");
     }
 
     /// putback-symlink AC5: the link is made under a temporary name and renamed
