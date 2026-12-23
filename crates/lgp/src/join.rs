@@ -410,11 +410,19 @@ struct PackageSss {
 /// - Debian: libnss-sss's install puts `sss` on six databases and libpam-sss's
 ///   turns on pam-auth-update's `sss` profile. Ubuntu 26.04 (libnss-sss and
 ///   libpam-sss 2.12.0-1ubuntu5.8), Debian 13 (2.10.1-2+deb13u1).
+///   Not `sudoers`: libsss-sudo, whose postinst adds `sudoers: files sss`, is
+///   only a Suggests of sssd-common (2.12.0-1ubuntu5.8, 2.10.1-2+deb13u1), so
+///   apt's default Install-Recommends leaves it out; measured on ubuntu:26.04
+///   (26.04.1) and debian:13 with and without sudo installed first, the
+///   install's only nsswitch.conf changes are the six databases above.
 /// - RedHat: nothing. glibc's own nsswitch.conf already lists `sss` (passwd,
 ///   group, services, netgroup, automount; Rocky 8 shadow too) and the install
 ///   leaves the databases as they were. Rocky 9.9 (sssd 2.9.9-3.el9, glibc
 ///   2.34-290.el9_9) and Rocky 8.10 (sssd 2.9.4-5.el8_10.7, glibc
 ///   2.28-251.el8_10.2), each without authselect and with its `sssd` profile.
+///   Rocky 10.3 (sssd 2.13.1-3.el10_3.1, authselect 1.5.3-1.el10, with sudo):
+///   nsswitch.conf is authselect's `local` profile and stays so, byte for
+///   byte, no `sss` and no `sudoers` line, though libsss_sudo is installed.
 /// - Suse: nothing. openSUSE Leap 16.0 (sssd 2.10.2-160000.7.1), Tumbleweed
 ///   20261214 (sssd 2.13.2-2.1).
 /// - Arch: nothing (join installs sssd itself, after measuring). Arch Linux
