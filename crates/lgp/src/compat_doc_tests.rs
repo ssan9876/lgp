@@ -523,17 +523,23 @@ fn operand_end(code: &str, start: usize) -> usize {
     last
 }
 
-/// Whether `c` may be part of a file name: a value next to one in a format
-/// string is glued to other name text, so the string is a derived path.
-fn name_char(c: char) -> bool {
-    c.is_alphanumeric() || "._-~%/@+".contains(c)
+/// Whether `c`, next to a placeholder in a format string, leaves its value a
+/// word of a message rather than part of a name: whitespace (an escape counts
+/// as a space), a quote (`"`, `'`, `` ` ``), a bracket (`(`, `)`, `[`, `]`, `{{`,
+/// `}}`), `,`, `;`, `!` or `?`. Any other character glues the value to other
+/// text (`{}.prev`, `FILE:{}`, `{}#{}`, `{}=x`), but for a `:` or `.` after it
+/// that ends a clause or sentence ([`placeholders`]).
+fn message_char(c: char) -> bool {
+    c.is_whitespace() || "\"'`()[]{},;!?".contains(c)
 }
 
 /// The placeholders of the format string literal `lit` (its source text,
 /// quotes included): each one's argument (`""` for the next one, an index or
 /// a name), its byte offset in `lit`, and whether it is glued: right next to
-/// a [`name_char`] or another placeholder. An escape counts as no name
-/// character.
+/// another placeholder or to a character that is not a [`message_char`]. A
+/// `:` or `.` after it is not glue when a space, an escape or the end of the
+/// string follows (`"in {}: ..."`, `"... in {}."`); before it, one is
+/// (`"FILE:{}"`), as is a `#` (`"{}#{}"`).
 fn placeholders(lit: &str) -> Vec<(String, usize, bool)> {
     enum Part {
         Char(char),
@@ -560,17 +566,20 @@ fn placeholders(lit: &str) -> Vec<(String, usize, bool)> {
         }
     }
     let glue = |p: Option<&Part>| match p {
-        Some(Part::Char(c)) => name_char(*c),
+        Some(Part::Char(c)) => !message_char(*c),
         Some(Part::Arg(..)) => true,
         None => false,
     };
-    // A `.` that ends the string or comes before a space or an escape ends a
-    // sentence ("... in {}."), not a name.
-    let period = |k: usize| matches!(parts.get(k), Some(Part::Char('.'))) && matches!(parts.get(k + 1), None | Some(Part::Char(' ' | '\t' | '\n')));
+    // A `:` or `.` that ends the string or comes before a space or an escape
+    // ends a clause or a sentence ("in {}: ...", "... in {}."), not a name.
+    let ends = |k: usize| {
+        matches!(parts.get(k), Some(Part::Char(':' | '.')))
+            && (parts.get(k + 1).is_none() || matches!(parts.get(k + 1), Some(Part::Char(c)) if c.is_whitespace()))
+    };
     (0..parts.len())
         .filter_map(|k| match &parts[k] {
             Part::Arg(arg, i) => {
-                let after = !period(k + 1) && glue(parts.get(k + 1));
+                let after = !ends(k + 1) && glue(parts.get(k + 1));
                 Some((arg.clone(), *i, glue(k.checked_sub(1).and_then(|k| parts.get(k))) || after))
             }
             Part::Char(_) => None,
@@ -622,13 +631,51 @@ fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, 
     at.into_iter().min()
 }
 
+/// The macros whose string is what their arguments make: when one is the
+/// left operand of a `+`, what the `+` adds is glued to those arguments
+/// (`format!("{}", STATE_FILE) + ".bak"`), so each is the value.
+const FORMAT_MACROS: &[&str] = &["format", "format_args"];
+
+/// Where, when the operand `code[from..to]` (in `text`, and in `code`, its
+/// [`code_only`]) is one call of a [`FORMAT_MACROS`] macro (`&` and a path
+/// such as `std::` before it), it takes one of `words`: in an argument where
+/// [`value_at`] finds it, or as a name its format string captures
+/// (`format!("{STATE_FILE}")`).
+fn formatted_at(text: &str, code: &str, from: usize, to: usize, words: &[String]) -> Option<usize> {
+    let e = code[from..to].trim_end();
+    let start = from + e.len() - e.trim_start_matches(|c: char| c.is_whitespace() || c == '&').len();
+    let bang = code[start..from + e.len()].find('!')? + start;
+    let name = &code[start..bang];
+    if !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') || !FORMAT_MACROS.contains(&name.rsplit("::").next().unwrap_or_default()) {
+        return None;
+    }
+    let open = bang + 1 + (code[bang + 1..].len() - code[bang + 1..].trim_start().len());
+    if !code[open..].starts_with(['(', '[', '{']) || closing(code, open) + 1 != from + e.len() {
+        return None;
+    }
+    let args = split_top(code, open + 1, closing(code, open));
+    let mut at: Vec<usize> = args.iter().filter_map(|&(a, b)| value_at(text, code, a, b, words)).collect();
+    let literal = args.first().map(|&(a, b)| text[a..b].trim()).filter(|t| t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#"));
+    if let Some(literal) = literal {
+        let lit_at = text[args[0].0..].find(literal).map_or(0, |i| args[0].0 + i);
+        let named = |name: &str| args[1..].iter().any(|&(a, b)| code[a..b].trim_start().strip_prefix(name).is_some_and(|r| r.trim_start().starts_with('=')));
+        for (arg, i, _) in placeholders(literal) {
+            if words.contains(&arg) && !named(&arg) {
+                at.push(lit_at + i);
+            }
+        }
+    }
+    at.into_iter().min()
+}
+
 /// The lines of non-test code under `src` (as [`state_paths_outside_their_module`]
 /// reads it) that derive a path from one `items` builds (the path items of
 /// state_paths.rs, or a name one is imported as): an item glued to other
 /// text by one of [`DERIVING_MACROS`] ([`glued_in_macro`]: `{}.prev`, not a
 /// message's `in {}: ...`), or an item that is the receiver or an argument
 /// of one of [`DERIVING_CALLS`], or either side of a `+` ([`value_at`] says
-/// when it is the value, not passed along). As `file:line: text`, at the item.
+/// when it is the value, not passed along), or in a [`FORMAT_MACROS`] call on
+/// the left of one ([`formatted_at`]). As `file:line: text`, at the item.
 fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec<String> {
     let mut files = Vec::new();
     rust_files(src, &mut files);
@@ -690,7 +737,8 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
             let (from, to) = (operand_start(&code, i), operand_end(&code, i + 1));
             let right = i + 1 + (code[i + 1..=to].len() - code[i + 1..=to].trim_start_matches(|c: char| c == '=' || c.is_whitespace()).len());
             if !arithmetic(&code[from..i], &code[right..=to]) {
-                at.extend(value(from, i).into_iter().chain(value(right, to + 1)).min());
+                let formatted = formatted_at(&text, &code, from, i, &words);
+                at.extend(value(from, i).into_iter().chain(formatted).chain(value(right, to + 1)).min());
             }
         }
         let lines: Vec<&str> = text.lines().collect();
@@ -736,7 +784,7 @@ fn compat_doc_state_paths_are_built_in_one_place() {
 /// using an item as it is, test code and the module itself are not.
 #[test]
 fn compat_doc_state_paths_derived_are_found() {
-    let items: Vec<String> = ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file"].map(String::from).to_vec();
+    let items: Vec<String> = ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file", "WATCH_CCACHE"].map(String::from).to_vec();
     let dir = std::env::temp_dir().join(format!("lgp-state-paths-derived-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("cse")).unwrap();
@@ -774,12 +822,25 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let p = Path::join(Path::new(STATE_FILE), \"x\");",
         "    let p = PathBuf::from_iter([STATE_FILE, \"x\"]);",
         "    let p = format!(\"{}.bak \", STATE_FILE);",
+        // REV-state-paths-derived-1 (#195): ad/mod.rs's ccache name before
+        // #175, and other separators that glue a placeholder ...
+        "    let ccache = format!(\"FILE:{}\", sys.path(WATCH_CCACHE).display());",
+        "    let p = format!(\"{}#{}\", STATE_FILE, n);",
+        "    let p = format!(\"#{}\", rsop_file(key)?);",
+        "    let p = format!(\"see FILE:{STATE_FILE}\");",
+        "    let p = format!(\"{}:x\", dir.manifest_file());",
+        "    let p = format!(\"{}={}\", STATE_FILE, v);",
+        // ... and a format! on the left of a `+`, its arguments and its captures.
+        "    let p = format!(\"{}\", STATE_FILE) + \".bak\";",
+        "    let p = format!(\"{STATE_FILE}\") + \".bak\";",
+        "    let p = std::format!(\"{f}\", f = rsop_file(key)?) + \".prev\";",
+        "    let p = format!(\"in {}\", STATE_FILE)\n        + \".bak\";",
     ];
     let mut source = String::from("use crate::state_paths::{rsop_file as file, STATE_FILE};\nfn f() {\n");
     let mut want = Vec::new();
     for d in derived {
         let line = source.lines().count() + 1;
-        let text = d.lines().find(|l| ["STATE_FILE", "rsop_file", "manifest_file", "file("].iter().any(|w| l.contains(w))).unwrap().trim();
+        let text = d.lines().find(|l| ["STATE_FILE", "rsop_file", "manifest_file", "file(", "WATCH_CCACHE"].iter().any(|w| l.contains(w))).unwrap().trim();
         assert!(d.lines().filter(|l| l.trim() == text).count() == 1);
         want.push(format!("cse/new.rs:{}: {text}", line + d.lines().position(|l| l.trim() == text).unwrap()));
         source.push_str(d);
@@ -817,6 +878,12 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let r = thread::spawn(move || load(STATE_FILE)).join();\n",
         "    let m = format!(\"{}.bak\", load(STATE_FILE));\n",
         "    let m = msg + &describe(STATE_FILE);\n",
+        // A message's punctuation is no glue (#195), nor is a format! on the right of a `+`.
+        "    let m = format!(\"in {STATE_FILE}:\\n{}\", e);\n",
+        "    let m = format!(\"({STATE_FILE}) '{}', `{}`; [{}]! {{{}}}?\", WATCH_CCACHE, STATE_FILE, rsop_file(key)?, STATE_FILE);\n",
+        "    let m = format!(\"\\\"{}\\\": {}, {}\", STATE_FILE, a, b);\n",
+        "    let m = msg + &format!(\"in {}\", STATE_FILE);\n",
+        "    let m = format!(\"{}\", a) + &format!(\"{STATE_FILE} is gone\");\n",
         "}\n#[cfg(test)]\nmod tests {\n    const T: &str = format!(\"{}.t\", STATE_FILE);\n}\n",
     ));
     std::fs::write(dir.join("cse/new.rs"), &source).unwrap();
