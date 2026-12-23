@@ -137,6 +137,20 @@ struct JoinState {
     before: Option<Before>,
     /// The line of /etc/hosts join put the FQDN first on, for leave to put back.
     hosts: Option<hosts::HostsEdit>,
+    /// The computer account `adcli join` made, saved right after it succeeded,
+    /// before join's next stop point: a failed join's leave names it (#198).
+    /// None before that, and in the records of an earlier lgp (which reads
+    /// past it); not written while None, so such a record reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<JoinedAccount>,
+}
+
+/// The computer account a join made ([`JoinState::account`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct JoinedAccount {
+    /// The account's name without its `$`.
+    computer: String,
+    realm: String,
 }
 
 /// A line of join's or leave's progress on `out`. A write that fails (the reader
@@ -558,6 +572,8 @@ fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
             hosts: earlier.hosts,
             pam: earlier.pam,
             pam_files: earlier.pam_files,
+            // The failed attempt's account is still in the domain.
+            account: earlier.account,
         });
     }
     Ok(JoinState { keytab_existed: before.keytab_existed, sssd_was_enabled: before.sssd_was_enabled, before: Some(before.pam_nss), ..Default::default() })
@@ -710,7 +726,10 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         bail!("adcli could not join the domain: {}", adcli.error_text());
     }
     // From here the computer account is in the domain: a stop names it, and
-    // what deletes it.
+    // what deletes it. Recorded before the next stop point, so that the leave
+    // of a join that stops or fails from here says the same (#198).
+    js.account = Some(JoinedAccount { computer: computer.clone(), realm: realm.clone() });
+    save_record(sys, &mut st, &js)?;
     let part_way = join_part_way_with_account(&domain, &computer, false);
 
     join_step(&steps, out, &part_way, "Configuring Kerberos, SSSD and lgp")?;
@@ -1414,10 +1433,9 @@ fn restore_keytab_and_sssd(sys: &Sys, js: &JoinState, warnings: &mut Vec<String>
 /// lgp.toml is written), so none is reverted, and the state of Local Group
 /// Policy stays. The computer account is not deleted: without lgp.toml there is
 /// no domain configuration to reach a domain controller with. When the attempt
-/// got past `adcli join` (join's files are recorded only after it) or wrote the
-/// keytab, the account may be in the domain: a warning names it, from the
-/// keytab, and how to delete it by hand; with `-U`, which asked for that
-/// delete, leave then fails (exit 1), after the local undo.
+/// may have made the account ([`failed_join_account`]), a warning names it and
+/// how to delete it by hand; with `-U`, which asked for that delete, leave then
+/// fails (exit 1), after the local undo.
 fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     if !State::load(sys)?.cse.contains_key(OWNER) {
         return Config::require(sys).map(drop);
@@ -1439,9 +1457,7 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     }
     say!(out, "This computer is not joined to a domain: putting back what a failed `lgp join` changed");
     // Read before the keytab and join's files are gone.
-    let made_keytab = !js.keytab_existed && sys.exists("/etc/krb5.keytab");
-    let account_may_exist = made_keytab || st.files.values().any(|m| m.owner == OWNER);
-    let (name, realm) = failed_join_account(sys, &st, made_keytab);
+    let FailedJoinAccount { may_exist: account_may_exist, name, realm } = failed_join_account(sys, &st, &js);
     let domain = realm.map(|r| r.to_ascii_lowercase());
     // Join writes its pam_env placeholder just before it sets up PAM. A record
     // without `pam` after that does not say what PAM setup did: it failed part
@@ -1528,12 +1544,38 @@ fn domain_policy_applied(sys: &Sys) -> Option<String> {
     enabled.then(|| "lgp.service is enabled".into())
 }
 
-/// The computer account (without its `$`) and the realm of a failed join. The
-/// realm is that of the krb5.conf join wrote (join's in `st`), else, when the
-/// attempt wrote the keytab (`made_keytab`), the keytab's; the account is the
-/// keytab's last `NAME$` principal of that realm. A keytab from before join
-/// gives no realm of its own: it may be another domain's.
-fn failed_join_account(sys: &Sys, st: &State, made_keytab: bool) -> (Option<String>, Option<String>) {
+/// Whether a failed join may have left its computer account in the domain,
+/// and the account's name (without its `$`) and realm where known.
+struct FailedJoinAccount {
+    may_exist: bool,
+    name: Option<String>,
+    realm: Option<String>,
+}
+
+/// The one judgment of whether the failed join recorded in `js` (and `st`) made
+/// a computer account, which both leave's warning and its `-U` message follow
+/// (#198). It did when join recorded the account ([`JoinState::account`],
+/// saved right after `adcli join` succeeded); for a record without it (an
+/// earlier lgp's, or a join that stopped or failed before that) it may have
+/// when the attempt wrote the keytab or got past `adcli join` (join's files
+/// are recorded only after it). The name and realm come from the record, else
+/// from the keytab ([`account_from_keytab`]).
+fn failed_join_account(sys: &Sys, st: &State, js: &JoinState) -> FailedJoinAccount {
+    if let Some(a) = &js.account {
+        return FailedJoinAccount { may_exist: true, name: Some(a.computer.clone()), realm: Some(a.realm.clone()) };
+    }
+    let made_keytab = !js.keytab_existed && sys.exists("/etc/krb5.keytab");
+    let may_exist = made_keytab || st.files.values().any(|m| m.owner == OWNER);
+    let (name, realm) = account_from_keytab(sys, st, made_keytab);
+    FailedJoinAccount { may_exist, name, realm }
+}
+
+/// The computer account (without its `$`) and the realm of a failed join, read
+/// from the system. The realm is that of the krb5.conf join wrote (join's in
+/// `st`), else, when the attempt wrote the keytab (`made_keytab`), the keytab's;
+/// the account is the keytab's last `NAME$` principal of that realm. A keytab
+/// from before join gives no realm of its own: it may be another domain's.
+fn account_from_keytab(sys: &Sys, st: &State, made_keytab: bool) -> (Option<String>, Option<String>) {
     let joins = st.files.get("/etc/krb5.conf").is_some_and(|m| m.owner == OWNER);
     let text = if joins { sys.read_string_opt("/etc/krb5.conf").ok().flatten() } else { None };
     let conf_realm = text
