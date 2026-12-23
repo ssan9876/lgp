@@ -410,6 +410,34 @@ mod tests {
         assert_eq!(h.file("/usr/local/share/applications/app.desktop").as_deref(), Some("[Desktop Entry]\nName=Local\n"));
     }
 
+    /// The admin replaced the folder lgp made for a launcher with their own,
+    /// holding the same launcher: a refresh finds it unchanged and writes
+    /// nothing, and removing the item keeps it, with the warning.
+    #[test]
+    fn a_folder_swapped_in_with_the_same_launcher_keeps_it() {
+        let mut h = Harness::new();
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &shortcuts_xml(&[shortcut("1", "app", "/srv/new/sub/app", "FILESYSTEM", "/opt/app/run", "", "U", RP)]));
+        let r = h.run(&Shortcuts);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{:?} {:?}", r.detail, r.items);
+        let launcher = "/srv/new/sub/app.desktop";
+        let content = h.file(launcher).unwrap();
+        // Renamed, not deleted: their folder must not reuse the freed inode, or it would look like lgp's.
+        std::fs::rename(h.sys.path("/srv/new/sub"), h.sys.path("/gone")).unwrap();
+        h.put(launcher, &content);
+        let r = h.run(&Shortcuts);
+        assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+        assert!(r.changes.is_empty(), "nothing written: {:?}", r.changes);
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Shortcuts);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("gone or was replaced"), "{:?}", r.warnings);
+        assert!(r.changes.is_empty(), "{:?}", r.changes);
+        assert_eq!(h.file(launcher), Some(content));
+    }
+
     #[test]
     fn gpmc_fixture() {
         let mut h = Harness::new();

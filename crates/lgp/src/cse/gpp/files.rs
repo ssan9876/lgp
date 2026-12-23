@@ -183,6 +183,9 @@ thread_local! {
     /// Tests: runs once in [`put_file`] after it looked at the file and before
     /// it changes it (something else changes the file or folder meanwhile).
     static BEFORE_CHANGE_FOR_TESTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: runs once in [`put_file`] right after it wrote a new file
+    /// (something else changes the folder before lgp records it).
+    static AFTER_WRITE_FOR_TESTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Passes on the result of the change [`put_file`] recorded from
@@ -272,18 +275,23 @@ pub(crate) fn put_file(
             }
             let mut made = Vec::new();
             let r = fs.write(&resolved, bytes, mode_for(new_mode, read_only), None, &mut made);
+            #[cfg(test)]
+            if let Some(f) = AFTER_WRITE_FOR_TESTS.with(|h| h.borrow_mut().take()) {
+                f();
+            }
             // The folders it made are recorded whatever the outcome: removing the item deletes them.
             if track {
                 record.add_dirs(made);
             }
-            unrecord_unchanged(ctx.sys, record, pushed, r)?;
-            // The file was not there and lgp just wrote it, so the folder it is
-            // in now is the one to check at removal, also when the folder was
-            // removed and made again since an earlier write.
-            if track {
-                let dir = fs.dir_id(split(&resolved)?.0)?;
+            let dir = unrecord_unchanged(ctx.sys, record, pushed, r)?;
+            // The file was not there and lgp just wrote it, so the folder it
+            // wrote through is the one to check at removal, also when the folder
+            // was removed and made again since an earlier write. Taken from the
+            // write, not the path walked again: a folder swapped in meanwhile
+            // must not pass for it. A dry run gives none, and a recorded one stays.
+            if let (true, Some(dir)) = (track, dir) {
                 if let Some(w) = record.files.iter_mut().find(|w| w.path == resolved && w.created) {
-                    w.dir = dir;
+                    w.dir = Some(dir);
                 }
             }
             ctx.changes.push(format!("wrote {resolved}"));
@@ -1190,6 +1198,11 @@ mod tests {
         super::BEFORE_CHANGE_FOR_TESTS.with(|b| *b.borrow_mut() = Some(Box::new(f)));
     }
 
+    /// Runs `f` in the next [`put_file`] that writes a new file, right after the write.
+    fn after_write(f: impl FnOnce() + 'static) {
+        super::AFTER_WRITE_FOR_TESTS.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+    }
+
     fn recorded_files(h: &Harness) -> Vec<Written> {
         let st: Records<FileRecord> = h.state.cse_get("gpp-files").unwrap();
         st.items.values().flat_map(|r| r.record.files.clone()).collect()
@@ -1569,16 +1582,18 @@ mod tests {
     /// AC2: the admin replaced the folder lgp made with their own, holding
     /// their own file. Left so (or met by a refresh that finds the item's
     /// content there already, and so writes nothing), removing the item keeps
-    /// their file and folder, with the warning.
+    /// their file and folder, with the warning. Update leaves an existing
+    /// file's content alone; Replace compares it with the item's.
     #[test]
     fn ac2_a_folder_swapped_in_by_the_admin_keeps_their_file() {
-        for refresh_between in [false, true] {
+        for (action, refresh_between) in [("U", false), ("U", true), ("R", false), ("R", true)] {
+            let case = format!("{action}, refresh between: {refresh_between}");
             let mut h = Harness::new();
             serve(&h, &[("app.conf", "from gpo")]);
             std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
-            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", "U", RP, "")]));
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", action, RP, "")]));
             let r = h.run(&Files);
-            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{refresh_between}: {:?}", r.items);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{case}: {:?}", r.items);
             // Renamed, not deleted: their folder must not reuse the freed inode, or it would look like lgp's.
             std::fs::rename(h.sys.path("/srv/new/sub"), h.sys.path("/gone")).unwrap();
             let theirs = if refresh_between { "from gpo" } else { "theirs" };
@@ -1586,16 +1601,53 @@ mod tests {
             if refresh_between {
                 let r = h.run(&Files);
                 assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
-                assert!(r.changes.is_empty(), "nothing written: {:?}", r.changes);
+                assert!(r.changes.is_empty(), "{case}: nothing written: {:?}", r.changes);
             }
 
             h.gpo_dirs.clear();
             let r = h.run(&Files);
-            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{refresh_between}: {:?}", r.items);
-            assert_eq!(r.warnings.len(), 1, "{refresh_between}: {:?}", r.warnings);
-            assert!(r.warnings[0].contains("gone or was replaced"), "{refresh_between}: {:?}", r.warnings);
-            assert!(r.changes.is_empty(), "{refresh_between}: {:?}", r.changes);
-            assert_eq!(h.file("/srv/new/sub/app.conf").as_deref(), Some(theirs), "{refresh_between}");
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{case}: {:?}", r.items);
+            assert_eq!(r.warnings.len(), 1, "{case}: {:?}", r.warnings);
+            assert!(r.warnings[0].contains("gone or was replaced"), "{case}: {:?}", r.warnings);
+            assert!(r.changes.is_empty(), "{case}: {:?}", r.changes);
+            assert_eq!(h.file("/srv/new/sub/app.conf").as_deref(), Some(theirs), "{case}");
+        }
+    }
+
+    /// The folder lgp wrote a new file in is swapped right after the write,
+    /// before lgp records it: moved away, and a folder holding someone else's
+    /// app.conf takes its place then (replaced in the gap) or later (removed in
+    /// the gap). The record keeps the folder the write went through, so
+    /// removing the item warns and leaves their file.
+    #[test]
+    fn a_folder_swapped_right_after_the_write_keeps_their_file() {
+        for replaced_in_gap in [false, true] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", "U", RP, "")]));
+            let (sub, gone, theirs) = (h.sys.path("/srv/new/sub"), h.sys.path("/gone"), h.sys.path("/srv/new/sub/app.conf"));
+            after_write(move || {
+                // Renamed, not deleted: their folder must not reuse the freed inode, or it would look like lgp's.
+                std::fs::rename(&sub, gone).unwrap();
+                if replaced_in_gap {
+                    std::fs::create_dir(&sub).unwrap();
+                    std::fs::write(theirs, "theirs").unwrap();
+                }
+            });
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{replaced_in_gap}: {:?}", r.items);
+            if !replaced_in_gap {
+                h.put("/srv/new/sub/app.conf", "theirs");
+            }
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{replaced_in_gap}: {:?}", r.items);
+            assert_eq!(r.warnings.len(), 1, "{replaced_in_gap}: {:?}", r.warnings);
+            assert!(r.warnings[0].contains("gone or was replaced"), "{replaced_in_gap}: {:?}", r.warnings);
+            assert!(r.changes.is_empty(), "{replaced_in_gap}: {:?}", r.changes);
+            assert_eq!(h.file("/srv/new/sub/app.conf").as_deref(), Some("theirs"), "{replaced_in_gap}");
         }
     }
 
