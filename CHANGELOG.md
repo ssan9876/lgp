@@ -177,7 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backups**: a backup of a replaced file now takes the first of its names that no file,
   folder or link has and no Files or Shortcuts record names, also when that record's
   backup has gone missing, and is created new rather than written over a name. Names
-  that were free before are unchanged.
+  that were free before are unchanged. A record in a newer lgp's shape keeps every name
+  it holds, and a refresh reads the held names once however many backups it makes.
 - **`lgp result` shows an enum value the policy does not define as stored** (#172): when
   Registry.pol held such a value (only possible when another tool wrote it), `values_by_name`,
   `values`, `lgp result -v` and the HTML report showed the element's default, such as
