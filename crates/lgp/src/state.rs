@@ -705,7 +705,7 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
 /// Returns the name, which the record keeps: readers never rebuild it.
 fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String> {
     let recorded = |n: &str| state.files.values().any(|m| m.backup.as_deref() == Some(n));
-    create_backup(sys, path, backup_names(path), recorded, &f.content, restorable(f.mode))?.ok_or_else(|| backups_full(path))
+    create_backup(sys, path, backup_names(path)?, recorded, &f.content, restorable(f.mode))?.ok_or_else(|| backups_full(path))
 }
 
 /// Makes the backup of `path`, holding `content` with `mode`, at the first of
@@ -1326,13 +1326,13 @@ mod tests {
         let aside = format!("{kept}.2");
         assert!(err.contains(&format!("is in {aside}")), "{err}");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
-        assert!(!sys.path(backup_file("/etc/b.conf")).exists(), "moved, not copied");
+        assert!(!sys.path(backup_file("/etc/b.conf").unwrap()).exists(), "moved, not copied");
         assert_eq!(std::fs::metadata(sys.path(KEPT_DIR)).unwrap().mode() & 0o7777, 0o700);
 
         // The next sync that holds backs up what is there now; the copy set aside stays.
         std::fs::remove_dir_all(sys.path("/etc/.b.conf.lgp-tmp")).unwrap();
         sync_files(&sys, &mut st, "messages", &want, &mut Vec::new(), None).unwrap();
-        assert_eq!(std::fs::read_to_string(sys.path(backup_file("/etc/b.conf"))).unwrap(), "third\n");
+        assert_eq!(std::fs::read_to_string(sys.path(backup_file("/etc/b.conf").unwrap())).unwrap(), "third\n");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
 
         // No managed path's backup lands on a kept copy (re-review: the set-aside
@@ -1342,7 +1342,7 @@ mod tests {
             std::fs::write(sys.path(&d.path), "another\n").unwrap();
         }
         sync_files(&sys, &mut st, "other", &more, &mut Vec::new(), None).unwrap();
-        assert_eq!(std::fs::read_to_string(sys.path(backup_file("/etc/b.conf.kept.1"))).unwrap(), "another\n");
+        assert_eq!(std::fs::read_to_string(sys.path(backup_file("/etc/b.conf.kept.1").unwrap())).unwrap(), "another\n");
         assert_eq!(std::fs::read_to_string(sys.path(&kept)).unwrap(), "admin's\n");
         assert_eq!(std::fs::read_to_string(sys.path(format!("{kept}.1"))).unwrap(), "policy\n");
         assert_eq!(std::fs::read_to_string(sys.path(&aside)).unwrap(), "other\n");
@@ -1366,7 +1366,7 @@ mod tests {
         let mut st = State::default();
         let both = [DesiredFile::new("/etc/motd", "policy\n", 0o644), DesiredFile::new("/etc/issue", "x\n", 0o644)];
         sync_files(&sys, &mut st, "messages", &both, &mut Vec::new(), None).unwrap();
-        let saved = sys.path(backup_file("/etc/motd"));
+        let saved = sys.path(backup_file("/etc/motd").unwrap());
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original\n");
 
         let fail = || -> Result<()> { bail!("a later step failed") };
@@ -1374,7 +1374,7 @@ mod tests {
         let m = std::fs::metadata(sys.path("/etc/motd")).unwrap();
         assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n", "put back as the snapshot had it");
         assert_eq!(m.mode() & 0o7777, 0o644);
-        assert_eq!(st.files["/etc/motd"].backup.as_deref(), Some(backup_file("/etc/motd").as_str()));
+        assert_eq!(st.files["/etc/motd"].backup.as_deref(), Some(backup_file("/etc/motd").unwrap().as_str()));
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "original\n", "the backup its record names is still there");
 
         // A later release restores the original, and only then drops the backup.
@@ -1392,7 +1392,7 @@ mod tests {
         std::fs::write(sys.path("/etc/motd"), "original\n").unwrap();
         let both = [DesiredFile::new("/etc/motd", "policy\n", 0o644), DesiredFile::new("/etc/issue", "x\n", 0o644)];
         sync_files(sys, st, "messages", &both, &mut Vec::new(), None).unwrap();
-        std::fs::remove_file(sys.path(backup_file("/etc/motd"))).unwrap();
+        std::fs::remove_file(sys.path(backup_file("/etc/motd").unwrap())).unwrap();
         std::fs::set_permissions(sys.path("/etc/motd"), std::fs::Permissions::from_mode(0o664)).unwrap();
         both
     }
@@ -1450,7 +1450,7 @@ mod tests {
         let (_d, mut sys, _) = testing::sys();
         let mut st = State::default();
         let both = motd_with_its_backup_missing(&sys, &mut st);
-        std::os::unix::fs::symlink("/nowhere", sys.path(backup_file("/etc/motd"))).unwrap();
+        std::os::unix::fs::symlink("/nowhere", sys.path(backup_file("/etc/motd").unwrap())).unwrap();
         let motd = sys.path("/etc/motd");
         let before = std::fs::metadata(&motd).unwrap();
 
@@ -1538,7 +1538,7 @@ mod tests {
             .map(|p| DesiredFile::new(*p, "policy\n", 0o644))
             .collect();
         sync_files(&sys, &mut st, "messages", &all, &mut Vec::new(), None).unwrap();
-        std::fs::remove_file(sys.path(backup_file("/etc/issue"))).unwrap();
+        std::fs::remove_file(sys.path(backup_file("/etc/issue").unwrap())).unwrap();
         // In a folder lgp made: a dry run must not remove it, though it is empty.
         std::fs::remove_file(sys.path("/etc/gone/gone.conf")).unwrap();
         let keep = &all[4..];
@@ -1551,7 +1551,7 @@ mod tests {
             ["/etc/gone/gone.conf was already gone", "left /etc/issue as it is: its backup is missing", "restored original /etc/motd", "removed /etc/new.conf"];
         assert_eq!(dry, expected);
         assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "policy\n", "nothing written");
-        assert!(sys.path("/etc/new.conf").exists() && sys.path(backup_file("/etc/motd")).exists());
+        assert!(sys.path("/etc/new.conf").exists() && sys.path(backup_file("/etc/motd").unwrap()).exists());
         assert!(sys.path("/etc/gone").is_dir(), "a dry run removes no folder");
 
         let mut real = Vec::new();
@@ -1576,7 +1576,7 @@ mod tests {
         sync(&mut st, "a", &[]);
         assert_eq!(st.made_dirs.get("/etc/app/orig.conf"), Some(&vec!["/etc/app".to_owned()]), "orig.conf is the heir");
 
-        std::fs::remove_file(sys.path(backup_file("/etc/app/orig.conf"))).unwrap();
+        std::fs::remove_file(sys.path(backup_file("/etc/app/orig.conf").unwrap())).unwrap();
         sync(&mut st, "b", &[]);
         std::fs::remove_file(sys.path("/etc/app/orig.conf")).unwrap();
         sync(&mut st, "c", &[]);
@@ -1643,7 +1643,7 @@ mod tests {
             let mut st = State::default();
             let mut ch = Vec::new();
             sync_files(&sys, &mut st, "messages", &[DesiredFile::new("/etc/motd", "policy\n", 0o644)], &mut ch, None).unwrap();
-            let saved = sys.path(backup_file("/etc/motd"));
+            let saved = sys.path(backup_file("/etc/motd").unwrap());
             assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o7777, back, "{mode:o}: the backup");
             sync_files(&sys, &mut st, "messages", &[], &mut ch, None).unwrap();
             assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "original\n");
@@ -2048,13 +2048,13 @@ mod tests {
         for (first, second) in [("/etc/a/b", "/etc/a%b"), ("/etc/a%b", "/etc/a/b")] {
             let (_d, sys, _) = testing::sys();
             originals(&sys, &[first, second]);
-            assert_eq!(backup_file(first), backup_file(second), "the names collide");
+            assert_eq!(backup_file(first).unwrap(), backup_file(second).unwrap(), "the names collide");
             let mut st = State::default();
             sync_files(&sys, &mut st, "one", &[DesiredFile::new(first, "lgp one\n", 0o644)], &mut Vec::new(), None).unwrap();
             sync_files(&sys, &mut st, "two", &[DesiredFile::new(second, "lgp two\n", 0o644)], &mut Vec::new(), None).unwrap();
             let (b1, b2) = (recorded(&st, first), recorded(&st, second));
-            assert_eq!(b1, backup_file(first), "the first keeps the name lgp always used");
-            assert_eq!(b2, format!("{}~1", backup_file(second)));
+            assert_eq!(b1, backup_file(first).unwrap(), "the first keeps the name lgp always used");
+            assert_eq!(b2, format!("{}~1", backup_file(second).unwrap()));
             assert_eq!(holds(&sys, &b1), format!("original of {first}\n"));
             assert_eq!(holds(&sys, &b2), format!("original of {second}\n"));
 
@@ -2075,7 +2075,7 @@ mod tests {
             sync_files(&sys, &mut st, "one", &both, &mut Vec::new(), None).unwrap();
             assert_eq!(
                 (recorded(&st, "/etc/a/b"), recorded(&st, "/etc/a%b")),
-                (backup_file("/etc/a/b"), format!("{}~1", backup_file("/etc/a/b"))),
+                (backup_file("/etc/a/b").unwrap(), format!("{}~1", backup_file("/etc/a/b").unwrap())),
                 "dry run {dry_run}"
             );
         }
@@ -2091,11 +2091,11 @@ mod tests {
         std::fs::create_dir_all(sys.path("/etc/a")).unwrap();
         std::fs::write(sys.path("/etc/a/b"), "lgp one\n").unwrap();
         let mut st = State::default();
-        st.files.insert("/etc/a/b".into(), ManagedFile { owner: "one".into(), backup: Some(backup_file("/etc/a/b")), link: None });
-        assert!(!sys.path(backup_file("/etc/a/b")).exists());
+        st.files.insert("/etc/a/b".into(), ManagedFile { owner: "one".into(), backup: Some(backup_file("/etc/a/b").unwrap()), link: None });
+        assert!(!sys.path(backup_file("/etc/a/b").unwrap()).exists());
 
         sync_files(&sys, &mut st, "two", &[DesiredFile::new("/etc/a%b", "lgp two\n", 0o644)], &mut Vec::new(), None).unwrap();
-        assert_eq!(recorded(&st, "/etc/a%b"), format!("{}~1", backup_file("/etc/a%b")));
+        assert_eq!(recorded(&st, "/etc/a%b"), format!("{}~1", backup_file("/etc/a%b").unwrap()));
         let mut changes = Vec::new();
         sync_files(&sys, &mut st, "one", &[], &mut changes, None).unwrap();
         assert_eq!(changes, ["left /etc/a/b as it is: its backup is missing"]);
@@ -2105,7 +2105,7 @@ mod tests {
     }
 
     /// backup-name-collision AC3: a folder (the gpp backups' at
-    /// `backup_file("/gpp")`) or a link at the first name is passed over for
+    /// `backup_file("/gpp").unwrap()`) or a link at the first name is passed over for
     /// the next, and what it holds or points to is left as it is.
     #[test]
     fn backup_name_collision_ac3_a_folder_or_link_at_the_first_name_is_passed_over() {
@@ -2113,10 +2113,10 @@ mod tests {
         let gpp = crate::state_paths::gpp_backup("/etc/x", 0).unwrap();
         std::fs::create_dir_all(sys.path(&gpp).parent().unwrap()).unwrap();
         std::fs::write(sys.path(&gpp), "a preference's backup\n").unwrap();
-        assert_eq!(backup_file("/gpp"), std::path::Path::new(&gpp).parent().unwrap().to_str().unwrap(), "the gpp folder is /gpp's first name");
+        assert_eq!(backup_file("/gpp").unwrap(), std::path::Path::new(&gpp).parent().unwrap().to_str().unwrap(), "the gpp folder is /gpp's first name");
         originals(&sys, &["/gpp", "/etc/x"]);
         std::fs::write(sys.path("/etc/target"), "not lgp's\n").unwrap();
-        std::os::unix::fs::symlink(sys.path("/etc/target"), sys.path(backup_file("/etc/x"))).unwrap();
+        std::os::unix::fs::symlink(sys.path("/etc/target"), sys.path(backup_file("/etc/x").unwrap())).unwrap();
         let want = [DesiredFile::new("/gpp", "lgp\n", 0o644), DesiredFile::new("/etc/x", "lgp\n", 0o644)];
 
         // A dry run passes over them too, and makes no backup.
@@ -2124,7 +2124,7 @@ mod tests {
         let mut st = State::default();
         sync_files(&sys, &mut st, "one", &want, &mut Vec::new(), None).unwrap();
         for p in ["/gpp", "/etc/x"] {
-            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p)), "dry run");
+            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p).unwrap()), "dry run");
             assert!(!sys.path(recorded(&st, p)).exists(), "a dry run writes nothing");
         }
         sys.dry_run = false;
@@ -2132,7 +2132,7 @@ mod tests {
         let mut st = State::default();
         sync_files(&sys, &mut st, "one", &want, &mut Vec::new(), None).unwrap();
         for p in ["/gpp", "/etc/x"] {
-            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p)));
+            assert_eq!(recorded(&st, p), format!("{}~1", backup_file(p).unwrap()));
             assert_eq!(holds(&sys, &recorded(&st, p)), format!("original of {p}\n"));
         }
         assert_eq!(holds(&sys, &gpp), "a preference's backup\n");
@@ -2141,7 +2141,7 @@ mod tests {
         sync_files(&sys, &mut st, "one", &[], &mut Vec::new(), None).unwrap();
         assert_eq!((holds(&sys, "/gpp"), holds(&sys, "/etc/x")), ("original of /gpp\n".into(), "original of /etc/x\n".into()));
         assert_eq!(holds(&sys, &gpp), "a preference's backup\n");
-        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x").unwrap())).unwrap().file_type().is_symlink());
     }
 
     /// backup-name-collision (plan): when every backup name is taken the sync
@@ -2150,7 +2150,7 @@ mod tests {
     fn backup_name_collision_with_no_free_name_the_file_is_left_unmanaged() {
         let (_d, sys, _) = testing::sys();
         originals(&sys, &["/etc/x"]);
-        for name in crate::state_paths::backup_names("/etc/x") {
+        for name in crate::state_paths::backup_names("/etc/x").unwrap() {
             originals(&sys, &[&name]);
         }
         let mut st = State::default();
@@ -2158,7 +2158,7 @@ mod tests {
         assert!(err.contains("no free name for a backup of /etc/x"), "{err}");
         assert!(st.files.is_empty());
         assert_eq!(holds(&sys, "/etc/x"), "original of /etc/x\n");
-        assert_eq!(holds(&sys, &backup_file("/etc/x")), format!("original of {}\n", backup_file("/etc/x")), "no backup replaced");
+        assert_eq!(holds(&sys, &backup_file("/etc/x").unwrap()), format!("original of {}\n", backup_file("/etc/x").unwrap()), "no backup replaced");
     }
 
     /// backup-name-collision review: a file or a dangling link where the
@@ -2225,7 +2225,7 @@ mod tests {
         let mut st = State::default();
         let err = format!("{:#}", sync_files(&sys, &mut st, "one", &[DesiredFile::new("/etc/x", "lgp\n", 0o644)], &mut Vec::new(), None).unwrap_err());
         assert!(err.contains("cannot write the backup of /etc/x"), "{err}");
-        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x"))).is_err(), "the partial backup is removed");
+        assert!(std::fs::symlink_metadata(sys.path(backup_file("/etc/x").unwrap())).is_err(), "the partial backup is removed");
         assert!(st.files.is_empty());
         assert_eq!(std::fs::read(sys.path("/etc/x")).unwrap(), vec![b'x'; 8192]);
         println!("{PARTIAL_BACKUP_CHECKED}");

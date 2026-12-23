@@ -523,17 +523,31 @@ fn operand_end(code: &str, start: usize) -> usize {
     last
 }
 
-/// Whether `c` may be part of a file name: a value next to one in a format
-/// string is glued to other name text, so the string is a derived path.
+/// Whether `c`, next to a placeholder in a format string, leaves its value a
+/// word of a message rather than part of a name: whitespace (an escape counts
+/// as a space), a quote (`"`, `'`, `` ` ``), a bracket (`(`, `)`, `[`, `]`,
+/// `{{`, `}}`, `<`, `>`), `,`, `;`, `!`, `?` or `=` (`path={}`). A `:` and a
+/// `.` are weighed apart ([`placeholders`]); any other character glues the
+/// value to other text (`{}.prev`, `{}#{}`, `{}~1`).
+fn message_char(c: char) -> bool {
+    c.is_whitespace() || "\"'`()[]{}<>,;!?=".contains(c)
+}
+
+/// Whether `c` may be part of a file name: a `:` between one and a
+/// placeholder glues them (`FILE:{}`).
 fn name_char(c: char) -> bool {
     c.is_alphanumeric() || "._-~%/@+".contains(c)
 }
 
 /// The placeholders of the format string literal `lit` (its source text,
 /// quotes included): each one's argument (`""` for the next one, an index or
-/// a name), its byte offset in `lit`, and whether it is glued: right next to
-/// a [`name_char`] or another placeholder. An escape counts as no name
-/// character.
+/// a name), its byte offset in `lit`, and whether it is glued, on either
+/// side: right next to another placeholder or to a character that is not a
+/// [`message_char`], but for these. A `:` glues it only when a [`name_char`]
+/// is on the `:`'s other side (`FILE:{}`, `{}:x`), not a space, the end or
+/// another placeholder (`"in {}: ..."`, `"{}:{}: {}"`). A `.` after it glues
+/// it unless a space, an escape or the end of the string follows (`"... in
+/// {}."`); one before it always does.
 fn placeholders(lit: &str) -> Vec<(String, usize, bool)> {
     enum Part {
         Char(char),
@@ -559,19 +573,23 @@ fn placeholders(lit: &str) -> Vec<(String, usize, bool)> {
             c => parts.push(Part::Char(c)),
         }
     }
-    let glue = |p: Option<&Part>| match p {
-        Some(Part::Char(c)) => name_char(*c),
+    let name = |p: Option<&Part>| matches!(p, Some(Part::Char(c)) if name_char(*c));
+    // Whether the part next to a placeholder glues it; `beyond` is the part
+    // past that one, on the side away from the placeholder.
+    let glue = |next: Option<&Part>, beyond: Option<&Part>, after: bool| match next {
+        Some(Part::Char(':')) => name(beyond),
+        // A `.` that ends the string or comes before a space or an escape
+        // ends a sentence ("... in {}."), not a name.
+        Some(Part::Char('.')) if after => beyond.is_some() && !matches!(beyond, Some(Part::Char(c)) if c.is_whitespace()),
+        Some(Part::Char(c)) => !message_char(*c),
         Some(Part::Arg(..)) => true,
         None => false,
     };
-    // A `.` that ends the string or comes before a space or an escape ends a
-    // sentence ("... in {}."), not a name.
-    let period = |k: usize| matches!(parts.get(k), Some(Part::Char('.'))) && matches!(parts.get(k + 1), None | Some(Part::Char(' ' | '\t' | '\n')));
     (0..parts.len())
         .filter_map(|k| match &parts[k] {
             Part::Arg(arg, i) => {
-                let after = !period(k + 1) && glue(parts.get(k + 1));
-                Some((arg.clone(), *i, glue(k.checked_sub(1).and_then(|k| parts.get(k))) || after))
+                let before = k.checked_sub(1).is_some_and(|b| glue(parts.get(b), b.checked_sub(1).and_then(|b| parts.get(b)), false));
+                Some((arg.clone(), *i, before || glue(parts.get(k + 1), parts.get(k + 2), true)))
             }
             Part::Char(_) => None,
         })
@@ -592,34 +610,103 @@ fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, 
     };
     let lit_at = text[args[fmt].0..].find(literal).map_or(0, |i| args[fmt].0 + i);
     let rest = &args[fmt + 1..];
-    let named = |name: &str| {
-        rest.iter()
-            .find(|&&(a, b)| code[a..b].trim_start().strip_prefix(name).is_some_and(|r| r.trim_start().starts_with('=') && !r.trim_start().starts_with("==")))
-    };
     let mut next = 0;
     let mut at = Vec::new();
     for (arg, i, glued) in placeholders(literal) {
-        let target = if arg.is_empty() {
-            next += 1;
-            rest.get(next - 1)
-        } else if let Ok(n) = arg.parse::<usize>() {
-            rest.get(n)
-        } else if let Some(r) = named(&arg) {
-            Some(r)
-        } else {
-            // A name the string captures.
-            if glued && words.contains(&arg) {
-                at.push(lit_at + i);
-            }
+        let n = next;
+        next += usize::from(arg.is_empty());
+        if !glued {
             continue;
-        };
-        if let (true, Some(&(a, b))) = (glued, target) {
-            // A named argument's value follows its `name =`.
-            let a = if arg.is_empty() || arg.parse::<usize>().is_ok() { a } else { code[a..b].find('=').map_or(a, |e| a + e + 1) };
-            at.extend(value_at(text, code, a, b, words));
+        }
+        match placeholder_arg(code, rest, &arg, n) {
+            Some((a, b)) => at.extend(value_at(text, code, a, b, words)),
+            // A name the string captures.
+            None if words.contains(&arg) => at.push(lit_at + i),
+            None => {}
         }
     }
     at.into_iter().min()
+}
+
+/// The byte range, in `code`, of the value the placeholder `arg` (as
+/// [`placeholders`] gives it; the `n`th `{}` of its string) takes among
+/// `rest`, the arguments after the format string: a named argument's after
+/// its `name =`. `None` when there is none, as for a name the string captures.
+fn placeholder_arg(code: &str, rest: &[(usize, usize)], arg: &str, n: usize) -> Option<(usize, usize)> {
+    if arg.is_empty() {
+        return rest.get(n).copied();
+    }
+    if let Ok(i) = arg.parse::<usize>() {
+        return rest.get(i).copied();
+    }
+    rest.iter().find_map(|&(a, b)| {
+        let value = code[a..b].trim_start().strip_prefix(arg)?.trim_start().strip_prefix('=').filter(|r| !r.starts_with('='))?;
+        Some((b - value.len(), b))
+    })
+}
+
+/// The macros whose string is what their arguments make: when one is the
+/// left operand of a `+`, what the `+` adds is glued to the end of its string
+/// (`format!("{}", STATE_FILE) + ".bak"`).
+const FORMAT_MACROS: &[&str] = &["format", "format_args"];
+
+/// Where, when the operand `code[from..to]` (in `text`, and in `code`, its
+/// [`code_only`]) is one call of a [`FORMAT_MACROS`] macro (`&` and a path
+/// such as `std::` before it; in `String::from(..)` or before `.to_owned()`
+/// or `.to_string()`, which hand it on), and `added` is what the `+` after it
+/// adds (`None` when that is not a string literal), the `+` glues one of
+/// `words` to other text: the placeholder that ends the format string takes
+/// it, as an argument where [`value_at`] finds it or as a name the string
+/// captures (`format!("{STATE_FILE}") + ".bak"`), and `added` glues to that
+/// placeholder as text in the string would (so `+ ": "` and `+ "\n"` do not).
+/// Every argument counts when the format string is not a literal.
+fn formatted_at(text: &str, code: &str, from: usize, to: usize, words: &[String], added: Option<&str>) -> Option<usize> {
+    let (mut from, mut to) = (from, to);
+    loop {
+        from += code[from..to].len() - code[from..to].trim_start_matches(|c: char| c.is_whitespace() || c == '&').len();
+        to = from + code[from..to].trim_end().len();
+        let e = &code[from..to];
+        if let Some(inner) = [".to_owned()", ".to_string()"].iter().find_map(|m| e.strip_suffix(m)) {
+            to = from + inner.len();
+        } else if e.starts_with("String::from(") && closing(code, from + 12) + 1 == to {
+            (from, to) = (from + 13, to - 1);
+        } else {
+            break;
+        }
+    }
+    let bang = code[from..to].find('!')? + from;
+    let name = &code[from..bang];
+    if !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') || !FORMAT_MACROS.contains(&name.rsplit("::").next().unwrap_or_default()) {
+        return None;
+    }
+    let open = bang + 1 + (code[bang + 1..].len() - code[bang + 1..].trim_start().len());
+    if !code[open..].starts_with(['(', '[', '{']) || closing(code, open) + 1 != to {
+        return None;
+    }
+    let args = split_top(code, open + 1, closing(code, open));
+    let literal = args.first().map(|&(a, b)| text[a..b].trim()).filter(|t| t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#"));
+    let Some(literal) = literal else {
+        return args.iter().filter_map(|&(a, b)| value_at(text, code, a, b, words)).min();
+    };
+    let lit_at = text[args[0].0..].find(literal).map_or(0, |i| args[0].0 + i);
+    let close = literal.rfind('"')?;
+    let all = placeholders(literal);
+    let (arg, i, _) = all.last().filter(|(_, i, _)| literal[*i..].find('}').is_some_and(|e| i + e + 1 == close))?;
+    let glued = match added {
+        Some(add) => {
+            let joined = format!("{}{}", &literal[..close], &add[add.find('"')? + 1..]);
+            placeholders(&joined).iter().find(|(_, j, _)| j == i).is_some_and(|(_, _, g)| *g)
+        }
+        None => true,
+    };
+    if !glued {
+        return None;
+    }
+    let n = all.iter().filter(|(a, _, _)| a.is_empty()).count() - usize::from(arg.is_empty());
+    match placeholder_arg(code, &args[1..], arg, n) {
+        Some((a, b)) => value_at(text, code, a, b, words),
+        None => words.contains(arg).then_some(lit_at + i),
+    }
 }
 
 /// The lines of non-test code under `src` (as [`state_paths_outside_their_module`]
@@ -628,7 +715,8 @@ fn glued_in_macro(text: &str, code: &str, mac: &str, open: usize, close: usize, 
 /// text by one of [`DERIVING_MACROS`] ([`glued_in_macro`]: `{}.prev`, not a
 /// message's `in {}: ...`), or an item that is the receiver or an argument
 /// of one of [`DERIVING_CALLS`], or either side of a `+` ([`value_at`] says
-/// when it is the value, not passed along). As `file:line: text`, at the item.
+/// when it is the value, not passed along), or in a [`FORMAT_MACROS`] call on
+/// the left of one ([`formatted_at`]). As `file:line: text`, at the item.
 fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec<String> {
     let mut files = Vec::new();
     rust_files(src, &mut files);
@@ -690,7 +778,11 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
             let (from, to) = (operand_start(&code, i), operand_end(&code, i + 1));
             let right = i + 1 + (code[i + 1..=to].len() - code[i + 1..=to].trim_start_matches(|c: char| c == '=' || c.is_whitespace()).len());
             if !arithmetic(&code[from..i], &code[right..=to]) {
-                at.extend(value(from, i).into_iter().chain(value(right, to + 1)).min());
+                // What the `+` adds, when it is a string literal.
+                let j = i + 1 + (text[i + 1..].len() - text[i + 1..].trim_start().len());
+                let added = (j < text.len() && text[j..].starts_with(['"', 'r'])).then(|| token_end(&text, j)).flatten().map(|e| &text[j..=e]);
+                let formatted = formatted_at(&text, &code, from, i, &words, added);
+                at.extend(value(from, i).into_iter().chain(formatted).chain(value(right, to + 1)).min());
             }
         }
         let lines: Vec<&str> = text.lines().collect();
@@ -709,7 +801,9 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
 /// where [`crate::state_paths::DOCUMENTED`] lists it. A plain search, so no
 /// form of a macro, a join or a format string elsewhere escapes it. Issue
 /// #175: so is every path derived from one it builds (a suffix, a name next
-/// to it or in it).
+/// to it or in it). REV-state-paths-derived-1 AC3 (#195): the tree passes
+/// with the wider glue rule and `format!` on the left of `+`, with no allow
+/// entry.
 #[test]
 fn compat_doc_state_paths_are_built_in_one_place() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -734,9 +828,12 @@ fn compat_doc_state_paths_are_built_in_one_place() {
 /// REV-state-paths-1 AC1: each way of deriving a path from a state_paths.rs
 /// item is found outside the module, the reviewer's probe of issue #175 first;
 /// using an item as it is, test code and the module itself are not.
+/// REV-state-paths-derived-1 (#195) AC1: `FILE:{}` and `#`-glued names are
+/// found; AC2: so is `format!(..)` on the left of a `+`; AC3: a message's
+/// punctuation is not.
 #[test]
 fn compat_doc_state_paths_derived_are_found() {
-    let items: Vec<String> = ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file"].map(String::from).to_vec();
+    let items: Vec<String> = ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file", "WATCH_CCACHE"].map(String::from).to_vec();
     let dir = std::env::temp_dir().join(format!("lgp-state-paths-derived-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("cse")).unwrap();
@@ -774,12 +871,30 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let p = Path::join(Path::new(STATE_FILE), \"x\");",
         "    let p = PathBuf::from_iter([STATE_FILE, \"x\"]);",
         "    let p = format!(\"{}.bak \", STATE_FILE);",
+        // REV-state-paths-derived-1 AC1 (#195): ad/mod.rs's ccache name before
+        // #175, and other separators that glue a placeholder ...
+        "    let ccache = format!(\"FILE:{}\", sys.path(WATCH_CCACHE).display());",
+        "    let p = format!(\"{}#{}\", STATE_FILE, n);",
+        "    let p = format!(\"#{}\", rsop_file(key)?);",
+        "    let p = format!(\"see FILE:{STATE_FILE}\");",
+        "    let p = format!(\"{}:x\", dir.manifest_file());",
+        // ... and, AC2, a format! on the left of a `+`, the argument or capture
+        // that ends its string, also handed on by `.to_owned()`, `.to_string()`
+        // or `String::from`, and glued to what is added or to a value.
+        "    let p = format!(\"{}\", STATE_FILE) + \".bak\";",
+        "    let p = format!(\"{STATE_FILE}\") + \".bak\";",
+        "    let p = std::format!(\"{f}\", f = rsop_file(key)?) + \".prev\";",
+        "    let p = format!(\"in {}\", STATE_FILE)\n        + \".bak\";",
+        "    let p = format!(\"{}\", STATE_FILE).to_owned() + \".bak\";",
+        "    let p = format!(\"{STATE_FILE}\").to_string() + \"~1\";",
+        "    let p = String::from(format!(\"{}\", rsop_file(key)?)) + \".prev\";",
+        "    let p = format!(\"{}\", STATE_FILE) + &suffix;",
     ];
     let mut source = String::from("use crate::state_paths::{rsop_file as file, STATE_FILE};\nfn f() {\n");
     let mut want = Vec::new();
     for d in derived {
         let line = source.lines().count() + 1;
-        let text = d.lines().find(|l| ["STATE_FILE", "rsop_file", "manifest_file", "file("].iter().any(|w| l.contains(w))).unwrap().trim();
+        let text = d.lines().find(|l| ["STATE_FILE", "rsop_file", "manifest_file", "file(", "WATCH_CCACHE"].iter().any(|w| l.contains(w))).unwrap().trim();
         assert!(d.lines().filter(|l| l.trim() == text).count() == 1);
         want.push(format!("cse/new.rs:{}: {text}", line + d.lines().position(|l| l.trim() == text).unwrap()));
         source.push_str(d);
@@ -817,6 +932,19 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let r = thread::spawn(move || load(STATE_FILE)).join();\n",
         "    let m = format!(\"{}.bak\", load(STATE_FILE));\n",
         "    let m = msg + &describe(STATE_FILE);\n",
+        // AC3 (#195): a message's punctuation is no glue, nor is a format! on the right of a `+`.
+        "    let m = format!(\"in {STATE_FILE}:\\n{}\", e);\n",
+        "    let m = format!(\"({STATE_FILE}) '{}', `{}`; [{}]! {{{}}}?\", WATCH_CCACHE, STATE_FILE, rsop_file(key)?, STATE_FILE);\n",
+        "    let m = format!(\"\\\"{}\\\": {}, {}\", STATE_FILE, a, b);\n",
+        "    let m = msg + &format!(\"in {}\", STATE_FILE);\n",
+        "    let m = format!(\"{}\", a) + &format!(\"{STATE_FILE} is gone\");\n",
+        "    let m = format!(\"{}:{}: {}\", STATE_FILE, line, why);\n",
+        "    let m = format!(\"<{}> path={} {}={}\", STATE_FILE, rsop_file(key)?, STATE_FILE, v);\n",
+        // A `+` after a message adds to its last word, not to a path in it.
+        "    let m = format!(\"in {STATE_FILE}: {e}\") + \"\\n\";\n",
+        "    let m = format!(\"{}: {}\", STATE_FILE, e) + \"; retry\";\n",
+        "    let m = format!(\"cannot read {}\", STATE_FILE) + \": \" + e;\n",
+        "    let m = format!(\"{file}\", file = x) + \".bak\";\n",
         "}\n#[cfg(test)]\nmod tests {\n    const T: &str = format!(\"{}.t\", STATE_FILE);\n}\n",
     ));
     std::fs::write(dir.join("cse/new.rs"), &source).unwrap();
