@@ -145,6 +145,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning names the user. Every path lgp derives under `/var/lib/lgp` is now built in one
   place, which a test holds to docs/COMPATIBILITY.md section 5; that section now says
   that a crash can leave a temporary dot-file there, safe to delete.
+- **Backups stay in the backup folder** (#195): the names of a managed file's backup and
+  kept copies are refused for a path that is no file name (`/`, `/.`, `/..`), which would
+  have named the backup folder itself or its parent; lgp then does not take the path over.
+  No policy writes such a path today, and other names are unchanged. The test that keeps
+  derived paths in one place now also finds `FILE:{}`-style names and `format!(..) + ".."`.
 - **A managed path that was a link goes back as the link** (#171): Fedora's
   `/etc/issue -> ../usr/lib/issue` stayed a regular file holding the vendor text after
   the banner policy was removed, or after a sync that wrote it failed, so package updates
