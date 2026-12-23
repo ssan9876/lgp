@@ -552,7 +552,8 @@ fn save_record(sys: &Sys, st: &mut State, js: &JoinState) -> Result<()> {
 }
 
 /// The keytab, SSSD, /etc/hosts line and authselect profile as they were before
-/// the first attempt, and the PAM files it added lgp's lines to. A failed attempt
+/// the first attempt, the PAM files it added lgp's lines to, and the computer
+/// account an attempt made (still in the domain, for leave to name). A failed attempt
 /// (or the package install) may have changed them all; measured again, leave
 /// would keep the computer account's key, SSSD and lgp's PAM lines as the
 /// computer's own, and select a local authselect profile instead of the
