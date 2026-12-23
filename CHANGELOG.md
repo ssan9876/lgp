@@ -126,6 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **After a join stopped past `adcli join`, `lgp leave` said it most likely made no
+  computer account** (#198): on a computer with a keytab from before the join, a join
+  stopped by Ctrl-C right after `adcli join` said its account was in the domain, but the
+  leave that followed said nothing of it, or with `-U` that the join most likely made
+  none. A join that failed there was left the same way, without the line. Join now records the account in its record as soon as `adcli join`
+  succeeds, and the leave of that failed join warns that the account may still be in the
+  domain, naming it and its domain (with `-U` it then fails, exit 1, as for a join that
+  wrote the keytab).
 - **An enum value the policy does not define is no longer applied without a warning**
   (#193): SSH root login, the firewall's inbound default and the automatic-updates reboot
   setting applied their default (`PermitRootLogin no`, `policy drop`, no restart) for such
@@ -472,7 +480,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (if systemctl cannot start it, a warning names the error; otherwise `systemctl status
   lgp.service` shows how it went); stopped after its record is saved, `lgp leave` undoes the join; stopped
   before, only packages and `join-before.json` were written. Leave stops only once,
-  before it puts back PAM, SSSD and join's files, and `lgp leave` run again finishes it.
+  before it puts back PAM, SSSD and join's files, and the command its line names (`lgp
+  leave` with the `-U`, `--keep-policy` and `--password-stdin` given, #184 below) finishes it.
   With no stop point left (the first refresh, leave putting things back, a failed join's
   leave), lgp says it cannot stop now and exits with the command's own result. A second
   Ctrl-C changes nothing. The commands lgp runs never get the terminal's Ctrl-C (each

@@ -136,10 +136,9 @@ fn leave_after_a_join_failed_installing_the_binary_puts_hosts_and_krb5_back() {
     let (left, out) = leave_text(&sys, &REVERT);
     left.unwrap();
     assert!(out.contains("    /etc/hosts: put back `127.0.1.1 lgp-ubu24 lgp-ubu24`\n"), "{out}");
-    // Join's files are recorded only after `adcli join` succeeded: the account
-    // may be in the domain, though the fake adcli wrote no keytab.
-    let warning = ACCOUNT_WARNING.replace("LGP-UBU24", "<computer name>");
-    assert!(out.contains(&warning), "{out}");
+    // Join recorded the account once `adcli join` succeeded: leave names it,
+    // though the fake adcli wrote no keytab (#198).
+    assert!(out.contains(ACCOUNT_WARNING), "{out}");
     assert_eq!(out.matches("warning").count(), 1, "{out}");
     assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
     assert_undone(&sys, &out);

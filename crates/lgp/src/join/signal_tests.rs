@@ -389,8 +389,8 @@ fn sigint_ac4_alone() {
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with("This computer is not joined to a domain: putting back what a failed `lgp join` changed\n"), "{out}");
         // #184 AC3: as the stop line said, the account is left, and leave says so
-        // (its name comes from the keytab, which the fake adcli does not write).
-        assert!(out.contains("may still be in corp.example.com, and without lgp.toml leave cannot delete it"), "{out}");
+        // (#198: naming it from join's record; the fake adcli writes no keytab).
+        assert!(out.contains("account LGP-UBU24 may still be in corp.example.com, and without lgp.toml leave cannot delete it"), "{out}");
         assert_eq!(read(&sys, HOSTS), CLOUD_HOSTS.as_bytes());
         assert_eq!(read(&sys, "/etc/krb5.conf"), OWN_KRB5.as_bytes());
         assert!(!sys.exists("/etc/sssd/sssd.conf") && !sys.exists(PENDING_BEFORE) && !sys.exists(STATE_FILE));
@@ -589,8 +589,11 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",
         // systemctl-time-limits AC3.
-        "every `systemctl` call lgp runs: 300 s (enabling and restarting SSSD, reloading systemd, enabling and starting `lgp.service`, and those of the Group Policy revert)",
-        "stopping `lgp.service` and `lgp-scripts.service`, whose stop runs the shutdown scripts for up to the unit's 15 minutes: 35 minutes",
+        // #198 AC4: each limit for the step it belongs to.
+        "every `systemctl` call lgp runs: 300 s (enabling and restarting SSSD, reloading systemd, enabling and starting `lgp.service`, \
+         leave's first `systemctl stop lgp.service`, and those of the Group Policy revert)",
+        "except: leave's later `systemctl disable --now lgp.service lgp-scripts.service`, whose stop runs the shutdown scripts for up to \
+         the unit's 15 minutes: 35 minutes (2100 s)",
         "the first refresh's start of `lgp.service`: 30 minutes",
         "A `systemctl` call that takes longer is stopped and counts as failed, as any failed call of that step would",
         "keeps `/var/lib/lgp/scripts` and says so",
@@ -618,6 +621,8 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "It now asks before its first change, at the terminal or with `--password-stdin`; a dropped terminal after that does not stop join",
         // #184.
         "The stop line now names the command that finishes the leave, with the `-U`, `--keep-policy` and `--password-stdin` given",
+        // #198 AC4: the earlier entry agrees with #184's.
+        "and the command its line names (`lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` given, #184 below) finishes it",
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG entry does not say {said:?}");
     }
@@ -632,7 +637,14 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG does not say {said:?}");
     }
-    for gone in ["no time limit", "`systemctl` has none of lgp's", "each `systemctl` call: 120 s"] {
+    for gone in [
+        "no time limit",
+        "`systemctl` has none of lgp's",
+        "each `systemctl` call: 120 s",
+        // #198 AC4: the 35 minutes are not the first stop's, and a plain rerun does not finish a leave asked to delete the account.
+        "stopping `lgp.service` and `lgp-scripts.service`, whose stop",
+        "`lgp leave` run again finishes it",
+    ] {
         assert!(!section3.contains(gone) && !unreleased.contains(gone), "{gone:?}");
     }
     assert_eq!((crate::sys::SYSTEMCTL_SECS, SCRIPTS_STOP_SECS, FIRST_REFRESH_SECS), (300, 35 * 60, 1800), "the docs say 300 s, 35 and 30 minutes");
@@ -1006,4 +1018,204 @@ fn systemctl_scripts_stop_limit_is_above_the_units_stop_timeout() {
         None => value.trim_end_matches('s').parse().unwrap(),
     };
     assert!(SCRIPTS_STOP_SECS > 2 * unit_secs, "{SCRIPTS_STOP_SECS} s is not above twice TimeoutStopSec={value}");
+}
+
+/// #198: the warning of a failed join's leave, naming the account join made.
+const ACCOUNT_WARNING: &str = "    warning: the failed join's computer account LGP-UBU24 may still be in corp.example.com, and without lgp.toml leave cannot \
+                               delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com LGP-UBU24`, or `Remove-ADComputer LGP-UBU24` on Windows\n";
+/// #198: what `-U` says after a failed join that made no account.
+const MADE_NONE: &str = "    warning: -U: no computer account was deleted: without lgp.toml leave deletes none, and the failed join stopped at \
+                         `adcli join` or before, so it most likely made none\n";
+/// A keytab the computer had before join.
+const OWN_KEYTAB: &[u8] = b"the computer's own key";
+
+fn delete_as_admin() -> LeaveArgs {
+    LeaveArgs { user: Some("admin".into()), password_stdin: false, keep_policy: false }
+}
+
+/// #198 AC1, the review's probe: a computer with a keytab of its own before the
+/// join; Ctrl-C while `adcli join` runs (which adds the account's key to it), so
+/// join stops at its next check, before it writes any of its files. Join's stop
+/// line says the account is in the domain, and the leave that follows (plain and
+/// `-U admin`) agrees: it warns that the account may still be there, naming it
+/// and its domain, and never says the join most likely made none. `-U` then
+/// fails (exit 1), as for a join that wrote the keytab.
+#[test]
+fn rev198_ac1_leave_after_a_join_stopped_past_adcli_warns_of_the_account() {
+    let out = alone("rev198_ac1_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by rev198_ac1_leave_after_a_join_stopped_past_adcli_warns_of_the_account"]
+fn rev198_ac1_alone() {
+    if !in_alone() {
+        return;
+    }
+    for leave_args in [REVERT, delete_as_admin()] {
+        let (_d, sys, fake) = joinable();
+        sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+        let keytab = sys.path("/etc/krb5.keytab");
+        fake.on_run("adcli join", move || {
+            std::fs::write(&keytab, b"the computer's own key and the account's").unwrap();
+            raise(libc::SIGINT);
+        });
+        let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+        assert_eq!(format!("{err:#}"), format!("stopped by Ctrl-C (SIGINT) between two steps: {AFTER_ADCLI}"));
+        assert!(!sys.exists("/etc/sssd/sssd.conf") && read(&sys, "/etc/krb5.conf") == OWN_KRB5.as_bytes(), "join wrote its files");
+        let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
+        assert_eq!(js.account, Some(JoinedAccount { computer: "LGP-UBU24".into(), realm: "CORP.EXAMPLE.COM".into() }));
+        assert!(js.keytab_existed, "{js:?}");
+
+        let joined = fake.commands().len();
+        let mut out = Vec::new();
+        let left = leave(&sys, &leave_args, &mut out);
+        let out = String::from_utf8(out).unwrap();
+        let user = leave_args.user.as_deref().unwrap_or("none");
+        assert!(out.contains(ACCOUNT_WARNING), "-U {user}: {out}");
+        for wrong in ["most likely made none", "<computer name>", "<domain>"] {
+            assert!(!out.contains(wrong), "-U {user}: {wrong:?} in {out}");
+        }
+        assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
+        match leave_args.user {
+            None => left.unwrap(),
+            Some(_) => assert_eq!(
+                format!("{:#}", left.unwrap_err()),
+                "the computer account LGP-UBU24 was not deleted from corp.example.com: lgp leave cannot delete it after a failed join; \
+                 delete it by hand (see the warning above)"
+            ),
+        }
+        assert!(!fake.commands()[joined..].iter().any(|c| c.starts_with("adcli")), "{:?}", fake.commands());
+        // The keytab was there before join: leave keeps it.
+        assert_eq!(read(&sys, "/etc/krb5.keytab"), b"the computer's own key and the account's");
+        assert!(!sys.exists(STATE_FILE) && !sys.exists(PENDING_BEFORE));
+    }
+    println!("{CHECKED}");
+}
+
+/// #198 AC1, review: a retry keeps the account an earlier attempt made. The
+/// first attempt (a keytab from before it) stops right after `adcli join` with
+/// the account recorded; a retry with the same name fails at `adcli join`,
+/// writing no file. Leave still warns of the account and names it.
+#[test]
+fn rev198_ac1_a_retry_keeps_the_account_an_earlier_attempt_made() {
+    let out = alone("rev198_ac1_retry_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by rev198_ac1_a_retry_keeps_the_account_an_earlier_attempt_made"]
+fn rev198_ac1_retry_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+    fake.on_run("adcli join", || raise(libc::SIGINT));
+    let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    assert_eq!(format!("{err:#}"), format!("stopped by Ctrl-C (SIGINT) between two steps: {AFTER_ADCLI}"));
+    fake.hooks.lock().unwrap().clear();
+    fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("adcli could not join the domain"), "{err}");
+    let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
+    assert_eq!(js.account, Some(JoinedAccount { computer: "LGP-UBU24".into(), realm: "CORP.EXAMPLE.COM".into() }));
+    let mut out = Vec::new();
+    leave(&sys, &REVERT, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(ACCOUNT_WARNING), "{out}");
+    assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
+    println!("{CHECKED}");
+}
+
+/// #198 AC2: a join stopped before `adcli join` made the account says nothing
+/// of one. Ctrl-C at the package install stops join before its record: leave,
+/// `-U` or not, says the computer is not joined, as before, and warns of no
+/// account.
+#[test]
+fn rev198_ac2_a_join_stopped_at_the_install_leaves_no_account_warning() {
+    let out = alone("rev198_ac2_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by rev198_ac2_a_join_stopped_at_the_install_leaves_no_account_warning"]
+fn rev198_ac2_alone() {
+    if !in_alone() {
+        return;
+    }
+    for leave_args in [REVERT, delete_as_admin()] {
+        let (_d, sys, fake) = joinable();
+        sys.write_file("/etc/os-release", UBUNTU.as_bytes(), 0o644).unwrap();
+        sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+        fake.on_run("apt-get install", || raise(libc::SIGINT));
+        let err = join(&sys, &JoinArgs { no_install: false, ..args() }, &mut std::io::sink()).unwrap_err();
+        assert!(format!("{err:#}").ends_with(JOIN_NOT_YET), "{err:#}");
+        let mut out = Vec::new();
+        let err = format!("{:#}", leave(&sys, &leave_args, &mut out).unwrap_err());
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(err, "this computer is not joined to a domain (run `lgp join <domain>` first)");
+        assert!(!out.contains("account"), "{out}");
+        assert!(!fake.ran("adcli join") && !fake.ran("adcli delete-computer"), "{:?}", fake.commands());
+    }
+    println!("{CHECKED}");
+}
+
+/// #198 AC2: with join's record saved (a keytab from before it) and `adcli join`
+/// failing, no account was made: join records none, and its leave gives the
+/// `-U` message as before, with no account warning, exit 0.
+#[test]
+fn rev198_ac2_a_join_that_failed_at_adcli_records_no_account_and_leave_says_so() {
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+    fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("adcli could not join the domain"), "{err}");
+    assert_eq!(State::load(&sys).unwrap().cse_get::<JoinState>(OWNER).unwrap().account, None);
+    let mut out = Vec::new();
+    leave(&sys, &delete_as_admin(), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(MADE_NONE), "{out}");
+    assert!(!out.contains("may still be in"), "{out}");
+    assert!(out.ends_with("Put back what the failed join changed.\n"), "{out}");
+    assert_eq!(read(&sys, "/etc/krb5.keytab"), OWN_KEYTAB);
+}
+
+/// #198 AC3: join's record as main wrote it before #198 (no `account`) still
+/// reads, and its leave says what it said then. A record with no account is
+/// written as main wrote it, field for field. Main's record of a join that
+/// failed past `adcli join` (join's files recorded) gets the warning, with the
+/// name from the keytab, here a placeholder (the computer's own keytab has no
+/// account of the domain); one of a join that failed at `adcli join`, the `-U`
+/// message.
+#[test]
+fn rev198_ac3_a_record_written_before_the_account_field_reads_and_leaves_as_before() {
+    // Failed at adcli: the record has main's fields and no other.
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+    fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
+    join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    let st = State::load(&sys).unwrap();
+    let mut fields: Vec<&String> = st.cse[OWNER].as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(fields, ["before", "hosts", "keytab_existed", "pam", "pam_files", "sssd_was_enabled"]);
+    let mut out = Vec::new();
+    leave(&sys, &delete_as_admin(), &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains(MADE_NONE));
+
+    // Failed at SSSD, past adcli: main's record has no account.
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+    fake.respond("systemctl restart sssd", 1, "");
+    join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    let mut st = State::load(&sys).unwrap();
+    let record = st.cse.get_mut(OWNER).unwrap().as_object_mut().unwrap();
+    assert!(record.remove("account").is_some(), "join recorded no account");
+    st.save(&sys).unwrap();
+    assert_eq!(State::load(&sys).unwrap().cse_get::<JoinState>(OWNER).unwrap().account, None);
+    let mut out = Vec::new();
+    leave(&sys, &REVERT, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(&ACCOUNT_WARNING.replace("LGP-UBU24", "<computer name>")), "{out}");
+    assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
 }
