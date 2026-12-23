@@ -177,7 +177,7 @@ Do this for UBU01 (Ubuntu Server 24.04 LTS ISO) and ROCKY01 (Rocky Linux 9 minim
 sudo lgp join corp.example.com -U Administrator --ou "OU=Servers,OU=Linux,DC=corp,DC=example,DC=com"
 ```
 
-Expected: it installs packages, asks for the Administrator password, joins, and ends
+Expected: it asks for the Administrator password, installs packages, joins, and ends
 with a `lgp result` report (no GPOs yet). Then:
 
 | Check | Expected |
