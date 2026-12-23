@@ -63,7 +63,8 @@ pub struct Written {
     pub mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<(u32, u32)>,
-    /// The folder it is in (device, inode) when lgp wrote it.
+    /// The folder it is in (device, inode) when lgp wrote it (a file lgp
+    /// created: when lgp last wrote it there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<(u64, u64)>,
 }
@@ -276,9 +277,12 @@ pub(crate) fn put_file(
                 record.add_dirs(made);
             }
             unrecord_unchanged(ctx.sys, record, pushed, r)?;
+            // The file was not there and lgp just wrote it, so the folder it is
+            // in now is the one to check at removal, also when the folder was
+            // removed and made again since an earlier write.
             if track {
                 let dir = fs.dir_id(split(&resolved)?.0)?;
-                if let Some(w) = record.files.iter_mut().find(|w| w.path == resolved && w.created && w.dir.is_none()) {
+                if let Some(w) = record.files.iter_mut().find(|w| w.path == resolved && w.created) {
                     w.dir = dir;
                 }
             }
@@ -1527,6 +1531,112 @@ mod tests {
                 assert_eq!(r.changes, want.map(String::from).to_vec());
             }
             assert!(h.sys.path("/srv").is_dir());
+        }
+    }
+
+    /// AC1: the admin removed a folder lgp made for a new file, and the next
+    /// refresh made it again and wrote the file again: removing the item
+    /// removes the file and every folder lgp made, with no warning.
+    #[test]
+    fn ac1_a_file_written_again_in_a_folder_made_again_is_removed() {
+        for removed in ["/srv/new", "/srv/new/sub"] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", "U", RP, "")]));
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{removed}: {:?}", r.items);
+            // Renamed, not deleted, until the folders exist again: a freed inode could be reused, and a
+            // folder made again with the same identity would hide the case.
+            std::fs::rename(h.sys.path(removed), h.sys.path("/gone")).unwrap();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{removed}: {:?}", r.items);
+            assert_eq!(h.file("/srv/new/sub/app.conf").as_deref(), Some("from gpo"), "{removed}");
+            std::fs::remove_dir_all(h.sys.path("/gone")).unwrap();
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{removed}: {:?}", r.items);
+            assert!(r.warnings.is_empty(), "{removed}: {:?}", r.warnings);
+            let want = ["removed /srv/new/sub/app.conf", "removed /srv/new/sub", "removed /srv/new"];
+            assert_eq!(r.changes, want.map(String::from).to_vec(), "{removed}");
+            assert!(!h.sys.path("/srv/new").exists(), "{removed}");
+            assert!(h.sys.path("/srv").is_dir(), "{removed}");
+            assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{removed}: {:?}", h.state.cse.keys());
+        }
+    }
+
+    /// AC2: the admin replaced the folder lgp made with their own, holding
+    /// their own file. Left so (or met by a refresh that finds the item's
+    /// content there already, and so writes nothing), removing the item keeps
+    /// their file and folder, with the warning.
+    #[test]
+    fn ac2_a_folder_swapped_in_by_the_admin_keeps_their_file() {
+        for refresh_between in [false, true] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", "U", RP, "")]));
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{refresh_between}: {:?}", r.items);
+            // Renamed, not deleted: their folder must not reuse the freed inode, or it would look like lgp's.
+            std::fs::rename(h.sys.path("/srv/new/sub"), h.sys.path("/gone")).unwrap();
+            let theirs = if refresh_between { "from gpo" } else { "theirs" };
+            h.put("/srv/new/sub/app.conf", theirs);
+            if refresh_between {
+                let r = h.run(&Files);
+                assert_eq!(r.status, CseStatus::Ok, "{:?} {:?}", r.detail, r.items);
+                assert!(r.changes.is_empty(), "nothing written: {:?}", r.changes);
+            }
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{refresh_between}: {:?}", r.items);
+            assert_eq!(r.warnings.len(), 1, "{refresh_between}: {:?}", r.warnings);
+            assert!(r.warnings[0].contains("gone or was replaced"), "{refresh_between}: {:?}", r.warnings);
+            assert!(r.changes.is_empty(), "{refresh_between}: {:?}", r.changes);
+            assert_eq!(h.file("/srv/new/sub/app.conf").as_deref(), Some(theirs), "{refresh_between}");
+        }
+    }
+
+    /// AC3: a record as lgp kept it before reads and removes as before: with
+    /// the file's folder, or without one (an older lgp's), the file and its
+    /// folders go; with a folder no longer there, the file stays, with the
+    /// warning.
+    #[test]
+    fn ac3_records_kept_before_remove_as_before() {
+        for kept in ["its folder", "no folder", "another folder"] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", "U", RP, "")]));
+            h.run(&Files);
+            let dir = std::fs::metadata(h.sys.path("/srv/new/sub")).unwrap();
+            let items = h.state.cse.get_mut("gpp-files").unwrap()["items"].as_object_mut().unwrap();
+            let record = &mut items.values_mut().next().unwrap()["record"];
+            assert_eq!(record["dirs"], serde_json::json!(["/srv/new", "/srv/new/sub"]));
+            let written = &mut record["files"][0];
+            assert_eq!(*written, serde_json::json!({ "path": "/srv/new/sub/app.conf", "created": true, "dir": [dir.dev(), dir.ino()] }));
+            match kept {
+                "no folder" => drop(written.as_object_mut().unwrap().remove("dir")),
+                "another folder" => written["dir"] = serde_json::json!([dir.dev(), dir.ino() + 1]),
+                _ => {}
+            }
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{kept}: {:?}", r.items);
+            if kept == "another folder" {
+                assert_eq!(r.warnings.len(), 1, "{kept}: {:?}", r.warnings);
+                assert!(r.warnings[0].contains("gone or was replaced"), "{kept}: {:?}", r.warnings);
+                assert!(r.changes.is_empty(), "{kept}: {:?}", r.changes);
+                assert_eq!(h.file("/srv/new/sub/app.conf").as_deref(), Some("from gpo"), "{kept}");
+            } else {
+                assert!(r.warnings.is_empty(), "{kept}: {:?}", r.warnings);
+                let want = ["removed /srv/new/sub/app.conf", "removed /srv/new/sub", "removed /srv/new"];
+                assert_eq!(r.changes, want.map(String::from).to_vec(), "{kept}");
+            }
+            assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{kept}: {:?}", h.state.cse.keys());
         }
     }
 
