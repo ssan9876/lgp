@@ -757,7 +757,9 @@ fn state_paths_derived_outside_their_module(src: &Path, items: &[String]) -> Vec
 /// where [`crate::state_paths::DOCUMENTED`] lists it. A plain search, so no
 /// form of a macro, a join or a format string elsewhere escapes it. Issue
 /// #175: so is every path derived from one it builds (a suffix, a name next
-/// to it or in it).
+/// to it or in it). REV-state-paths-derived-1 AC3 (#195): the tree passes
+/// with the wider glue rule and `format!` on the left of `+`, with no allow
+/// entry.
 #[test]
 fn compat_doc_state_paths_are_built_in_one_place() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -782,6 +784,9 @@ fn compat_doc_state_paths_are_built_in_one_place() {
 /// REV-state-paths-1 AC1: each way of deriving a path from a state_paths.rs
 /// item is found outside the module, the reviewer's probe of issue #175 first;
 /// using an item as it is, test code and the module itself are not.
+/// REV-state-paths-derived-1 (#195) AC1: `FILE:{}` and `#`-glued names are
+/// found; AC2: so is `format!(..)` on the left of a `+`; AC3: a message's
+/// punctuation is not.
 #[test]
 fn compat_doc_state_paths_derived_are_found() {
     let items: Vec<String> = ["STATE_FILE", "rsop_file", "user_scripts", "manifest_file", "WATCH_CCACHE"].map(String::from).to_vec();
@@ -822,7 +827,7 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let p = Path::join(Path::new(STATE_FILE), \"x\");",
         "    let p = PathBuf::from_iter([STATE_FILE, \"x\"]);",
         "    let p = format!(\"{}.bak \", STATE_FILE);",
-        // REV-state-paths-derived-1 (#195): ad/mod.rs's ccache name before
+        // REV-state-paths-derived-1 AC1 (#195): ad/mod.rs's ccache name before
         // #175, and other separators that glue a placeholder ...
         "    let ccache = format!(\"FILE:{}\", sys.path(WATCH_CCACHE).display());",
         "    let p = format!(\"{}#{}\", STATE_FILE, n);",
@@ -830,7 +835,7 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let p = format!(\"see FILE:{STATE_FILE}\");",
         "    let p = format!(\"{}:x\", dir.manifest_file());",
         "    let p = format!(\"{}={}\", STATE_FILE, v);",
-        // ... and a format! on the left of a `+`, its arguments and its captures.
+        // ... and, AC2, a format! on the left of a `+`, its arguments and its captures.
         "    let p = format!(\"{}\", STATE_FILE) + \".bak\";",
         "    let p = format!(\"{STATE_FILE}\") + \".bak\";",
         "    let p = std::format!(\"{f}\", f = rsop_file(key)?) + \".prev\";",
@@ -878,7 +883,7 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let r = thread::spawn(move || load(STATE_FILE)).join();\n",
         "    let m = format!(\"{}.bak\", load(STATE_FILE));\n",
         "    let m = msg + &describe(STATE_FILE);\n",
-        // A message's punctuation is no glue (#195), nor is a format! on the right of a `+`.
+        // AC3 (#195): a message's punctuation is no glue, nor is a format! on the right of a `+`.
         "    let m = format!(\"in {STATE_FILE}:\\n{}\", e);\n",
         "    let m = format!(\"({STATE_FILE}) '{}', `{}`; [{}]! {{{}}}?\", WATCH_CCACHE, STATE_FILE, rsop_file(key)?, STATE_FILE);\n",
         "    let m = format!(\"\\\"{}\\\": {}, {}\", STATE_FILE, a, b);\n",
