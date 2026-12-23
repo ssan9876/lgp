@@ -209,6 +209,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it meanwhile), removing the item kept that folder, and a Folder item warned it was not
   empty. Folders lgp made are now removed deepest first, whatever order the record lists
   them in; a folder that still holds something is kept as before.
+- **Files and Shortcuts preferences: removing an item removes a file lgp wrote again in a
+  folder made again**: when someone removed the folder of a file lgp had created and the
+  next refresh made the folder and wrote the file again, removing the item warned that the
+  folder was gone or replaced and kept the file and its folders. A file lgp writes again
+  now records the folder it was written in. A folder someone else put in its place, holding their
+  own file, is still left as it is, with the warning.
 - **Files and Shortcuts preferences: temporary names are unique per write**: a write
   went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
   `.lgp-tmp` for a long name) and first removed any file that had that name, so a file

@@ -932,16 +932,20 @@ impl<'a> Fs<'a> {
     /// folders (mode 0755), which go to `made`, whether the write succeeds or
     /// not. In a folder other users can write to, only a new file is created
     /// (in place, `O_EXCL`). An error before the file was changed is [`Unchanged`].
-    pub fn write(&self, path: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, made: &mut Vec<String>) -> Result<()> {
+    /// Gives the folder it wrote in (device, inode), from the handle the write
+    /// went through, so that a folder swapped in after the write is never taken
+    /// for it; `None` in a dry run.
+    pub fn write(&self, path: &str, content: &[u8], mode: u32, owner: Option<(u32, u32)>, made: &mut Vec<String>) -> Result<Option<(u64, u64)>> {
         if self.sys.dry_run {
             log::info!("dry-run: would write {path}");
-            return Ok(());
+            return Ok(None);
         }
         let (parent, leaf) = unchanged(owned_split(path))?;
         let (shown, content) = (path.to_owned(), content.to_vec());
         self.run_making(made, move |w, made| {
-            let (dir, trust, existing) = unchanged((|| {
+            let (dir, trust, existing, id) = unchanged((|| {
                 let (dir, trust) = w.open_dir(&parent, Some(0o755), made)?;
+                let id = io_ctx(fstat(&dir), || format!("cannot stat {parent}"))?;
                 let existing = io_ctx(lstat_at(&dir, &leaf), || format!("cannot stat {shown}"))?;
                 if let Some(m) = existing {
                     if m.kind != Kind::File {
@@ -952,13 +956,14 @@ impl<'a> Fs<'a> {
                 if leaf.len() > NAME_MAX {
                     bail!("cannot write {shown}: {}", io::Error::from_raw_os_error(libc::ENAMETOOLONG));
                 }
-                Ok((dir, trust, existing))
+                Ok((dir, trust, existing, Some((id.dev, id.ino))))
             })())?;
             if existing.is_some() || trust == Trust::Trusted {
-                write_at(&dir, &leaf, &content, mode, owner, &shown)
+                write_at(&dir, &leaf, &content, mode, owner, &shown)?;
             } else {
-                create_new_at(&dir, &leaf, &content, mode, owner, &shown)
+                create_new_at(&dir, &leaf, &content, mode, owner, &shown)?;
             }
+            Ok(id)
         })
     }
 
