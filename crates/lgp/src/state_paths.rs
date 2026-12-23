@@ -12,18 +12,26 @@
 //! module, the scan in `compat_doc_tests` refuses an item that builds a path
 //! (or a name it is imported as) when it is the value:
 //! - glued to other text by `format!`, `format_args!`, `write!`, `writeln!`
-//!   (its placeholder next to another placeholder or to anything but
-//!   whitespace and a message's quotes, brackets, `,`, `;`, `!` and `?`, as
-//!   in `"{}.prev"`, `"FILE:{}"` or `"{}#{}"`; a message's `"in {}: ..."`,
-//!   `"({})"` or a sentence's closing `"{}."` is not glued) or `concat!`;
+//!   (its placeholder, on either side, next to another placeholder or to
+//!   any character but whitespace, an escape, a quote, a bracket (`()[]{}<>`),
+//!   `,`, `;`, `!`, `?` and `=`, as in `"{}.prev"` or `"{}#{}"`; next to a
+//!   `:` only when a letter, digit or one of `._-~%/@+` is on the `:`'s other
+//!   side, as in `"FILE:{}"`; next to a `.` after it only when something but
+//!   whitespace or the end follows the `.`; so `"in {}: ..."`, `"{}:{}: {}"`,
+//!   `"<{}>"`, `"path={}"` and a sentence's closing `"{}."` are not glued)
+//!   or `concat!`;
 //! - that `.join`, `.with_extension`, `.with_file_name`, `.set_extension`,
 //!   `.set_file_name`, `.push_str`, `.insert_str` or `.extend` is called on
 //!   or given; that `.replace`, `.replacen` or `.concat` is called on; that
 //!   `from_iter` is given (`Type::name(a, ..)` counts `a` as the receiver);
 //! - on either side of a `+` or `+=`, unless it adds numbers (a number
-//!   literal, or an operand ending in `.len()` or `.count()`), or an argument
-//!   of a `format!` or `format_args!` on the left of one, or a name its string
-//!   captures (`format!("{STATE_FILE}") + ".bak"`).
+//!   literal, or an operand ending in `.len()` or `.count()`); or taken by
+//!   the placeholder that ends the string of a `format!` or `format_args!` on
+//!   the left of one (also in `String::from(..)` or before `.to_owned()` or
+//!   `.to_string()`), as an argument or a name the string captures, when what
+//!   the `+` adds would glue to that placeholder in the string, or is no
+//!   string literal (`format!("{STATE_FILE}") + ".bak"`, not
+//!   `format!("cannot read {}", STATE_FILE) + ": "`).
 //!
 //! "The value" is an item outside the brackets of the receiver or argument
 //! (`&rsop_file(key)?`, `STATE_FILE.to_string()`), or inside `Path::new`,
@@ -42,7 +50,9 @@
 //! The checks are plain searches and a table, so deliberate evasion (`concat!`
 //! of the directory, a path bound to a variable first and derived from that,
 //! `PathBuf::push`, `Path::parent` or `collect::<PathBuf>()` on a file's path,
-//! an element of [`GUARDED`]) gets past them; that is accepted and left to
+//! an element of [`GUARDED`], a `format!` nested in the one before a `+`
+//! (`format!("{}", format!("{STATE_FILE}")) + ".bak"`), a `format!` after a
+//! `+` (`"x".to_owned() + &format!("{STATE_FILE}")`)) gets past them; that is accepted and left to
 //! review. So is a `pub struct` here that hands out a path only through a trait impl
 //! (`Default`, `Display`, `AsRef`). Macros, child modules and included
 //! source files are refused.
