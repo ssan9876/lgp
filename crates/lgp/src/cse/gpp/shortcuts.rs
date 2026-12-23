@@ -31,7 +31,7 @@
 //! The path rules of [`super::fsops`] apply; in User Configuration every
 //! operation runs as the user.
 
-use super::files::{forget, put_file, revert_files, FileRecord};
+use super::files::{forget, put_file, revert_files, FileRecord, HeldBackups};
 use super::fsops::{refused, skip_refusals, Fs, Kind};
 use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem};
@@ -116,6 +116,7 @@ fn valid_url(u: &str) -> bool {
 
 struct ShortcutsHandler {
     vars: ScopeVars,
+    held: HeldBackups,
 }
 
 impl ShortcutsHandler {
@@ -220,7 +221,7 @@ impl Handler for ShortcutsHandler {
 }
 
 impl ShortcutsHandler {
-    fn apply_with(&self, ctx: &mut CseCtx, fs: &Fs, pi: &PrefItem, path: &str, record: &mut FileRecord) -> Result<Option<String>> {
+    fn apply_with(&mut self, ctx: &mut CseCtx, fs: &Fs, pi: &PrefItem, path: &str, record: &mut FileRecord) -> Result<Option<String>> {
         let item = &pi.item;
         if item.action == Action::Delete {
             let p = fs.resolve_parent(path)?;
@@ -247,7 +248,7 @@ impl ShortcutsHandler {
         }
         let parent = resolved.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let mode = if parent.ends_with("/applications") || parent.ends_with("/autostart") { 0o644 } else { 0o755 };
-        put_file(ctx, fs, &resolved, Some(content.as_bytes()), false, mode, record, item.remove_policy)
+        put_file(ctx, fs, &resolved, Some(content.as_bytes()), false, mode, record, item.remove_policy, &mut self.held)
     }
 }
 
@@ -265,7 +266,7 @@ impl Cse for Shortcuts {
         Scope::Machine
     }
     fn apply(&self, ctx: &mut CseCtx) -> Result<Outcome> {
-        let mut h = ShortcutsHandler { vars: ScopeVars::new(ctx, Scope::Machine) };
+        let mut h = ShortcutsHandler { vars: ScopeVars::new(ctx, Scope::Machine), held: HeldBackups::default() };
         process(ctx, Scope::Machine, FILE, &mut h)
     }
 }
@@ -287,7 +288,7 @@ impl Cse for ShortcutsUser {
         if ctx.user.is_none() {
             return Ok(Outcome::NotApplicable("no user".into()));
         }
-        let mut h = ShortcutsHandler { vars: ScopeVars::new(ctx, Scope::User) };
+        let mut h = ShortcutsHandler { vars: ScopeVars::new(ctx, Scope::User), held: HeldBackups::default() };
         process(ctx, Scope::User, FILE, &mut h)
     }
 }
