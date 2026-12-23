@@ -203,9 +203,13 @@ fn flat(path: &str) -> String {
 }
 
 /// The backup of the original of the managed file `path`, the first of its
-/// [`backup_names`]. DOCUMENTED: in `/var/lib/lgp/backup/`.
-pub fn backup_file(path: &str) -> String {
-    format!("{BACKUP_DIR}/{}", flat(path))
+/// [`backup_names`]; refused when its [`flat`] name is not one plain
+/// [`component`] (`path` is `/`, `/.`, `/..` or empty).
+/// DOCUMENTED: in `/var/lib/lgp/backup/`.
+pub fn backup_file(path: &str) -> Result<String> {
+    let name = flat(path);
+    component("backup name", &name).with_context(|| format!("no backup of {path:?}"))?;
+    Ok(format!("{BACKUP_DIR}/{name}"))
 }
 
 /// How many names [`backup_names`] offers.
@@ -215,40 +219,46 @@ const BACKUP_NAMES: usize = 1000;
 /// [`backup_file`], then it with `~1`, `~2`, ... Two paths can share a
 /// [`flat`] name (`/etc/a/b` and `/etc/a%b`, issue #170), and `backup/gpp` is
 /// a folder, so `state` takes the first name that is free and records it.
+/// Refused, as [`backup_file`] is, when `path` makes no plain name.
 /// DOCUMENTED: in `/var/lib/lgp/backup/`.
-pub fn backup_names(path: &str) -> impl Iterator<Item = String> {
-    let base = backup_file(path);
-    (0..BACKUP_NAMES).map(move |i| if i == 0 { base.clone() } else { format!("{base}~{i}") })
+pub fn backup_names(path: &str) -> Result<impl Iterator<Item = String>> {
+    let base = backup_file(path)?;
+    Ok((0..BACKUP_NAMES).map(move |i| if i == 0 { base.clone() } else { format!("{base}~{i}") }))
 }
 
-/// The error when every one of [`backup_names`] for `path` is taken.
+/// The error when every one of [`backup_names`] for `path` is taken (or,
+/// when `path` makes no plain name, why it has none).
 pub fn backups_full(path: &str) -> anyhow::Error {
-    anyhow!("{BACKUP_DIR} has no free name for a backup of {path}: {} and its {} next names are taken", backup_file(path), BACKUP_NAMES - 1)
+    match backup_file(path) {
+        Ok(first) => anyhow!("{BACKUP_DIR} has no free name for a backup of {path}: {first} and its {} next names are taken", BACKUP_NAMES - 1),
+        Err(e) => e,
+    }
 }
 
-/// The `i`th name (from 0) a kept copy of `path` may take.
-/// DOCUMENTED: in `/var/lib/lgp/kept/`.
-fn kept_file(path: &str, i: usize) -> String {
-    let base = format!("{KEPT_DIR}/{}", flat(path));
+/// The `i`th name (from 0) a kept copy of the file whose plain [`flat`] name
+/// is `base` may take. DOCUMENTED: in `/var/lib/lgp/kept/`.
+fn kept_file(base: &str, i: usize) -> String {
     if i == 0 {
-        base
+        format!("{KEPT_DIR}/{base}")
     } else {
-        format!("{base}.{i}")
+        format!("{KEPT_DIR}/{base}.{i}")
     }
 }
 
 /// The names a copy of `path` may take in the kept folder, in order, once the
 /// folder is there: root's alone (0700, what it holds may be a user's file) and
-/// a folder, not a link to one. DOCUMENTED: in `/var/lib/lgp/kept/`.
+/// a folder, not a link to one. Refused, before the folder is made, when the
+/// [`flat`] name of `path` is not one plain [`component`] (`path` is `/`,
+/// `/.`, `/..` or empty). DOCUMENTED: in `/var/lib/lgp/kept/`.
 pub fn kept_names(sys: &Sys, path: &str) -> Result<impl Iterator<Item = String>> {
     use std::os::unix::fs::DirBuilderExt;
+    let base = component("kept name", &flat(path)).with_context(|| format!("no kept copy of {path:?}"))?.to_string();
     let dir = sys.path(KEPT_DIR);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     if !std::fs::symlink_metadata(&dir).with_context(|| format!("cannot stat {}", dir.display()))?.is_dir() {
         bail!("{} is not a folder", dir.display());
     }
-    let path = path.to_string();
-    Ok((0..1000).map(move |i| kept_file(&path, i)))
+    Ok((0..1000).map(move |i| kept_file(&base, i)))
 }
 
 /// The error when every one of [`kept_names`] for `path` is taken.
@@ -435,8 +445,8 @@ pub(crate) mod tests {
         // (item, what it builds, the entry that names it)
         let built: Vec<(&str, String, &str)> = vec![
             ("STATE_FILE", STATE_FILE.into(), "/var/lib/lgp/state.json"),
-            ("backup_file", backup_file("/etc/ssh/ssh_config"), "/var/lib/lgp/backup/"),
-            ("backup_names", backup_names("/etc/ssh/ssh_config").nth(2).unwrap(), "/var/lib/lgp/backup/"),
+            ("backup_file", backup_file("/etc/ssh/ssh_config").unwrap(), "/var/lib/lgp/backup/"),
+            ("backup_names", backup_names("/etc/ssh/ssh_config").unwrap().nth(2).unwrap(), "/var/lib/lgp/backup/"),
             ("gpp_backup", gpp_backup("/etc/x", 0).unwrap(), "/var/lib/lgp/backup/gpp/"),
             ("gpp_backup", gpp_backup("/etc/x", 2).unwrap(), "/var/lib/lgp/backup/gpp/"),
             ("kept_names", kept[0].clone(), "/var/lib/lgp/kept/"),
@@ -469,7 +479,7 @@ pub(crate) mod tests {
         }
         // The private folders hold what their items build.
         for (dir, child) in [
-            (BACKUP_DIR, backup_file("/etc/a")),
+            (BACKUP_DIR, backup_file("/etc/a").unwrap()),
             (GPP_BACKUP_DIR, gpp_backup("/a", 0).unwrap()),
             (KEPT_DIR, kept[0].clone()),
             (RSOP_DIR, rsop_file("machine").unwrap()),
@@ -535,14 +545,15 @@ pub(crate) mod tests {
         assert_eq!(machine_scripts().0, "/var/lib/lgp/scripts/machine");
         assert_eq!(user_scripts("CORP\\j doe@x").unwrap().0, "/var/lib/lgp/scripts/user/CORP_j_doe@x");
         assert_eq!(machine_scripts().manifest_file(), "/var/lib/lgp/scripts/machine/manifest.json");
-        assert_eq!(backup_file("/etc/ssh/ssh_config"), "/var/lib/lgp/backup/etc%ssh%ssh_config");
+        assert_eq!(backup_file("/etc/ssh/ssh_config").unwrap(), "/var/lib/lgp/backup/etc%ssh%ssh_config");
         // The first backup name is the one lgp always wrote (issue #170 added the rest).
-        let names: Vec<String> = backup_names("/etc/a/b").collect();
+        let names: Vec<String> = backup_names("/etc/a/b").unwrap().collect();
         assert_eq!(names[..3], ["/var/lib/lgp/backup/etc%a%b", "/var/lib/lgp/backup/etc%a%b~1", "/var/lib/lgp/backup/etc%a%b~2"]);
         assert_eq!(names.len(), BACKUP_NAMES);
         assert!(backups_full("/etc/a/b").to_string().contains("/var/lib/lgp/backup/etc%a%b and its 999 next names are taken"));
-        assert_eq!(kept_file("/etc/b.conf", 0), "/var/lib/lgp/kept/etc%b.conf");
-        assert_eq!(kept_file("/etc/b.conf", 3), "/var/lib/lgp/kept/etc%b.conf.3");
+        let (_d, sys, _f) = crate::sys::testing::sys();
+        let kept: Vec<String> = kept_names(&sys, "/etc/b.conf").unwrap().collect();
+        assert_eq!((kept[0].as_str(), kept[3].as_str(), kept.len()), ("/var/lib/lgp/kept/etc%b.conf", "/var/lib/lgp/kept/etc%b.conf.3", 1000));
         assert_eq!(gpp_backup("/etc/x", 0).unwrap(), "/var/lib/lgp/backup/gpp/etc%x");
         assert_eq!(gpp_backup("/etc/x", 2).unwrap(), "/var/lib/lgp/backup/gpp/etc%x~2");
         assert_eq!(kept_full("/etc/b.conf").to_string(), "/var/lib/lgp/kept already holds 1000 copies of /etc/b.conf");
@@ -617,5 +628,34 @@ pub(crate) mod tests {
             assert!(user_scripts(user).is_ok(), "{user:?}");
         }
         assert!(rsop_file("user-..").is_ok() && gpp_backup("/a/..", 0).is_ok());
+    }
+
+    /// REV-state-paths-derived-1 AC4 (#195): the backup and kept builders
+    /// refuse a path that makes no plain name, as [`gpp_backup`] does, before
+    /// the kept folder is made; for a path that does, their names are byte for
+    /// byte what lgp built before (its code, copied here).
+    #[test]
+    fn state_paths_backup_and_kept_names_refuse_a_path_that_is_not_one_name() {
+        let (_d, sys, _f) = crate::sys::testing::sys();
+        for path in ["/", "/.", "/..", "", "//", "/a\0b"] {
+            let e = backup_file(path).expect_err(path);
+            assert!(format!("{e:#}").contains(&format!("no backup of {path:?}")) && format!("{e:#}").contains("not a plain file name"), "{e:#}");
+            assert!(backup_names(path).is_err(), "{path:?}");
+            assert!(backups_full(path).to_string().contains(&format!("{path:?}")), "{path:?}");
+            let e = kept_names(&sys, path).err().unwrap_or_else(|| panic!("{path:?}"));
+            assert!(format!("{e:#}").contains(&format!("no kept copy of {path:?}")), "{e:#}");
+        }
+        assert!(!sys.path(KEPT_DIR).exists(), "a refused path makes no kept folder");
+        let flat = |path: &str| path.trim_start_matches('/').replace('/', "%");
+        let long = format!("/srv/{}", "d/".repeat(147) + "file.txt");
+        for path in ["/etc/issue", long.as_str(), "/a/..", "/etc/a%b"] {
+            let base = format!("/var/lib/lgp/backup/{}", flat(path));
+            assert_eq!(backup_file(path).unwrap(), base);
+            let names: Vec<String> = backup_names(path).unwrap().collect();
+            assert_eq!((names[0].clone(), names[1].clone(), names[999].clone()), (base.clone(), format!("{base}~1"), format!("{base}~999")));
+            let kept: Vec<String> = kept_names(&sys, path).unwrap().collect();
+            let base = format!("/var/lib/lgp/kept/{}", flat(path));
+            assert_eq!((kept[0].clone(), kept[1].clone(), kept[999].clone()), (base.clone(), format!("{base}.1"), format!("{base}.999")));
+        }
     }
 }
