@@ -191,6 +191,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   there. Folders made before a write or a Folder item failed are recorded, so removing the
   item deletes them. A record of a path whose name is too long to exist is removed without
   an error.
+- **Files, Shortcuts and Folders preferences: removing an item removes every folder lgp
+  made**: when a later refresh made again a folder above one lgp had made (someone removed
+  it meanwhile), removing the item kept that folder, and a Folder item warned it was not
+  empty. Folders lgp made are now removed deepest first, whatever order the record lists
+  them in; a folder that still holds something is kept as before.
 - **Files and Shortcuts preferences: temporary names are unique per write**: a write
   went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
   `.lgp-tmp` for a long name) and first removed any file that had that name, so a file
