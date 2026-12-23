@@ -1191,6 +1191,44 @@ pub fn has_wildcard(s: &str) -> bool {
     s.contains(['*', '?'])
 }
 
+/// What removing a folder lgp made did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MadeDir {
+    Removed,
+    /// Still there: it holds something.
+    Kept,
+    /// Protected, gone, not a folder, or in a folder that is gone or now a
+    /// link (never followed): left alone.
+    Skipped,
+}
+
+/// Removes the folders lgp made (as an item's record lists them), each only
+/// if it is empty: deepest first, so a folder's subfolders go before it
+/// whatever order the record has them in (ties newest first), and each once.
+/// Returns every folder in the order it was tried, with what became of it.
+pub(crate) fn remove_made_dirs<'r>(fs: &Fs, made: &'r [String]) -> Result<Vec<(&'r str, MadeDir)>> {
+    let mut order: Vec<&str> = Vec::new();
+    for d in made.iter().rev() {
+        if !order.contains(&d.as_str()) {
+            order.push(d);
+        }
+    }
+    // Stable: folders as deep keep the newest first.
+    order.sort_by_key(|d| std::cmp::Reverse(components(d).count()));
+    let mut out = Vec::with_capacity(order.len());
+    for d in order {
+        let what = if refused(d, true).is_some() || fs.dir_id(split(d)?.0)?.is_none() || !fs.meta(d)?.is_some_and(|m| m.kind == Kind::Dir) {
+            MadeDir::Skipped
+        } else if fs.rmdir(d)? {
+            MadeDir::Removed
+        } else {
+            MadeDir::Kept
+        };
+        out.push((d, what));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1844,5 +1882,25 @@ mod tests {
         assert!(sys.path("/var/lib/lgp/state.json").exists());
         assert!(!sys.path("/var/lib/other").exists());
         assert!(sys.path("/var/lib").exists());
+    }
+
+    /// Folders lgp made go deepest first, whatever the record's order, each
+    /// once; as deep ones go newest first. A folder that holds something is
+    /// kept, and one that is gone is skipped.
+    #[test]
+    fn made_folders_are_removed_deepest_first() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        for d in ["/srv/a/b/c", "/srv/c", "/srv/keep"] {
+            std::fs::create_dir_all(sys.path(d)).unwrap();
+        }
+        std::fs::write(sys.path("/srv/keep/f"), "f").unwrap();
+        let made: Vec<String> = ["/srv/a/b", "/srv/a", "/srv/c", "/srv/a/b", "/srv/a/b/c", "/srv/keep", "/srv/gone"].map(String::from).into();
+        let got = remove_made_dirs(&fs, &made).unwrap();
+        use MadeDir::*;
+        let want = [("/srv/a/b/c", Removed), ("/srv/a/b", Removed), ("/srv/gone", Skipped), ("/srv/keep", Kept), ("/srv/c", Removed), ("/srv/a", Removed)];
+        assert_eq!(got, want.to_vec());
+        assert!(!sys.path("/srv/a").exists() && !sys.path("/srv/c").exists());
+        assert!(sys.path("/srv/keep/f").exists());
     }
 }

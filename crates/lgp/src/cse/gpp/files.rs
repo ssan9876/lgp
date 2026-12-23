@@ -29,7 +29,7 @@
 //! owner) and restores a mode it changed. In User Configuration every file
 //! operation runs as the user.
 
-use super::fsops::{has_wildcard, may_have_changed, other_links, refused, skip_refusals, split, wildcard_match, Fs, Kind, MAX_FILE};
+use super::fsops::{has_wildcard, may_have_changed, other_links, refused, remove_made_dirs, skip_refusals, split, wildcard_match, Fs, Kind, MadeDir, MAX_FILE};
 use super::vars::ScopeVars;
 use super::{process, Handler, PrefItem, Records};
 use crate::config::Config;
@@ -76,7 +76,8 @@ pub struct FileRecord {
     pub target: String,
     #[serde(default)]
     pub files: Vec<Written>,
-    /// Folders created for them, outermost first.
+    /// Folders created for them, in the order made (a folder made again by a
+    /// later refresh keeps its first place); removal goes deepest first.
     #[serde(default)]
     pub dirs: Vec<String>,
 }
@@ -346,8 +347,8 @@ pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Re
             }
         }
     }
-    for d in record.dirs.iter().rev() {
-        if refused(d, true).is_none() && fs.dir_id(split(d)?.0)?.is_some() && fs.rmdir(d)? {
+    for (d, what) in remove_made_dirs(fs, &record.dirs)? {
+        if what == MadeDir::Removed {
             ctx.changes.push(format!("removed {d}"));
         }
     }
@@ -1447,6 +1448,85 @@ mod tests {
             assert!(h.sys.path("/srv/new/sub").is_dir());
             assert_eq!(recorded_dirs(&h), vec!["/srv/new".to_string(), "/srv/new/sub".into()]);
             std::fs::remove_dir_all(h.sys.path("/srv/new")).unwrap();
+        }
+    }
+
+    /// AC1: a folder lgp made before the write failed, then a refresh after
+    /// the admin removed its existing parent makes both: the record lists the
+    /// parent after its subfolder. Whether that refresh writes the file or
+    /// fails too (refused, or a name too long), removing the item removes
+    /// every folder lgp made.
+    #[test]
+    fn ac1_folders_made_again_with_their_parent_are_all_removed() {
+        let long = format!("/srv/new/sub/{}", "n".repeat(256));
+        let short = "/srv/new/sub/app.conf";
+        // (target, fail by injection, second refresh writes)
+        for (path, inject, second_writes) in [(short, true, true), (short, true, false), (long.as_str(), false, false)] {
+            let case = format!("injected: {inject}, second refresh writes: {second_writes}");
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path("/srv/new")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, path, "U", RP, "")]));
+            for (n, writes) in [false, second_writes].into_iter().enumerate() {
+                no_fault();
+                if inject && !writes {
+                    fault(Fault::BeforeChange, path);
+                }
+                let r = h.run(&Files);
+                let want = if writes { ItemOutcome::Applied } else { ItemOutcome::Failed };
+                assert_eq!(r.items[0].outcome, want, "{case}: {:?}", r.items);
+                assert!(h.sys.path("/srv/new/sub").is_dir(), "{case}");
+                if n == 0 {
+                    assert_eq!(recorded_dirs(&h), vec!["/srv/new/sub".to_string()], "{case}");
+                    // The admin removes the folder that was there before lgp.
+                    std::fs::remove_dir_all(h.sys.path("/srv/new")).unwrap();
+                }
+            }
+            no_fault();
+            assert_eq!(recorded_dirs(&h), vec!["/srv/new/sub".to_string(), "/srv/new".into()], "{case}");
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{case}: {:?}", r.items);
+            assert!(!h.sys.path("/srv/new").exists(), "{case}: the folders it made are gone: {:?}", r.changes);
+            assert!(h.sys.path("/srv").is_dir(), "{case}");
+            for d in ["/srv/new/sub", "/srv/new"] {
+                assert!(r.changes.contains(&format!("removed {d}")), "{case}: {:?}", r.changes);
+            }
+            assert!(r.warnings.is_empty(), "{case}: {:?}", r.warnings);
+            assert!(!h.state.cse.keys().any(|k| k.starts_with("gpp-files")), "{case}");
+        }
+    }
+
+    /// AC3: a record in made order (parent first) removes both folders, and a
+    /// folder holding the admin's file keeps it and the folders above it.
+    #[test]
+    fn ac3_folders_in_made_order_are_removed_unless_they_hold_something() {
+        for admin_file in [false, true] {
+            let mut h = Harness::new();
+            serve(&h, &[("app.conf", "from gpo")]);
+            std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/new/sub/app.conf", "U", RP, "")]));
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{:?}", r.items);
+            assert_eq!(recorded_dirs(&h), vec!["/srv/new".to_string(), "/srv/new/sub".into()]);
+            if admin_file {
+                h.put("/srv/new/sub/admin.conf", "mine");
+            }
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Files);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+            assert!(!h.sys.path("/srv/new/sub/app.conf").exists());
+            if admin_file {
+                assert_eq!(h.file("/srv/new/sub/admin.conf").as_deref(), Some("mine"));
+                assert_eq!(r.changes, vec!["removed /srv/new/sub/app.conf".to_string()]);
+            } else {
+                assert!(!h.sys.path("/srv/new").exists(), "the folders it made are gone");
+                let want = ["removed /srv/new/sub/app.conf", "removed /srv/new/sub", "removed /srv/new"];
+                assert_eq!(r.changes, want.map(String::from).to_vec());
+            }
+            assert!(h.sys.path("/srv").is_dir());
         }
     }
 
