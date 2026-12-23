@@ -213,7 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folder made again**: when someone removed the folder of a file lgp had created and the
   next refresh made the folder and wrote the file again, removing the item warned that the
   folder was gone or replaced and kept the file and its folders. A file lgp writes again
-  now records the folder it is in. A folder someone else put in its place, holding their
+  now records the folder it was written in. A folder someone else put in its place, holding their
   own file, is still left as it is, with the warning.
 - **Files and Shortcuts preferences: temporary names are unique per write**: a write
   went through a fixed temporary name next to the target (`.<name>.lgp-tmp`, or
