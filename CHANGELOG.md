@@ -128,9 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **After a join stopped past `adcli join`, `lgp leave` said it most likely made no
   computer account** (#198): on a computer with a keytab from before the join, a join
-  stopped (Ctrl-C) or failed right after `adcli join` said its account was in the domain,
-  but the leave that followed said nothing of it, or with `-U` that the join most likely
-  made none. Join now records the account in its record as soon as `adcli join`
+  stopped by Ctrl-C right after `adcli join` said its account was in the domain, but the
+  leave that followed said nothing of it, or with `-U` that the join most likely made
+  none. A join that failed there was left the same way, without the line. Join now records the account in its record as soon as `adcli join`
   succeeds, and the leave of that failed join warns that the account may still be in the
   domain, naming it and its domain (with `-U` it then fails, exit 1, as for a join that
   wrote the keytab).

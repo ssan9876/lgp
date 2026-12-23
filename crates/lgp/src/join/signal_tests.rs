@@ -1093,6 +1093,41 @@ fn rev198_ac1_alone() {
     println!("{CHECKED}");
 }
 
+/// #198 AC1, review: a retry keeps the account an earlier attempt made. The
+/// first attempt (a keytab from before it) stops right after `adcli join` with
+/// the account recorded; a retry with the same name fails at `adcli join`,
+/// writing no file. Leave still warns of the account and names it.
+#[test]
+fn rev198_ac1_a_retry_keeps_the_account_an_earlier_attempt_made() {
+    let out = alone("rev198_ac1_retry_alone");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(CHECKED), "{}", text(&out));
+}
+
+#[test]
+#[ignore = "run alone by rev198_ac1_a_retry_keeps_the_account_an_earlier_attempt_made"]
+fn rev198_ac1_retry_alone() {
+    if !in_alone() {
+        return;
+    }
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
+    fake.on_run("adcli join", || raise(libc::SIGINT));
+    let err = join(&sys, &args(), &mut std::io::sink()).unwrap_err();
+    assert_eq!(format!("{err:#}"), format!("stopped by Ctrl-C (SIGINT) between two steps: {AFTER_ADCLI}"));
+    fake.hooks.lock().unwrap().clear();
+    fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("adcli could not join the domain"), "{err}");
+    let js: JoinState = State::load(&sys).unwrap().cse_get(OWNER).unwrap();
+    assert_eq!(js.account, Some(JoinedAccount { computer: "LGP-UBU24".into(), realm: "CORP.EXAMPLE.COM".into() }));
+    let mut out = Vec::new();
+    leave(&sys, &REVERT, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(ACCOUNT_WARNING), "{out}");
+    assert!(out.ends_with("Put back what the failed join changed, but its computer account may still be in the domain.\n"), "{out}");
+    println!("{CHECKED}");
+}
+
 /// #198 AC2: a join stopped before `adcli join` made the account says nothing
 /// of one. Ctrl-C at the package install stops join before its record: leave,
 /// `-U` or not, says the computer is not joined, as before, and warns of no
