@@ -589,8 +589,11 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",
         // systemctl-time-limits AC3.
-        "every `systemctl` call lgp runs: 300 s (enabling and restarting SSSD, reloading systemd, enabling and starting `lgp.service`, and those of the Group Policy revert)",
-        "stopping `lgp.service` and `lgp-scripts.service`, whose stop runs the shutdown scripts for up to the unit's 15 minutes: 35 minutes",
+        // #198 AC4: each limit for the step it belongs to.
+        "every `systemctl` call lgp runs: 300 s (enabling and restarting SSSD, reloading systemd, enabling and starting `lgp.service`, \
+         leave's first `systemctl stop lgp.service`, and those of the Group Policy revert)",
+        "except: leave's later `systemctl disable --now lgp.service lgp-scripts.service`, whose stop runs the shutdown scripts for up to \
+         the unit's 15 minutes: 35 minutes (2100 s)",
         "the first refresh's start of `lgp.service`: 30 minutes",
         "A `systemctl` call that takes longer is stopped and counts as failed, as any failed call of that step would",
         "keeps `/var/lib/lgp/scripts` and says so",
@@ -618,6 +621,8 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "It now asks before its first change, at the terminal or with `--password-stdin`; a dropped terminal after that does not stop join",
         // #184.
         "The stop line now names the command that finishes the leave, with the `-U`, `--keep-policy` and `--password-stdin` given",
+        // #198 AC4: the earlier entry agrees with #184's.
+        "and the command its line names (`lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` given, #184 below) finishes it",
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG entry does not say {said:?}");
     }
@@ -632,7 +637,14 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
     ] {
         assert!(unreleased.contains(said), "the CHANGELOG does not say {said:?}");
     }
-    for gone in ["no time limit", "`systemctl` has none of lgp's", "each `systemctl` call: 120 s"] {
+    for gone in [
+        "no time limit",
+        "`systemctl` has none of lgp's",
+        "each `systemctl` call: 120 s",
+        // #198 AC4: the 35 minutes are not the first stop's, and a plain rerun does not finish a leave asked to delete the account.
+        "stopping `lgp.service` and `lgp-scripts.service`, whose stop",
+        "`lgp leave` run again finishes it",
+    ] {
         assert!(!section3.contains(gone) && !unreleased.contains(gone), "{gone:?}");
     }
     assert_eq!((crate::sys::SYSTEMCTL_SECS, SCRIPTS_STOP_SECS, FIRST_REFRESH_SECS), (300, 35 * 60, 1800), "the docs say 300 s, 35 and 30 minutes");
@@ -1007,3 +1019,4 @@ fn systemctl_scripts_stop_limit_is_above_the_units_stop_timeout() {
     };
     assert!(SCRIPTS_STOP_SECS > 2 * unit_secs, "{SCRIPTS_STOP_SECS} s is not above twice TimeoutStopSec={value}");
 }
+

@@ -467,7 +467,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (if systemctl cannot start it, a warning names the error; otherwise `systemctl status
   lgp.service` shows how it went); stopped after its record is saved, `lgp leave` undoes the join; stopped
   before, only packages and `join-before.json` were written. Leave stops only once,
-  before it puts back PAM, SSSD and join's files, and `lgp leave` run again finishes it.
+  before it puts back PAM, SSSD and join's files, and the command its line names (`lgp
+  leave` with the `-U`, `--keep-policy` and `--password-stdin` given, #184 below) finishes it.
   With no stop point left (the first refresh, leave putting things back, a failed join's
   leave), lgp says it cannot stop now and exits with the command's own result. A second
   Ctrl-C changes nothing. The commands lgp runs never get the terminal's Ctrl-C (each
