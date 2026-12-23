@@ -347,11 +347,11 @@ pub(crate) fn revert_files(ctx: &mut CseCtx, fs: &Fs, record: &FileRecord) -> Re
             }
         }
     }
-    for (d, what) in remove_made_dirs(fs, &record.dirs)? {
+    remove_made_dirs(fs, &record.dirs, |d, what| {
         if what == MadeDir::Removed {
             ctx.changes.push(format!("removed {d}"));
         }
-    }
+    })?;
     Ok(None)
 }
 
@@ -1528,6 +1528,27 @@ mod tests {
             }
             assert!(h.sys.path("/srv").is_dir());
         }
+    }
+
+    /// A removal that fails partway still reports what it removed before the
+    /// error: the file and the folder it was in.
+    #[test]
+    fn folders_removed_before_an_error_are_reported() {
+        let mut h = Harness::new();
+        serve(&h, &[("app.conf", "from gpo")]);
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &files_xml(&[file("1", SRC, "/srv/w/x/y/app.conf", "U", RP, "")]));
+        let r = h.run(&Files);
+        assert_eq!(r.items[0].outcome, ItemOutcome::Applied, "{:?}", r.items);
+        not_writable(&h, "/srv/w", "/srv/w/x");
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Files);
+        chmod(&h, "/srv/w", 0o755);
+        no_fault();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert_eq!(r.changes, vec!["removed /srv/w/x/y/app.conf".to_string(), "removed /srv/w/x/y".into()]);
+        assert!(h.sys.path("/srv/w/x").is_dir());
     }
 
     /// AC7: records an older lgp kept of paths whose names are too long for

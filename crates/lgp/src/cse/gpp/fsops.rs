@@ -1030,7 +1030,7 @@ impl<'a> Fs<'a> {
                 Some(m) if m.kind == Kind::Dir => w.may_change(trust, &m, &shown)?,
                 _ => return Ok(false),
             }
-            match unlink_at(&dir, &leaf, true) {
+            match first_change(&shown, || unlink_at(&dir, &leaf, true)) {
                 Ok(()) => Ok(true),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST)) => Ok(false),
                 Err(e) => bail!("cannot delete {shown}: {e}"),
@@ -1205,8 +1205,9 @@ pub enum MadeDir {
 /// Removes the folders lgp made (as an item's record lists them), each only
 /// if it is empty: deepest first, so a folder's subfolders go before it
 /// whatever order the record has them in (ties newest first), and each once.
-/// Returns every folder in the order it was tried, with what became of it.
-pub(crate) fn remove_made_dirs<'r>(fs: &Fs, made: &'r [String]) -> Result<Vec<(&'r str, MadeDir)>> {
+/// `each` hears of every folder as it is tried, so what was removed before an
+/// error is still reported.
+pub(crate) fn remove_made_dirs(fs: &Fs, made: &[String], mut each: impl FnMut(&str, MadeDir)) -> Result<()> {
     let mut order: Vec<&str> = Vec::new();
     for d in made.iter().rev() {
         if !order.contains(&d.as_str()) {
@@ -1215,7 +1216,6 @@ pub(crate) fn remove_made_dirs<'r>(fs: &Fs, made: &'r [String]) -> Result<Vec<(&
     }
     // Stable: folders as deep keep the newest first.
     order.sort_by_key(|d| std::cmp::Reverse(components(d).count()));
-    let mut out = Vec::with_capacity(order.len());
     for d in order {
         let what = if refused(d, true).is_some() || fs.dir_id(split(d)?.0)?.is_none() || !fs.meta(d)?.is_some_and(|m| m.kind == Kind::Dir) {
             MadeDir::Skipped
@@ -1224,9 +1224,9 @@ pub(crate) fn remove_made_dirs<'r>(fs: &Fs, made: &'r [String]) -> Result<Vec<(&
         } else {
             MadeDir::Kept
         };
-        out.push((d, what));
+        each(d, what);
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1896,11 +1896,45 @@ mod tests {
         }
         std::fs::write(sys.path("/srv/keep/f"), "f").unwrap();
         let made: Vec<String> = ["/srv/a/b", "/srv/a", "/srv/c", "/srv/a/b", "/srv/a/b/c", "/srv/keep", "/srv/gone"].map(String::from).into();
-        let got = remove_made_dirs(&fs, &made).unwrap();
         use MadeDir::*;
         let want = [("/srv/a/b/c", Removed), ("/srv/a/b", Removed), ("/srv/gone", Skipped), ("/srv/keep", Kept), ("/srv/c", Removed), ("/srv/a", Removed)];
-        assert_eq!(got, want.to_vec());
+        assert_eq!(removing(&fs, &made).unwrap(), want.map(|(d, w)| (d.to_string(), w)).to_vec());
         assert!(!sys.path("/srv/a").exists() && !sys.path("/srv/c").exists());
         assert!(sys.path("/srv/keep/f").exists());
+    }
+
+    /// Every folder [`remove_made_dirs`] tried, with what became of it.
+    fn removing(fs: &Fs, made: &[String]) -> Result<Vec<(String, MadeDir)>> {
+        let mut got = Vec::new();
+        remove_made_dirs(fs, made, |d, what| got.push((d.to_string(), what)))?;
+        Ok(got)
+    }
+
+    /// A recorded folder the path rules protect (one directly in `/`) is
+    /// left, even when empty.
+    #[test]
+    fn made_folders_the_rules_protect_are_left() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        for d in ["/srv", "/top"] {
+            std::fs::create_dir_all(sys.path(d)).unwrap();
+        }
+        let made: Vec<String> = ["/srv", "/top"].map(String::from).into();
+        let want = [("/top", MadeDir::Skipped), ("/srv", MadeDir::Skipped)];
+        assert_eq!(removing(&fs, &made).unwrap(), want.map(|(d, w)| (d.to_string(), w)).to_vec());
+        assert!(sys.path("/srv").is_dir() && sys.path("/top").is_dir());
+    }
+
+    /// A recorded folder whose parent is now a link (one that operations
+    /// would follow) is left: the folder the link leads to survives.
+    #[test]
+    fn made_folders_behind_a_link_are_left() {
+        let (_d, sys, _) = testing::sys();
+        let fs = Fs::new(&sys, None);
+        std::fs::create_dir_all(sys.path("/srv/other/d")).unwrap();
+        std::os::unix::fs::symlink("other", sys.path("/srv/l")).unwrap();
+        let made: Vec<String> = vec!["/srv/l/d".into()];
+        assert_eq!(removing(&fs, &made).unwrap(), vec![("/srv/l/d".to_string(), MadeDir::Skipped)]);
+        assert!(sys.path("/srv/other/d").is_dir());
     }
 }

@@ -195,15 +195,17 @@ impl FoldersHandler {
                 ctx.changes.push(format!("set the mode of {p} back to {mode:o}"));
             }
         }
-        // Only the deepest, the item's own folder, is warned about: one above
-        // it that is kept still holds at least that one.
-        for (i, (d, what)) in remove_made_dirs(fs, &record.created)?.into_iter().enumerate() {
-            match what {
-                MadeDir::Removed => ctx.changes.push(format!("removed {d}")),
-                MadeDir::Kept if i == 0 => ctx.warnings.push(format!("{d} is not empty: it is kept")),
-                _ => {}
+        // Only the first folder kept is warned about: the ones above it are
+        // kept because they hold it.
+        let mut warned = false;
+        remove_made_dirs(fs, &record.created, |d, what| match what {
+            MadeDir::Removed => ctx.changes.push(format!("removed {d}")),
+            MadeDir::Kept if !warned => {
+                warned = true;
+                ctx.warnings.push(format!("{d} is not empty: it is kept"));
             }
-        }
+            _ => {}
+        })?;
         Ok(None)
     }
 }
@@ -543,6 +545,55 @@ mod tests {
                 assert!(r.warnings.is_empty(), "{:?}", r.warnings);
             }
         }
+    }
+
+    /// The item's folder is removed (or already gone) and the folder above
+    /// it holds the admin's file: that one is kept, with one warning for it.
+    #[test]
+    fn a_kept_parent_is_warned_about_when_the_items_folder_went() {
+        for already_gone in [false, true] {
+            let mut h = Harness::new();
+            std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+            gpo(&mut h, "G", "Machine", FILE, &folders_xml(&[folder("1", "/srv/new/sub", "C", RP, ATTRS)]));
+            h.run(&Folders);
+            h.put("/srv/new/data", "mine");
+            if already_gone {
+                std::fs::remove_dir(h.sys.path("/srv/new/sub")).unwrap();
+            }
+
+            h.gpo_dirs.clear();
+            let r = h.run(&Folders);
+            assert_eq!(r.items[0].outcome, ItemOutcome::Removed, "{:?}", r.items);
+            assert!(!h.sys.path("/srv/new/sub").exists());
+            assert_eq!(h.file("/srv/new/data").as_deref(), Some("mine"));
+            let removed: Vec<String> = if already_gone { vec![] } else { vec!["removed /srv/new/sub".into()] };
+            assert_eq!(r.changes, removed);
+            assert_eq!(r.warnings, vec!["/srv/new is not empty: it is kept".to_string()]);
+        }
+    }
+
+    /// A removal that fails partway still reports the folders it removed
+    /// before the error.
+    #[test]
+    fn folders_removed_before_an_error_are_reported() {
+        use crate::cse::gpp::fsops::{Fault, FAULT_FOR_TESTS};
+        let mut h = Harness::new();
+        std::fs::create_dir_all(h.sys.path("/srv")).unwrap();
+        gpo(&mut h, "G", "Machine", FILE, &folders_xml(&[folder("1", "/srv/w/x/y", "C", RP, ATTRS)]));
+        h.run(&Folders);
+        // /srv/w/x cannot be removed (root may anyway, so then it is injected).
+        std::fs::set_permissions(h.sys.path("/srv/w"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            FAULT_FOR_TESTS.with(|f| *f.borrow_mut() = Some((Fault::BeforeChange, "/srv/w/x".into())));
+        }
+
+        h.gpo_dirs.clear();
+        let r = h.run(&Folders);
+        std::fs::set_permissions(h.sys.path("/srv/w"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.items[0].outcome, ItemOutcome::Failed, "{:?}", r.items);
+        assert_eq!(r.changes, vec!["removed /srv/w/x/y".to_string()]);
+        assert!(h.sys.path("/srv/w/x").is_dir());
     }
 
     /// AC6: an Update whose mode change fails before it is made (not a
