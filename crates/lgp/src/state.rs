@@ -24,6 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// fixture of the old format under `crates/lgp/tests/fixtures/state/`. A CSE record
 /// field changing type (a bool becoming a string, say) is such a change once a
 /// release has written the current format; before that release it is still format 1.
+/// So is any field added, here or in a CSE record: an older lgp of the same
+/// format would read the file, drop the field it does not know when it saves,
+/// and the newer one would then not undo what the field said (#112). The same
+/// holds for `join::PENDING_BEFORE_FORMAT`.
 pub const STATE_FORMAT: u32 = 1;
 
 /// Brings a `state.json` value of format `from` to format `from + 1` (without its
@@ -958,6 +962,29 @@ mod tests {
         let alpha: Value = serde_json::from_str(ALPHA8).unwrap();
         assert_eq!(migrate_state(0, alpha.clone()).unwrap(), alpha);
         assert!(migrate_state(STATE_FORMAT, alpha).is_err());
+    }
+
+    /// #112: a field this lgp does not know is gone from what it saves, so a
+    /// release that adds one raises [`STATE_FORMAT`] (docs/COMPATIBILITY.md,
+    /// "Semver rules"): an lgp that does not know the field then refuses the
+    /// file. The fields of format 1 are pinned here.
+    #[test]
+    fn state_version_an_added_field_needs_a_new_format() {
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let later = json!({
+            "format": STATE_FORMAT,
+            "files": {"/etc/motd": {"owner": "messages", "backup": "/var/lib/lgp/backup/motd", "link": "../run/motd", "added": 1}},
+            "cse": {},
+            "made_dirs": {"/etc/motd": ["/etc/x"]},
+            "added": 1,
+        });
+        let st = State::parse(later.to_string().as_bytes()).unwrap();
+        let saved: Value = serde_json::from_slice(&versioned_json(STATE_FORMAT, &st).unwrap()).unwrap();
+        let why = "a field added to state.json or taken from it needs a new STATE_FORMAT, its migration and its fixture";
+        assert_eq!((STATE_FORMAT, keys(&saved)), (1, ["cse", "files", "format", "made_dirs"].map(str::to_owned).to_vec()), "{why}");
+        assert_eq!(keys(&saved["files"]["/etc/motd"]), ["backup", "link", "owner"], "{why}");
+        let newer = later.to_string().replacen(&format!("\"format\":{STATE_FORMAT}"), &format!("\"format\":{}", STATE_FORMAT + 1), 1);
+        assert!(State::parse(newer.as_bytes()).unwrap_err().downcast_ref::<NewerFormat>().is_some());
     }
 
     /// iface-state-version AC3: a record that does not read as the CSE's type is

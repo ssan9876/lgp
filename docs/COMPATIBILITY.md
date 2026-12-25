@@ -395,7 +395,8 @@ newer than the running lgp knows is refused: `lgp update`, `lgp leave`, `lgp joi
 the daemon's refreshes stop before they change anything, with an error naming both
 formats, and leave the file byte for byte as it was. So a downgrade, after an upgrade,
 to a release with format numbers stops safely, and installing the newer lgp again
-continues. The 0.1.0 alphas have no format check: one reads a format 1 file as its own
+continues. A field added to a versioned file raises its format too: an lgp that does not
+know the field would drop it when it writes the file back. The 0.1.0 alphas have no format check: one reads a format 1 file as its own
 (it ignores the field) and writes it back without one. `lgp result` reads only the
 result files and keeps working.
 
@@ -596,7 +597,7 @@ patch-level change only if it fixes a bug against this document.
 | Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
 | Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
 | `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value. Each raises `schema_version` and changes the schema in `docs/schema/`. |
-| State files (`/var/lib/lgp`) | | Add a file, or a field lgp ignores when absent; raise a versioned file's `format` with a migration from every earlier one | Drop the reading of an older format. Every 1.x release reads the state of every earlier 1.x (and of the last alpha, migrated on first run) and refuses a state written by a newer format rather than misread it. |
+| State files (`/var/lib/lgp`) | | Add a file; add a field to a result or manifest file (a cache); add a field to a versioned file, or change one, by raising its `format` with a migration from every earlier one | Drop the reading of an older format. Every 1.x release reads the state of every earlier 1.x (and of the last alpha, migrated on first run) and refuses a state written by a newer format rather than misread it. |
 | Configuration (`/etc/lgp`) | | Add an optional key | Rename or remove a key; change a default's meaning |
 | Units, PAM lines, binary path | Change a unit's ordering or timeouts | Add a unit or a PAM line | Rename a unit or move `/usr/sbin/lgp`; change a PAM line so that an earlier join's line stops working |
 | Files lgp writes | Change their contents to fix a bug | Write a new file | Rename one in a way that leaves the old one behind on upgrade (an upgrade must take over or remove what an earlier release wrote) |

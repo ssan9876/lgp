@@ -29,7 +29,8 @@ with `apt upgrade` or `dnf upgrade`.
 What lgp keeps in `/var/lib/lgp`, and which of those files carry a format number, is in
 [COMPATIBILITY.md, "State: /var/lib/lgp"](COMPATIBILITY.md#state-varliblgp): every
 release reads the state files of earlier ones, and a file written by a newer format (a
-downgrade after an upgrade) is refused before anything changes. What a patch, minor or
+downgrade after an upgrade) is refused before anything changes. A release that adds a
+field to one of them raises its format, so that going back never loses what lgp recorded. What a patch, minor or
 major release may change in them: [Semver rules](COMPATIBILITY.md#semver-rules).
 
 ## Upgrade notes by release
