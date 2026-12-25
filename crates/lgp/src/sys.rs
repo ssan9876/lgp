@@ -431,10 +431,33 @@ fn collect(rx: &std::sync::mpsc::Receiver<Piece>, deadline: Instant) -> Collecte
     }
 }
 
+/// The commands that look the domain up in DNS, many names each.
+const DOMAIN_TOOLS: &[&str] = &["adcli", "kinit", "ldapsearch", "smbclient"];
+
+/// `RES_OPTIONS` for `program`: how long a lookup of a [`DOMAIN_TOOLS`] waits for one
+/// DNS server before it asks the next. glibc's 5 s for each lookup made `kinit` alone
+/// outlast its 30 s when the first server dropped packets, and the refresh go offline
+/// though the second answered (docs/LAB.md section 7, T6b). None, so glibc's own, with
+/// a single server in `resolv_conf` (systemd-resolved, for one: there is no next), or
+/// when the administrator set a timeout there or in lgp's environment (`inherited`).
+fn resolver_options(program: &str, resolv_conf: &str, inherited: bool) -> Option<&'static str> {
+    let words = |l: &str| l.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let lines: Vec<Vec<String>> = resolv_conf.lines().map(words).collect();
+    let servers = lines.iter().filter(|l| l.first().is_some_and(|w| w == "nameserver")).count();
+    let set = lines.iter().any(|l| l.first().is_some_and(|w| w == "options") && l.iter().any(|w| w.starts_with("timeout:")));
+    (DOMAIN_TOOLS.contains(&program) && !inherited && servers > 1 && !set).then_some("timeout:2 attempts:3")
+}
+
 impl Runner for RealRunner {
     fn run(&self, cmd: &Cmd) -> std::io::Result<CmdOut> {
         use std::os::unix::process::CommandExt;
         let mut c = Command::new(&cmd.program);
+        if DOMAIN_TOOLS.contains(&cmd.program.as_str()) {
+            let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+            if let Some(o) = resolver_options(&cmd.program, &resolv_conf, std::env::var_os("RES_OPTIONS").is_some()) {
+                c.env("RES_OPTIONS", o);
+            }
+        }
         c.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         c.process_group(0);
@@ -722,6 +745,19 @@ mod tests {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    /// #93: a silent first DNS server costs a domain tool's lookup 2 s, not glibc's 5;
+    /// nothing changes where there is no second server or the administrator chose.
+    #[test]
+    fn domain_tools_ask_the_next_dns_server_soon() {
+        let two = "search corp.example.com\nnameserver 10.0.0.1\nnameserver 10.0.0.2\n";
+        assert_eq!(resolver_options("kinit", two, false), Some("timeout:2 attempts:3"));
+        assert_eq!(resolver_options("adcli", &format!("{two}options edns0 rotate\n"), false), Some("timeout:2 attempts:3"));
+        assert_eq!(resolver_options("kinit", "# nameserver 10.0.0.1\nnameserver 127.0.0.53\n", false), None);
+        assert_eq!(resolver_options("kinit", &format!("{two}options edns0 timeout:4\n"), false), None);
+        assert_eq!(resolver_options("kinit", two, true), None);
+        assert_eq!(resolver_options("systemctl", two, false), None);
     }
 
     /// harden-root-writes AC2: the temp name was opened with `File::create`,
