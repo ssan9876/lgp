@@ -94,6 +94,26 @@ Test-That 'AC3: COMPATIBILITY.md section 6 lists every parameter, output propert
     $section -and $undocumented.Count -eq 0
 ) ("missing: " + ($undocumented -join "`n         "))
 
+# And says the same as the script: each parameter's row has its set, type, range and
+# default, and neither table nor Status list names one that does not exist.
+$typeNames = @{ 'String' = 'string'; 'String[]' = 'string[]'; 'SwitchParameter' = 'switch'; 'Int32' = 'int' }
+$wantRows = @(foreach ($set in $goldenSets.Keys) {
+        foreach ($entry in $goldenSets[$set]) {
+            $name, $type, $mandatory = $entry -split ':'
+            $note = if ($mandatory) { ' (mandatory)' } elseif (@(Get-Attribute $name ([System.Management.Automation.ParameterAttribute]) | Where-Object { $_.DontShow }).Count) { ' (hidden)' } else { '' }
+            $range = @(Get-Attribute $name ([System.Management.Automation.ValidateRangeAttribute])) | ForEach-Object { ", $($_.MinRange) to $($_.MaxRange)" }
+            $default = if ($defaults.ContainsKey($name)) { ", default $($defaults[$name])" } else { '' }
+            "| ``-$name`` | $set$note | $($typeNames[$type])$range$default |"
+        }
+    }) + '| `-WhatIf`, `-Confirm` | both | |'
+$docRows = @([regex]::Matches($section, '(?m)^\| `-[^|]*\|[^|]*\|[^|]*\|') | ForEach-Object { $_.Value })
+$wrongRows = @(Compare-Object -CaseSensitive $wantRows $docRows | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+Test-That 'section 6 gives each parameter its set, type, range and default, and no other parameter' ($wrongRows.Count -eq 0) ($wrongRows -join "`n")
+$statusText = [regex]::Match($section, '(?s)`Status` is (.*?)\. ').Groups[1].Value
+$docStatuses = @([regex]::Matches($statusText, '`([^`]*)`') | ForEach-Object { $_.Groups[1].Value -replace '\s+', ' ' })
+$wrongStatuses = @(Compare-Object -CaseSensitive $goldenStatuses $docStatuses | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+Test-That 'section 6 lists the Status values and no other' ($wrongStatuses.Count -eq 0) ($wrongStatuses -join "`n")
+
 $analyzer = Get-Module -ListAvailable PSScriptAnalyzer
 if ($analyzer) {
     $issues = @(Invoke-ScriptAnalyzer -Path $script -Severity Warning, Error)
@@ -175,8 +195,13 @@ function Set-GPRegistryValue {
         $out -match 'nothere\s+Skipped\s+not found in' -and $out -notmatch 'No Linux computer found'
     ) $out
     $winOu = 'OU=Windows,DC=corp,DC=example,DC=com'
-    $out = Invoke-Child -OU $winOu -WhatIf
-    Test-That 'an OU with no Linux computer: a warning that says so' ($out -match [regex]::Escape("No Linux computer found in $winOu")) $out
+    foreach ($whatIf in @(@('-WhatIf'), @())) {
+        $out = Invoke-Child -OU $winOu @whatIf
+        $code = $LASTEXITCODE
+        Test-That "an OU with no Linux computer $($whatIf): a warning that says so, exit code 1" (
+            $out -match [regex]::Escape("No Linux computer found in $winOu") -and $code -eq 1
+        ) "exit code $code`n$out"
+    }
     $out = Invoke-Child -OU $winOu -Computer linux01 -WhatIf
     Test-That 'an OU with no Linux computer, with -Computer: the warning and the Skipped row' (
         $out -match [regex]::Escape("No Linux computer found in $winOu") -and $out -match 'linux01\s+Skipped\s+not found in'
@@ -319,6 +344,11 @@ class FakeSsh {
         Test-That '-Computer: all found (DNS name in capitals, sAMAccountName): one row each, Succeeded, exit code 0' (
             ($rows.Computer -join ',') -eq 'LINUX01,ROCKY01' -and @($rows | Where-Object Status -eq 'Succeeded').Count -eq 2 -and $code -eq 0
         ) $shown
+        # A caller that ran something else before: its exit code does not stay.
+        foreach ($call in @("-OU '$ou' -Computer linux01 -SshPath '$fake'", "-Gpo 'Linux Baseline' -WhatIf")) {
+            $printed = & $exe -NoProfile -ExecutionPolicy Bypass -Command "cmd /c exit 7; `$null = & '$script' $call; 'code=' + `$LASTEXITCODE" 2>&1 | Out-String -Width 400
+            Test-That "a run that succeeds sets `$LASTEXITCODE to 0 ($call)" ($printed -match 'code=0') $printed
+        }
         # Run with -File (a scheduled task): the table is printed, and the process exit code is 1.
         $printed = & $exe -NoProfile -ExecutionPolicy Bypass -File $script -OU $ou -Computer linux0l -SshPath $fake 2>&1 | Out-String -Width 400
         $code = $LASTEXITCODE

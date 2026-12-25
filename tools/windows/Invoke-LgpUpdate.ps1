@@ -28,7 +28,8 @@
     skipped. A computer that does not answer within -TimeoutSeconds is
     reported, and the ssh.exe on this computer stopped; lgp update on the Linux
     computer may still finish. The script exits with code 1 when a computer
-    was skipped or failed, 0 when every one succeeded.
+    was skipped or failed or the OU has no Linux computer, 0 when every one
+    succeeded.
     Needs the ActiveDirectory module (RSAT) and ssh.exe (OpenSSH client).
 
     -WhatIf lists what would be done (the GPO, or each computer and the
@@ -336,6 +337,7 @@ function ConvertTo-LgpResult {
     [pscustomobject]@{ Computer = $Plan.Computer; Status = $status; ExitCode = $ExitCode; Detail = $detail }
 }
 
+$failed = $false
 if ($PSCmdlet.ParameterSetName -eq 'Gpo') {
     Update-LgpGpo -Name $Gpo
 }
@@ -354,11 +356,18 @@ else {
             [pscustomobject]@{ Computer = $_; Status = 'Skipped'; ExitCode = $null; Detail = "not found in $OU or not a Linux computer" }
         })
     $rows
-    # A computer skipped or failed: exit code 1, for a script or scheduled task
-    # that runs this one. Run with -File (no command line text), exit would end
-    # the process before PowerShell prints the table, so the host is told to
-    # exit with 1 when the script ends instead; at a prompt that would close it.
-    if (@($rows | Where-Object { $_.Status -ne 'Succeeded' }).Count -gt 0) {
-        if ($Host.Name -eq 'ConsoleHost' -and -not $MyInvocation.Line) { $Host.SetShouldExit(1) } else { exit 1 }
-    }
+    # Nothing to refresh is a failure too: a wrong OU must not look like success.
+    $failed = $search.InOU -eq 0 -or @($rows | Where-Object { $_.Status -ne 'Succeeded' }).Count -gt 0
 }
+
+# The exit code, for a script or scheduled task that runs this one. Run with
+# -File (no command line text), exit would end the process before PowerShell
+# prints the table, so the host is told to exit with 1 when the script ends
+# instead; at a prompt that would close it. Success says 0 as well, or the
+# caller would read the $LASTEXITCODE of whatever ran before; not when
+# dot-sourced, where exit would end the caller's session.
+if ($Host.Name -eq 'ConsoleHost' -and -not $MyInvocation.Line) {
+    if ($failed) { $Host.SetShouldExit(1) }
+}
+elseif ($failed) { exit 1 }
+elseif ($MyInvocation.InvocationName -ne '.') { exit 0 }
