@@ -38,9 +38,9 @@ major release may change in them: [Semver rules](COMPATIBILITY.md#semver-rules).
 The upgrade notes of [CHANGELOG.md](../CHANGELOG.md), collected; each release's entry
 has the whole change.
 
-### Unreleased
+### 1.0.0-rc.1
 
-From [Unreleased](../CHANGELOG.md#unreleased):
+From [1.0.0-rc.1](../CHANGELOG.md#100-rc1---2026-12-25):
 
 * `schema_version` in `lgp result --json`: a script that rejects unknown fields must
   accept `schema_version`.

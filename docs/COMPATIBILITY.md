@@ -60,7 +60,7 @@ each policy and whether the change is minor (a new policy, element or enum value
 line the test prints) or major (a name renamed or removed, a key, class or type changed:
 only a major release may do that, by editing the file by hand).
 
-The 46 policies as of 0.1.0-alpha.8:
+The 46 policies as of 1.0.0:
 
 | Policy id | Hive | Category | Key under `Software\Policies\LinuxGP` | Element value names (type) |
 |---|---|---|---|---|
@@ -319,7 +319,7 @@ or null):
 | `dry_run` | bool | Always false in a saved result: `lgp update --dry-run` saves nothing |
 | `watch_fingerprint`, `watch_user_ticket`, `watch_read_at` | omitted | The change watch's own bookkeeping: not stable |
 
-Extension ids (`extensions[].id`) as of 0.1.0-alpha.8, in processing order:
+Extension ids (`extensions[].id`) as of 1.0.0, in processing order:
 `trusted-roots`, `packages`, `gpp-groups`, `gpp-groups-user`, `gpp-drives`, `services`,
 `ssh`, `sudo`, `logon`, `messages`, `sysctl`, `kmod`, `gpp-environment`,
 `environment`, `gpp-environment-user`, `environment-user`, `gpp-folders`,
@@ -600,7 +600,7 @@ A minor release may add properties, classes and WQL operators.
 | Item | Value | Defined in |
 |---|---|---|
 | Package name | `lgp` (`.deb`, `.rpm`) | `packaging/nfpm.yaml` |
-| Package version | the Cargo version; a prerelease `0.1.0-alpha.8` is `0.1.0~alpha.8-1` | `packaging/nfpm.yaml` |
+| Package version | the Cargo version; a prerelease `1.0.0-rc.1` is `1.0.0~rc.1-1` | `packaging/nfpm.yaml` |
 | Installed files | `/usr/sbin/lgp`, `/usr/lib/systemd/system/lgp.service`, `/usr/lib/systemd/system/lgp-scripts.service`, `/usr/share/lgp/admx/LinuxGP.admx`, `/usr/share/lgp/admx/en-US/LinuxGP.adml`, `/usr/share/doc/lgp/` | `packaging/nfpm.yaml` |
 | Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `docs/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS`, `SHA256SUMS.sigstore.json` (cosign bundle) | `.github/workflows/release.yml`, `packaging/build.sh` |
 | Release signatures | every asset except `SHA256SUMS.sigstore.json` has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly, `SHA256SUMS.sigstore.json` being that signature; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` ([docs/install.md, "Verifying a release"](install.md#verifying-a-release)) | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |

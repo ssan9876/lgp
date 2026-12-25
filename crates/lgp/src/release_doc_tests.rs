@@ -367,7 +367,7 @@ fn harden_signing_ac1_readme_gh_command_is_the_one_the_workflow_runs() {
     );
     assert!(run.contains("for f in *.tar.gz *.deb *.rpm SHA256SUMS; do"), "the sign job verifies every attested file");
     assert!(
-        INSTALL.contains(&format!("--repo {} \\\n  --signer-workflow {signer} \\\n  --source-ref refs/tags/v0.1.0-alpha.9\n", repo())),
+        INSTALL.contains(&format!("--repo {} \\\n  --signer-workflow {signer} \\\n  --source-ref refs/tags/v1.0.0-rc.1\n", repo())),
         "docs/install.md's gh attestation verify command"
     );
     // The minimum gh: --source-ref (2.68.0) and the exact --signer-workflow match (2.102.0, GHSA-wjmr-j3rp-mh2g).

@@ -1,6 +1,6 @@
 # Test lab on Hyper-V (Windows 11 Pro)
 
-lgp has only been unit-tested. This lab is how to test it against a real domain:
+This lab is how to test lgp against a real domain, and holds the recorded results:
 one Windows Server domain controller and two Linux clients (Ubuntu and Rocky) on a
 private network on your PC. Plan on ~16 GB of free RAM, ~120 GB of disk and an
 afternoon for the first setup.

@@ -480,9 +480,8 @@ fn admx_freeze_ac4_regenerated_adml_and_changelog() {
     let adml = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../admx/en-US/LinuxGP.adml")).unwrap();
     assert!(adml.contains(r#"<string id="Cat_Linux_Security">Security</string>"#));
     let changelog = include_str!("../../../CHANGELOG.md");
-    let unreleased = &changelog[changelog.find("## [Unreleased]").unwrap()..];
-    let unreleased = &unreleased[..unreleased[3..].find("\n## [").map_or(unreleased.len(), |i| i + 3)];
+    let since_the_alphas = &changelog[..changelog.find("\n## [0.1.0-alpha.8]").unwrap()];
     for needle in ["policies/frozen.txt", "Linux > Security"] {
-        assert!(unreleased.contains(needle), "CHANGELOG [Unreleased] does not mention {needle}");
+        assert!(since_the_alphas.contains(needle), "CHANGELOG does not mention {needle} after 0.1.0-alpha.8");
     }
 }
