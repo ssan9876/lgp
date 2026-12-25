@@ -584,7 +584,7 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "Leave has one stop point",
         // #184.
         "join changed nothing but the packages it installed and `join-before.json` (how the computer was before them, which the next join reuses)",
-        "What needs no network is refused before the prompt: a computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a `join-before.json` that does not read, and with `--no-install` a missing program",
+        "What needs no network is refused before the prompt: an empty domain name, a computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a `join-before.json` that does not read, and with `--no-install` a missing program",
         "Once `adcli join` has created the computer account, the line names it and what deletes it",
         "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",

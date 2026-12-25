@@ -205,8 +205,8 @@ Signals during `lgp join` and `lgp leave`, from their first change to the comput
 their end. Join asks for the password (at the terminal, or from standard input with
 `--password-stdin`) before its first change, so that no step after it needs the
 terminal; a wrong domain or a domain controller that does not answer is therefore said
-after the password is typed. What needs no network is refused before the prompt: a
-computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a
+after the password is typed. What needs no network is refused before the prompt: an
+empty domain name, a computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a
 `join-before.json` that does not read, and with `--no-install` a missing program.
 Join's first change is noting how PAM, NSS, SSSD and the keytab were
 (`join-before.json`) and installing packages; leave changes nothing before

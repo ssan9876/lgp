@@ -680,6 +680,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     readable_record(sys)?;
     let distro = Distro::detect(sys);
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    // Before anything else: adcli would refuse it only after the password prompt
+    // and the package install (#204).
+    if domain.is_empty() {
+        bail!("the domain name is empty: run `lgp join <domain>` with its DNS name, such as corp.example.com");
+    }
     let realm = domain.to_ascii_uppercase();
     say!(out, "Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
     // The refusals that need no network and read nothing the install changes

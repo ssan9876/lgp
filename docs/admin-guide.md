@@ -20,8 +20,8 @@ names: [policies.md](policies.md).
 `lgp join` asks for the password (at the terminal, or from standard input with
 `--password-stdin`) before its first change, so the checks that need the domain (a
 wrong domain, a domain controller that does not answer) and the package install come
-after the prompt; what needs no network, such as a computer name that is too long, is
-refused before it.
+after the prompt; what needs no network, such as an empty domain name or a computer name
+that is too long, is refused before it.
 
 A computer whose host name is short, as on cloud images (`/etc/hosts` maps
 `lgp-ubu24` to 127.0.1.1 or 127.0.0.1 without the domain), would refuse ssh with

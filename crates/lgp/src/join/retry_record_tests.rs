@@ -1,5 +1,5 @@
 //! What a retry, or a join run again after lgp.toml was lost, takes for the
-//! computer's own: issues #147, #148, #149 and #201.
+//! computer's own, and what join refuses first: issues #147, #148, #149, #201 and #204.
 use super::tests::{join_args, joinable, own_sssd_conf, ROCKY, UBUNTU};
 use super::*;
 use crate::sys::testing::{install, FakeRunner};
@@ -134,5 +134,18 @@ fn an_sssd_conf_an_alpha8_join_wrote_is_not_the_computers() {
         leave(&sys, &REVERT, &mut std::io::sink()).unwrap();
         assert_eq!(fake.ran("systemctl disable --now sssd"), !own_conf, "{what}");
         assert_eq!(fake.ran("pam-auth-update --remove lgp --disable sss mkhomedir"), !own_conf, "{what}");
+    }
+}
+
+/// #204: an empty domain name is refused before anything is asked or changed.
+#[test]
+fn an_empty_domain_is_refused_first() {
+    for domain in ["", "  ", "."] {
+        let (_d, sys, fake) = joinable();
+        READ_PASSWORD.with(|read| *read.borrow_mut() = Some(Box::new(|| panic!("asked for the password"))));
+        let err = format!("{:#}", join(&sys, &JoinArgs { domain: domain.into(), ..join_args() }, &mut std::io::sink()).unwrap_err());
+        READ_PASSWORD.with(|read| *read.borrow_mut() = None);
+        assert_eq!(err, "the domain name is empty: run `lgp join <domain>` with its DNS name, such as corp.example.com");
+        assert!(fake.commands().is_empty() && !sys.exists(PENDING_BEFORE));
     }
 }
