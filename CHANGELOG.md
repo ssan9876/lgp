@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Upgrade note: a script that rejects unknown fields must accept `schema_version`.
 - **The command line is a tested contract**: every exit code comes from one definition
   (`Exit`, `crates/lgp/src/exit.rs`), and golden files in `crates/lgp/tests/cli/` hold
-  the `--help` of every visible subcommand, so a flag cannot be removed or renamed by
+  the `--help` of every subcommand, so a flag cannot be removed or renamed by
   accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
 - **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it
@@ -126,6 +126,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Invoke-LgpUpdate.ps1 -OU` exits 1 when the OU has no Linux computer** (it warned and
+  exited 0, so a wrong OU in a scheduled task looked like success), and a run that
+  succeeds sets `$LASTEXITCODE` to 0 instead of leaving the caller's last one
+  ([#113](https://github.com/ssan9876/lgp/issues/113), [#114](https://github.com/ssan9876/lgp/issues/114)).
+- **The packages and the release tarball carry the guides**: `/usr/share/doc/lgp/docs/`
+  (`docs/` in the tarball) and `SECURITY.md`. They held only the README, whose links to
+  the guides went nowhere ([#128](https://github.com/ssan9876/lgp/issues/128)).
+- **GPMC's help matches what lgp does**: *Automatic updates* names dnf5 on Fedora, the
+  password age policy says where there is no minimum age and where openSUSE keeps the
+  setting, and *Trust the enterprise root CAs* covers SUSE and Arch. A wrapped list item
+  is one line, as in docs/policies.md. Copy the new `admx/en-US/LinuxGP.adml` to the
+  Central Store ([#94](https://github.com/ssan9876/lgp/issues/94), [#130](https://github.com/ssan9876/lgp/issues/130), [#132](https://github.com/ssan9876/lgp/issues/132)).
+- **A refresh stays online when the first DNS server drops packets**: each lookup of
+  `kinit` and the other tools waited 5 seconds for it, so `kinit` ran into its 30-second
+  limit and policy came from the cache, though a second domain controller answered. With
+  two or more DNS servers in `/etc/resolv.conf`, lgp has its tools ask the next after 2
+  seconds; a `timeout:` you set there wins ([#93](https://github.com/ssan9876/lgp/issues/93)).
+- **An expired or revoked repository key is named as such** by the release workflow, not
+  as a wrong passphrase ([#126](https://github.com/ssan9876/lgp/issues/126)).
+- **Support claims match the recorded lab runs**: openSUSE and Arch are listed as tested,
+  Debian 13 as not ([#129](https://github.com/ssan9876/lgp/issues/129)).
 - **After a join stopped past `adcli join`, `lgp leave` said it most likely made no
   computer account** (#198): on a computer with a keytab from before the join, a join
   stopped by Ctrl-C right after `adcli join` said its account was in the domain, but the
@@ -581,7 +602,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The service's journal on RHEL-family systems was mostly SASL debug lines**: the
   `adcli` and `ldapsearch` that lgp runs at every refresh and change-watch check log
   each GSSAPI step ("GSSAPI client step 1") at debug priority through cyrus-sasl,
-  about 420 of the 433 lines an hour in `journalctl -u lgp` on Rocky 9. `lgp.service`
+  448 of the 455 lines an hour in `journalctl -u lgp` on Rocky 9. `lgp.service`
   now stores info and above (`LogLevelMax=info`); lgp's own lines, debug output
   included, are stored at info as before.
 - **The change watch's warning blamed a refused ticket when kinit had failed**: with the

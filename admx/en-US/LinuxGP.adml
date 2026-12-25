@@ -136,14 +136,12 @@ Applied at logon and at every background refresh of user policy. Values with lin
 
 Domain account passwords are governed by your domain password policy, not by this setting.</string>
       <string id="PasswordAgeExistingAccounts">Apply password age policy to existing local accounts</string>
-      <string id="PasswordAgeExistingAccounts_Help">The maximum and minimum password age of the Password Policy (Computer Configuration &gt; Windows Settings &gt; Security Settings &gt; Account Policies) always apply to local Linux accounts created afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs).
+      <string id="PasswordAgeExistingAccounts_Help">The maximum and minimum password age of the Password Policy (Computer Configuration &gt; Windows Settings &gt; Security Settings &gt; Account Policies) always apply to local Linux accounts created afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs, or in /etc/login.defs.d/60-lgp.defs where the distribution has no /etc/login.defs, as openSUSE).
 
-If you enable this policy, they also apply to existing local accounts with a password (chage -M and -m), except:
+If you enable this policy, they also apply to existing local accounts with a password (chage -M and -m; only the maximum where the distribution keeps no minimum password age, as with shadow-utils 4.20 on Fedora 45), except:
   - root and system accounts (uid below UID_MIN), and accounts without a password;
-  - accounts whose password never expires (maximum age empty, -1 or 99999), as Windows leaves
-    accounts with &quot;Password never expires&quot;;
-  - accounts whose password the new maximum would expire within PASS_WARN_AGE days (7 by default),
-    or has already: they are named in `lgp result` and get the policy once their password changes.
+  - accounts whose password never expires (maximum age empty, -1 or 99999), as Windows leaves accounts with &quot;Password never expires&quot;;
+  - accounts whose password the new maximum would expire within PASS_WARN_AGE days (7 by default), or has already: they are named in `lgp result` and get the policy once their password changes.
 
 If you disable or do not configure this policy, existing accounts keep their password ages, and values lgp set before are put back (unless that would expire a password).
 
@@ -171,7 +169,7 @@ When a profile leaves the list, or you disable or do not configure this policy, 
       <string id="EnterpriseRoots">Trust the enterprise root CAs published in Active Directory</string>
       <string id="EnterpriseRoots_Help">Windows domain members trust the root certification authorities published in Active Directory without any policy: those in the Certification Authorities container of Public Key Services in the configuration partition, where an enterprise CA publishes its certificate (or `certutil -dspublish -f ca.cer RootCA` puts one). lgp does the same.
 
-If you enable or do not configure this policy, each of them is added to the system trust store (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL and its rebuilds), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid now. When the domain cannot be reached, the roots read last stay. Other distributions are not supported.
+If you enable or do not configure this policy, each of them is added to the system trust store (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL, its rebuilds and Fedora, /etc/pki/trust/anchors on SUSE, /etc/ca-certificates/trust-source/anchors on Arch), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid now. When the domain cannot be reached, the roots read last stay. Other distributions are not supported.
 
 If you disable this policy, they are not trusted, and those lgp added are removed.
 
@@ -254,7 +252,7 @@ A domain controller whose clock is the domain&apos;s root, running on its local 
       <string id="TimeServers_Source_0">Domain controllers</string>
       <string id="TimeServers_Source_1">These servers</string>
       <string id="AutomaticUpdates">Automatic updates</string>
-      <string id="AutomaticUpdates_Help">Controls the distribution&apos;s automatic package updates: unattended-upgrades on Debian and Ubuntu, dnf-automatic on RHEL, Rocky and Alma.
+      <string id="AutomaticUpdates_Help">Controls the distribution&apos;s automatic package updates: unattended-upgrades on Debian and Ubuntu, dnf-automatic on RHEL, Rocky and Alma, and dnf5&apos;s automatic plugin on Fedora 41 and later.
 
 If you enable this policy, choose:
   - Off: no automatic updates, also not the distribution&apos;s default (Ubuntu installs security updates every day by default).
@@ -263,9 +261,9 @@ If you enable this policy, choose:
   - Install all updates: the distribution&apos;s updates (on Debian and Ubuntu, not those of other repositories).
 The updates run every day at the given time (HH:MM, 24-hour clock, the computer&apos;s time zone). With &quot;When needed&quot;, the computer restarts at the restart time after an update that needs it (a new kernel, for example).
 
-Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in; lgp enables the timer, and disables it again only if lgp enabled it.
+Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in. Fedora 41 and later: /etc/dnf/automatic.conf.d/60-lgp.conf, and dnf5-automatic.timer with the time in a drop-in. lgp enables the timer, and disables it again only if lgp enabled it.
 
-The package (unattended-upgrades or dnf-automatic) must be installed: if it is not, nothing is changed and lgp result shows a warning naming it. Install it with &quot;Software &gt; Install packages&quot;.
+The package (unattended-upgrades, dnf-automatic or dnf5-plugin-automatic) must be installed: if it is not, nothing is changed and lgp result shows a warning naming it. Install it with &quot;Software &gt; Install packages&quot;.
 
 If you disable this policy, automatic updates are off, as with Off. If you do not configure it, the distribution&apos;s settings apply.
 

@@ -1,6 +1,8 @@
 # lgp test lab: a Samba AD domain controller and two Linux clients.
-# LEVEL=2008_R2|2012|2012_R2|2016 sets the domain and forest functional level (default
-# 2008_R2), read when the domain is provisioned. --profile twodc adds dc02 (site Branch).
+# LEVEL=2008_R2|2012|2012_R2|2016 sets the domain and forest functional level, read when
+# the domain is provisioned. It has no default: a compose command that forgot it would
+# make dc01 again at another level, and the domain is gone. Keep it in .env (README.md).
+# --profile twodc adds dc02 (site Branch).
 name: lgplab
 networks:
   lab:
@@ -35,7 +37,7 @@ services:
     hostname: dc01
     environment:
       ADMIN_PASS: "Passw0rd!Lab"
-      LEVEL: ${LEVEL:-2008_R2}
+      LEVEL: ${LEVEL:?set it to 2008_R2, 2012, 2012_R2 or 2016, in lab/docker/.env}
     networks:
       lab: { ipv4_address: 172.30.50.10 }
   dc02:
@@ -45,7 +47,7 @@ services:
     hostname: dc02
     environment:
       ADMIN_PASS: "Passw0rd!Lab"
-      LEVEL: ${LEVEL:-2008_R2}
+      LEVEL: ${LEVEL:?set it to 2008_R2, 2012, 2012_R2 or 2016, in lab/docker/.env}
       ROLE: join
       SITE: Branch
     depends_on: [dc01]

@@ -53,7 +53,8 @@ frozen:
   its position).
 
 `policies/frozen.txt` lists every stored name of the table below: each policy and element
-with its class, key, value name (or list subkey), type and enum values. The tests
+with its class, key, value name (or list subkey), type and enum values. It also lists the
+category ids and their place in the tree. The tests
 `cargo test -p lgp-core admx_freeze` fail when `linux.yaml` no longer matches it, naming
 each policy and whether the change is minor (a new policy, element or enum value: add the
 line the test prints) or major (a name renamed or removed, a key, class or type changed:
@@ -167,7 +168,7 @@ wrote.
 Root: `join`, `leave`, `update`, `daemon` and `scripts` refuse to run unless the
 effective user is root. `result`, `admx` and `policies` run as any user.
 
-The `--help` text of `lgp` and of every visible subcommand is kept in golden files,
+The `--help` text of `lgp` and of every subcommand is kept in golden files,
 `crates/lgp/tests/cli/<command>.help`, and `crates/lgp/src/cli_contract_tests.rs` fails
 when the parser prints anything else, so a flag cannot be removed or renamed by
 accident. A deliberate change rewrites them (`LGP_BLESS=1 cargo test -p lgp
@@ -546,11 +547,11 @@ The `Detail` and `Note` texts are not stable.
 | Exit code | When |
 |---|---|
 | 0 | `-OU`: every computer succeeded (with `-WhatIf`: none was skipped). `-Gpo`: the GPO was touched |
-| 1 | `-OU`: a computer was skipped or failed. `-Gpo`: a terminating error (the GPO not found, no right to edit it, no GroupPolicy module). Either: a parameter error |
+| 1 | `-OU`: a computer was skipped or failed, or the OU has no Linux computer (with `-WhatIf` too). `-Gpo`: a terminating error (the GPO not found, no right to edit it, no GroupPolicy module). Either: a parameter error |
 
 This is the process's exit code under `powershell -File` (a scheduled task, say). At a
-prompt or in another script, `-OU` sets `$LASTEXITCODE` to 1 when a computer was skipped
-or failed.
+prompt or in another script, `$LASTEXITCODE` is set to the same code, 0 included; not by a
+terminating error, which is thrown to the caller.
 
 ## 7. WMI namespace root\LinuxGP
 
@@ -575,8 +576,8 @@ A minor release may add properties, classes and WQL operators.
 | Package name | `lgp` (`.deb`, `.rpm`) | `packaging/nfpm.yaml` |
 | Package version | the Cargo version; a prerelease `0.1.0-alpha.8` is `0.1.0~alpha.8-1` | `packaging/nfpm.yaml` |
 | Installed files | `/usr/sbin/lgp`, `/usr/lib/systemd/system/lgp.service`, `/usr/lib/systemd/system/lgp-scripts.service`, `/usr/share/lgp/admx/LinuxGP.admx`, `/usr/share/lgp/admx/en-US/LinuxGP.adml`, `/usr/share/doc/lgp/` | `packaging/nfpm.yaml` |
-| Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS`, `SHA256SUMS.sigstore.json` (cosign bundle) | `.github/workflows/release.yml`, `packaging/build.sh` |
-| Release signatures | every asset has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` ([docs/install.md, "Verifying a release"](install.md#verifying-a-release)) | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |
+| Release assets | a `.deb` and an `.rpm` per architecture, `lgp-v<version>-<target>.tar.gz` (targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`: the binary, `admx/`, `docs/`, `tools/windows/Invoke-LgpUpdate.ps1`), `SHA256SUMS`, `SHA256SUMS.sigstore.json` (cosign bundle) | `.github/workflows/release.yml`, `packaging/build.sh` |
+| Release signatures | every asset except `SHA256SUMS.sigstore.json` has Sigstore build provenance in the repository's attestations; `SHA256SUMS` is signed keylessly, `SHA256SUMS.sigstore.json` being that signature; both by the identity `https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v<version>`, issuer `https://token.actions.githubusercontent.com` ([docs/install.md, "Verifying a release"](install.md#verifying-a-release)) | `.github/workflows/release.yml`, checked by `release_doc_tests.rs` |
 | Package repositories | apt: `https://ssan9876.github.io/lgp/deb`, suites `stable` and `testing`, component `main`, architectures `amd64` and `arm64`; dnf: `https://ssan9876.github.io/lgp/rpm/stable` and `https://ssan9876.github.io/lgp/rpm/testing` (x86_64 and aarch64); public key `lgp-archive-keyring.gpg` (binary) and `RPM-GPG-KEY-lgp` (armored) at the site's root; `stable` has releases, `testing` releases and pre-releases ([docs/install.md, "Installing from the package repositories"](install.md#installing-from-the-package-repositories)) | `.github/workflows/release.yml`, `packaging/repo/`, checked by `packaging/repo/e2e-test.sh` |
 | Package dependencies | what `lgp join` installs (`join::required_packages`), minus `krb5-user` on Debian | `packaging/nfpm.yaml`, checked by a test in `units.rs` |
 | Minimum Rust version | 1.85 (`rust-version`) | `Cargo.toml` |
@@ -592,7 +593,7 @@ patch-level change only if it fixes a bug against this document.
 
 | Surface | Patch (1.0.x) | Minor (1.x.0) | Major |
 |---|---|---|---|
-| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels (in `lgp result --json` they are display text; scripts key on `values_by_name`) | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, registry key, value name or enum value; change a value's type or meaning; narrow a range; change an element's default |
+| Linux policies (ADMX) | Fix a policy's behaviour; reword display names, explain texts and labels (in `lgp result --json` they are display text; scripts key on `values_by_name`) | Add a policy, an element, a category or an enum value; widen a decimal range | Rename or remove a policy id, element id, category id, registry key, value name or enum value; move a category in the tree; change a value's type or meaning; narrow a range; change an element's default |
 | Windows settings lgp reads | Fix how one is read | Support another setting or preference type | Stop supporting one |
 | Command line | Fix a flag's behaviour; change help text | Add a subcommand, a flag or a value; add an exit-code meaning under an existing code | Rename or remove a subcommand or flag (hidden ones included); change a default; give an existing condition another exit code; make an optional argument required |
 | `--json` output | | Add a field; add a value to an enum (`status`, `reason`, `outcome`, `state`); add an extension id | Rename or remove a field; change a field's type; rename an extension id or enum value. Each raises `schema_version` and changes the schema in `docs/schema/`. |

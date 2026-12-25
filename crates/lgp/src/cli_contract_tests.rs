@@ -2,7 +2,7 @@
 //!
 //! AC1: every exit code comes from `Exit` (crates/lgp/src/exit.rs); a scan
 //! fails on a `process::exit` or a numeric `exit(` anywhere else. AC2: the
-//! `--help` of `lgp` and of every visible subcommand matches its golden file in
+//! `--help` of `lgp` and of every subcommand matches its golden file in
 //! crates/lgp/tests/cli/, so removing or renaming a flag fails here. A
 //! deliberate change rewrites the golden files: `LGP_BLESS=1 cargo test -p lgp
 //! cli_contract`, then review the diff.
@@ -26,23 +26,23 @@ fn help(args: &[&str]) -> String {
     e.render().to_string()
 }
 
-/// `lgp` and every subcommand an admin sees (the hidden ones are run by units
-/// and PAM; docs/COMPATIBILITY.md and its test cover their arguments).
-fn visible() -> Vec<(String, Vec<String>)> {
+/// `lgp` and every subcommand, the hidden ones that units and PAM lines run too:
+/// an installed PAM line calls `lgp pam`, which runs `lgp scripts --user` (issue #106).
+fn commands() -> Vec<(String, Vec<String>)> {
     let mut out = vec![("lgp".to_owned(), vec![])];
-    for sub in Cli::command().get_subcommands().filter(|s| !s.is_hide_set()) {
+    for sub in Cli::command().get_subcommands() {
         out.push((format!("lgp-{}", sub.get_name()), vec![sub.get_name().to_owned()]));
     }
     out
 }
 
 #[test]
-fn cli_contract_ac2_help_of_every_visible_subcommand_matches_its_golden_file() {
+fn cli_contract_ac2_help_of_every_subcommand_matches_its_golden_file() {
     let bless = std::env::var_os("LGP_BLESS").is_some();
     let dir = golden_dir();
     let mut failed = Vec::new();
-    let expected: Vec<String> = visible().iter().map(|(name, _)| format!("{name}.help")).collect();
-    for (name, args) in visible() {
+    let expected: Vec<String> = commands().iter().map(|(name, _)| format!("{name}.help")).collect();
+    for (name, args) in commands() {
         let path = dir.join(format!("{name}.help"));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let now = help(&args);
@@ -67,7 +67,7 @@ fn cli_contract_ac2_help_of_every_visible_subcommand_matches_its_golden_file() {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         if name.ends_with(".help") && !expected.contains(&name) {
-            failed.push(format!("{}: no visible subcommand prints this any more", dir.join(&name).display()));
+            failed.push(format!("{}: no subcommand prints this any more", dir.join(&name).display()));
         }
     }
     assert!(
@@ -84,7 +84,7 @@ fn cli_contract_ac2_every_flag_is_in_its_golden_file() {
     let dir = golden_dir();
     let mut missing = Vec::new();
     let cli = Cli::command();
-    for sub in cli.get_subcommands().filter(|s| !s.is_hide_set()) {
+    for sub in cli.get_subcommands() {
         let golden = std::fs::read_to_string(dir.join(format!("lgp-{}.help", sub.get_name()))).unwrap_or_default();
         for a in sub.get_arguments().chain(cli.get_arguments()).filter(|a| !a.is_hide_set()) {
             let shown = match (a.get_long(), a.is_positional()) {

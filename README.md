@@ -3,9 +3,10 @@
 [![CI](https://github.com/ssan9876/lgp/actions/workflows/ci.yml/badge.svg)](https://github.com/ssan9876/lgp/actions/workflows/ci.yml)
 
 > **Alpha.** lgp has been tested against Windows Server 2025 (domain functional level
-> 2025) with Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients, and against Samba 4.19
-> (domain functional levels 2008 R2, 2012, 2012 R2 and 2016, and two DCs in two sites)
-> with Ubuntu 24.04 and Rocky Linux 9 clients. It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
+> 2025) with Ubuntu 24.04 and Rocky Linux 9 clients, and its core features also with
+> Ubuntu 22.04, Debian 12, AlmaLinux 10, Fedora 45, openSUSE and Arch; and against Samba
+> 4.19 (domain functional levels 2008 R2, 2012, 2012 R2 and 2016, and two DCs in two
+> sites) with Ubuntu 24.04 and Rocky Linux 9 clients ([docs/support.md](docs/support.md)). It is still alpha: try it in a lab first ([docs/LAB.md](docs/LAB.md)),
 > not in production.
 
 Join Linux computers to Active Directory and manage them with **Group Policy, the

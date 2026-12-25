@@ -31,10 +31,12 @@ const HEADER: &str = "\
 # <type>  [<enum values>]. Types: state (DWORD 1 Enabled, 0 Disabled), boolean and decimal
 # (DWORD), text and enum (REG_SZ), multitext (REG_MULTI_SZ), list (subkey with Item1,
 # Item2, ...), list-named (subkey with one value per name).
+# An enum value's spaces, commas and % are written %20, %2C and %25. A line @category.<id>
+# has the category's parent (- for none).
 ";
 
 /// One frozen line: a policy (`SshBanner`), one of its elements (`SshBanner.Text`),
-/// or a name of the whole file (`@root`, which has only a value).
+/// or a name of the whole file (`@root`, `@category.Linux_SSH`), which has only a value.
 #[derive(Debug, Clone, PartialEq)]
 struct Entry {
     class: String,
@@ -52,6 +54,7 @@ fn global(value: &str) -> Entry {
 fn entries(d: &Definitions) -> Vec<(String, Entry)> {
     let mut out =
         vec![("@namespace".to_owned(), global(&d.namespace)), ("@prefix".to_owned(), global(&d.prefix)), ("@root".to_owned(), global(&d.registry_root))];
+    out.extend(d.categories.iter().map(|c| (format!("@category.{}", c.id), global(c.parent.as_deref().unwrap_or("-")))));
     for p in &d.policies {
         let key = d.policy_key(p);
         let rel = key.strip_prefix(&format!("{}\\", d.registry_root)).unwrap_or(&key).to_owned();
@@ -77,13 +80,43 @@ fn entries(d: &Definitions) -> Vec<(String, Entry)> {
     out
 }
 
+/// An enum value as one item of a comma-separated column: percent-encoded where it
+/// would break the column (issue #104), `%` alone for an empty one.
+fn encode(value: &str) -> String {
+    if value.is_empty() {
+        return "%".to_owned();
+    }
+    let mut o = String::new();
+    for c in value.chars() {
+        if c == '%' || c == ',' || c.is_whitespace() {
+            o.extend(c.to_string().bytes().map(|b| format!("%{b:02X}")));
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+fn decode(item: &str) -> Option<String> {
+    if item == "%" {
+        return Some(String::new());
+    }
+    let mut parts = item.split('%');
+    let mut o = parts.next()?.as_bytes().to_vec();
+    for p in parts {
+        o.push(u8::from_str_radix(p.get(..2)?, 16).ok()?);
+        o.extend_from_slice(&p.as_bytes()[2..]);
+    }
+    String::from_utf8(o).ok()
+}
+
 fn columns(id: &str, e: &Entry) -> Vec<String> {
     if id.starts_with('@') {
         return vec![id.to_owned(), e.value.clone()];
     }
     let mut c = vec![id.to_owned(), e.class.clone(), e.key.clone(), e.value.clone(), e.kind.clone()];
     if !e.enum_values.is_empty() {
-        c.push(e.enum_values.join(","));
+        c.push(e.enum_values.iter().map(|v| encode(v)).collect::<Vec<_>>().join(","));
     }
     c
 }
@@ -126,7 +159,10 @@ fn parse(text: &str) -> Result<BTreeMap<String, Entry>, String> {
                 key: (*key).to_owned(),
                 value: (*value).to_owned(),
                 kind: (*kind).to_owned(),
-                enum_values: c.get(5).map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default(),
+                enum_values: match c.get(5) {
+                    Some(v) => v.split(',').map(decode).collect::<Option<_>>().ok_or_else(|| format!("policies/frozen.txt line {}: bad %XX in {v}", n + 1))?,
+                    None => Vec::new(),
+                },
             },
             _ => return Err(format!("policies/frozen.txt line {}: cannot read {line:?}", n + 1)),
         };
@@ -157,7 +193,8 @@ fn class_label(class: &str) -> &str {
 
 fn differences(frozen: &BTreeMap<String, Entry>, now: &[(String, Entry)]) -> Vec<Change> {
     let line = |id: &str, e: &Entry| columns(id, e).join("  ");
-    let parent = |id: &str| id.split_once('.').map(|(p, _)| p.to_owned());
+    // The policy an element belongs to; `@category.Linux_SSH` stands for itself.
+    let parent = |id: &str| id.split_once('.').filter(|_| !id.starts_with('@')).map(|(p, _)| p.to_owned());
     let mut out = Vec::new();
     for (id, old) in frozen {
         if now.iter().any(|(n, _)| n == id) {
@@ -383,6 +420,48 @@ fn admx_freeze_ac2_a_gpo_written_with_every_frozen_name_applies() {
             other => panic!("{id}: unknown type {other}"),
         }
     }
+}
+
+/// A category renamed or moved in the tree is a major change, a new one minor (issue #105).
+#[test]
+fn admx_freeze_category_ids_are_frozen() {
+    let frozen = parse(FROZEN).unwrap();
+    let mut d = Definitions::builtin().clone();
+    d.categories.iter_mut().find(|c| c.id == "Linux_SSH").unwrap().id = "Linux_OpenSSH".into();
+    d.categories.iter_mut().find(|c| c.id == "Linux_Logon").unwrap().parent = Some("Linux_Security".into());
+    let mut changes: Vec<_> = differences(&frozen, &entries(&d)).into_iter().map(|c| (c.id, c.what, c.major, c.lines)).collect();
+    changes.sort();
+    let s = str::to_owned;
+    assert_eq!(
+        changes,
+        [
+            (s("@category.Linux_Logon"), s("value changed from Linux to Linux_Security"), true, vec![]),
+            (s("@category.Linux_OpenSSH"), s("new file-wide name"), false, vec![s("@category.Linux_OpenSSH  Linux")]),
+            (s("@category.Linux_SSH"), s("removed (it was Linux)"), true, vec![]),
+        ]
+    );
+}
+
+/// An enum value may hold a space, a comma or a %: the line the test says to add
+/// reads back as that value (issue #104).
+#[test]
+fn admx_freeze_enum_values_with_separators_round_trip() {
+    let values = ["never", "when needed", "a,b", "50%", "%20", "", "caf\u{e9}\u{a0}x"];
+    for v in values {
+        let e = encode(v);
+        assert!(!e.is_empty() && !e.contains([',', ' ', '\u{a0}']), "{v:?}: {e:?}");
+        assert_eq!(decode(&e).as_deref(), Some(v), "{e:?}");
+    }
+    assert!(parse("P.E  Machine  K  V  enum  a%2\n").unwrap_err().contains("line 1"));
+
+    let mut d = Definitions::builtin().clone();
+    let Element::Enum { items, .. } = element_mut(&mut d, "SelinuxMode", "Mode") else { panic!("an enum") };
+    items.extend(values.map(|v| crate::defs::EnumItem { name: v.into(), value: v.into() }));
+    let changes = differences(&parse(FROZEN).unwrap(), &entries(&d));
+    assert!(changes.len() == 1 && !changes[0].major, "{changes:#?}");
+    let id = &changes[0].id;
+    let text: String = FROZEN.lines().map(|l| if l.starts_with(&format!("{id} ")) { changes[0].lines[0].clone() } else { l.to_owned() } + "\n").collect();
+    assert!(differences(&parse(&text).unwrap(), &entries(&d)).is_empty());
 }
 
 /// The review's one fix: SELinux, AppArmor and the certificate policies are not

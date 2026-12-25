@@ -1,0 +1,11 @@
+Run GPO scripts (run by lgp-scripts.service and the PAM hook)
+
+Usage: lgp scripts [OPTIONS] <PHASE>
+
+Arguments:
+  <PHASE>  [possible values: startup, shutdown, logon, logoff]
+
+Options:
+      --user <USER>  
+  -v, --verbose...   More output (-v info, -vv debug)
+  -h, --help         Print help

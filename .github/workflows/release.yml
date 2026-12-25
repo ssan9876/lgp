@@ -75,8 +75,8 @@ jobs:
         run: |
           name="lgp-$GITHUB_REF_NAME-$TARGET"
           mkdir -p "dist/$name"
-          cp "target/$TARGET/release/lgp" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
-          cp -R admx "dist/$name/"
+          cp "target/$TARGET/release/lgp" README.md CHANGELOG.md SECURITY.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp -R admx docs "dist/$name/"
           # The Windows side of a remote refresh (docs/admin-guide.md, "Refreshing from Windows").
           mkdir -p "dist/$name/tools/windows"
           cp tools/windows/Invoke-LgpUpdate.ps1 "dist/$name/tools/windows/"

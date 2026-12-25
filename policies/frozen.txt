@@ -10,9 +10,25 @@
 # <type>  [<enum values>]. Types: state (DWORD 1 Enabled, 0 Disabled), boolean and decimal
 # (DWORD), text and enum (REG_SZ), multitext (REG_MULTI_SZ), list (subkey with Item1,
 # Item2, ...), list-named (subkey with one value per name).
+# An enum value's spaces, commas and % are written %20, %2C and %25. A line @category.<id>
+# has the category's parent (- for none).
 @namespace  LinuxGP.Policies
 @prefix  linuxgp
 @root  Software\Policies\LinuxGP
+@category.Linux  -
+@category.Linux_SSH  Linux
+@category.Linux_Privileges  Linux
+@category.Linux_Logon  Linux
+@category.Linux_Messages  Linux
+@category.Linux_Kernel  Linux
+@category.Linux_Software  Linux
+@category.Linux_Services  Linux
+@category.Linux_Firewall  Linux
+@category.Linux_Environment  Linux
+@category.Linux_Security  Linux
+@category.Linux_Desktop  Linux
+@category.Linux_GroupPolicy  Linux
+@category.Linux_System  Linux
 SshPermitRootLogin                     Machine  SSH            SshPermitRootLogin                     state
 SshPermitRootLogin.Mode                Machine  SSH            SshPermitRootLogin_Mode                enum        no,prohibit-password,yes
 SshPasswordAuthentication              Machine  SSH            SshPasswordAuthentication              state

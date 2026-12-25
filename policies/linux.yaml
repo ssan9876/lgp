@@ -472,10 +472,12 @@ policies:
     explain: |
       The maximum and minimum password age of the Password Policy (Computer Configuration > Windows
       Settings > Security Settings > Account Policies) always apply to local Linux accounts created
-      afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs).
+      afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs, or in /etc/login.defs.d/60-lgp.defs
+      where the distribution has no /etc/login.defs, as openSUSE).
 
       If you enable this policy, they also apply to existing local accounts with a password (chage -M and
-      -m), except:
+      -m; only the maximum where the distribution keeps no minimum password age, as with shadow-utils 4.20
+      on Fedora 45), except:
         - root and system accounts (uid below UID_MIN), and accounts without a password;
         - accounts whose password never expires (maximum age empty, -1 or 99999), as Windows leaves
           accounts with "Password never expires";
@@ -558,8 +560,8 @@ policies:
       puts one). lgp does the same.
 
       If you enable or do not configure this policy, each of them is added to the system trust store
-      (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL and
-      its rebuilds), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid
+      (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL, its
+      rebuilds and Fedora, /etc/pki/trust/anchors on SUSE, /etc/ca-certificates/trust-source/anchors on Arch), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid
       now. When the domain cannot be reached, the roots read last stay. Other distributions are not supported.
 
       If you disable this policy, they are not trusted, and those lgp added are removed.
@@ -803,7 +805,7 @@ policies:
     name: Automatic updates
     explain: |
       Controls the distribution's automatic package updates: unattended-upgrades on Debian and Ubuntu,
-      dnf-automatic on RHEL, Rocky and Alma.
+      dnf-automatic on RHEL, Rocky and Alma, and dnf5's automatic plugin on Fedora 41 and later.
 
       If you enable this policy, choose:
         - Off: no automatic updates, also not the distribution's default (Ubuntu installs security updates every day by default).
@@ -816,10 +818,11 @@ policies:
 
       Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for
       apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original
-      is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in; lgp enables
-      the timer, and disables it again only if lgp enabled it.
+      is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in. Fedora 41 and
+      later: /etc/dnf/automatic.conf.d/60-lgp.conf, and dnf5-automatic.timer with the time in a drop-in. lgp
+      enables the timer, and disables it again only if lgp enabled it.
 
-      The package (unattended-upgrades or dnf-automatic) must be installed: if it is not, nothing is changed and
+      The package (unattended-upgrades, dnf-automatic or dnf5-plugin-automatic) must be installed: if it is not, nothing is changed and
       lgp result shows a warning naming it. Install it with "Software > Install packages".
 
       If you disable this policy, automatic updates are off, as with Off. If you do not configure it, the

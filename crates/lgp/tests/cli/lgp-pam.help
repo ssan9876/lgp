@@ -1,0 +1,7 @@
+PAM session hook (run by pam_exec)
+
+Usage: lgp pam [OPTIONS]
+
+Options:
+  -v, --verbose...  More output (-v info, -vv debug)
+  -h, --help        Print help

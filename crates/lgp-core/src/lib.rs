@@ -24,6 +24,7 @@ pub mod admx;
 pub mod certblob;
 pub mod defs;
 pub mod dn;
+mod explain;
 pub mod gplink;
 pub mod gpo;
 pub mod gpp;

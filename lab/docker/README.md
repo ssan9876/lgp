@@ -26,6 +26,7 @@ Desktop with the WSL 2 backend).
 ```bash
 cd lab/docker
 mkdir -p bin && cp /path/to/lgp bin/lgp     # the binary under test (x86_64, static musl build)
+echo LEVEL=2016 > .env                       # the domain's functional level: see below
 docker compose up -d --build
 docker logs -f lgplab-dc01                   # wait for "samba version ... started"
 docker exec lgplab-dc01 /setup.sh            # OUs, the Linux Admins group, users jdoe and asmith
@@ -38,16 +39,16 @@ start over with a fresh domain and never-joined clients:
 ### Functional levels
 
 `LEVEL` sets the domain and forest functional level when the domain is provisioned:
-`2008_R2` (the default), `2012`, `2012_R2` or `2016`. One command per level, from a
-clean checkout (after `bin/lgp`):
+`2008_R2`, `2012`, `2012_R2` or `2016`. Compose reads it from `.env` (not committed) at
+every command and refuses to run without it: a `docker compose up` at another level than
+the running domain's makes dc01 again, and the domain is gone.
 
 ```bash
-LEVEL=2016 docker compose up -d --build      # or 2008_R2, 2012, 2012_R2
 docker exec lgplab-dc01 samba-tool domain level show
 ```
 
-The level is read only when the domain is made: to change it, `docker compose down`
-first. Samba 4.19 (Ubuntu 24.04's) provisions at 2008_R2 or 2016 and raises the
+The level is read only when the domain is made: to change it, `docker compose down`,
+then edit `.env`. Samba 4.19 (Ubuntu 24.04's) provisions at 2008_R2 or 2016 and raises the
 domain to 2012 and 2012_R2 (`samba-tool domain level raise`); every level above
 2008_R2 also needs `ad dc functional level` in smb.conf, which the entrypoint sets.
 
@@ -77,9 +78,11 @@ rocky01 is placed there too.
 
 `rows.sh <level>` starts the lab from scratch at that level, joins both clients and
 runs the core rows of docs/LAB.md on both (the join checks and rows 1-16), one
-`PASS` or `FAIL` line per row and client; `--two-dc` adds dc02 and the rows T1-T5b
+`PASS` or `FAIL` line per row and client; `--two-dc` adds dc02 and the rows T1-T6b
 below; `--keep` leaves the lab running afterwards. It takes 5 to 7 minutes a level,
-about 10 with `--two-dc`, and exits 1 if a row failed.
+about 10 with `--two-dc`, and exits 1 if a row failed. The *Lab* workflow
+(`.github/workflows/lab.yml`) runs it on GitHub at every level, by hand (Actions > Lab >
+Run workflow), every week and for pull requests that change the lab.
 
 | Row | Checks |
 |---|---|
@@ -89,6 +92,7 @@ about 10 with `--two-dc`, and exits 1 if a row failed.
 | T4 | a GPO made on dc01 reaches dc02: the directory by replication, SYSVOL by the rsync pull |
 | T5 | with dc01 stopped and the client's resolver asking dc02's DNS first, both clients refresh online from dc02 |
 | T5b | the same with the stopped dc01's DNS first: online from dc02, slowly (every lookup waits for dc01 first) |
+| T6, T6b | as T5 and T5b with dc01 running but its packets dropped, so nothing is refused and every lookup and connection waits out its timeout |
 
 `setup.sh` creates the same objects as section 2 of docs/LAB.md:
 `OU=Linux` and `OU=Servers,OU=Linux` under `DC=corp,DC=example,DC=com`, the group

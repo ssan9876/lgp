@@ -636,9 +636,9 @@ Domain account passwords are governed by your domain password policy, not by thi
 
 No options: the policy is Enabled, Disabled or Not Configured.
 
-The maximum and minimum password age of the Password Policy (Computer Configuration > Windows Settings > Security Settings > Account Policies) always apply to local Linux accounts created afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs).
+The maximum and minimum password age of the Password Policy (Computer Configuration > Windows Settings > Security Settings > Account Policies) always apply to local Linux accounts created afterwards (PASS_MAX_DAYS and PASS_MIN_DAYS in /etc/login.defs, or in /etc/login.defs.d/60-lgp.defs where the distribution has no /etc/login.defs, as openSUSE).
 
-If you enable this policy, they also apply to existing local accounts with a password (chage -M and -m), except:
+If you enable this policy, they also apply to existing local accounts with a password (chage -M and -m; only the maximum where the distribution keeps no minimum password age, as with shadow-utils 4.20 on Fedora 45), except:
 
 * root and system accounts (uid below UID_MIN), and accounts without a password;
 * accounts whose password never expires (maximum age empty, -1 or 99999), as Windows leaves accounts with "Password never expires";
@@ -711,7 +711,7 @@ No options: the policy is Enabled, Disabled or Not Configured.
 
 Windows domain members trust the root certification authorities published in Active Directory without any policy: those in the Certification Authorities container of Public Key Services in the configuration partition, where an enterprise CA publishes its certificate (or `certutil -dspublish -f ca.cer RootCA` puts one). lgp does the same.
 
-If you enable or do not configure this policy, each of them is added to the system trust store (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL and its rebuilds), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid now. When the domain cannot be reached, the roots read last stay. Other distributions are not supported.
+If you enable or do not configure this policy, each of them is added to the system trust store (/usr/local/share/ca-certificates/lgp on Debian and Ubuntu, /etc/pki/ca-trust/source/anchors on RHEL, its rebuilds and Fedora, /etc/pki/trust/anchors on SUSE, /etc/ca-certificates/trust-source/anchors on Arch), once it passes the checks: it parses, it is a CA (basicConstraints CA:TRUE) and it is valid now. When the domain cannot be reached, the roots read last stay. Other distributions are not supported.
 
 If you disable this policy, they are not trusted, and those lgp added are removed.
 
@@ -1029,7 +1029,7 @@ A domain controller whose clock is the domain's root, running on its local clock
 | Restart after updates | choice: `never` (Never), `when-needed` (When needed, at the restart time) | `never` (Never) | `AutomaticUpdates_Reboot` (REG_SZ: the choice's value) |
 | Restart time (HH:MM) | text | `04:00` | `AutomaticUpdates_RebootTime` (REG_SZ) |
 
-Controls the distribution's automatic package updates: unattended-upgrades on Debian and Ubuntu, dnf-automatic on RHEL, Rocky and Alma.
+Controls the distribution's automatic package updates: unattended-upgrades on Debian and Ubuntu, dnf-automatic on RHEL, Rocky and Alma, and dnf5's automatic plugin on Fedora 41 and later.
 
 If you enable this policy, choose:
 
@@ -1040,9 +1040,9 @@ If you enable this policy, choose:
 
 The updates run every day at the given time (HH:MM, 24-hour clock, the computer's time zone). With "When needed", the computer restarts at the restart time after an update that needs it (a new kernel, for example).
 
-Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in; lgp enables the timer, and disables it again only if lgp enabled it.
+Debian and Ubuntu: /etc/apt/apt.conf.d/52lgp-unattended-upgrades, and the time in a drop-in for apt-daily-upgrade.timer (apt-daily.timer for Download only). RHEL: /etc/dnf/automatic.conf (the original is restored when the policy is removed), and dnf-automatic.timer with the time in a drop-in. Fedora 41 and later: /etc/dnf/automatic.conf.d/60-lgp.conf, and dnf5-automatic.timer with the time in a drop-in. lgp enables the timer, and disables it again only if lgp enabled it.
 
-The package (unattended-upgrades or dnf-automatic) must be installed: if it is not, nothing is changed and lgp result shows a warning naming it. Install it with "Software > Install packages".
+The package (unattended-upgrades, dnf-automatic or dnf5-plugin-automatic) must be installed: if it is not, nothing is changed and lgp result shows a warning naming it. Install it with "Software > Install packages".
 
 If you disable this policy, automatic updates are off, as with Off. If you do not configure it, the distribution's settings apply.
 

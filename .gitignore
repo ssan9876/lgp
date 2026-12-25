@@ -4,3 +4,4 @@
 /lab/pam/bin/
 .orchid/
 /orchid.health.json
+/lab/docker/.env
