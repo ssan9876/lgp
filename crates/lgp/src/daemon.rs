@@ -94,7 +94,7 @@ pub fn run(sys: &Sys) -> Result<()> {
         scope.spawn(|| supervise("the session watch", RESTART_PAUSE, None, || crate::sessions::watch(sys)));
         scope.spawn(|| supervise("the background refresh of user policy", RESTART_PAUSE, None, || user_refresh_loop(sys, &watched)));
         scope.spawn(|| supervise("the change watch", RESTART_PAUSE, None, || watch_loop(sys, &watched)));
-        refresh_loop(sys)
+        refresh_loop(sys, &watched)
     })
 }
 
@@ -166,9 +166,9 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
 }
 
-fn refresh_loop(sys: &Sys) -> Result<()> {
+fn refresh_loop(sys: &Sys, shared: &Mutex<Watched>) -> Result<()> {
     loop {
-        let native = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
+        let native = watched(shared).settings.read(sys);
         let delay = next_delay(native.refresh_minutes, native.refresh_offset_minutes, random());
         log::info!("next policy refresh in {} minutes", delay / 60);
         std::thread::sleep(Duration::from_secs(delay));
@@ -190,11 +190,41 @@ fn refresh_machine(sys: &Sys) {
     }
 }
 
-fn machine_native(sys: &Sys) -> NativeSettings {
-    rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default()
+/// The computer's refresh settings as its last result says them, which the
+/// background refresh and the change watch go by.
+#[derive(Debug, Default)]
+struct LastSettings {
+    /// As last read.
+    known: Option<NativeSettings>,
+    /// The result did not read, and the log said so.
+    said: bool,
 }
 
-/// What the change watch and the background refresh of user policy share, and
+impl LastSettings {
+    /// The settings now; the defaults when there is no result. A result that
+    /// cannot be read (damaged, or a newer lgp's) is not taken for none: what
+    /// was last read still holds, so that a refresh policy turned off stays
+    /// off. A daemon that has read none since it started uses the defaults
+    /// until a refresh, which replaces the result, says better (offline that
+    /// refresh stops before it changes anything). Warns once of each.
+    fn read(&mut self, sys: &Sys) -> NativeSettings {
+        match rsop::load(sys, "machine") {
+            Ok(r) => {
+                self.said = false;
+                self.known = r.map(|r| r.native);
+            }
+            Err(e) if !std::mem::replace(&mut self.said, true) => log::warn!(
+                "the computer's last result cannot be read ({e:#}): user refreshes wait, and background refresh and the change watch use {}, \
+                 until a computer refresh with the domain reachable replaces it (`sudo lgp update` does that now)",
+                if self.known.is_some() { "the settings last read" } else { "the defaults, whatever policy says," }
+            ),
+            Err(_) => {}
+        }
+        self.known.clone().unwrap_or_default()
+    }
+}
+
+/// What the change watch and the background refreshes share, and
 /// what the watch remembers between its checks.
 #[derive(Debug, Default)]
 pub struct Watched {
@@ -220,6 +250,8 @@ pub struct Watched {
     /// said so: one warning when they keep failing, one line when one works.
     failed_checks: u32,
     said_failing: bool,
+    /// The refresh settings, for the background refresh of the computer too.
+    settings: LastSettings,
 }
 
 /// After this many failed checks in a row the watch has been blind for
@@ -247,6 +279,7 @@ impl Watched {
     /// After a logon's online read the first check only takes the baseline,
     /// and says so once: an edit made after that line is seen (LAB row 99).
     fn should_refresh(&mut self, sys: &Sys, who: &str, key: &str, polled: &str) -> bool {
+        // One that cannot be read is none saved: the refresh this starts replaces it.
         let saved = match rsop::load(sys, key).ok().flatten() {
             // The user's ticket may see other GPOs than the computer's (a GPO
             // only the computer may read), so the watch's own read is the
@@ -308,8 +341,10 @@ pub fn poll(sys: &Sys, src: &dyn PolicySource, users: &BTreeMap<u32, String>) ->
     }
     let machine = src.fingerprint(&Principal::Machine).context("cannot read the computer's GPOs")?;
     // Under loopback the user's GPOs come from the computer's chain too.
-    let loopback = rsop::load(sys, "machine").ok().flatten().is_some_and(|r| r.native.loopback_mode.is_some());
     let mut polled = Polled { machine: Some(machine.clone()), users: BTreeMap::new() };
+    // Not known from a result that cannot be read; a user's refresh would stop on it too.
+    let Ok(last) = rsop::load(sys, "machine") else { return Ok(polled) };
+    let loopback = last.is_some_and(|r| r.native.loopback_mode.is_some());
     for (uid, name) in users {
         if logon_waits(sys) {
             break;
@@ -340,7 +375,7 @@ pub fn watch_wait(waited: Duration, minutes: Option<u32>) -> Option<Duration> {
 fn watch_loop(sys: &Sys, shared: &Mutex<Watched>) {
     let (mut last, mut since) = (None, Instant::now());
     loop {
-        let minutes = machine_native(sys).change_watch();
+        let minutes = watched(shared).settings.read(sys).change_watch();
         if minutes != last {
             match minutes {
                 Some(m) => log::info!("change watch: checking the domain for changed Group Policy every {m} minute(s)"),
@@ -411,7 +446,8 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
         let ccache = ticket.map_err(|e| anyhow::Error::new(NoTicket(e)))?;
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
         let discover = || -> Result<Found> {
-            let found = crate::ad::AdSource::discover(sys, &cfg, &ccache, crate::ad::preferred::Asker::Watch)?;
+            let asker = crate::ad::preferred::Asker::Watch { reused: !new_ticket && reused.get() };
+            let found = crate::ad::AdSource::discover(sys, &cfg, &ccache, asker)?;
             // A refresh says it (and once): the watch's failures stay at debug
             // until its own count of failed checks says otherwise.
             if let Some(note) = &found.note {
@@ -546,7 +582,7 @@ pub fn watch_tick(
     wait: &mut dyn FnMut(Duration),
     refresh: &mut dyn FnMut(),
 ) {
-    let native = machine_native(sys);
+    let native = watched(shared).settings.read(sys);
     let Some(minutes) = native.change_watch() else { return };
     // Users only while their policy is refreshed in the background.
     let users = if user_delay(&native, None, 0).is_some() { watched(shared).users.clone() } else { BTreeMap::new() };
@@ -746,7 +782,15 @@ pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u3
         }
     };
     users.retain(|uid, _| present.contains(uid));
-    let machine = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
+    // A user refresh stops on a computer's result it cannot read: those due wait
+    // for the computer refresh that replaces it, which the other loops see to.
+    let mut machine = match rsop::load(sys, "machine") {
+        Ok(r) => r.map(|r| r.native).unwrap_or_default(),
+        Err(e) => {
+            log::debug!("no background refresh of user policy now: {e:#}");
+            return;
+        }
+    };
     let now = Instant::now();
     let due = schedule.tick(now, &present, |uid| {
         let known = users.entry(uid).or_default();
@@ -779,7 +823,9 @@ pub fn user_tick(sys: &Sys, schedule: &mut UserSchedule, users: &mut BTreeMap<u3
             }
         }
         // The user's own RSOP may have changed the interval.
-        let machine = rsop::load(sys, "machine").ok().flatten().map(|r| r.native).unwrap_or_default();
+        if let Ok(r) = rsop::load(sys, "machine") {
+            machine = r.map(|r| r.native).unwrap_or_default();
+        }
         schedule.done(uid, Instant::now(), again.or_else(|| delay_for(sys, &machine, user.as_ref())));
     }
 }
@@ -1500,6 +1546,146 @@ pub(crate) mod tests {
         assert_eq!(asked, 1, "{:?}", fake.commands());
     }
 
+    /// #153: the preferred domain controller refuses the watch's reused ticket
+    /// (the clock stepped). The ticket is what failed: the watch gets a new one
+    /// and reads from that domain controller, records no failure of it, and the
+    /// next refresh asks it and warns of nothing. Refusing a new ticket too, it
+    /// fails, and is recorded.
+    #[test]
+    fn a_refused_reused_ticket_is_no_failure_of_the_preferred_domain_controller() {
+        let dc1 = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=20 -l 20 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b";
+        let root = "dn: \ndefaultNamingContext: DC=corp,DC=example,DC=com\nconfigurationNamingContext: CN=Configuration,DC=corp,DC=example,DC=com\n";
+        for cured in [true, false] {
+            let (_d, sys, fake) = testing::sys();
+            let computer = polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+            fake.respond(
+                "adcli info --domain-controller=dc1.corp.example.com",
+                0,
+                "domain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n",
+            );
+            sys.write_file(crate::state_paths::WATCH_CCACHE, b"stale", 0o600).unwrap();
+            fake.respond(&computer.replace("ldap://dc1.", "ldap://dc9."), 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+            let rootdse = format!("{dc1}  -s base");
+            fake.respond(&rootdse, 254, SKEW);
+            if cured {
+                let (f, r) = (fake.clone(), rootdse.clone());
+                fake.on_run("kinit", move || f.respond(&r, 0, root));
+            }
+            let shared = Mutex::new(Watched::default());
+            let lines = domain_tick(&sys, &shared);
+            assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
+            let read_from = watched(&shared).connection.as_ref().map(|f| f.conn.dc.clone());
+            let refreshed = logged(|| {
+                let _ = crate::update_machine(&sys, false);
+            });
+            let warned = at(&refreshed, log::Level::Warn).into_iter().filter(|w| w.contains("preferred domain controller")).count();
+            if cured {
+                assert_eq!(read_from.as_deref(), Some("dc1.corp.example.com"), "{:?}", fake.commands());
+                assert!(!sys.exists(crate::ad::preferred::RECORD), "a healthy domain controller recorded as failing");
+                assert_eq!(warned, 0, "{refreshed:?}");
+            } else {
+                assert_eq!(read_from.as_deref(), Some("dc9.corp.example.com"), "{:?}", fake.commands());
+                assert_eq!(warned, 1, "{refreshed:?}");
+            }
+        }
+    }
+
+    /// #156: the computer's result cannot be read (a newer lgp wrote it, or it is
+    /// damaged). What it last said of refreshes still holds; a daemon that never
+    /// read one uses the defaults, so that a refresh replaces the result, and
+    /// says which once until the result reads again.
+    #[test]
+    fn an_unreadable_computer_result_keeps_the_last_settings_and_is_said_once() {
+        let newer = format!(r#"{{"schema_version": {}, "a_newer_field": true}}"#, rsop::SCHEMA_VERSION + 1);
+        for unreadable in ["{", newer.as_str()] {
+            let (_d, sys, _fake) = testing::sys();
+            let file = "/var/lib/lgp/rsop/machine.json";
+            let mut settings = LastSettings::default();
+            assert_eq!(settings.read(&sys), NativeSettings::default(), "no result: the defaults");
+            refresh_machine_from(&sys, &Fixture::new(&sys, domain()));
+            let mut r = rsop::load(&sys, "machine").unwrap().unwrap();
+            r.native.background_refresh_disabled = true;
+            r.native.refresh_minutes = Some(30);
+            rsop::save(&sys, "machine", &r).unwrap();
+            assert_eq!(settings.read(&sys), r.native);
+
+            sys.write_file(file, unreadable.as_bytes(), 0o644).unwrap();
+            let lines = logged(|| {
+                for _ in 0..3 {
+                    assert_eq!(settings.read(&sys), r.native, "background refresh is on again");
+                }
+            });
+            let warned = at(&lines, log::Level::Warn);
+            assert!(warned.len() == 1 && warned[0].contains(file) && warned[0].contains("`sudo lgp update`") && warned[0].contains("last read"), "{lines:?}");
+
+            // A daemon started on it: the defaults, said.
+            let mut started = LastSettings::default();
+            let lines = logged(|| assert_eq!(started.read(&sys), NativeSettings::default()));
+            assert!(at(&lines, log::Level::Warn).iter().any(|w| w.contains(file) && w.contains("defaults")), "{lines:?}");
+
+            // Replaced, then damaged again: said again.
+            rsop::save(&sys, "machine", &r).unwrap();
+            assert_eq!(settings.read(&sys), r.native);
+            sys.write_file(file, unreadable.as_bytes(), 0o644).unwrap();
+            assert_eq!(at(&logged(|| drop(settings.read(&sys))), log::Level::Warn).len(), 1);
+        }
+    }
+
+    /// #156: the watch keeps to the settings it last read (off stays off); one
+    /// that read none checks, and refreshes the computer, which replaces the
+    /// result; it does not poll the users, whose refreshes would stop on it.
+    #[test]
+    fn the_watch_on_an_unreadable_computer_result() {
+        let (_d, sys, _fake) = testing::sys();
+        let src = Fixture::new(&sys, domain());
+        refresh_machine_from(&sys, &src);
+        refresh_user_from(&sys, &src, "jdoe", 1500);
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        let mut off = rsop::load(&sys, "machine").unwrap().unwrap();
+        off.native.background_refresh_disabled = true;
+        rsop::save(&sys, "machine", &off).unwrap();
+        assert!(tick(&sys, &shared, &src).is_empty());
+        sys.write_file("/var/lib/lgp/rsop/machine.json", b"{", 0o644).unwrap();
+        assert!(tick(&sys, &shared, &src).is_empty(), "off by policy, and on again once the result was damaged");
+
+        let shared = Mutex::new(Watched::default());
+        watched(&shared).users.insert(1500, "jdoe".into());
+        assert!(poll(&sys, &src, &watched(&shared).users.clone()).unwrap().users.is_empty());
+        assert!(waited_then_refreshed(&tick_with(&sys, &shared, &src, &|| refresh_machine_from(&sys, &src))));
+        assert!(watched(&shared).due.is_empty());
+        assert!(rsop::load(&sys, "machine").unwrap().is_some(), "replaced");
+        assert!(tick(&sys, &shared, &src).is_empty() && watched(&shared).due.is_empty(), "quiet again");
+    }
+
+    /// #156: while the computer's result cannot be read, a user refresh would
+    /// stop on it: a user who is due waits, and is refreshed once it is replaced;
+    /// nobody is scheduled by default settings the policy may have turned off.
+    #[test]
+    fn users_wait_for_a_readable_computer_result() {
+        let (_d, sys, fake) = testing::sys();
+        domain_users(&fake, &[(1500, "jdoe"), (1600, "asmith")]);
+        logind(&sys, "2", 1500, "user", "active");
+        let (mut s, mut users) = (UserSchedule::default(), BTreeMap::new());
+        user_tick(&sys, &mut s, &mut users, &mut |_| Ok(()));
+        s.due.values_mut().for_each(|t| *t = Instant::now() - Duration::from_secs(1));
+        logind(&sys, "3", 1600, "user", "active");
+        let mut refreshed = Vec::new();
+        sys.write_file("/var/lib/lgp/rsop/machine.json", b"{", 0o644).unwrap();
+        user_tick(&sys, &mut s, &mut users, &mut |u| {
+            refreshed.push(u.name.clone());
+            Ok(())
+        });
+        assert!(refreshed.is_empty() && s.next(1600).is_none(), "{refreshed:?}");
+        refresh_machine_from(&sys, &Fixture::new(&sys, domain()));
+        user_tick(&sys, &mut s, &mut users, &mut |u| {
+            refreshed.push(u.name.clone());
+            Ok(())
+        });
+        assert_eq!(refreshed, ["jdoe"]);
+        assert!(s.next(1600).is_some());
+    }
+
     /// The poll takes no refresh lock: a logon (or any refresh) can take it at
     /// any moment of a poll, also one that fails; and the poll stops before
     /// its next read when a logon waits.
@@ -2086,7 +2272,7 @@ pub(crate) mod tests {
         let (_d, sys, _fake) = testing::sys();
         let src = Fixture::new(&sys, domain());
         refresh_machine_from(&sys, &src);
-        assert_eq!(machine_native(&sys).change_watch(), Some(5), "every 5 minutes: 3 failed checks");
+        assert_eq!(rsop::load(&sys, "machine").unwrap().unwrap().native.change_watch(), Some(5), "every 5 minutes: 3 failed checks");
         let shared = Mutex::new(Watched::default());
         let failing = |n: usize| {
             logged(|| {

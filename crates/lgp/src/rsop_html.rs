@@ -95,8 +95,7 @@ pub fn collect(sys: &Sys, user: Option<&str>, all_users: bool) -> Result<Collect
         let mut users = Vec::new();
         for key in keys.iter().filter(|k| *k != "machine") {
             match rsop::load(sys, key) {
-                Ok(Some(r)) if r.scope == Scope::User => users.push(r),
-                Ok(_) => {}
+                Ok(r) => users.extend(r),
                 Err(e) => out.unreadable.push(format!("{e:#}")),
             }
         }
@@ -916,6 +915,12 @@ mod tests {
         assert!(section.contains(&esc(&machine)), "{section}");
         assert!(!html.contains(&nothing_applied), "the report says both that the result is unreadable and that none was applied:\n{html}");
         assert!(html.contains("<li><a href=\"#no-computer\">COMPUTER linux01.corp.example.com</a></li>"), "{html}");
+
+        // A result that is not the computer's in its place: unreadable too, not a second user's section (#135).
+        std::fs::copy(sys.path(format!("{}/rsop/user-jdoe.json", crate::state_paths::STATE_DIR)), sys.path(&machine)).unwrap();
+        let html = report();
+        assert!(html.contains(heading) && html.contains(UNREADABLE_COMPUTER) && html.contains("<h2 id=\"errors\">Errors</h2>"), "{html}");
+        assert_eq!(html.matches("<span class=\"scope\">USER</span>").count(), 1, "{html}");
 
         // Present: its own section, and no note.
         rsop::save(&sys, "machine", &fixture()).unwrap();

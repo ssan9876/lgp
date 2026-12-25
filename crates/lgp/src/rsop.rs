@@ -6,7 +6,7 @@ use crate::link::LinkInfo;
 use crate::source::Principal;
 use crate::state_paths::{self, rsop_file};
 use crate::sys::Sys;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use lgp_core::defs::{PolicyState, PolicySummary};
 use lgp_core::gpo::Scope;
 use lgp_core::resolve::{AppliedGpo, DeniedGpo};
@@ -180,7 +180,7 @@ impl std::fmt::Display for NewerResult {
 impl std::error::Error for NewerResult {}
 
 /// The result saved under `key`: `None` when there is none; an error when it
-/// is damaged or `key` is no file name ([`rsop_file`]), or a [`NewerResult`]
+/// is damaged, holds a result of the other scope or `key` is no file name ([`rsop_file`]), or a [`NewerResult`]
 /// (the error itself, not wrapped).
 pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
     #[derive(Deserialize)]
@@ -195,7 +195,21 @@ pub fn load(sys: &Sys, key: &str) -> Result<Option<Rsop>> {
             return Err(NewerResult { path: file, found: v }.into());
         }
     }
-    Ok(Some(serde_json::from_slice(&b).with_context(|| format!("corrupt {file}"))?))
+    let r: Rsop = serde_json::from_slice(&b).with_context(|| format!("corrupt {file}"))?;
+    // Another principal's result in its place (a copied file) would be shown, and applied again offline, as this one's.
+    if r.scope != scope_of(key) {
+        bail!("corrupt {file}: it holds the result of a {}, not of a {}", scope_label(r.scope).to_lowercase(), scope_label(scope_of(key)).to_lowercase());
+    }
+    Ok(Some(r))
+}
+
+/// The scope of the result [`key_for`] names `key`.
+fn scope_of(key: &str) -> Scope {
+    if key == "machine" {
+        Scope::Machine
+    } else {
+        Scope::User
+    }
 }
 
 /// The one result `lgp result` cannot do without: `user`'s with `--user`, the
@@ -475,5 +489,26 @@ mod tests {
         let all = load_all(&sys).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].principal, "LINUX01$");
+    }
+
+    /// #135: the computer's file holding a user's result, or a user's the
+    /// computer's, is no result of that principal: an error naming the file,
+    /// not a result shown (or applied) as another's.
+    #[test]
+    fn a_result_of_the_other_scope_does_not_read() {
+        let (_d, sys, _fake) = crate::sys::testing::sys();
+        let saved = |scope: &str| {
+            format!(
+                r#"{{"scope":"{scope}","principal":"x","time":"2026-12-10 09:00:00 +00:00","online":true,"applied":[],"denied":[],"extensions":[],"settings":[]}}"#
+            )
+        };
+        for (key, right, wrong) in [("machine", "machine", "user"), ("user-jdoe", "user", "machine")] {
+            let file = format!("{STATE_DIR}/rsop/{key}.json");
+            sys.write_file(&file, saved(wrong).as_bytes(), 0o644).unwrap();
+            let e = format!("{:#}", load(&sys, key).unwrap_err());
+            assert!(e.starts_with(&format!("corrupt {file}: ")), "{e}");
+            sys.write_file(&file, saved(right).as_bytes(), 0o644).unwrap();
+            assert!(load(&sys, key).unwrap().is_some());
+        }
     }
 }

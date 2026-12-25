@@ -1,6 +1,8 @@
 //! Reading the INI files Windows tools leave in SYSVOL (`GPT.INI`,
 //! `scripts.ini`). They may be UTF-16LE (with or without BOM) or 8-bit.
 
+use std::collections::HashMap;
+
 /// Decodes text written by Windows tools.
 pub fn decode_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -68,12 +70,16 @@ pub struct ScriptEntry {
 /// The scripts listed in one section (`Startup`, `Shutdown`, `Logon`, `Logoff`), in order.
 pub fn scripts_in(ini: &Ini, section: &str) -> Vec<ScriptEntry> {
     let Some(entries) = ini.section(section) else { return Vec::new() };
+    // By key, once: the file may list any number of scripts. The first of a repeated key counts.
+    let mut by_key: HashMap<String, &str> = HashMap::with_capacity(entries.len());
+    for (k, v) in entries {
+        by_key.entry(k.to_ascii_lowercase()).or_insert(v);
+    }
     let mut out = Vec::new();
     for i in 0.. {
-        let cmd = entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(&format!("{i}CmdLine")));
-        let Some((_, cmd)) = cmd else { break };
-        let params = entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(&format!("{i}Parameters"))).map(|(_, v)| v.clone()).unwrap_or_default();
-        out.push(ScriptEntry { cmd_line: cmd.clone(), parameters: params });
+        let Some(cmd) = by_key.get(&format!("{i}cmdline")) else { break };
+        let params = by_key.get(&format!("{i}parameters")).copied().unwrap_or_default();
+        out.push(ScriptEntry { cmd_line: (*cmd).to_owned(), parameters: params.to_owned() });
     }
     out
 }
@@ -93,6 +99,27 @@ mod tests {
         assert_eq!(s[0], ScriptEntry { cmd_line: "setup.sh".into(), parameters: "--fast".into() });
         assert!(scripts_in(&ini, "Shutdown").is_empty());
         assert!(scripts_in(&ini, "Logon").is_empty());
+    }
+
+    /// #89: each script was looked up by walking the whole section, so a
+    /// scripts.ini of some megabytes held the refresh for hours.
+    #[test]
+    fn fuzz_regression_many_scripts_are_listed_fast() {
+        const N: usize = 200_000;
+        let mut text = String::from("[Startup]\n");
+        for i in 0..N {
+            text.push_str(&format!("{i}CmdLine=s{i}.sh\n{i}Parameters=-{i}\n"));
+        }
+        // As before: any case, the first of a repeated key, and the list ends at the first gap.
+        text.push_str("0CMDLINE=other.sh\n");
+        text.push_str(&format!("{}cmdline=after-the-gap.sh\n", N + 1));
+        let ini = Ini::parse(&text);
+        let start = std::time::Instant::now();
+        let s = scripts_in(&ini, "startup");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+        assert_eq!(s.len(), N);
+        assert_eq!(s[0], ScriptEntry { cmd_line: "s0.sh".into(), parameters: "-0".into() });
+        assert_eq!(s[N - 1], ScriptEntry { cmd_line: format!("s{}.sh", N - 1), parameters: format!("-{}", N - 1) });
     }
 
     #[test]

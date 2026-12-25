@@ -1252,7 +1252,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
                 Ok(()) => through = Some(preferred),
                 Err(e) => warnings.push(discover::preferred_dc_warning(
                     preferred,
-                    &discover::first_line(&e),
+                    &discover::one_line(&e),
                     "deleting the computer account through the domain controller adcli finds instead",
                 )),
             }
