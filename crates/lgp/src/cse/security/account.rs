@@ -123,6 +123,9 @@ pub fn apply(ctx: &mut CseCtx, p: &Policy, st: &mut SecState, notes: &mut Notes)
     if let Err(e) = aging(ctx, p, st, notes, min_kept, defs.is_some()) {
         errors.push(format!("password ages: {e:#}"));
     }
+    if let Some(file) = defs {
+        overridden_ages(ctx, p, notes, min_kept, file);
+    }
     if let Err(e) = pam(ctx, p, st, notes) {
         errors.push(format!("PAM: {e:#}"));
     }
@@ -263,6 +266,60 @@ pub fn login_defs_text(sys: &Sys) -> String {
         text.push_str(&sys.read_string_opt(LOGIN_DEFS_DROPIN).ok().flatten().unwrap_or_default());
     }
     text
+}
+
+/// The login.defs drop-in that has the last word on `key` over lgp's `file` ([`defs_file`]),
+/// with the value it sets; None when no later one sets it. openSUSE's shadow-utils (its
+/// libeconf) reads the main file, the drop-ins of `/usr/etc/login.defs.d` in name order, then
+/// those of `/etc/login.defs.d`, a name in both only from `/etc`; the last value wins. Other
+/// families read no drop-in, unless there is only that directory to read ([`defs_file`]).
+fn later_dropin(ctx: &CseCtx, file: &str, key: &str) -> Option<(String, String)> {
+    let names = |dir: &str| {
+        let mut names: Vec<String> = std::fs::read_dir(ctx.sys.path(dir))
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".defs")).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let etc = names(LOGIN_DEFS_DIR);
+    let mut paths: Vec<String> = Vec::new();
+    if file != LOGIN_DEFS_DROPIN {
+        if ctx.distro.family != Family::Suse {
+            return None;
+        }
+        let vendor = format!("/usr{LOGIN_DEFS_DIR}");
+        paths.extend(names(&vendor).into_iter().filter(|n| !etc.contains(n)).map(|n| format!("{vendor}/{n}")));
+    }
+    paths.extend(etc.into_iter().map(|n| format!("{LOGIN_DEFS_DIR}/{n}")).filter(|p| file != LOGIN_DEFS_DROPIN || p.as_str() > file));
+    paths.into_iter().rev().find_map(|p| {
+        let text = ctx.sys.read_string_opt(&p).ok().flatten()?;
+        defs_line(&text, key).map(|(_, v)| (p, v))
+    })
+}
+
+/// Corrects the notes of the password ages another login.defs drop-in overrides
+/// ([`later_dropin`]): new accounts get that file's value, not the GPO's. The file is the
+/// administrator's, so lgp names it and leaves it as it is.
+fn overridden_ages(ctx: &mut CseCtx, p: &Policy, notes: &mut Notes, min_kept: bool, file: &str) {
+    let existing = ctx.settings.policy(EXISTING_ACCOUNTS_POLICY).enabled();
+    for (setting, name, key, age) in [
+        ("MaximumPasswordAge", "Maximum password age", "PASS_MAX_DAYS", p.max_age),
+        ("MinimumPasswordAge", "Minimum password age", "PASS_MIN_DAYS", p.min_age.filter(|_| min_kept)),
+    ] {
+        let Some(age) = age else { continue };
+        let Some((by, value)) = later_dropin(ctx, file, key).filter(|(_, v)| *v != age.to_string()) else { continue };
+        let why = format!("{by}, read after {file}, sets {key} {value}: new accounts get that, not {age}; take {key} out of {by}");
+        ctx.warnings.push(format!("{name}: {why}"));
+        if let Some((outcome, detail)) = notes.get_mut(&setting.to_ascii_lowercase()) {
+            // Existing accounts still got the age with that Linux policy.
+            if existing {
+                detail.push_str(&format!("; {why}"));
+            } else {
+                *outcome = ItemOutcome::Skipped;
+                *detail = format!("{}: {why}", days(age));
+            }
+        }
+    }
 }
 
 /// The first line of lgp's drop-in: what tells it from a file of the administrator's.
