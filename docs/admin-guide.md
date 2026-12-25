@@ -144,6 +144,22 @@ Once leave has finished, another `lgp leave -U` cannot retry the delete: the com
 is no longer joined. If leave kept `lgp.toml` because policy is left to revert, the
 next `lgp leave -U` tries the delete again.
 
+### Removing the package from a joined computer
+
+`sssd`, `adcli` and the other packages the join uses came with lgp's package as its
+dependencies, and `dnf remove lgp` removes those along with it (dnf's
+`clean_requirements_on_remove`, on by default); on Debian and Ubuntu a later `apt
+autoremove` would. So `lgp join` marks them, and `nftables` and `libpam-pwquality`,
+which some policies need, as installed by you (`dnf mark install`, dnf5's `dnf mark
+user`, `apt-mark manual`): domain users can still log on after `dnf remove lgp`, though
+Group Policy no longer applies. It marks only packages that were marked as dependencies,
+and `lgp leave` marks just those as dependencies again. A computer joined by an earlier
+lgp gets the marks when `lgp.service` starts after the upgrade. When the mark fails,
+join goes on and a warning names the packages and the command to run. On SUSE and Arch
+removing a package leaves its dependencies installed, so nothing is marked there.
+
+To remove lgp for good, run `lgp leave` first, then remove the package.
+
 ### Undoing a failed join
 
 A join that fails before it writes `/etc/lgp/lgp.toml` (a binary it cannot install,

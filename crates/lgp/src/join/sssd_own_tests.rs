@@ -138,7 +138,7 @@ fn join_before_records_sssd_only_with_a_configuration() {
         let before = before_first_attempt(&sys, family).unwrap();
         let own_sss: Vec<String> = if family == Family::Debian { vec![] } else { PACKAGE_SSS.map(String::from).to_vec() };
         let pam_nss = Before { nsswitch_sss: own_sss.clone(), pam_profiles: profiles.clone() };
-        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: false }, "{family:?}");
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: false, ..Default::default() }, "{family:?}");
         assert!(!fake.ran("systemctl is-enabled --quiet sssd"), "{family:?}: {:?}", fake.commands());
         let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
         let expected = serde_json::json!({"format": 2, "nsswitch_sss": own_sss, "pam_profiles": profiles, "sssd_was_enabled": false, "keytab_existed": false});
@@ -155,7 +155,11 @@ fn join_before_records_sssd_only_with_a_configuration() {
             own.insert(0, "sss".into());
         }
         let pam_nss = Before { nsswitch_sss: PACKAGE_SSS.map(String::from).to_vec(), pam_profiles: own };
-        assert_eq!(before_first_attempt(&sys, family).unwrap(), BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false }, "{family:?}");
+        assert_eq!(
+            before_first_attempt(&sys, family).unwrap(),
+            BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false, ..Default::default() },
+            "{family:?}"
+        );
     }
 }
 
@@ -334,7 +338,7 @@ fn an_alpha8_record_migrates_the_packages_sss_by_the_configuration() {
         let (sss, profiles): (Vec<String>, Vec<String>) =
             if configured { (PACKAGE_SSS.map(String::from).to_vec(), vec!["sss".into()]) } else { (vec![], vec![]) };
         let pam_nss = Before { nsswitch_sss: sss.clone(), pam_profiles: profiles.clone() };
-        assert_eq!(before, BeforeJoin { pam_nss, sssd_was_enabled: configured, keytab_existed: false }, "configured: {configured}");
+        assert_eq!(before, BeforeJoin { pam_nss, sssd_was_enabled: configured, keytab_existed: false, ..Default::default() }, "configured: {configured}");
         let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
         let expected = serde_json::json!({"format": 2, "nsswitch_sss": sss, "pam_profiles": profiles, "sssd_was_enabled": configured, "keytab_existed": false});
         assert_eq!(written, expected, "configured: {configured}");

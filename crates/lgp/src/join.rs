@@ -64,6 +64,12 @@ struct BeforeJoin {
     /// False without an SSSD configuration ([`sssd_set_up`]), enabled or not.
     sssd_was_enabled: bool,
     keytab_existed: bool,
+    /// The packages join relies on that were installed as another package's
+    /// dependencies ([`package_marks::dependencies`]): `apt-get install` marks
+    /// them as the user's, so a retry could not tell. Not written while empty,
+    /// so a record without it reads as before (an earlier lgp reads past it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dependencies: Vec<String>,
 }
 
 fn sssd_enabled(sys: &Sys) -> Result<bool> {
@@ -143,6 +149,11 @@ struct JoinState {
     /// past it); not written while None, so such a record reads as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<JoinedAccount>,
+    /// The packages join marked as installed by the user, for leave to mark as
+    /// dependencies again ([`package_marks`]). None in the records of an earlier
+    /// lgp, which marked none: [`refresh_join_files`] does it then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marked: Option<Vec<String>>,
 }
 
 /// The computer account a join made ([`JoinState::account`]).
@@ -520,7 +531,12 @@ fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, 
     if !set_up {
         drop_packages_sss(&mut pam_nss, family);
     }
-    let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab") };
+    // A package manager that cannot tell does not stop a join.
+    let dependencies = package_marks::dependencies(sys, family).unwrap_or_else(|e| {
+        log::warn!("cannot tell which packages are installed as dependencies, so join marks none of them as installed by you: {e:#}");
+        Vec::new()
+    });
+    let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab"), dependencies };
     if !sys.dry_run {
         sys.write_file(PENDING_BEFORE, &state::versioned_json(PENDING_BEFORE_FORMAT, &before)?, 0o600)?;
     }
@@ -575,6 +591,7 @@ fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
             pam_files: earlier.pam_files,
             // The failed attempt's account is still in the domain.
             account: earlier.account,
+            marked: earlier.marked,
         });
     }
     Ok(JoinState { keytab_existed: before.keytab_existed, sssd_was_enabled: before.sssd_was_enabled, before: Some(before.pam_nss), ..Default::default() })
@@ -678,6 +695,12 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         }
         programs_present(sys)?;
     }
+    // Before the refresh lock: a package manager at work can hold this up.
+    // join-before.json says what was marked otherwise, until join's record does.
+    let (marked, unmarked) = package_marks::keep(sys, distro.family, &before.dependencies);
+    if let Some(w) = unmarked {
+        say!(out, "    warning: {w}");
+    }
 
     steps.check(JOIN_NOT_YET)?;
     step(out, "Finding a domain controller");
@@ -699,6 +722,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let lock = steps.let_go(|| crate::engine::lock(sys))?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
+    let kept = js.marked.get_or_insert_default();
+    kept.extend(marked.into_iter().filter(|p| !kept.contains(p)).collect::<Vec<_>>());
     save_record(sys, &mut st, &js)?;
 
     join_step(&steps, out, JOIN_PART_WAY, &format!("Creating computer account {computer}$"))?;
@@ -873,7 +898,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
 /// ([`resolve_to_fqdn`]) is join's alone: name resolution changes when the
 /// admin joins, not when a package upgrades. Under the refresh lock, as leave
 /// and every refresh: join's record in the state is read, changed and saved.
+///
+/// The package marks ([`mark_an_older_joins_packages`]) come first, without the
+/// lock: right after an upgrade they wait for the package manager to finish.
 pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
+    let marked = mark_an_older_joins_packages(sys)?;
     let _lock = crate::engine::lock(sys)?;
     // After the lock: a leave that held it has removed lgp.toml.
     if Config::load(sys)?.is_none() {
@@ -887,6 +916,13 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
     }
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
+    if let Some(marked) = marked.filter(|_| js.marked.is_none()) {
+        if !marked.is_empty() {
+            changed.push(format!("marked {} as installed by you, so that removing lgp's package keeps them", marked.join(", ")));
+        }
+        js.marked = Some(marked);
+        save_record(sys, &mut st, &js)?;
+    }
     changed.extend(pam_setup::refresh(sys, &js.pam)?);
     let (how, recorded) = (js.pam.clone(), js.pam_files.clone());
     let stack = pam_setup::edit_stack(sys, &how, &recorded, &mut |files| {
@@ -898,6 +934,26 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
     }
     changed.extend(stack.changes);
     Ok(changed)
+}
+
+/// For a computer joined by an lgp that did not ([`JoinState::marked`] is None):
+/// marks the packages the join relies on as installed by the user, once (a mark
+/// the admin changes later stays). Returns those marked; None when there is
+/// nothing to record: not joined, done already, or it failed (a warning), so
+/// that the daemon's next start tries again.
+fn mark_an_older_joins_packages(sys: &Sys) -> Result<Option<Vec<String>>> {
+    if Config::load(sys)?.is_none() || readable_record(sys)?.marked.is_some() {
+        return Ok(None);
+    }
+    let family = Distro::detect(sys).family;
+    let (marked, failed) = match package_marks::dependencies(sys, family) {
+        Ok(pkgs) => package_marks::keep(sys, family, &pkgs),
+        Err(e) => (Vec::new(), Some(format!("cannot tell which packages are installed as dependencies: {e:#}"))),
+    };
+    if let Some(why) = &failed {
+        log::warn!("{why}");
+    }
+    Ok(failed.is_none().then_some(marked))
 }
 
 /// Join's step for Kerberos ssh: a short `hostname` resolves to the joined
@@ -1285,6 +1341,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     clear_sssd(sys, Some(&cfg.domain), !js.sssd_was_enabled, &mut warnings);
 
     restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
+    restore_package_marks(sys, &mut st, &mut js, &mut warnings);
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
     // what another `lgp leave` needs to finish the job: the state with join's own
@@ -1402,6 +1459,15 @@ fn restore_join_files(sys: &Sys, st: &mut State, js: &mut JoinState, warnings: &
     Ok(())
 }
 
+/// Leave's step for the packages join marked as installed by the user: marked as
+/// dependencies again, as they were ([`package_marks`]). Once, as the /etc/hosts
+/// line: a leave run again does not mark over what the admin changed since.
+fn restore_package_marks(sys: &Sys, st: &mut State, js: &mut JoinState, warnings: &mut Vec<String>) {
+    let Some(marked) = js.marked.replace(Vec::new()).filter(|m| !m.is_empty()) else { return };
+    warnings.extend(package_marks::put_back(sys, &Distro::detect(sys), &marked));
+    st.cse_set(OWNER, js);
+}
+
 /// Leave's last steps on the system: the keytab removed when join made it,
 /// join's hand-off to its first refresh removed (the service never started),
 /// systemd reloaded, and SSSD restarted or disabled as it was before join.
@@ -1483,6 +1549,7 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     step(out, "Stopping SSSD and clearing its caches");
     clear_sssd(sys, domain.as_deref(), !js.sssd_was_enabled, &mut warnings);
     restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
+    restore_package_marks(sys, &mut st, &mut js, &mut warnings);
     st.cse.remove(OWNER);
     // Join's placeholder for pam_env, unless Local Group Policy's Environment policy manages it.
     if !st.files.contains_key(PAM_ENV_FILE) {
@@ -1640,6 +1707,8 @@ fn keytab_principals(bytes: &[u8]) -> Vec<(Vec<String>, String)> {
     out
 }
 
+mod package_marks;
+
 /// `lgp join example.test -U Administrator --password-stdin --no-install`,
 /// with `--dc` when `dc` is given: the join of dc_pin_tests and
 /// silent_dc_tests.
@@ -1663,6 +1732,8 @@ mod authselect_retry_tests;
 mod dc_pin_tests;
 #[cfg(test)]
 mod failed_join_leave_tests;
+#[cfg(test)]
+mod package_marks_tests;
 #[cfg(test)]
 mod signal_tests;
 #[cfg(test)]
@@ -2067,7 +2138,7 @@ mod tests {
         fake.respond("systemctl is-enabled", 0, "");
         let before = before_first_attempt(&sys, Family::Debian).unwrap();
         let pam_nss = Before { nsswitch_sss: vec!["netgroup".into()], pam_profiles: vec!["unix".into(), "mkhomedir".into()] };
-        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: true, keytab_existed: true });
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: true, keytab_existed: true, ..Default::default() });
         assert_eq!(sys.read_string_opt(PENDING_BEFORE).unwrap().unwrap(), migrated.trim_end());
         // Round trip: the format-2 file reads as written, measured no more.
         fake.respond("systemctl is-enabled", 1, "");
@@ -2081,7 +2152,7 @@ mod tests {
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { keytab_existed: false, sssd_was_enabled: true, ..Default::default() });
         let before = before_first_attempt(&sys, Family::Debian).unwrap();
-        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: true });
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: true, ..Default::default() });
         let js = record_before_join(&st, before).unwrap();
         assert_eq!((js.sssd_was_enabled, js.keytab_existed, js.before), (true, false, Some(pam_nss)));
     }
@@ -2098,7 +2169,10 @@ mod tests {
         sys.write_file(PENDING_BEFORE, alpha, 0o600).unwrap();
         let pam_nss = Before { nsswitch_sss: vec![], pam_profiles: vec!["unix".into()] };
         // The fake's `systemctl is-enabled` succeeds; no keytab.
-        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false });
+        assert_eq!(
+            before_first_attempt(&sys, Family::Debian).unwrap(),
+            BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false, ..Default::default() }
+        );
 
         sys.remove_file(PENDING_BEFORE).unwrap();
         let first = before_first_attempt(&sys, Family::Debian).unwrap();

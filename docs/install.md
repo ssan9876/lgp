@@ -94,9 +94,10 @@ Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
 [docs/LAB.md, section 7](LAB.md#7-samba-functional-levels-docker-lab)); see
 [docs/LAB.md](LAB.md) to set up a lab of your own.
 Ubuntu 22.04, Debian 12, AlmaLinux 10 and Fedora 45 ran the lab's core rows against
-Windows Server 2025; the per-row results, with the two open issues (an environment
-`PATH` lost over ssh on Ubuntu 22.04, and `dnf remove lgp` taking SSSD with it), are in
-the [distribution matrix](LAB.md#distribution-matrix).
+Windows Server 2025; the per-row results are in the
+[distribution matrix](LAB.md#distribution-matrix). Of the two issues they found, one is
+open (an environment `PATH` lost over ssh on Ubuntu 22.04) and one is fixed since but not
+yet re-run there (`dnf remove lgp` taking SSSD with it).
 
 ## Installing
 

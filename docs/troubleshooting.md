@@ -80,6 +80,6 @@ What to report: [docs/LAB.md, row 87 and the notes after section 5's table](LAB.
 
 ### Known open issues
 
-The lab's open issues per distribution (an environment `PATH` lost over ssh on Ubuntu
-22.04, `dnf remove lgp` taking SSSD with it) are in the
+The lab's issues per distribution (an environment `PATH` lost over ssh on Ubuntu 22.04;
+`dnf remove lgp` taking SSSD with it, fixed since but not yet re-run in the lab) are in the
 [distribution matrix](LAB.md#distribution-matrix).
