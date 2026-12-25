@@ -79,10 +79,15 @@ packaging/repo/e2e-test.sh target/x86_64-unknown-linux-musl/release/lgp
 
 ## The repository key
 
-Fingerprint: not created yet. *(Replace this line with the fingerprint, as
-`gpg --fingerprint` prints it, when the key is made: [install.md, "Installing from the package
+Created 2026-12-25, expires 2029-12-24. Fingerprint, as `gpg --fingerprint` prints it:
+
+```
+28F6 0FC6 0836 607E DD74  64E8 EDD2 8C1D D073 FB30
+```
+
+[install.md, "Installing from the package
 repositories"](install.md#installing-from-the-package-repositories) sends users here to
-check it.)*
+check it.
 
 Only the owner handles the private key. It lives in two places: the secrets of the
 `lgp-repo-signing` environment and an offline backup.
@@ -138,9 +143,7 @@ In this order:
    - `LGP_REPO_GPG_PRIVATE_KEY`: the whole content of `lgp-repo-private.asc`
    - `LGP_REPO_GPG_PASSPHRASE`: its passphrase
 
-Then put the fingerprint in this file (above) and take out of install.md the sentence
-saying the repositories appear with the first release after the key is set up, once they
-have.
+Then put the fingerprint in this file (above).
 
 ### Trying it before 1.0
 

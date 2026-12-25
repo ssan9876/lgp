@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The signed apt and dnf repositories are online at `https://ssan9876.github.io/lgp`, with
+  1.0.0-rc.1 in the `testing` channel ([docs/install.md](docs/install.md#installing-from-the-package-repositories)).
+
 ## [1.0.0-rc.1] - 2026-12-25
 
 The release candidate for 1.0. From 1.0.0 on, the policies, the command line, the JSON,
