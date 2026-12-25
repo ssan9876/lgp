@@ -26,7 +26,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{header, valid_name, Cse, CseCtx, Outcome};
+use super::{header, restart_unit, valid_name, Cse, CseCtx, Outcome};
 use crate::ad::discover;
 use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
@@ -241,16 +241,6 @@ fn active(sys: &Sys, unit: &str) -> Result<bool> {
     Ok(sys.query(crate::sys::systemctl(["is-active", "--quiet", unit]))?.ok())
 }
 
-/// Asked after a `try-restart` of `unit` failed: whether the unit is not there or
-/// masked, so nothing runs with lgp's old settings and the restart counts as done.
-/// Without it the failure is retried at every refresh and `lgp leave` never
-/// finishes (issue #43). systemd 259 answers `try-restart` of a missing unit with
-/// exit 5, "Unit ... not found.", and of a masked one with success; older ones may refuse it.
-pub(super) fn nothing_to_restart(sys: &Sys, unit: &str) -> Result<bool> {
-    let load = sys.query(crate::sys::systemctl(["show", "-p", "LoadState", "--value", unit]))?;
-    Ok(matches!(load.stdout.trim(), "not-found" | "masked"))
-}
-
 /// The time service in use: chrony or systemd-timesyncd; when both are
 /// installed, timesyncd only if it runs and chrony does not.
 fn detect(sys: &Sys) -> Result<Option<Daemon>> {
@@ -433,7 +423,7 @@ fn text(bytes: Option<Vec<u8>>) -> String {
 
 /// Makes the time service read the changed files; with `pending` (the last
 /// attempt failed), restarts the time services whatever changed. A unit that is
-/// not there or masked counts as restarted ([`nothing_to_restart`]).
+/// not there or masked counts as restarted ([`restart_unit`]).
 fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
     let chrony = chrony_installed(ctx.sys);
     let mut restart = BTreeSet::new();
@@ -465,10 +455,7 @@ fn reload(ctx: &mut CseCtx, changed: &[String], pending: bool) -> Result<()> {
         }
     }
     for unit in restart {
-        let out = ctx.sys.exec(crate::sys::systemctl(["try-restart", unit]))?;
-        if !out.ok() && !nothing_to_restart(ctx.sys, unit)? {
-            bail!("cannot restart {unit}: {}", out.error_text());
-        }
+        restart_unit(ctx.sys, "try-restart", unit)?;
     }
     Ok(())
 }

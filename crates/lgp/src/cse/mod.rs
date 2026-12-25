@@ -30,8 +30,8 @@ use crate::config::Config;
 use crate::distro::Distro;
 use crate::source::Directory;
 use crate::state::{self, DesiredFile, State};
-use crate::sys::Sys;
-use anyhow::Result;
+use crate::sys::{systemctl, Sys};
+use anyhow::{bail, Result};
 use lgp_core::defs::Settings;
 use lgp_core::gpo::Scope;
 use lgp_core::resolve::AppliedGpo;
@@ -277,6 +277,25 @@ pub fn run(cse: &dyn Cse, mut ctx: CseCtx) -> CseResult {
         log::warn!("{}: {w}", cse.name());
     }
     CseResult { id: cse.id().into(), name: cse.name().into(), status, changes: ctx.changes, warnings: ctx.warnings, detail, items: ctx.items }
+}
+
+/// `systemctl <verb> <unit>` (`restart` or `try-restart`), so that the service reads the
+/// files lgp changed. A unit that is not there or masked counts as restarted, in every
+/// extension alike: systemd starts nothing for it, so a failure would be retried at every
+/// refresh and `lgp leave` would never finish (issues #43 and #110), and it reads the new
+/// files whenever it does start. systemd 259 answers `try-restart` of a missing unit with
+/// exit 5, "Unit ... not found.", and of a masked one with success; it refuses `restart`
+/// of a masked one, and older ones may refuse `try-restart` too.
+pub(crate) fn restart_unit(sys: &Sys, verb: &str, unit: &str) -> Result<()> {
+    let out = sys.exec(systemctl([verb, unit]))?;
+    if out.ok() {
+        return Ok(());
+    }
+    let load = sys.query(systemctl(["show", "-p", "LoadState", "--value", unit]))?;
+    if matches!(load.stdout.trim(), "not-found" | "masked") {
+        return Ok(());
+    }
+    bail!("cannot restart {unit}: {}", out.error_text())
 }
 
 /// Header written at the top of every managed config file.

@@ -2991,15 +2991,19 @@ mod tests {
     /// one go, instead of keeping a reload that can never succeed. The answers are
     /// systemd 259's (WSL Ubuntu, as root): a missing unit fails with exit 5, a masked
     /// one succeeds; "refused" is a masked unit's answer to `restart`, as an older
-    /// systemd may give it to `try-restart` too.
+    /// systemd may give it to `try-restart` too. One rule for the three extensions
+    /// (issue #110).
     #[test]
     fn leave_finishes_when_the_unit_is_missing_or_masked() {
-        use crate::cse::{time::TIMESYNCD_DROPIN, updates::APT_UPGRADE_TIMER_DROPIN};
+        use crate::cse::{journald::JOURNALD_DROPIN, time::TIMESYNCD_DROPIN, updates::APT_UPGRADE_TIMER_DROPIN};
         let timesyncd = ["/usr/lib/systemd/systemd-timesyncd"];
-        let cases: [(&str, &str, &[&str], &str); 2] =
-            [("updates", APT_UPGRADE_TIMER_DROPIN, &[], "apt-daily-upgrade.timer"), ("time", TIMESYNCD_DROPIN, &timesyncd, "systemd-timesyncd")];
-        for (owner, file, installed, unit) in cases {
-            let try_restart = format!("systemctl try-restart {unit}");
+        let cases: [(&str, &str, &[&str], &str, &str); 3] = [
+            ("updates", APT_UPGRADE_TIMER_DROPIN, &[], "try-restart", "apt-daily-upgrade.timer"),
+            ("time", TIMESYNCD_DROPIN, &timesyncd, "try-restart", "systemd-timesyncd"),
+            ("journald", JOURNALD_DROPIN, &[], "restart", "systemd-journald"),
+        ];
+        for (owner, file, installed, verb, unit) in cases {
+            let try_restart = format!("systemctl {verb} {unit}");
             for (case, code, said, load) in [
                 ("not found", 5, format!("Failed to try-restart {unit}: Unit {unit} not found."), "not-found"),
                 ("masked", 0, String::new(), "masked"),

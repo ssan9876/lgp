@@ -23,7 +23,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{header, Cse, CseCtx, Outcome};
+use super::{header, restart_unit, Cse, CseCtx, Outcome};
 use crate::distro::{Distro, Family};
 use crate::state::DesiredFile;
 use crate::sys::Sys;
@@ -180,18 +180,14 @@ fn systemctl(sys: &Sys, args: &[&str]) -> Result<()> {
 /// the timer keeps lgp's old time while the extension reports OK. `retry`: all
 /// the timers that may hold lgp's time, since the state does not say which
 /// drop-in the failed refresh changed; one that is not there or masked counts
-/// as re-armed, or the retry would never end.
+/// as re-armed ([`restart_unit`]), or the retry would never end.
 fn reload_timers(ctx: &mut CseCtx, st: &mut UpdatesState, dropin_changed: bool, timers: &[&str], retry: &[&str]) -> Result<()> {
     let timers = match (st.reload_pending.is_some(), dropin_changed) {
         (true, _) => retry,
         (false, true) => timers,
         (false, false) => return Ok(()),
     };
-    let try_restart = |t: &&str| match systemctl(ctx.sys, &["try-restart", t]) {
-        Err(e) if !super::time::nothing_to_restart(ctx.sys, t)? => Err(e),
-        _ => Ok(()),
-    };
-    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(try_restart));
+    let result = systemctl(ctx.sys, &["daemon-reload"]).and_then(|()| timers.iter().try_for_each(|t| restart_unit(ctx.sys, "try-restart", t)));
     let was = std::mem::replace(&mut st.reload_pending, crate::state::reload_pending(&result));
     // Saved here for apt, which returns on the error and keeps no other state:
     // only when it moves, so apt adds none. dnf saves `st` again after the timer.
