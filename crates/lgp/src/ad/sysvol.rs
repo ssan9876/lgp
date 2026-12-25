@@ -43,6 +43,11 @@ fn aside_dir(guid: &str) -> String {
     format!("{CACHE_DIR}/gpo/.{guid}.old")
 }
 
+/// The GPO whose copy put aside ([`aside_dir`]) the folder `name` is.
+pub fn aside_of(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(".old")
+}
+
 /// The GPO's folder in the cache, put back first when lgp stopped between
 /// putting the cached copy aside and moving the new one in (the folder gone,
 /// the copy aside): otherwise that GPO would have no cached copy at all.

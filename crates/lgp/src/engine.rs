@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 use crate::ad::sysvol::gpo_cache_dir;
-use crate::ad::sysvol::{cached_dir, find_case_insensitive};
+use crate::ad::sysvol::{aside_of, cached_dir, find_case_insensitive};
 use crate::config::{Config, CACHE_DIR, LOCAL_POLICY_DIR};
 use crate::cse::{self, Cse, CseCtx, CseResult, CseStatus, GpoDir, Identity, Logon, SlowLink, Target, UserInfo};
 use crate::distro::Distro;
@@ -425,8 +425,9 @@ fn euid_of(pid: u32) -> Option<u32> {
 /// Deletes the cached GPOs (`/var/cache/lgp/gpo/<GUID>`) that no stored RSOP refers
 /// to, applied or denied, so the cache does not keep every GPO ever downloaded.
 /// Users' RSOPs count: their offline logons re-apply from the cache. Run under the
-/// refresh lock; leaves the cache alone if an RSOP cannot be read. Returns the
-/// GUIDs removed.
+/// refresh lock; leaves the cache alone if an RSOP cannot be read. A copy an
+/// interrupted download left aside is put back when it is the only one of a GPO in
+/// use (a user's, whose own refresh may be far off). Returns the GUIDs removed.
 pub fn prune_gpo_cache(sys: &Sys) -> Vec<String> {
     if sys.dry_run {
         return Vec::new();
@@ -445,6 +446,10 @@ pub fn prune_gpo_cache(sys: &Sys) -> Vec<String> {
     for entry in entries.flatten() {
         let guid = entry.file_name().to_string_lossy().into_owned();
         if in_use.contains(&guid.to_ascii_lowercase()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // Not put back (which cached_dir warns of): still that GPO's only copy.
+        if aside_of(&guid).is_some_and(|g| in_use.contains(&g.to_ascii_lowercase()) && (!cached_dir(sys, g).exists() || !entry.path().exists())) {
             continue;
         }
         match std::fs::remove_dir_all(entry.path()) {
@@ -1167,6 +1172,46 @@ mod tests {
         assert!(rsop::render(&r, false).contains(why), "{}", rsop::render(&r, false));
         let again = Engine::new(&sys, None).refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
         assert!(again.errors.is_empty(), "taken once: {:?}", again.errors);
+    }
+
+    /// A user GPO's cached copy left aside by an interrupted download is not
+    /// deleted by an online computer refresh, which prunes the cache without
+    /// reading that GPO (#118): it is put back. One beside the GPO's folder, or
+    /// of a GPO nobody uses, goes.
+    #[test]
+    fn a_computer_refresh_keeps_a_users_copy_left_aside() {
+        let (_d, sys, _fake) = testing::sys();
+        let mut snap = Snapshot { dc: "dc1.corp.example.com".into(), sids: vec![Sid::well_known(AUTHENTICATED_USERS)], ..Default::default() };
+        let base = add_gpo(&sys, &mut snap, "Linux Baseline", None, &motd("hello"));
+        let staff = add_gpo(&sys, &mut snap, "Staff", None, &[]);
+        let gone = add_gpo(&sys, &mut snap, "Gone", None, &[]);
+        let som = |links| vec![Som { dn: "DC=corp,DC=example,DC=com".into(), kind: SomKind::Domain, links, block_inheritance: false }];
+        snap.gpos.get_mut(&staff.guid).unwrap().version = 1 << 16;
+        std::fs::write(sys.path(gpo_cache_dir(&staff.guid)).join(".lgp-version"), (1 << 16).to_string()).unwrap();
+        let users = Snapshot { soms: som(vec![staff.clone()]), ..snap.clone() };
+        snap.soms = som(vec![base.clone()]);
+        let mut src = fixture(&sys, snap, HashMap::new(), false);
+        src.users.insert("jdoe".into(), users);
+        let engine = Engine::new(&sys, None);
+        let user = UserInfo { name: "jdoe".into(), uid: 1500, gid: 1500, home: "/home/jdoe".into() };
+        let jdoe = Principal::User { name: "jdoe".into(), ccache: None };
+        engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        std::fs::create_dir_all(sys.path(gpo_cache_dir(&staff.guid)).join("User")).unwrap();
+        std::fs::write(sys.path(gpo_cache_dir(&staff.guid)).join(".lgp-version"), (1 << 16).to_string()).unwrap();
+        assert_eq!(engine.refresh(Some(&src), &jdoe, Some(&user), vec![]).unwrap().applied.len(), 1);
+
+        let aside = |guid: &str| sys.path(format!("{CACHE_DIR}/gpo/.{guid}.old"));
+        std::fs::rename(sys.path(gpo_cache_dir(&staff.guid)), aside(&staff.guid)).unwrap();
+        for leftover in [&base.guid, &gone.guid] {
+            std::fs::create_dir_all(aside(leftover)).unwrap();
+        }
+        engine.refresh(Some(&src), &Principal::Machine, None, vec![]).unwrap();
+        assert!(sys.path(gpo_cache_dir(&staff.guid)).join(".lgp-version").exists(), "the user's copy is put back");
+        assert!(sys.path(gpo_cache_dir(&base.guid)).join(".lgp-version").exists());
+        assert!([&staff.guid, &base.guid, &gone.guid].iter().all(|g| !aside(g).exists()), "nothing left aside");
+        src.fail = true;
+        let offline = engine.refresh(Some(&src), &jdoe, Some(&user), vec![]).unwrap();
+        assert_eq!((offline.online, offline.applied.len()), (false, 1), "{:?}", offline.errors);
     }
 
     /// lgp stopped mid-download, the GPO's cached copy left aside: an offline
