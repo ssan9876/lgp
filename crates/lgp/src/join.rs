@@ -83,9 +83,21 @@ fn sssd_enabled(sys: &Sys) -> Result<bool> {
 /// Debian and Ubuntu, the preset on the RHEL family) and on some families add
 /// `sss` to NSS and PAM when they are installed ([`sssd_packages_add`]), and
 /// lgp's own .deb and .rpm install them before join runs: without a
-/// configuration, those are the packages', not the computer's.
-fn sssd_set_up(sys: &Sys) -> bool {
-    sssd_config::configured(&sssd_config::config_files(sys))
+/// configuration, those are the packages', not the computer's. Nor is an sssd.conf
+/// that join wrote (#201): a failed attempt of an lgp that measured the computer
+/// otherwise (a [`PENDING_BEFORE`] to migrate) left one. In the state (`st`) it is
+/// join's file, and the computer had its own only when there is a backup of it; an
+/// attempt that ended before it saved the state left only its first line to tell.
+fn sssd_set_up(sys: &Sys, st: &State) -> Result<bool> {
+    let mut files = sssd_config::config_files(sys);
+    let joins = match st.files.get(sssd_config::SSSD_CONF).filter(|m| m.owner == OWNER) {
+        Some(m) => m.backup.is_none() && m.link.is_none(),
+        None => sys.read_opt(sssd_config::SSSD_CONF)?.is_some_and(|text| text.starts_with(SSSD_CONF_HEADER.as_bytes())),
+    };
+    if joins {
+        files.retain(|f| f != std::path::Path::new(sssd_config::SSSD_CONF));
+    }
+    Ok(sssd_config::configured(&files))
 }
 
 #[derive(clap::Args, Debug)]
@@ -349,10 +361,14 @@ pub fn krb5_conf(domain: &str, realm: &str, includedir: bool) -> String {
     )
 }
 
+/// The first words of the sssd.conf join writes, by which [`sssd_set_up`] knows it
+/// (every release's join wrote them).
+const SSSD_CONF_HEADER: &str = "# Written by `lgp join`.";
+
 pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -> String {
     let (fq, home) = if fully_qualified { ("True", "/home/%u@%d") } else { ("False", "/home/%u") };
     format!(
-        "# Written by `lgp join`. Put local additions in /etc/sssd/conf.d/.\n\
+        "{SSSD_CONF_HEADER} Put local additions in /etc/sssd/conf.d/.\n\
          [sssd]\ndomains = {domain}\nservices = nss, pam\n\n\
          [domain/{domain}]\nid_provider = ad\naccess_provider = ad\nad_domain = {domain}\nkrb5_realm = {realm}\nad_hostname = {fqdn}\n\
          cache_credentials = True\nkrb5_store_password_if_offline = True\nldap_id_mapping = True\n\
@@ -489,7 +505,7 @@ fn earlier_attempt(sys: &Sys, family: Family) -> Result<Option<(BeforeJoin, bool
     let mut value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
     // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
     let migrated = written_format(&b) < 2;
-    let set_up = migrated && sssd_set_up(sys);
+    let set_up = migrated && sssd_set_up(sys, &State::load(sys)?)?;
     if migrated {
         let sssd_was_enabled = set_up && sssd_enabled(sys)?;
         for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_was_enabled, sys.exists("/etc/krb5.keytab")]) {
@@ -517,7 +533,12 @@ fn drop_packages_sss(pam_nss: &mut Before, family: Family) {
 }
 
 /// Join's first change, the record `before_first_attempt` describes: `earlier`
-/// ([`earlier_attempt`]) when there is one, else measured now and written.
+/// ([`earlier_attempt`]) when there is one, else measured now and written. What
+/// an earlier join's record says wins over what is measured now, with that
+/// join's changes in place: `lgp join` run again on a joined computer whose
+/// lgp.toml is gone (leave's refusal says to, [`leave_failed_join`]) would
+/// otherwise take the SSSD and mkhomedir that join put in PAM for the
+/// computer's own, and leave would keep them (#149).
 fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, bool)>) -> Result<BeforeJoin> {
     if let Some((before, migrated)) = earlier {
         // Kept at format 2, so that a later attempt does not measure them again.
@@ -527,7 +548,8 @@ fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, 
         return Ok(before);
     }
     let mut pam_nss = pam_setup::record_before(sys, family)?;
-    let set_up = sssd_set_up(sys);
+    let st = State::load(sys)?;
+    let set_up = sssd_set_up(sys, &st)?;
     if !set_up {
         drop_packages_sss(&mut pam_nss, family);
     }
@@ -536,7 +558,15 @@ fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, 
         log::warn!("cannot tell which packages are installed as dependencies, so join marks none of them as installed by you: {e:#}");
         Vec::new()
     });
-    let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab"), dependencies };
+    let mut before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab"), dependencies };
+    if st.cse.contains_key(OWNER) {
+        let joined: JoinState = st.cse_get(OWNER)?;
+        before.sssd_was_enabled = joined.sssd_was_enabled;
+        before.keytab_existed = joined.keytab_existed;
+        if let Some(pam_nss) = joined.before {
+            before.pam_nss = pam_nss;
+        }
+    }
     if !sys.dry_run {
         sys.write_file(PENDING_BEFORE, &state::versioned_json(PENDING_BEFORE_FORMAT, &before)?, 0o600)?;
     }
@@ -722,6 +752,8 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let lock = steps.let_go(|| crate::engine::lock(sys))?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
+    // 0.1.0-alpha.8 recorded the SSSD its package install enabled as the computer's own (#201).
+    js.sssd_was_enabled &= sssd_set_up(sys, &st)?;
     let kept = js.marked.get_or_insert_default();
     kept.extend(marked.into_iter().filter(|p| !kept.contains(p)).collect::<Vec<_>>());
     save_record(sys, &mut st, &js)?;
@@ -1734,6 +1766,8 @@ mod dc_pin_tests;
 mod failed_join_leave_tests;
 #[cfg(test)]
 mod package_marks_tests;
+#[cfg(test)]
+mod retry_record_tests;
 #[cfg(test)]
 mod signal_tests;
 #[cfg(test)]

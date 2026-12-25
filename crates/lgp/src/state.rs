@@ -61,14 +61,16 @@ impl std::fmt::Display for NewerFormat {
 impl std::error::Error for NewerFormat {}
 
 /// Reads a versioned JSON record in lgp's state folder (`path` names it in errors):
-/// a record without a `format` field is format 0; one newer than `current` is
+/// a record that is no JSON object is corrupt (#147); one without a `format`
+/// field is format 0; one newer than `current` is
 /// refused, so that an older lgp never rewrites what it cannot read (a downgrade
 /// stops; installing the newer lgp again continues); an older one goes through
 /// `migrate` one format at a time. Returns the record at `current`, without its
 /// `format` field.
 pub(crate) fn read_versioned(path: &str, bytes: &[u8], current: u32, migrate: fn(u32, Value) -> Result<Value>) -> Result<Value> {
     let mut value: Value = serde_json::from_slice(bytes).with_context(|| format!("corrupt {path}"))?;
-    let format = match value.as_object_mut().and_then(|o| o.remove(FORMAT_FIELD)) {
+    let Some(fields) = value.as_object_mut() else { bail!("corrupt {path}: it does not hold a JSON object") };
+    let format = match fields.remove(FORMAT_FIELD) {
         None => 0,
         Some(f) => f.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| anyhow!("corrupt {path}: its format is {f}, not a number"))?,
     };

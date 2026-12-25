@@ -176,17 +176,17 @@ fn ac4_sssd_set_up_by_the_files_sssd_reads() {
     ] {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(file, b"[sssd]\n", 0o600).unwrap();
-        assert_eq!(sssd_set_up(&sys), set_up, "{file}");
+        assert_eq!(sssd_set_up(&sys, &State::default()).unwrap(), set_up, "{file}");
     }
     let (_d, sys, fake) = testing::sys();
     std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/50-folder.conf")).unwrap();
-    assert!(!sssd_set_up(&sys), "a folder named *.conf");
+    assert!(!sssd_set_up(&sys, &State::default()).unwrap(), "a folder named *.conf");
     // A drop-in SSSD 2.9 skips for its mode is no configuration there; SSSD 2.12 reads it.
     sys.write_file("/etc/sssd/conf.d/50-site.conf", b"[sssd]\n", 0o644).unwrap();
     fake.respond("sssd --version", 0, "2.9.9\n");
-    assert!(!sssd_set_up(&sys), "a drop-in SSSD 2.9 skips");
+    assert!(!sssd_set_up(&sys, &State::default()).unwrap(), "a drop-in SSSD 2.9 skips");
     fake.respond("sssd --version", 0, "2.12.0\n");
-    assert!(sssd_set_up(&sys), "a drop-in SSSD 2.12 reads");
+    assert!(sssd_set_up(&sys, &State::default()).unwrap(), "a drop-in SSSD 2.12 reads");
 }
 
 /// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`crate::sssd_config::LGP_DROP_IN_PREFIX`],

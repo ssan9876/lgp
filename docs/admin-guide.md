@@ -37,7 +37,8 @@ it the FQDN there (`fqdn:` in the user data).
 
 On RHEL-family computers join selects lgp's authselect profile, `custom/lgp`, and
 records the profile selected before it (with its features), also across a failed
-attempt and its retry; `lgp leave` selects that profile again. When there was none
+attempt and its retry (a profile you select between the two is recorded instead);
+`lgp leave` selects that profile again. When there was none
 (the Rocky 9 cloud image has none), when only `custom/lgp` was selected, or when the
 profile is no longer available, leave selects the local-users-only profile (`local`,
 or `minimal` on authselect 1.2, RHEL 9) and says so in a warning; to use another, run
