@@ -969,3 +969,21 @@ fn nothing_changes_when_what_applies_is_not_known() {
     h.run(&SecuritySettings);
     assert_eq!(h.file(LOGIN_DEFS).unwrap(), LOGIN_DEFS_TEXT);
 }
+
+/// openSUSE: an administrator's drop-in decides which accounts are system accounts, as it
+/// does for shadow-utils; where nothing is in /usr/etc, /etc/login.defs is all there is.
+#[test]
+fn login_defs_is_read_with_its_drop_ins() {
+    use super::account::login_defs_text;
+    let (_d, sys, _) = crate::sys::testing::sys();
+    let put = |path: &str, text: &str| sys.write_file(path, text.as_bytes(), 0o644).unwrap();
+    let uid_min = || login_defs_text(&sys).lines().filter_map(|l| l.strip_prefix("UID_MIN ")).next_back().map(str::to_owned);
+    put("/etc/login.defs.d/70-site.defs", "UID_MIN 5000");
+    put("/etc/login.defs", "UID_MIN 1000\n");
+    assert_eq!(uid_min().as_deref(), Some("1000"), "Debian, RHEL: no drop-in is read");
+    put("/usr/etc/login.defs", "UID_MIN 500\n");
+    assert_eq!(uid_min().as_deref(), Some("5000"), "openSUSE with an /etc/login.defs");
+    std::fs::remove_file(sys.path("/etc/login.defs")).unwrap();
+    put("/usr/etc/login.defs.d/80-vendor.defs", "UID_MIN 600\n");
+    assert_eq!(uid_min().as_deref(), Some("5000"), "/etc's drop-ins come after the vendor's");
+}

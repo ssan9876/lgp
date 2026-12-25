@@ -502,6 +502,7 @@ Other preference types are not applied yet.
 | New Local User | `useradd`, password locked (a password in the GPO is ignored with a warning: MS14-025) |
 | Full name, Description | GECOS `Full name,,,,Description` |
 | Account is disabled / Account expires / Password never expires | `chage -E 1` / `chage -E <date>` / `chage -M -1` |
+| User must change password at next logon / User cannot change password | not applied: `lgp result` warns |
 | Rename to, Delete | `usermod -l` / `groupmod -n`, `userdel` / `groupdel` |
 
 Deleting a user (Delete, or removing an item that created it) keeps its home
