@@ -592,7 +592,10 @@ fn selinux_revert(ctx: &mut CseCtx, st: &mut MacState, text: &str, restored: (St
     let (pristine, changed) = restored;
     let note = changed.then(|| changed_line(ctx, None, &pristine));
     refuse_disabled(text, &pristine)?;
-    revert_running(ctx, st, running, named)?;
+    let intact = !changed && pristine != text;
+    if !running_mode_is_the_admins(ctx.sys, st, boot_id(ctx.sys).as_deref(), intact) {
+        revert_running(ctx, st, running, named)?;
+    }
     if pristine != text {
         if let Err(e) = write_config(ctx, &pristine) {
             ctx.warnings
@@ -626,6 +629,15 @@ fn changed_line(ctx: &mut CseCtx, rec: Option<&SelinuxRecord>, after: &str) -> S
         Some(r) => format!("{SELINUX_CONFIG}: removed lgp's mark above {}, a line changed by hand since lgp set it", &after[r]),
         None => format!("{SELINUX_CONFIG}: removed lgp's mark (its SELINUX= line was taken out by hand since lgp set it)"),
     }
+}
+
+/// Whether SELinux's running mode is the admin's to keep at a revert: lgp recorded none in
+/// this boot ([`drop_stale_mode`] has run), and the boot started from a `SELINUX=` line that
+/// is not lgp's (`intact` false, in a config unchanged since the boot began). lgp then ran no
+/// `setenforce` in this boot, and a mode other than the line's is one the admin set. When
+/// lgp cannot tell, the revert goes to the mode the line names ([`put_back_mode`]).
+fn running_mode_is_the_admins(sys: &Sys, st: &MacState, boot: Option<&str>, intact: bool) -> bool {
+    st.selinux_mode.is_none() && boot.is_some() && !intact && config_unchanged_since_boot(sys)
 }
 
 /// `setenforce` back to [`put_back_mode`].

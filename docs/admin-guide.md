@@ -1014,7 +1014,8 @@ what to put back. When the policy is disabled, unlinked or no longer applies, an
 `setenforce` to the mode SELinux ran in before lgp first changed it, even when that
 differs from what the line names (an earlier `setenforce` by hand). That record holds
 only until the computer restarts, since a restart starts SELinux in the mode of the
-file: without a record from the current boot, lgp uses the mode the line names. It removes the force-complain symlinks it
+file: without a record from the current boot, lgp uses the mode the line names, or, when
+that boot started from a line that is not lgp's, leaves the running mode alone. It removes the force-complain symlinks it
 created, told apart from others by device, inode and change time, not just by name.
 It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
 symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone
