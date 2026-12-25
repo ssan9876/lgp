@@ -9,7 +9,7 @@ use super::groups::GroupNames;
 use super::{header, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
 use crate::sys::{Cmd, Sys};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,8 @@ pub struct Ssh;
 
 #[derive(Default, Serialize, Deserialize)]
 struct SshState {
-    /// Why reloading sshd failed: tried again at the next refresh, even if the
+    /// Why sshd still has to be reloaded: the reload's error, or what kept the last try
+    /// from running it (`sshd -t` rejecting the configuration). Tried again at the next refresh, even if the
     /// drop-in does not change, and by `lgp leave` (see [`crate::state::reload_pending`]).
     #[serde(default, deserialize_with = "crate::state::read_reload_pending", skip_serializing_if = "Option::is_none")]
     reload_pending: Option<String>,
@@ -185,15 +186,26 @@ impl Cse for Ssh {
             files.push(DesiredFile::new(DROPIN, format!("{}{}\n", header("#", "SSH Server policies"), lines.join("\n")), 0o644));
         }
 
-        let changed = ctx.sync_files_validated(&files, &|sys| validate(sys, "the GPO settings, previous configuration kept"))?;
-        // A config `sshd -t` rejected returned above: the previous one is kept,
-        // so there is nothing new to load (and a pending reload stays pending).
-        if changed || st.reload_pending.is_some() {
-            if !changed {
-                // Checked when lgp wrote it, but sshd_config may have been edited
-                // since, and a reload (SIGHUP) re-executes sshd into whatever it reads.
-                validate(ctx.sys, "its configuration, reload not run (tried again at the next refresh)")?;
-            }
+        let what = if files.is_empty() {
+            "its configuration without the GPO settings, so they stay (tried again at the next refresh)"
+        } else {
+            "the GPO settings, previous configuration kept"
+        };
+        let mut synced = ctx.sync_files_validated(&files, &|sys| validate(sys, what));
+        if matches!(synced, Ok(false)) && st.reload_pending.is_some() {
+            // Checked when lgp wrote it, but sshd_config may have been edited
+            // since, and a reload (SIGHUP) re-executes sshd into whatever it reads.
+            synced = validate(ctx.sys, "its configuration, reload not run (tried again at the next refresh)").map(|()| false);
+        }
+        if synced.is_err() && st.reload_pending.is_some() {
+            // The reload stays pending, for what stopped it now: `lgp leave` tells the
+            // admin to fix this, and the reload's old error may be long gone (#155).
+            st.reload_pending = crate::state::reload_pending(&synced.as_ref().map(|_| ()).map_err(|e| anyhow!("{e:#}")));
+            ctx.state.cse_set(ID, &st);
+        }
+        // A config `sshd -t` rejected returns here: the previous one is kept, so
+        // there is nothing new to load.
+        if synced? || st.reload_pending.is_some() {
             let reloaded = reload(ctx);
             st.reload_pending = crate::state::reload_pending(&reloaded);
             ctx.state.cse_set(ID, &st);
@@ -383,7 +395,8 @@ mod tests {
         assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
     }
 
-    /// A config `sshd -t` rejects is not loaded: no reload, and one owed stays owed.
+    /// A config `sshd -t` rejects is not loaded: no reload, and one owed stays owed, now
+    /// for what blocks it (REV-sshd-reload-1, issue #155), not the reload's old error.
     #[test]
     fn a_rejected_config_keeps_a_pending_reload() {
         let mut h = harness();
@@ -392,12 +405,14 @@ mod tests {
         h.enable("SshCustomDirectives", &[("Lines", Val::List(&["NotARealKeyword yes"]))]);
         h.fake.respond("sshd -t", 255, "");
         assert_eq!(h.run(&Ssh).status, CseStatus::Error);
-        assert_eq!((reloads(&h), pending(&h).as_deref()), (0, Some("earlier")));
+        assert_eq!(reloads(&h), 0);
+        assert!(pending(&h).is_some_and(|w| w.starts_with("sshd rejected the GPO settings") && !w.contains("earlier")), "{:?}", h.state.cse);
     }
 
     /// A pending reload with the drop-in unchanged checks the config first: after
     /// sshd_config was broken by hand, neither a refresh nor `lgp leave` reloads
-    /// (a SIGHUP would re-execute sshd into a config it cannot read); the reload stays owed.
+    /// (a SIGHUP would re-execute sshd into a config it cannot read); the reload stays
+    /// owed, and names the configuration to fix rather than the reload's old error (#155).
     #[test]
     fn a_pending_reload_is_not_run_into_a_config_sshd_rejects() {
         let mut h = harness();
@@ -405,8 +420,7 @@ mod tests {
         h.enable("SshMaxAuthTries", &[("Tries", Val::Num(3))]);
         h.fake.respond("systemctl reload sshd", 1, "");
         assert_eq!(h.run(&Ssh).status, CseStatus::Error);
-        let owed = pending(&h);
-        assert!(owed.is_some());
+        assert!(pending(&h).is_some_and(|w| w.contains("systemctl reload sshd")), "{:?}", h.state.cse);
         h.fake.respond("systemctl reload sshd", 0, "");
         h.fake.respond("sshd -t", 255, "");
         let tests = |h: &Harness| h.fake.commands().iter().filter(|c| c.starts_with("sshd -t")).count();
@@ -415,7 +429,9 @@ mod tests {
         let r = h.run(&Ssh);
         assert_eq!(r.status, CseStatus::Error, "{r:?}");
         assert!(r.detail.as_deref().is_some_and(|d| d.contains("sshd rejected its configuration")), "{r:?}");
-        assert_eq!((tests(&h), reloads(&h), pending(&h)), (before + 1, 1, owed));
+        assert_eq!((tests(&h), reloads(&h)), (before + 1, 1));
+        let why = pending(&h).unwrap();
+        assert!(why.starts_with("sshd rejected its configuration") && !why.contains("systemctl reload"), "{why}");
     }
 
     /// The same at `lgp leave`, with the drop-in already removed (the reload
@@ -443,7 +459,26 @@ mod tests {
         assert_eq!(tests(&h), before + 1);
         assert_eq!(reloads(&h), 2, "the first reload and the failed one; none at leave");
         let st = crate::state::State::load(&h.sys).unwrap();
-        assert!(st.cse.get(ID).is_some_and(crate::state::holds_records), "{:?}", st.cse.get(ID));
+        let why = st.cse_get::<SshState>(ID).unwrap().reload_pending.unwrap();
+        assert!(why.starts_with("sshd rejected its configuration") && !why.contains("systemctl reload"), "{why}");
+    }
+
+    /// REV-sshd-reload-1 (issue #155): sshd_config broken by hand while lgp's drop-in is
+    /// there. Removing the drop-in is checked and undone; the error blames sshd's own
+    /// configuration, not GPO settings that are no longer there.
+    #[test]
+    fn a_removal_sshd_rejects_blames_its_own_configuration() {
+        let mut h = harness();
+        active(&h, Some("ssh"));
+        h.enable("SshX11Forwarding", &[]);
+        assert_eq!(h.run(&Ssh).status, CseStatus::Ok);
+        h.clear();
+        h.fake.respond("sshd -t", 255, "");
+        let r = h.run(&Ssh);
+        assert_eq!(r.status, CseStatus::Error, "{r:?}");
+        assert!(r.detail.as_deref().is_some_and(|d| d.contains("sshd rejected its configuration without the GPO settings")), "{r:?}");
+        assert!(h.file(DROPIN).is_some(), "put back");
+        assert_eq!((reloads(&h), pending(&h)), (1, None));
     }
 
     /// OpenSSH server removed while a reload was owed: no sshd to reload, the record goes.

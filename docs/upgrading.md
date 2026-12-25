@@ -55,6 +55,12 @@ From [Unreleased](../CHANGELOG.md#unreleased):
   when its policy is removed, a link that pointed to a file comes back as a regular file
   holding that file's content, and one that pointed to nothing is deleted. Upgrading
   again does not bring the fields back.
+* Going back to 0.1.0-alpha.8 while a service reload or restart is still owed (`lgp
+  result` shows Automatic Updates, Time Servers or System Journal as failed) makes the
+  alpha forget it, and for Automatic Updates also that lgp enabled or disabled
+  `dnf-automatic.timer`, which then stays so when the GPO goes. Run `sudo lgp update`
+  until those extensions succeed before going back. After such a downgrade, set the timer
+  by hand when the GPO goes (`systemctl disable --now dnf-automatic.timer`).
 
 ### 0.1.0-alpha.8
 

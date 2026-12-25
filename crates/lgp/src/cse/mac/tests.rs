@@ -1000,6 +1000,56 @@ fn ac1_a_file_put_back_before_a_restart_is_the_admins() {
     assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG);
 }
 
+/// REV-mac-selinux-edit-1 (issue #134): a boot that started from the admin's line, the
+/// admin's own `setenforce` in it, and the unlink as lgp's first run in that boot: lgp did
+/// not set the running mode, so the unlink leaves it. The policy had only run `setenforce`
+/// before the restart (the admin's line already named its mode), or the admin had edited
+/// lgp's line or put their file back.
+#[test]
+fn ac1_an_unlink_leaves_the_mode_the_admin_set_in_a_boot_from_their_line() {
+    let theirs = "SELINUX=permissive # until the app is fixed";
+    let edited = format!("{SELINUX_MARK}SELINUX=enforcing\n{theirs}");
+    // (policy, the lines the admin leaves in place of the policy's, the mode they set, the file after the unlink)
+    for (mode, lines, set, after) in [
+        ("enforcing", "SELINUX=enforcing", "0", "SELINUX=enforcing"),
+        ("permissive", edited.as_str(), "1", theirs),
+        ("permissive", "SELINUX=enforcing", "0", "SELINUX=enforcing"),
+    ] {
+        let mut h = rocky(mode == "permissive", ROCKY_CONFIG);
+        h.enable("SelinuxMode", &[("Mode", Val::Str(mode))]);
+        h.run(&MacMode);
+        assert_eq!(h.fake.commands().len(), 1, "{lines}");
+        h.put(SELINUX_CONFIG, &ROCKY_CONFIG.replace("SELINUX=enforcing", lines));
+        reboot(&h, SECOND_BOOT);
+        h.put(SELINUX_ENFORCE, set);
+        h.clear();
+        let r = h.run(&MacMode);
+        assert_eq!(r.status, CseStatus::Ok, "{lines}: {r:?}");
+        assert_eq!(h.fake.commands().len(), 1, "{lines}: the unlink ran {:?}", h.fake.commands());
+        assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), set, "{lines}");
+        assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace("SELINUX=enforcing", after), "{lines}");
+        assert_eq!(state(&h), MacState::default(), "{lines}");
+    }
+}
+
+/// REV-mac-selinux-edit-1: lgp's line edited by hand after the restart, with no refresh in
+/// the boot before the unlink: the config changed since the boot began, so lgp cannot tell
+/// that the boot did not start permissive from its line, and goes to the admin's line's mode.
+#[test]
+fn ac1_an_unlink_after_an_edit_in_the_boot_follows_the_line() {
+    let mut h = rocky(true, ROCKY_CONFIG);
+    permissive(&mut h);
+    h.run(&MacMode);
+    reboot(&h, SECOND_BOOT);
+    let edited = h.file(SELINUX_CONFIG).unwrap().replace("\nSELINUX=permissive\n", &format!("\n{ON_AGAIN}\n"));
+    h.put(SELINUX_CONFIG, &edited);
+    h.clear();
+    h.run(&MacMode);
+    assert_eq!(h.fake.commands(), ["setenforce 0", "setenforce 1"]);
+    assert_eq!(h.file(SELINUX_ENFORCE).unwrap(), "1");
+    assert_eq!(h.file(SELINUX_CONFIG).unwrap(), ROCKY_CONFIG.replace("SELINUX=enforcing", ON_AGAIN));
+}
+
 /// REV-mac-regress-1: state compatibility (docs/COMPATIBILITY.md): an older lgp reads
 /// state with the noted boot, skipping it, and state from an older lgp reads without it.
 #[test]

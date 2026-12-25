@@ -511,7 +511,8 @@ directory, like Windows keeps the profile: on Rocky and other distributions wher
 ### Environment
 
 Computer Configuration items with "System variable" (`user="0"`) are written where the
-Environment policy writes its variables, so every new session and service sees them:
+Environment policy writes its variables, so every new session and service sees them
+(but for a service's `PATH` on systemd 262, below):
 `/etc/lgp/environment` (pam_env: ssh, su, cron), `/etc/environment.d/99-lgp.conf`
 (systemd user managers; after Ubuntu's `99-environment.conf`, whose `PATH` would
 otherwise win), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironment`. A
@@ -534,6 +535,12 @@ only when the running user owns it and is the one named (a uid used again by som
 else gets nothing), and lgp removes it with the user's last variable. The generator
 prints `NAME="value"` lines with `\`, `"`, `` ` `` and `$` escaped; systemd reads a
 generator's output literally (it expands variables only in `environment.d` files).
+
+systemd 262 (Arch Linux, in lgp's lab) gives every system service its own `PATH`
+(`/usr/local/sbin:/usr/local/bin:/usr/bin`), whatever `DefaultEnvironment` says: a `PATH`
+set by policy or preference reaches sessions there, but not services. Every other variable
+reaches both. A service that needs more in its `PATH` takes it from its own unit
+(`Environment=PATH=...` through `systemctl edit <service>`).
 
 * Create sets a variable that is not set yet (by preferences or `/etc/environment`);
   Update and Replace set it; Delete removes it.
@@ -838,7 +845,7 @@ controllers), and **Restricted Groups** ([below](#restricted-groups)).
 |---|---|
 | Minimum password length | pwquality `minlen` |
 | Password must meet complexity requirements | pwquality `minclass = 3` (pwquality also refuses the user name) |
-| Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts); 0 = never (`99999`). Existing accounts: see below |
+| Maximum password age | `PASS_MAX_DAYS` in `/etc/login.defs` (new accounts; openSUSE without that file: `/etc/login.defs.d/60-lgp.defs`); 0 = never (`99999`). On openSUSE a `login.defs.d` file read later can override either age: `lgp result` then shows it skipped and names the file. Existing accounts: see below |
 | Minimum password age | `PASS_MIN_DAYS` (new accounts); skipped where shadow-utils keeps no minimum (`chage` without `-m`, shadow-utils 4.20 on Fedora 45) |
 | Enforce password history | pam_pwhistory `remember` |
 | Account lockout threshold | pam_faillock `deny`, local accounts only |
@@ -1019,7 +1026,8 @@ what to put back. When the policy is disabled, unlinked or no longer applies, an
 `setenforce` to the mode SELinux ran in before lgp first changed it, even when that
 differs from what the line names (an earlier `setenforce` by hand). That record holds
 only until the computer restarts, since a restart starts SELinux in the mode of the
-file: without a record from the current boot, lgp uses the mode the line names. It removes the force-complain symlinks it
+file: without a record from the current boot, lgp uses the mode the line names, or, when
+that boot started from a line that is not lgp's, leaves the running mode alone. It removes the force-complain symlinks it
 created, told apart from others by device, inode and change time, not just by name.
 It reloads those profiles as their files say (`apparmor_parser -r`). A force-complain
 symlink lgp did not create is never removed, and neither is a `SELINUX=` line someone

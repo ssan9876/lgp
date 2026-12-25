@@ -698,14 +698,23 @@ fn write_managed(sys: &Sys, state: &mut State, owner: &str, d: &DesiredFile, cur
     Ok(true)
 }
 
-/// Saves `f`, the original of the managed file `path`, with its [`restorable`]
-/// mode at the first of its [`backup_names`] that [`create_backup`] finds
+/// Saves `f`, the original of the managed file `path`, with its owner and its
+/// [`restorable`] mode, which [`restore`] reads back from it, at the first of its [`backup_names`] that [`create_backup`] finds
 /// free, skipping every name a record names. Two paths can share the first
 /// name (`/etc/a/b` and `/etc/a%b`, #170), and the gpp backup folder has one.
 /// Returns the name, which the record keeps: readers never rebuild it.
 fn save_backup(sys: &Sys, state: &State, path: &str, f: &Found) -> Result<String> {
     let recorded = |n: &str| state.files.values().any(|m| m.backup.as_deref() == Some(n));
-    create_backup(sys, path, backup_names(path)?, recorded, &f.content, restorable(f.mode))?.ok_or_else(|| backups_full(path))
+    let name = create_backup(sys, path, backup_names(path)?, recorded, &f.content, restorable(f.mode))?.ok_or_else(|| backups_full(path))?;
+    if !sys.dry_run && (f.uid, f.gid) != running_as() {
+        // Of the file itself, never through a link. Without it the original would come
+        // back as lgp's own, so a sync that cannot keep the owner changes nothing.
+        if let Err(e) = std::os::unix::fs::lchown(sys.path(&name), Some(f.uid), Some(f.gid)) {
+            let _ = std::fs::remove_file(sys.path(&name));
+            return Err(e).with_context(|| format!("cannot give {name}, the backup of {path}, its owner {}:{}", f.uid, f.gid));
+        }
+    }
+    Ok(name)
 }
 
 /// Makes the backup of `path`, holding `content` with `mode`, at the first of
@@ -860,7 +869,8 @@ fn restore(sys: &Sys, path: &str, m: ManagedFile, restored_from: &mut Vec<String
         Some(b) => match read_backup(sys, &b)? {
             Some(_) if sys.dry_run => Ok(Released::Restored),
             Some(f) => {
-                write_atomic(&real, &f.content, restorable(f.mode))?;
+                // The backup has the original's owner (#152); one an lgp before that made is lgp's own.
+                crate::sys::write_atomic_as(&real, &f.content, restorable(f.mode), Some((f.uid, f.gid)).filter(|&o| o != running_as()))?;
                 restored_from.push(b);
                 Ok(Released::Restored)
             }
@@ -1649,6 +1659,32 @@ mod tests {
             assert_eq!(std::fs::read_to_string(sys.path("/etc/motd")).unwrap(), "original\n");
             assert_eq!(std::fs::metadata(sys.path("/etc/motd")).unwrap().permissions().mode() & 0o7777, back, "{mode:o}");
         }
+    }
+
+    /// REV-rollback-modes-2 (#152): an original that belongs to another user or group
+    /// (root:sssd 0640, say) comes back with its owner when its policy goes, not as
+    /// root's own, which would keep its readers out; so does its mode.
+    #[test]
+    fn a_restored_original_has_its_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let owner = if running_as().0 == 0 { Some((65534, 65534)) } else { other_group().map(|g| (running_as().0, g)) };
+        let Some((uid, gid)) = owner else { return };
+        let (_d, sys, _) = testing::sys();
+        std::fs::create_dir_all(sys.path("/etc")).unwrap();
+        let real = sys.path("/etc/app.conf");
+        std::fs::write(&real, b"original\n").unwrap();
+        std::os::unix::fs::lchown(&real, Some(uid), Some(gid)).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut st = State::default();
+        let mut ch = Vec::new();
+        sync_files(&sys, &mut st, "messages", &[DesiredFile::new("/etc/app.conf", "policy\n", 0o644)], &mut ch, None).unwrap();
+        let m = std::fs::metadata(&real).unwrap();
+        assert_eq!((m.uid(), m.gid()), running_as(), "lgp's file is lgp's");
+        sync_files(&sys, &mut st, "messages", &[], &mut ch, None).unwrap();
+        let m = std::fs::metadata(&real).unwrap();
+        assert_eq!((m.uid(), m.gid(), m.mode() & 0o7777), (uid, gid, 0o640));
+        assert_eq!(std::fs::read(&real).unwrap(), b"original\n");
+        assert!(std::fs::read_dir(sys.path(BACKUP_DIR)).unwrap().next().is_none());
     }
 
     /// rollback-modes: a link at a managed path is followed only when lgp's user
