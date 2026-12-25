@@ -1053,7 +1053,7 @@ fn leftovers(st: &State, unreadable: &BTreeSet<String>) -> Vec<String> {
         // then what else the CSE holds (dnf's timer enablement to put back...).
         let mut rest = v.clone();
         if let Some(why) = rest.as_object_mut().and_then(|o| o.remove("reload_pending")).and_then(|w| w.as_str().map(str::to_owned)) {
-            out.push(format!("{k}: {why}; until it restarts the service keeps lgp's settings: fix the unit so that it can restart"));
+            out.push(format!("{k}: {why}; until it restarts the service keeps lgp's settings: fix that, so that it can restart"));
             if !state::holds_records(&rest) {
                 continue;
             }
@@ -3044,7 +3044,7 @@ mod tests {
         assert_eq!(st.cse["updates"]["timer_was"], "enabled", "{:?}", st.cse["updates"]);
         let left = leftovers(&st, &BTreeSet::new());
         assert_eq!(left.len(), 2, "{left:?}");
-        assert!(left[0].starts_with("updates: `systemctl daemon-reload` failed: ") && left[0].contains("fix the unit"), "{left:?}");
+        assert!(left[0].starts_with("updates: `systemctl daemon-reload` failed: ") && left[0].contains("fix that, so that it can restart"), "{left:?}");
         assert_eq!(left[1], "updates (records left to revert)", "{left:?}");
     }
 
