@@ -3,6 +3,7 @@
 //! (`\\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions`).
 
 use crate::defs::{Definitions, Element};
+use crate::explain::{paragraphs, Block};
 use std::fmt::Write;
 
 pub fn escape_xml(s: &str) -> String {
@@ -125,27 +126,19 @@ pub fn render_admx(d: &Definitions) -> String {
 }
 
 /// A policy's help text as GPMC should show it. GPMC breaks the line at every
-/// newline, so the source's wrapped lines are joined with spaces; a blank line
-/// stays a paragraph break, and an indented line (an example such as a port list)
-/// keeps a line of its own.
+/// newline, so the source's wrapped lines are joined with spaces, a list item's
+/// too; a blank line stays a paragraph break, and each list item and line of an
+/// example (a port list, say) keeps a line of its own.
 pub fn help_text(explain: &str) -> String {
-    let mut paragraphs = Vec::new();
-    for para in explain.trim().split("\n\n") {
-        let mut o = String::new();
-        let mut keep_break = false;
-        for line in para.lines().filter(|l| !l.trim().is_empty()) {
-            let indented = line.starts_with([' ', '\t']);
-            if !o.is_empty() {
-                o.push(if indented || keep_break { '\n' } else { ' ' });
-            }
-            o.push_str(if indented { line.trim_end() } else { line.trim() });
-            keep_break = indented;
-        }
-        if !o.is_empty() {
-            paragraphs.push(o);
-        }
-    }
-    paragraphs.join("\n\n")
+    let paragraph = |blocks: Vec<Block>| {
+        let lines = blocks.into_iter().flat_map(|b| match b {
+            Block::Prose(s) => vec![s],
+            Block::Items(v) => v.into_iter().map(|i| format!("  - {i}")).collect(),
+            Block::Example(v) => v,
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    paragraphs(explain).into_iter().map(paragraph).collect::<Vec<_>>().join("\n\n")
 }
 
 pub fn render_adml(d: &Definitions) -> String {
@@ -259,6 +252,11 @@ mod tests {
         assert_eq!(
             help_text(src),
             "If you enable this policy, the original /etc/motd is restored when the policy is removed.\n\nEach entry opens a port:\n  443\n  8000-8100\nApplies when enabled."
+        );
+        // A wrapped list item is one line, as in docs/policies.md (issue #130).
+        assert_eq!(
+            help_text("Except:\n  - system accounts,\n    root too;\n  - others.\nThe end.\n"),
+            "Except:\n  - system accounts, root too;\n  - others.\nThe end."
         );
         // In the ADML, no help text breaks a sentence over two lines.
         let adml = render_adml(Definitions::builtin());

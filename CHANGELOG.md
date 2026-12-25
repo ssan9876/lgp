@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Upgrade note: a script that rejects unknown fields must accept `schema_version`.
 - **The command line is a tested contract**: every exit code comes from one definition
   (`Exit`, `crates/lgp/src/exit.rs`), and golden files in `crates/lgp/tests/cli/` hold
-  the `--help` of every visible subcommand, so a flag cannot be removed or renamed by
+  the `--help` of every subcommand, so a flag cannot be removed or renamed by
   accident. The exit codes themselves are unchanged (0 success, 1 error, 2 usage); see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#exit-codes).
 - **`lgp join` sets up PAM on SUSE and Arch**, as it does on Debian and RHEL. Before, it

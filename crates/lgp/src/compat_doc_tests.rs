@@ -56,8 +56,23 @@ fn arg_names(a: &clap::Arg) -> Vec<String> {
     names
 }
 
+/// `row` without its notes in parentheses, nested ones included.
+fn without_notes(row: &str) -> String {
+    let mut depth = 0usize;
+    row.chars()
+        .filter(|c| {
+            depth += usize::from(*c == '(');
+            let kept = depth == 0;
+            depth -= usize::from(*c == ')' && depth > 0);
+            kept
+        })
+        .collect()
+}
+
 /// The names (see [`arg_names`]) of `cmd`'s arguments that `row` does not name.
+/// Another flag's note, "(not with `--json`)", documents nothing (issue #160).
 fn unnamed_args(row: &str, cmd: &clap::Command) -> Vec<String> {
+    let row = without_notes(row);
     cmd.get_arguments().flat_map(arg_names).filter(|n| !row.contains(n.as_str())).collect()
 }
 
@@ -73,6 +88,8 @@ fn compat_doc_flag_match_is_the_whole_token() {
     assert_eq!(unnamed_args(row, &cmd), ["`--dry`", "`--us <US>`", "`--out <OUT>`"]);
     let all = "| `lgp update` | `--force`, `--user <USER>`, `--dry-run`, `--dry`, `--us <US>`, `--out <OUT>` |";
     assert_eq!(unnamed_args(all, &cmd), Vec::<String>::new());
+    let in_a_note = "| `lgp update` | `--force` (not with `--dry-run` (or `--dry`)), `--user <USER>`, `--us <US>`, `--out <OUT>` |";
+    assert_eq!(unnamed_args(in_a_note, &cmd), ["`--dry-run`", "`--dry`"]);
 }
 
 #[test]
@@ -1074,22 +1091,46 @@ fn compat_doc_ac1_names_paths_units_and_pam_lines() {
     }
 }
 
+/// The last cell of `p`'s section-1 row: each element's value name with its
+/// type, an enum with its values.
+fn elements_cell(p: &Policy) -> String {
+    let element = |e: &Element| {
+        let kind = match e {
+            Element::Boolean { .. } => "boolean".to_owned(),
+            Element::Decimal { .. } => "decimal".to_owned(),
+            Element::Text { .. } => "text".to_owned(),
+            Element::MultiText { .. } => "multitext".to_owned(),
+            Element::List { explicit_value: false, .. } => "list".to_owned(),
+            Element::List { explicit_value: true, .. } => "list, name/value".to_owned(),
+            Element::Enum { items, .. } => format!("enum: {}", items.iter().map(|i| format!("`{}`", i.value)).collect::<Vec<_>>().join(", ")),
+        };
+        format!("`{}` ({kind})", Definitions::element_value_name(p, e))
+    };
+    match p.elements.as_slice() {
+        [] => "none".to_owned(),
+        all => all.iter().map(element).collect::<Vec<_>>().join("<br>"),
+    }
+}
+
+/// The policies whose row in `doc` does not end with [`elements_cell`]. The whole
+/// cell is compared: a value of another element of the row hides nothing (issue #161).
+fn elements_mismatches(policies: &[Policy], doc: &str) -> Vec<String> {
+    let differs = |p: &&Policy| !row_in(doc, &p.id).is_some_and(|r| r.trim_end().ends_with(&format!(" | {} |", elements_cell(p))));
+    policies.iter().filter(differs).map(|p| format!("{}: the last cell should be {}", p.id, elements_cell(p))).collect()
+}
+
 #[test]
 fn compat_doc_ac1_names_every_policy_element_and_enum_value() {
-    let mut missing = Vec::new();
-    for p in &Definitions::builtin().policies {
-        let r = row(&p.id);
-        for e in &p.elements {
-            let value_name = format!("`{}`", Definitions::element_value_name(p, e));
-            if !r.contains(&value_name) {
-                missing.push(value_name);
-            }
-            if let Element::Enum { items, .. } = e {
-                missing.extend(items.iter().map(|i| format!("`{}`", i.value)).filter(|v| !r.contains(v.as_str())).map(|v| format!("{}: {v}", p.id)));
-            }
-        }
-    }
-    assert!(missing.is_empty(), "docs/COMPATIBILITY.md section 1 does not name: {missing:#?}");
+    let policies = &Definitions::builtin().policies;
+    let wrong = elements_mismatches(policies, DOC);
+    assert!(wrong.is_empty(), "docs/COMPATIBILITY.md section 1 differs from policies/linux.yaml: {wrong:#?}");
+    // `no` is a value of two elements of one row: missing from one, it is found.
+    let shared =
+        policies.iter().find(|p| p.elements.iter().filter(|e| matches!(e, Element::Enum { items, .. } if items.iter().any(|i| i.value == "no"))).count() == 2);
+    let p = shared.expect("a policy with two enums that share a value");
+    let cell = elements_cell(p);
+    let doc = DOC.replace(&cell, &cell.replacen(", `no`)", ")", 1));
+    assert_eq!(elements_mismatches(policies, &doc).len(), 1);
 }
 
 /// Where each policy's section-1 row in `doc` differs from its definition:

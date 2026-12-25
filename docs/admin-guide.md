@@ -999,7 +999,7 @@ services they confine are no longer confined. They are meant for a limited time,
 an application is being fixed, across many computers at once, and for being undone
 everywhere when the GPO goes.
 
-Computer Configuration > Policies > Administrative Templates > Linux > Local Account
+Computer Configuration > Policies > Administrative Templates > Linux >
 Security:
 
 | Policy | Linux |
@@ -1090,7 +1090,9 @@ Untrusted Certificates, per-user stores and certificate autoenrollment are not h
 |---|---|---|
 | Debian, Ubuntu | `/usr/local/share/ca-certificates/lgp/<sha1>.crt` | `update-ca-certificates` |
 | RHEL, Rocky, Alma, Fedora | `/etc/pki/ca-trust/source/anchors/lgp-<sha1>.pem` | `update-ca-trust extract` |
-| SUSE, Arch, others | nothing: "Trusted Root Certificates" is Not applicable there, with a warning naming the roots it did not add | |
+| SUSE, openSUSE | `/etc/pki/trust/anchors/lgp-<sha1>.pem` | `update-ca-certificates` |
+| Arch | `/etc/ca-certificates/trust-source/anchors/lgp-<sha1>.pem` | `update-ca-trust extract` |
+| Others | nothing: "Trusted Root Certificates" is Not applicable there, with a warning naming the roots it did not add | |
 
 The update tool runs only when the set changed (and again at the next refresh if it
 failed; `lgp leave` then keeps its state and says what to run, because until it runs the

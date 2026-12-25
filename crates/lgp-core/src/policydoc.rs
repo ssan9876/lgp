@@ -8,6 +8,7 @@
 //! the order of linux.yaml (categories, then policies within each category).
 
 use crate::defs::{Definitions, Element, Policy, PolicyClass};
+use crate::explain::{paragraphs, Block};
 use std::fmt::Write;
 
 /// The command that rewrites docs/policies.md, named in the page and in the
@@ -186,57 +187,11 @@ fn inline(s: &str) -> String {
     o
 }
 
-/// The explain text as Markdown. Wrapped lines are joined into paragraphs, as
-/// GPMC shows them; within a paragraph, indented lines starting with "- " are
-/// list items (deeper-indented lines continue the item), and other indented
-/// lines are an example kept verbatim in a code block.
+/// The explain text as Markdown: paragraphs, lists, and examples kept verbatim in
+/// code blocks.
 fn explain_markdown(explain: &str) -> String {
-    enum Block {
-        Prose(String),
-        Items(Vec<String>),
-        Example(Vec<String>),
-    }
-    let mut blocks: Vec<Block> = Vec::new();
-    for para in explain.trim().split("\n\n") {
-        // Each paragraph of the source starts a new block.
-        let mut cur: Option<Block> = None;
-        let mut item_indent = 0;
-        for line in para.lines().filter(|l| !l.trim().is_empty()) {
-            let indent = line.len() - line.trim_start().len();
-            let text = line.trim();
-            if indent == 0 {
-                match &mut cur {
-                    Some(Block::Prose(s)) => {
-                        s.push(' ');
-                        s.push_str(text);
-                    }
-                    _ => blocks.extend(cur.replace(Block::Prose(text.to_owned()))),
-                }
-            } else if let Some(item) = text.strip_prefix("- ") {
-                item_indent = indent;
-                match &mut cur {
-                    Some(Block::Items(v)) => v.push(item.to_owned()),
-                    _ => blocks.extend(cur.replace(Block::Items(vec![item.to_owned()]))),
-                }
-            } else if indent > item_indent && matches!(cur, Some(Block::Items(_))) {
-                if let Some(Block::Items(v)) = &mut cur {
-                    if let Some(last) = v.last_mut() {
-                        last.push(' ');
-                        last.push_str(text);
-                    }
-                }
-            } else {
-                let kept = line.trim_end().get(2.min(indent)..).unwrap_or(text).to_owned();
-                match &mut cur {
-                    Some(Block::Example(v)) => v.push(kept),
-                    _ => blocks.extend(cur.replace(Block::Example(vec![kept]))),
-                }
-            }
-        }
-        blocks.extend(cur);
-    }
     let mut o = String::new();
-    for b in blocks {
+    for b in paragraphs(explain).into_iter().flatten() {
         match b {
             Block::Prose(s) => {
                 let _ = writeln!(o, "{}\n", inline(&s));
@@ -248,7 +203,9 @@ fn explain_markdown(explain: &str) -> String {
                 o.push('\n');
             }
             Block::Example(v) => {
-                let _ = writeln!(o, "```text\n{}\n```\n", v.join("\n"));
+                // The source indents an example by two spaces.
+                let lines: Vec<&str> = v.iter().map(|l| l.strip_prefix("  ").unwrap_or(l.trim_start())).collect();
+                let _ = writeln!(o, "```text\n{}\n```\n", lines.join("\n"));
             }
         }
     }
