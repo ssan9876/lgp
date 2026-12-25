@@ -1,7 +1,8 @@
 # Support
 
 What lgp has been tested with, what it needs, and which releases get fixes. lgp is
-**alpha**: try it in a lab first ([LAB.md](LAB.md)), not in production.
+a **release candidate for 1.0**: try it on a few computers first ([LAB.md](LAB.md) has a
+lab to try it in).
 
 * [Domain controllers](#domain-controllers)
 * [Linux distributions](#linux-distributions)
@@ -71,10 +72,11 @@ Packages).
 
 ## Releases that get fixes
 
-Only the latest release gets fixes, security fixes included. The 0.1.0 alphas have no
-long-term support branches and make no compatibility promise
-([SECURITY.md](../SECURITY.md#supported-versions)). From 1.0, what each release may
-change is in [COMPATIBILITY.md](COMPATIBILITY.md).
+Only the latest release gets fixes, security fixes included
+([SECURITY.md](../SECURITY.md#supported-versions)): there are no long-term support
+branches. From 1.0, what each release may change is in
+[COMPATIBILITY.md](COMPATIBILITY.md), so taking the next 1.x breaks nothing listed there.
+The 0.1.0 alphas make no such promise.
 
 ## Security problems
 

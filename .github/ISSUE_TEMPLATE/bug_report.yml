@@ -19,7 +19,7 @@ body:
     attributes:
       label: lgp version
       description: Output of `lgp --version`.
-      placeholder: lgp 0.1.0
+      placeholder: lgp 1.0.0
     validations:
       required: true
   - type: input

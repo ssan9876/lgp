@@ -107,8 +107,8 @@ for x86_64 and aarch64 (one static binary for every distribution of a family), w
 anything until `lgp join`:
 
 ```bash
-sudo apt install ./lgp_0.1.0-alpha.8-1_amd64.deb      # Debian 12/13, Ubuntu 22.04/24.04
-sudo dnf install ./lgp-0.1.0-alpha.8-1.x86_64.rpm     # RHEL, Rocky, Alma 9/10, Fedora
+sudo apt install ./lgp_1.0.0-rc.1-1_amd64.deb      # Debian 12/13, Ubuntu 22.04/24.04
+sudo dnf install ./lgp-1.0.0-rc.1-1.x86_64.rpm     # RHEL, Rocky, Alma 9/10, Fedora
 sudo lgp join corp.example.com -U Administrator
 ```
 
@@ -128,7 +128,7 @@ and installs the dependencies: adcli, sssd (AD provider), MIT Kerberos client (`
 OpenLDAP client (`ldapsearch`), Samba client (`smbclient`), cifs-utils (Drive Maps).
 
 ```bash
-tar xf lgp-v0.1.0-alpha.8-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
+tar xf lgp-v1.0.0-rc.1-x86_64-unknown-linux-musl.tar.gz && cd lgp-*/
 sudo ./lgp join corp.example.com -U Administrator
 ```
 
@@ -146,7 +146,7 @@ release page as above.
 
 There are two channels: `stable` has releases, `testing` has releases and
 pre-releases; each keeps its ten newest. A pre-release is a tag with a `-`
-(`v0.1.0-alpha.9`, `v1.0.0-rc.1`). Every tag so far is one, so for now only `testing`
+(`v1.0.0-rc.1`). Every tag so far is one, so for now only `testing`
 has packages.
 
 Debian 12/13, Ubuntu 22.04/24.04 (install `curl` first if it is missing):
@@ -201,9 +201,9 @@ and `--source-ref` needs 2.68.0. Name the release's tag in `--source-ref`, so th
 file built by the workflow for a branch, or for another tag, does not pass:
 
 ```bash
-gh attestation verify lgp_0.1.0-alpha.9-1_amd64.deb --repo ssan9876/lgp \
+gh attestation verify lgp_1.0.0-rc.1-1_amd64.deb --repo ssan9876/lgp \
   --signer-workflow ssan9876/lgp/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.0-alpha.9
+  --source-ref refs/tags/v1.0.0-rc.1
 ```
 
 Without the GitHub CLI, check `SHA256SUMS` with [cosign](https://github.com/sigstore/cosign)
@@ -220,7 +220,7 @@ sha256sum --ignore-missing -c SHA256SUMS
 
 cosign prints `Verified OK`, and `sha256sum` prints `OK` for each file you have. To
 accept one release only, replace the regexp option with the exact identity, for example
-`--certificate-identity https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v0.1.0-alpha.9`.
+`--certificate-identity https://github.com/ssan9876/lgp/.github/workflows/release.yml@refs/tags/v1.0.0-rc.1`.
 
 ## Building
 

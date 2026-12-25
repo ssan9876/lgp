@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-25
+
+The release candidate for 1.0. From 1.0.0 on, the policies, the command line, the JSON,
+the state files and the packages keep to
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md); this release already does. Upgrading from
+an alpha: [docs/upgrading.md](docs/upgrading.md#100-rc1).
+
 ### Added
 
 - **`values_by_name` in `lgp result --json`**: each `settings[]` entry now also has
@@ -1604,7 +1611,8 @@ domain controller.
   release workflow that publishes static musl binaries for x86_64 and aarch64 with
   SHA256 checksums. Building from source needs Rust 1.85 or newer.
 
-[Unreleased]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.8...HEAD
+[Unreleased]: https://github.com/ssan9876/lgp/compare/v1.0.0-rc.1...HEAD
+[1.0.0-rc.1]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.8...v1.0.0-rc.1
 [0.1.0-alpha.8]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 [0.1.0-alpha.7]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
 [0.1.0-alpha.6]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.5...v0.1.0-alpha.6

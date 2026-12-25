@@ -1,6 +1,6 @@
 # Test lab on Hyper-V (Windows 11 Pro)
 
-lgp has only been unit-tested. This lab is how to test it against a real domain:
+This lab is how to test lgp against a real domain, and holds the recorded results:
 one Windows Server domain controller and two Linux clients (Ubuntu and Rocky) on a
 private network on your PC. Plan on ~16 GB of free RAM, ~120 GB of disk and an
 afternoon for the first setup.
@@ -1017,11 +1017,25 @@ flagged, not explained by measurement: no step timed out, and the per-lookup cos
 not timed. The likely cause is the resolver, not a timeout path in lgp: with the
 stopped dc01 first in `resolv.conf`, every name lookup of the refresh asks dc01 first
 and waits for it to fail before dc02 answers, so the cost grows with the number of
-lookups. Those update times need no task of their own while the refresh stays online.
-`adcli info` does: ubu01's took 21.9 s in T5b, close to lgp's 30 s limit. If dc01's
-packets were dropped instead (each lookup waiting out the resolver's 5 s timeout), it
-may pass the limit and the refresh go offline. Task `lab-t5-drop-dc` follows this up,
-a re-run with an iptables DROP on dc01. Behind Docker's own resolver
+lookups.
+
+T6 and T6b repeat T5 and T5b with dc01 running but its packets dropped by nftables on the
+clients, so that every lookup and connection to it waits out its own timeout (GitHub's
+runners, the *Lab* workflow, 2026-12-25). Times are of one `lgp update`:
+
+| Row | ubu01 | rocky01 |
+|---|---|---|
+| T6: dc02's DNS first | PASS (13 s) | PASS (1 s) |
+| T6b: dc01's DNS first, before the fix | FAIL: offline, `kinit` stopped after 30 s | FAIL: the same |
+| T6b, with it | PASS (93 s) | PASS (96 s) |
+| T5b in the same runs, before and with the fix | 154 s, 79 s | 141 s, 73 s |
+
+The fix ([#93](https://github.com/ssan9876/lgp/issues/93)): with two or more servers in
+`/etc/resolv.conf`, lgp runs its domain tools with `RES_OPTIONS=timeout:2 attempts:3`, so a
+lookup asks the next server after 2 seconds instead of glibc's 5. A `timeout:` in
+`resolv.conf`'s `options` is left as it is.
+
+Behind Docker's own resolver
 (127.0.0.11), which asks the stopped DC first on every query, both clients ran offline
 in the first run: `rows.sh` points the clients' resolver at the DCs directly for T5 and
 T5b, as a host's resolver would be.

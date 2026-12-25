@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "lgp"
-version = "0.1.0-alpha.8"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "lgp-core"
-version = "0.1.0-alpha.8"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde",
  "serde_yaml",

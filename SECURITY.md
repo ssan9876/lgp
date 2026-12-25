@@ -14,8 +14,9 @@ advisory is published, crediting you unless you prefer otherwise.
 
 ## Supported versions
 
-Only the latest release gets security fixes. lgp is experimental and has no long-term
-support branches yet.
+Only the latest release gets security fixes; there are no long-term support branches. From
+1.0, a 1.x release keeps what [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists, so
+upgrading to get a fix breaks nothing listed there.
 
 ## Threat model
 
