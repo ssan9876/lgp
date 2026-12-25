@@ -408,7 +408,7 @@ check for up to 49 OUs and 50 GPOs (3 without a site): the computer's account; i
 domain and OUs at once; its site; its GPOs at once. Each logged-on user adds 3 (its
 account, its OUs, its GPOs; fewer for what the computer's search already read). One
 more search for each further 50 OUs (with the domain) or 50 GPOs, and one for each
-GPO linked from another domain; finding a domain controller again, every hour, adds
+GPO linked from another domain (none when the link is disabled); finding a domain controller again, every hour, adds
 a rootDSE read. The domain controller finds each object of a search by index, so a
 search costs the same in a large domain.
 
