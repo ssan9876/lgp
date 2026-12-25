@@ -74,6 +74,14 @@ pub fn normalize_guid(s: &str) -> String {
     format!("{{{}}}", s.trim().trim_matches(|c| c == '{' || c == '}').to_ascii_uppercase())
 }
 
+/// Whether `s` is a GUID as Active Directory names GPOs: hex digits in groups of
+/// 8-4-4-4-12, in braces.
+pub fn is_guid(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix('{').and_then(|g| g.strip_suffix('}')) else { return false };
+    let groups: Vec<&str> = inner.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12]) && groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Extracts the msWMI-ID from a `gPCWQLFilter` value: `[domain;{ID};0]`.
 pub fn wmi_filter_id(value: &str) -> Option<String> {
     let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
@@ -92,6 +100,26 @@ mod tests {
         assert_eq!(g.scope_version(Scope::User), 3);
         assert!(g.scope_disabled(Scope::User));
         assert!(!g.scope_disabled(Scope::Machine));
+    }
+
+    /// #90: what names a GPO agrees with [`crate::secdesc::guid_to_bytes`].
+    #[test]
+    fn gpo_names_are_guids() {
+        let good = "{31B2F340-016D-11D2-945F-00C04FB984F9}";
+        assert!(is_guid(good) && is_guid(&good.to_ascii_lowercase()));
+        assert!(crate::secdesc::guid_to_bytes(good).is_some());
+        for bad in [
+            "",
+            "{}",
+            "{A}",
+            &good[1..],
+            &good[..37],
+            "{31B2F340-016D-11D2-945F-00C04FB984FG}",
+            "{31B2F340016D-11D2-945F-00C04FB984F9-}",
+            "{+1B2F340-016D-11D2-945F-00C04FB984F9}",
+        ] {
+            assert!(!is_guid(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -126,6 +126,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A disabled link to another domain's GPO no longer takes the refresh offline** when that
+  domain's controllers do not answer: the GPO is not read, and `lgp result` lists the link
+  by its GUID and domain ([#119](https://github.com/ssan9876/lgp/issues/119)).
+- **A user GPO's cached copy left aside by an interrupted download is kept**: the next
+  online computer refresh deleted it, so the user's next offline logon lost its settings ([#118](https://github.com/ssan9876/lgp/issues/118)).
+- **State files: an added field raises the file's format**, so going back to an older 1.x is
+  refused instead of silently losing what lgp recorded ([#112](https://github.com/ssan9876/lgp/issues/112)).
+- **A computer result the daemon cannot read** (damaged, or saved by a newer lgp) no longer
+  turns background refresh or the change watch back on when policy turned them off: the
+  settings last read still hold, with one warning in the journal ([#156](https://github.com/ssan9876/lgp/issues/156)).
+- **The change watch no longer marks a healthy preferred domain controller as down** for an
+  hour when only its reused ticket was refused, after a clock step for example ([#153](https://github.com/ssan9876/lgp/issues/153)).
+- **Warnings about a failing preferred domain controller give the cause**, not only the
+  first line of ldapsearch's error ([#154](https://github.com/ssan9876/lgp/issues/154)).
+- **A `scripts.ini` with very many entries no longer hangs policy processing** ([#89](https://github.com/ssan9876/lgp/issues/89)).
+- **A GPO link whose name is not a GUID is ignored, with one warning**; most such names
+  failed every refresh ([#90](https://github.com/ssan9876/lgp/issues/90)).
+- **`lgp result --user --html` says when the computer's saved result is not the computer's**,
+  instead of leaving its section out ([#135](https://github.com/ssan9876/lgp/issues/135)).
 - **A restored original keeps its owner**: a file lgp had replaced came back as root's own
   when its policy went or at `lgp leave`, so one that was `root:sssd` 0640 was closed to
   the service that reads it. It now comes back with its user and group. Originals saved

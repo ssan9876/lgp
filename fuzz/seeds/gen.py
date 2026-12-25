@@ -1,4 +1,4 @@
-"""Writes the binary seeds of the sid and secdesc fuzz targets: python3 gen.py (from fuzz/seeds)."""
+"""Writes the binary seeds of the sid, secdesc and inifile fuzz targets: python3 gen.py (from fuzz/seeds)."""
 
 import struct
 import uuid
@@ -36,6 +36,7 @@ def sd(aces, control=0x8004):
 
 
 SEEDS = {
+    "inifile/many-scripts": struct.pack("<H", 0xFFFF),
     "sid/domain-admins": sid(1, 5, [21, 1004336348, 1177238915, 682003330, 512]),
     "sid/everyone": EVERYONE,
     "sid/large-authority": sid(1, 0x1234_5678_9ABC, [7]),

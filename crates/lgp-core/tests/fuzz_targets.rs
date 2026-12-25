@@ -69,6 +69,7 @@ fn ac3_found_crashes_keep_their_regression_tests() {
         ("secdesc.rs", "fn fuzz_regression_guid_with_non_ascii_text()"),
         ("wmi.rs", "fn fuzz_regression_like_with_many_wildcards_is_fast()"),
         ("wmi.rs", "fn fuzz_regression_deep_nesting_is_an_error()"),
+        ("inifile.rs", "fn fuzz_regression_many_scripts_are_listed_fast()"),
     ] {
         let src = repo(&format!("crates/lgp-core/src/{file}"));
         let tests = src.split_once("#[cfg(test)]").map_or("", |(_, t)| t);

@@ -53,7 +53,8 @@ pub fn parse_gplink(value: &str) -> Vec<GpLink> {
     links
 }
 
-/// Extracts `{GUID}` from `cn={GUID},cn=policies,...`.
+/// Extracts `{GUID}` from `cn={GUID},cn=policies,...`: any name in braces, so that
+/// the caller can say which link it ignores ([`crate::gpo::is_guid`]).
 pub fn guid_from_gpo_dn(dn: &str) -> Option<String> {
     let first = dn.split(',').next()?;
     let (attr, val) = first.split_once('=')?;

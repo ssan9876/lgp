@@ -15,8 +15,8 @@ use crate::sys::{Cmd, Sys};
 use anyhow::{bail, Context, Result};
 use ldap::{Ldap, Scope as LScope};
 use lgp_core::dn::{escape_filter, ou_chain, split_dn};
-use lgp_core::gplink::{parse_gplink, GPOPTIONS_BLOCK_INHERITANCE};
-use lgp_core::gpo::{normalize_guid, wmi_filter_id, Gpo};
+use lgp_core::gplink::{parse_gplink, GPOPTIONS_BLOCK_INHERITANCE, LINK_DISABLED};
+use lgp_core::gpo::{is_guid, normalize_guid, wmi_filter_id, Gpo};
 use lgp_core::resolve::{Som, SomKind};
 use lgp_core::sid::{Sid, AUTHENTICATED_USERS, EVERYONE, THIS_ORGANIZATION};
 use std::cell::RefCell;
@@ -315,14 +315,14 @@ impl<'a> AdSource<'a> {
         if let Some(dc) = joined_through.as_deref() {
             match Self::ask(sys, cfg, &machine_ccache, dc) {
                 Ok(conn) => return Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download)),
-                Err(e) => join_failed = Some((dc, discover::first_line(&e))),
+                Err(e) => join_failed = Some((dc, discover::one_line(&e))),
             }
         }
         let found = Self::discover(sys, cfg, &machine_ccache, asker);
         if let Some((dc, error)) = join_failed {
             let instead = match &found {
                 Ok(f) => format!("reading from {}, which discovery found, instead", f.conn.dc),
-                Err(e) => format!("discovery found no other ({})", discover::first_line(e)),
+                Err(e) => format!("discovery found no other ({})", discover::one_line(e)),
             };
             log::warn!("the domain controller lgp join used, {dc}, did not answer ({error}); {instead}");
         }
@@ -343,7 +343,9 @@ impl<'a> AdSource<'a> {
     /// of it: the caller says the [`Discovered::note`] at its own level. So a
     /// refresh takes at most one attempt on the preferred domain controller
     /// longer than one without it, once an hour while it fails, and a logon
-    /// none once the failure is recorded.
+    /// none once the failure is recorded. The change watch's reused ticket
+    /// refused by it is the error, and no failure of it: see
+    /// `daemon::poll_domain`.
     pub fn discover(sys: &Sys, cfg: &Config, ccache: &str, asker: preferred::Asker) -> Result<Discovered> {
         let found = || -> Result<Connection> {
             let info = discover::adcli_info(sys, &cfg.domain, None, cfg.network_timeout_secs)?;
@@ -356,8 +358,13 @@ impl<'a> AdSource<'a> {
         if preferred::due(sys, preferred, asker, now) {
             match Self::ask(sys, cfg, ccache, preferred) {
                 Ok(conn) => return Ok(Discovered { conn, note: preferred::answered(sys, preferred) }),
+                // The ticket was refused, not the domain controller away: the
+                // watch gets a new one and asks again.
+                Err(e) if asker == (preferred::Asker::Watch { reused: true }) && crate::daemon::kerberos_retry_cause(&format!("{e:#}")).is_some() => {
+                    return Err(e);
+                }
                 Err(e) => {
-                    let error = discover::first_line(&e);
+                    let error = discover::one_line(&e);
                     if let Err(why) = preferred::failed(sys, preferred, &error, now) {
                         unrecorded = Some((error, why));
                     }
@@ -476,12 +483,14 @@ impl<'a> AdSource<'a> {
     }
 
     /// `soms` with each link's GPO keyed by [`gpo_key`], and the links to a GPO
-    /// outside the forest's domains left out.
+    /// outside the forest's domains, or whose name is no GUID, left out (the
+    /// GPO cache refuses most such names, and the whole refresh would fail on one).
     fn place_links(&self, mut soms: Vec<Som>) -> Result<Vec<Som>> {
         for som in &mut soms {
             let mut kept = Vec::with_capacity(som.links.len());
             for mut link in std::mem::take(&mut som.links) {
-                match self.locate(&link.gpo_dn)? {
+                let place = if is_guid(&link.guid) { self.locate(&link.gpo_dn)? } else { Place::Refused(format!("its name {} is not a GUID", link.guid)) };
+                match place {
                     // Once for the connection, not at each refresh and watch poll.
                     Place::Refused(why) => {
                         if self.other_domains.lock().warned.insert(format!("{}\n{}", som.dn, link.gpo_dn).to_ascii_lowercase()) {
@@ -655,11 +664,14 @@ impl<'a> AdSource<'a> {
         Ok(soms)
     }
 
-    /// Every GPO linked to `soms` that can be read, by `{GUID}`.
+    /// Every GPO linked to `soms` that can be read, by `{GUID}`. A disabled link
+    /// applies nothing and its GPO is read only to name it in the result: not
+    /// one in another domain, whose domain controllers may be away (the result
+    /// then lists it by its key, and the refresh does not depend on them).
     fn linked_gpos(&self, ldap: &Ldap, soms: &[Som], sd: bool) -> Result<HashMap<String, Gpo>> {
         let mut gpos = HashMap::new();
         for link in soms.iter().flat_map(|s| s.links.iter()) {
-            if gpos.contains_key(&link.guid) {
+            if gpos.contains_key(&link.guid) || (link.options & LINK_DISABLED != 0 && matches!(self.locate(&link.gpo_dn)?, Place::Other(_))) {
                 continue;
             }
             if let Some(g) = self.read_gpo(ldap, &link.gpo_dn, sd)? {
@@ -1380,6 +1392,107 @@ mod tests {
                 fake.commands()
             );
         }
+    }
+
+    /// Puts `links` on OU=Linux (prod) of [`directory`], for a refresh and the
+    /// change watch.
+    fn relink(fake: &crate::sys::testing::FakeRunner, entries: &Entries, links: &str) {
+        let ou = format!("OU=Linux (prod),OU=Corp,{DOMAIN}");
+        let entry = format!("dn: {ou}\ngPLink: {links}\ngPOptions: 0\n\n");
+        fake.respond(&format!("{LDAP_SEARCH}{ou} -s base"), 0, &entry);
+        for e in entries.lock().unwrap().iter_mut().filter(|e| e.starts_with(&format!("dn: {ou}\n"))) {
+            e.clone_from(&entry);
+        }
+    }
+
+    /// A disabled link to another domain's GPO needs nothing of that domain
+    /// (#119): its domain controllers away, the refresh and the change watch
+    /// still read the domain, and the result lists the link as disabled, by the
+    /// GPO's key. The same GPO linked and enabled elsewhere is read there.
+    #[test]
+    fn a_disabled_link_to_another_domains_gpo_does_not_ask_that_domain() {
+        use lgp_core::resolve::DenyReason;
+        let (_d, sys, fake, entries) = by_dn();
+        let cfg = config();
+        directory(&fake, &entries, false);
+        let linux = format!("[LDAP://cn={{{LINUX}}},cn=policies,cn=system,{DOMAIN};0]");
+        relink(&fake, &entries, &format!("{linux}[LDAP://{OTHER_DOMAIN_GPO};1]"));
+        fake.respond("adcli info -- other.example.com", 1, "");
+        let src = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+        let snap = src.snapshot(&Principal::Machine).unwrap();
+        let r = lgp_core::resolve::resolve(&snap.soms, &snap.gpos, lgp_core::gpo::Scope::Machine, &[], &|_| Ok(()));
+        let key = "{E0000000-0000-4000-8000-00000000000E}@OTHER.EXAMPLE.COM";
+        let denied: Vec<_> = r.denied.iter().filter(|d| d.guid == key).map(|d| (d.name.as_str(), &d.reason)).collect();
+        assert_eq!(denied, [(key, &DenyReason::LinkDisabled)]);
+        assert!(r.applied.iter().any(|a| a.guid == format!("{{{LINUX}}}")), "{:?}", r.applied);
+        let poll = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+        assert_eq!(poll.fingerprint(&Principal::Machine).unwrap(), crate::source::fingerprint(&snap.soms, &snap.gpos));
+        assert!(!fake.ran("adcli info"), "{:?}", fake.commands());
+
+        // Linked again, enabled, before or after: that link needs the GPO.
+        for links in [
+            format!("{linux}[LDAP://{OTHER_DOMAIN_GPO};1][LDAP://{OTHER_DOMAIN_GPO};0]"),
+            format!("{linux}[LDAP://{OTHER_DOMAIN_GPO};0][LDAP://{OTHER_DOMAIN_GPO};1]"),
+        ] {
+            relink(&fake, &entries, &links);
+            let src = AdSource::with_connection(&sys, &cfg, with_site(), MACHINE_CCACHE_FILE.into(), false);
+            let err = format!("{:#}", src.snapshot(&Principal::Machine).unwrap_err());
+            assert!(err.contains("cannot find a domain controller of other.example.com"), "{err}");
+        }
+    }
+
+    /// A gPLink naming an object whose cn is no GUID (every GPO's is one) is
+    /// ignored with one warning (#90): its folder could not be cached, so read
+    /// and applied, it failed every refresh.
+    #[test]
+    fn a_link_whose_gpo_name_is_no_guid_is_ignored() {
+        for name in ["{MY GPO}", "{X/../Y}", "{A0000000-0000-4000-8000-00000000000G}", "{A0000000-0000-4000-8000}"] {
+            let (_d, sys, fake, entries) = by_dn();
+            let cfg = config();
+            directory(&fake, &entries, false);
+            let dn = format!("cn={name},cn=policies,cn=system,{DOMAIN}");
+            relink(&fake, &entries, &format!("[LDAP://cn={{{LINUX}}},cn=policies,cn=system,{DOMAIN};0][LDAP://{dn};0]"));
+            fake.respond(&format!("{LDAP_SEARCH}{dn} -s base"), 0, &format!("dn: {dn}\ncn: {name}\nversionNumber: 3\nflags: 0\n"));
+            let conn = with_site();
+            let lines = crate::daemon::tests::logged(|| {
+                for _ in 0..2 {
+                    let src = AdSource::with_connection(&sys, &cfg, conn.clone(), MACHINE_CCACHE_FILE.into(), false);
+                    let snap = src.snapshot(&Principal::Machine).unwrap();
+                    assert!(snap.gpos.contains_key(&format!("{{{LINUX}}}")), "the rest applies");
+                    assert!(snap.gpos.values().all(|g| g.dn != dn), "{name}: {:?}", snap.gpos.keys());
+                    assert!(snap.soms.iter().all(|s| s.links.iter().all(|l| l.gpo_dn != dn)), "{name}");
+                }
+            });
+            let warned: Vec<&String> = lines.iter().filter(|(l, m)| *l == log::Level::Warn && m.contains("ignoring the link")).map(|(_, m)| m).collect();
+            assert!(warned.len() == 1 && warned[0].contains(&dn) && warned[0].contains("is not a GUID"), "{name}: {warned:?}");
+            assert!(!fake.ran(&format!("{LDAP_SEARCH}{dn}")), "{name}: {:?}", fake.commands());
+        }
+    }
+
+    /// The warning, and what is recorded, of a preferred domain controller
+    /// whose LDAP fails hold ldapsearch's cause, which its second line gives (#154).
+    #[test]
+    fn a_failing_preferred_domain_controllers_warning_names_the_cause() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let cfg = Config { domain_controller: Some("dc2.corp.example.com".into()), ..config() };
+        fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+        fake.respond(
+            "ldapsearch",
+            0,
+            "dn: \ndefaultNamingContext: DC=corp,DC=example,DC=com\nconfigurationNamingContext: CN=Configuration,DC=corp,DC=example,DC=com\n",
+        );
+        fake.respond(
+            &LDAP_SEARCH.replace("dc1.corp", "dc2.corp").replace(" -b ", ""),
+            254,
+            "ldap_sasl_interactive_bind: Local error (-2)\n\tadditional info: SASL(-1): generic failure: GSSAPI Error: (Server not found in Kerberos database)",
+        );
+        let found = AdSource::discover(&sys, &cfg, "FILE:/x", preferred::Asker::Refresh).unwrap();
+        assert_eq!(found.conn.dc, "dc1.corp.example.com");
+        let said = found.note.expect("the failure").to_string();
+        assert!(said.contains("Local error (-2); additional info: SASL(-1)") && said.contains("(Server not found in Kerberos database)"), "{said}");
+        assert!(!said.contains('\n'), "one line: {said}");
+        let record = sys.read_string_opt(preferred::RECORD).unwrap().unwrap();
+        assert!(record.contains("Server not found in Kerberos database"), "{record}");
     }
 
     /// A legacy domain's own name need not be a DNS name (`DC=corp_x`): links

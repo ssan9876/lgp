@@ -45,8 +45,9 @@ pub enum Asker {
     Refresh,
     /// A user's refresh at logon (the PAM hook): the user waits for it.
     Logon,
-    /// The change watch.
-    Watch,
+    /// The change watch; `reused`: with a ticket it did not just get, which the
+    /// domain may refuse though a new one works.
+    Watch { reused: bool },
 }
 
 /// What a refresh says about the preferred domain controller, once for each
@@ -183,10 +184,10 @@ mod tests {
         let t = 1_000_000;
         assert!(due(&sys, DC, Asker::Logon, t), "nothing known: asked, also by a logon");
         failed(&sys, DC, "no answer", t).unwrap();
-        for asker in [Asker::Refresh, Asker::Logon, Asker::Watch] {
+        for asker in [Asker::Refresh, Asker::Logon, Asker::Watch { reused: true }] {
             assert!(!due(&sys, DC, asker, t + RECHECK_SECS - 1), "{asker:?}");
         }
-        assert!(due(&sys, DC, Asker::Refresh, t + RECHECK_SECS) && due(&sys, DC, Asker::Watch, t + RECHECK_SECS));
+        assert!(due(&sys, DC, Asker::Refresh, t + RECHECK_SECS) && due(&sys, DC, Asker::Watch { reused: false }, t + RECHECK_SECS));
         assert!(!due(&sys, DC, Asker::Logon, t + 10 * RECHECK_SECS), "a logon does not ask it again while the failure is recorded");
         assert!(due(&sys, DC, Asker::Refresh, t - 1), "the clock went back");
         assert!(due(&sys, "dca.example.test", Asker::Logon, t), "another domain controller");
