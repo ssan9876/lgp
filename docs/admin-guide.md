@@ -538,6 +538,8 @@ Environment policy writes its variables, so every new session and service sees t
 `/etc/lgp/environment` (pam_env: ssh, su, cron), `/etc/environment.d/99-lgp.conf`
 (systemd user managers; after Ubuntu's `99-environment.conf`, whose `PATH` would
 otherwise win), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironment`. A
+variable that `/etc/environment` also sets loses over ssh on Debian and Ubuntu:
+[An environment variable is lost over ssh](troubleshooting.md#an-environment-variable-is-lost-over-ssh-on-debian-or-ubuntu). A
 variable set both by a preference and by the Environment policy takes the **policy's
 value** (on Windows, policy is applied after preferences), with a warning. User
 Configuration items with "User variable" (`user="1"`) are written at logon (the `lgp

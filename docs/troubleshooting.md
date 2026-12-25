@@ -54,6 +54,26 @@ run them anyway.
 A targeting item lgp does not support, or a target that depends on something lgp does
 not know yet: [Targeting and removal](admin-guide.md#targeting-and-removal).
 
+### An environment variable is lost over ssh, on Debian or Ubuntu
+
+Debian's and Ubuntu's `/etc/pam.d/sshd` reads `/etc/environment` after the lines lgp adds
+to `common-session`. So for `ssh host command`, a variable set in both (on Ubuntu,
+`PATH`) has the value of `/etc/environment`, not the GPO's. Login shells and su
+have the GPO's.
+
+lgp does not edit `/etc/pam.d/sshd`: it is a configuration file of openssh-server, and a
+changed one makes openssh-server's upgrades ask which version to keep, or
+unattended-upgrades hold them back. Either:
+
+* remove the variable from `/etc/environment`, when nothing else needs it there (lgp's
+  *Partial* `PATH` items then add to the default `PATH`), or
+* add lgp's line after the last `pam_env.so` line in `/etc/pam.d/sshd`, and keep your
+  version when an upgrade asks. Remove the line after `lgp leave`:
+
+  ```text
+  session     optional      pam_env.so readenv=1 envfile=/etc/lgp/environment
+  ```
+
 ### Password quality: "written, but not enforced"
 
 pam_pwquality is not in the PAM password stack (Ubuntu servers until `libpam-pwquality`
