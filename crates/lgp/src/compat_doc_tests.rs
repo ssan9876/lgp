@@ -396,7 +396,8 @@ fn split_top(code: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
 /// the [`code_only`] of), one of `words` is the value itself rather than
 /// something passed along to another call: a word outside the expression's
 /// brackets (`&rsop_file(key)?`, `STATE_FILE.to_string()`), or in the
-/// argument of one of [`PATH_WRAPPERS`] there. In an array or `vec!`, a
+/// argument of one of [`PATH_WRAPPERS`] there, or the whole string of a
+/// [`FORMAT_MACROS`] call there ([`formatted_value`]). In an array or `vec!`, a
 /// direct element, and only when another element is a string literal: text
 /// glued to the path (`[STATE_FILE, ".bak"]`), where an array of paths and
 /// other values is a list of them (`[STATE_FILE, WATCH_CCACHE]`).
@@ -428,6 +429,9 @@ fn value_at(text: &str, code: &str, from: usize, to: usize, words: &[String]) ->
     for (i, c) in e.bytes().enumerate() {
         match c {
             b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    found.extend(formatted_value(text, code, from, from + i, words));
+                }
                 if depth == 0 && c == b'(' {
                     let callee_at = e[..i].rfind(|c: char| !(c.is_alphanumeric() || "_:.".contains(c))).map_or(0, |k| k + 1);
                     let callee = &e[callee_at..i];
@@ -446,6 +450,30 @@ fn value_at(text: &str, code: &str, from: usize, to: usize, words: &[String]) ->
         }
     }
     found.into_iter().min()
+}
+
+/// Where, when the bracket at `open` is that of a [`FORMAT_MACROS`] call in the
+/// expression that starts at `from`, one of `words` is all that its string holds:
+/// `format!("{}", STATE_FILE)` and `format!("{STATE_FILE}")` are the path (issue
+/// #205), as `STATE_FILE.to_string()` is.
+fn formatted_value(text: &str, code: &str, from: usize, open: usize, words: &[String]) -> Option<usize> {
+    let mac = code[from..open].trim_end().strip_suffix('!')?;
+    let name = &mac[mac.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |k| k + 1)..];
+    if !FORMAT_MACROS.contains(&name) {
+        return None;
+    }
+    let args = split_top(code, open + 1, closing(code, open));
+    let &(a, b) = args.first()?;
+    let literal = text[a..b].trim();
+    let string = literal.trim_start_matches(['r', '#']).trim_end_matches('#').strip_prefix('"')?.strip_suffix('"')?;
+    if !(string.starts_with('{') && string.find('}') == Some(string.len() - 1)) {
+        return None;
+    }
+    let (arg, i, _) = placeholders(literal).into_iter().next()?;
+    match placeholder_arg(code, &args[1..], &arg, 0) {
+        Some((a, b)) => value_at(text, code, a, b, words),
+        None => words.contains(&arg).then(|| a + text[a..b].find(literal).unwrap_or(0) + i),
+    }
 }
 
 /// Whether the `+` between the operands `left` and `right` (code) adds
@@ -906,6 +934,13 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let p = format!(\"{STATE_FILE}\").to_string() + \"~1\";",
         "    let p = String::from(format!(\"{}\", rsop_file(key)?)) + \".prev\";",
         "    let p = format!(\"{}\", STATE_FILE) + &suffix;",
+        // #205: a format! that is only the path, as a receiver or an argument.
+        "    let p = format!(\"{STATE_FILE}\").replace(\".json\", \".old\");",
+        "    let p = Path::new(&format!(\"{}\", STATE_FILE)).with_extension(\"bak\");",
+        "    let p = base.join(std::format!(\"{f}\", f = rsop_file(key)?));",
+        "    s.push_str(&format!(r\"{0}\", dir.manifest_file()));",
+        "    let p = [format!(\"{STATE_FILE}\"), \".bak\".into()].concat();",
+        "    let p = format!(\"{}.bak\", format_args!(\"{}\", STATE_FILE));",
     ];
     let mut source = String::from("use crate::state_paths::{rsop_file as file, STATE_FILE};\nfn f() {\n");
     let mut want = Vec::new();
@@ -957,6 +992,11 @@ fn compat_doc_state_paths_derived_are_found() {
         "    let m = format!(\"{}\", a) + &format!(\"{STATE_FILE} is gone\");\n",
         "    let m = format!(\"{}:{}: {}\", STATE_FILE, line, why);\n",
         "    let m = format!(\"<{}> path={} {}={}\", STATE_FILE, rsop_file(key)?, STATE_FILE, v);\n",
+        // #205: nor is a message a path, whatever is done with it.
+        "    let m = format!(\"in {STATE_FILE}\").replace('x', \"y\");\n",
+        "    s.push_str(&format!(\"{STATE_FILE} is gone\"));\n",
+        "    s.push_str(&format!(\"{}: {}\", STATE_FILE, e));\n",
+        "    let m = format!(\"{}\", a).replace(\"x\", STATE_FILE);\n",
         // A `+` after a message adds to its last word, not to a path in it.
         "    let m = format!(\"in {STATE_FILE}: {e}\") + \"\\n\";\n",
         "    let m = format!(\"{}: {}\", STATE_FILE, e) + \"; retry\";\n",
