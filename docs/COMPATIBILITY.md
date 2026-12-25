@@ -378,7 +378,7 @@ A crash can leave a temporary dot-file behind; it is safe to delete.
 | Path | What | Format | Code |
 |---|---|---|---|
 | `/var/lib/lgp/state.json` | Every file lgp manages (owner, backup of the original, and the link text when the original was a link, put back as that link: in `link`, or byte for byte in `link_bytes` when it is not UTF-8), each extension's records of what to undo, the directories lgp made | versioned, `"format": 1` | `state_paths.rs` (`STATE_FILE`), `state.rs` (`STATE_FORMAT`) |
-| `/var/lib/lgp/backup/` | Originals of the files lgp replaced, restored when the policy stops applying | not parsed: copies of files, named in `state.json` | `state.rs` |
+| `/var/lib/lgp/backup/` | Originals of the files lgp replaced, with their owner and mode (without set-uid, set-gid, sticky and group or other write), restored when the policy stops applying | not parsed: copies of files, named in `state.json` | `state.rs` |
 | `/var/lib/lgp/backup/gpp/` | Originals that Files preferences replaced | not parsed: copies of files, named in `state.json` | `cse/gpp/files.rs` |
 | `/var/lib/lgp/kept/` | The content a file had before a failed policy write that lgp could not put back, named in that write's error: a copy, or the write's backup moved there when no copy could be written. Each takes a name nothing there has yet, and no backup is written there. lgp never reads or removes them; `lgp leave` removes the folder only when it is empty | not parsed: copies of files, written only | `state_paths.rs` (`KEPT_DIR`), `state.rs` |
 | `/var/lib/lgp/join-before.json` | PAM, NSS, whether SSSD was enabled and whether `/etc/krb5.keytab` existed, as they were before the first `lgp join` attempt installed anything, kept until a join succeeds; without `/etc/sssd/sssd.conf` or a `*.conf` in `/etc/sssd/conf.d/` then, SSSD is recorded as not enabled, with no `sss` in NSS or PAM (files named `90-lgp-*` in `conf.d` are lgp's and do not count, so neither does an admin's file of that name) | versioned, `"format": 2` | `join.rs` (`PENDING_BEFORE_FORMAT`) |
@@ -481,8 +481,10 @@ authselect features `with-faillock` and `with-pwhistory`, while they apply.
 ### Files lgp writes on the system
 
 Each is recorded in `state.json` and removed, or the original restored, when its policy
-stops applying or at `lgp leave`. lgp's own files carry `lgp` in their name, so an admin
-can tell them apart; that naming is stable, the paths below may grow:
+stops applying or at `lgp leave`. lgp's own files carry `lgp` in their name or folder, so an
+admin can tell them apart; that naming is stable, the paths below may grow. The exceptions
+are files whose name the program that reads them decides, listed
+[below the table](#files-without-lgp-in-their-name):
 
 | Path | Policy | Code |
 |---|---|---|
@@ -490,17 +492,33 @@ can tell them apart; that naming is stable, the paths below may grow:
 | `/etc/sudoers.d/lgp`, `/etc/sudoers.d/lgp-admins` | Privileges, Local Users and Groups, Restricted Groups | `cse/sudo.rs`, `cse/gpp/local_users_groups.rs` |
 | `/etc/sssd/conf.d/90-lgp-logon.conf` | Logon | `cse/logon.rs` |
 | `/etc/sssd/conf.d/90-lgp-ntauth.conf`, `/etc/sssd/pki/lgp-ntauth.pem` | Smart card NTAuth | `cse/certs.rs` |
-| `/usr/local/share/ca-certificates/lgp/`, `/etc/pki/ca-trust/source/anchors/` | Trusted root certificates | `cse/certs.rs` |
+| `/usr/local/share/ca-certificates/lgp/`, `lgp-<sha1>.pem` in `/etc/pki/ca-trust/source/anchors/` (RHEL family), `/etc/pki/trust/anchors/` (SUSE) or `/etc/ca-certificates/trust-source/anchors/` (Arch) | Trusted root certificates | `cse/certs.rs` |
 | `/etc/sysctl.d/90-lgp.conf`, `/etc/modprobe.d/lgp.conf` | Kernel and Devices | `cse/kernel.rs` |
 | `/etc/profile.d/lgp-environment.sh`, `/etc/environment.d/99-lgp.conf`, `/etc/systemd/system.conf.d/90-lgp.conf` | Environment | `cse/environment.rs` |
 | `/etc/profile.d/lgp-user-environment.sh`, `/etc/systemd/user-environment-generators/90-lgp-user-environment` | Environment preferences | `cse/gpp/environment.rs` |
 | `/etc/security/pwquality.conf.d/90-lgp.conf` | Password quality | `cse/pwquality.rs` |
 | `/etc/dconf/db/local.d/90-lgp`, `/etc/dconf/db/local.d/locks/90-lgp` | Desktop (GNOME) | `cse/gnome.rs` |
-| `/etc/systemd/timesyncd.conf.d/60-lgp.conf`, chrony `lgp.sources` / `lgp.conf` | Time servers | `cse/time.rs` |
+| `/etc/systemd/timesyncd.conf.d/60-lgp.conf`, chrony `lgp.sources` / `lgp.conf` (openSUSE: `/etc/chrony.d/lgp.conf`) | Time servers | `cse/time.rs` |
+| `/etc/login.defs.d/60-lgp.defs`, only where there is no `/etc/login.defs` (openSUSE) | Password ages (Security Settings) | `cse/security/account.rs` |
 | `/etc/apt/apt.conf.d/52lgp-unattended-upgrades`, `/etc/dnf/automatic.conf.d/60-lgp.conf` (dnf5), `/etc/systemd/system/{apt-daily,apt-daily-upgrade,dnf-automatic,dnf5-automatic}.timer.d/60-lgp.conf` | Automatic updates | `cse/updates.rs` |
 | `/etc/systemd/journald.conf.d/60-lgp.conf` | System journal | `cse/journald.rs` |
 | nftables table `inet lgp` | Firewall | `cse/firewall.rs` |
 | `/etc/systemd/system/lgp-task-<name>-<hash>.{service,timer}` | Scheduled Tasks preferences | `cse/gpp/scheduled_tasks.rs` |
+
+#### Files without lgp in their name
+
+lgp makes these where they are missing, under the only name the program reads; each is in
+`state.json` and goes when its policy does, and none is stable as a path:
+
+* `/etc/chrony.d/<name>.conf` on openSUSE: a copy of the vendor's
+  `/usr/etc/chrony.d/<name>.conf` (`pool.conf`) with its servers commented out by
+  `#lgp-off: `. chrony reads a name once, from `/etc` first, so only a file of the same name
+  turns the vendor's off. An admin's own file of that name is edited instead, with a backup.
+* `/etc/security/faillock.conf` and `/etc/security/pwhistory.conf` (Security Settings, with
+  pam-auth-update or authselect), `/etc/motd`, `/etc/issue` and `/etc/issue.net` (Messages),
+  `/etc/dconf/profile/user` (Desktop), and, from `lgp join`, `/etc/krb5.conf`,
+  `/etc/sssd/sssd.conf`, `/etc/nsswitch.conf` and the `/etc/pam.d` copies of [PAM](#pam)
+  where a distribution has only the vendor's.
 
 lgp also edits files it does not own (`/etc/hosts`, `/etc/krb5.conf`,
 `/etc/sssd/sssd.conf`, `/etc/nsswitch.conf`, `/etc/login.defs`, `/etc/selinux/config`,

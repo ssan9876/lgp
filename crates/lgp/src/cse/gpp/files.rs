@@ -433,9 +433,9 @@ fn server_for(sys: &Sys, cfg: &Config, refresh_dc: Option<&str>, server: &str) -
 
 /// Downloads the files `unc` names: `(name, content)`, a domain path from the
 /// refresh's domain controller ([`server_for`]), with the computer's Kerberos
-/// ticket, in User Configuration too (Windows uses the user's).
-// TODO: use the user's ticket in User Configuration once the logon context
-// carrying the user's KRB5CCNAME (branch feat/gpp-drives-tasks) is merged.
+/// ticket, in User Configuration too (Windows uses the user's): a background
+/// refresh and an ssh key logon have no ticket of the user (docs/admin-guide.md,
+/// "Files, Folders and Shortcuts").
 fn fetch(ctx: &CseCtx, ccache: &mut Option<String>, unc: &Unc) -> Result<Vec<(String, Vec<u8>)>> {
     let sys = ctx.sys;
     let cfg = ctx.cfg.context("the computer is not joined to a domain: no credentials to read a network share")?;

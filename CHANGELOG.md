@@ -126,6 +126,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A restored original keeps its owner**: a file lgp had replaced came back as root's own
+  when its policy went or at `lgp leave`, so one that was `root:sssd` 0640 was closed to
+  the service that reads it. It now comes back with its user and group. Originals saved
+  by an earlier lgp still come back as root's ([#152](https://github.com/ssan9876/lgp/issues/152)).
+- **`lgp leave` names what blocks a pending sshd reload**: when `sshd -t` rejected the
+  configuration at the retry, lgp kept the reload's old error and told the admin to fix
+  the unit. It now names the rejected configuration; a rejection while lgp takes its own
+  settings out no longer blames the GPO settings ([#155](https://github.com/ssan9876/lgp/issues/155)).
+- **An unlink leaves the SELinux mode the admin set**: with no refresh between a restart
+  and the unlink, lgp ran `setenforce` to the mode the `SELINUX=` line names, even when
+  that boot had not started from lgp's line ([#134](https://github.com/ssan9876/lgp/issues/134)).
+- **openSUSE: a password age another file overrides is no longer reported applied**: when a
+  `login.defs.d` file read after lgp's sets another `PASS_MAX_DAYS` or `PASS_MIN_DAYS`,
+  `lgp result` shows the setting skipped, with a warning naming the file
+  ([#131](https://github.com/ssan9876/lgp/issues/131)). An administrator's `UID_MIN` or
+  `PASS_WARN_AGE` there is honored too when lgp picks the local accounts a policy covers.
+- **A masked `systemd-journald` counts as restarted**, as the time and update units already
+  did: every refresh failed, and `lgp leave` never finished ([#110](https://github.com/ssan9876/lgp/issues/110)).
 - **`Invoke-LgpUpdate.ps1 -OU` exits 1 when the OU has no Linux computer** (it warned and
   exited 0, so a wrong OU in a scheduled task looked like success), and a run that
   succeeds sets `$LASTEXITCODE` to 0 instead of leaving the caller's last one

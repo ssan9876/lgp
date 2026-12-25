@@ -1053,7 +1053,7 @@ fn leftovers(st: &State, unreadable: &BTreeSet<String>) -> Vec<String> {
         // then what else the CSE holds (dnf's timer enablement to put back...).
         let mut rest = v.clone();
         if let Some(why) = rest.as_object_mut().and_then(|o| o.remove("reload_pending")).and_then(|w| w.as_str().map(str::to_owned)) {
-            out.push(format!("{k}: {why}; until it restarts the service keeps lgp's settings: fix the unit so that it can restart"));
+            out.push(format!("{k}: {why}; until it restarts the service keeps lgp's settings: fix that, so that it can restart"));
             if !state::holds_records(&rest) {
                 continue;
             }
@@ -2991,15 +2991,19 @@ mod tests {
     /// one go, instead of keeping a reload that can never succeed. The answers are
     /// systemd 259's (WSL Ubuntu, as root): a missing unit fails with exit 5, a masked
     /// one succeeds; "refused" is a masked unit's answer to `restart`, as an older
-    /// systemd may give it to `try-restart` too.
+    /// systemd may give it to `try-restart` too. One rule for the three extensions
+    /// (issue #110).
     #[test]
     fn leave_finishes_when_the_unit_is_missing_or_masked() {
-        use crate::cse::{time::TIMESYNCD_DROPIN, updates::APT_UPGRADE_TIMER_DROPIN};
+        use crate::cse::{journald::JOURNALD_DROPIN, time::TIMESYNCD_DROPIN, updates::APT_UPGRADE_TIMER_DROPIN};
         let timesyncd = ["/usr/lib/systemd/systemd-timesyncd"];
-        let cases: [(&str, &str, &[&str], &str); 2] =
-            [("updates", APT_UPGRADE_TIMER_DROPIN, &[], "apt-daily-upgrade.timer"), ("time", TIMESYNCD_DROPIN, &timesyncd, "systemd-timesyncd")];
-        for (owner, file, installed, unit) in cases {
-            let try_restart = format!("systemctl try-restart {unit}");
+        let cases: [(&str, &str, &[&str], &str, &str); 3] = [
+            ("updates", APT_UPGRADE_TIMER_DROPIN, &[], "try-restart", "apt-daily-upgrade.timer"),
+            ("time", TIMESYNCD_DROPIN, &timesyncd, "try-restart", "systemd-timesyncd"),
+            ("journald", JOURNALD_DROPIN, &[], "restart", "systemd-journald"),
+        ];
+        for (owner, file, installed, verb, unit) in cases {
+            let try_restart = format!("systemctl {verb} {unit}");
             for (case, code, said, load) in [
                 ("not found", 5, format!("Failed to try-restart {unit}: Unit {unit} not found."), "not-found"),
                 ("masked", 0, String::new(), "masked"),
@@ -3040,7 +3044,7 @@ mod tests {
         assert_eq!(st.cse["updates"]["timer_was"], "enabled", "{:?}", st.cse["updates"]);
         let left = leftovers(&st, &BTreeSet::new());
         assert_eq!(left.len(), 2, "{left:?}");
-        assert!(left[0].starts_with("updates: `systemctl daemon-reload` failed: ") && left[0].contains("fix the unit"), "{left:?}");
+        assert!(left[0].starts_with("updates: `systemctl daemon-reload` failed: ") && left[0].contains("fix that, so that it can restart"), "{left:?}");
         assert_eq!(left[1], "updates (records left to revert)", "{left:?}");
     }
 

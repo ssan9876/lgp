@@ -222,6 +222,56 @@ fn opensuse_gets_a_login_defs_drop_in() {
     assert_eq!(max.detail.as_deref(), Some("neither /etc/login.defs nor /etc/login.defs.d exists"));
 }
 
+/// REV-lab-suse-arch-1 (issue #131): shadow-utils on openSUSE takes the last value it
+/// reads, so an /etc/login.defs.d file after lgp's (by name) that sets another age is the
+/// one new accounts get: lgp says so instead of "applied". One before lgp's, one that sets
+/// the same age and a vendor one (read before all of /etc's) override nothing.
+#[test]
+fn an_age_a_later_login_defs_drop_in_overrides_is_not_reported_applied() {
+    use super::account::{LOGIN_DEFS_DIR, LOGIN_DEFS_DROPIN};
+    let mut h = Harness::new();
+    h.put("/usr/etc/login.defs", "PASS_MAX_DAYS\t99999\nUID_MIN\t1000\n");
+    h.put(&format!("{LOGIN_DEFS_DIR}/50-early.defs"), "PASS_MAX_DAYS 10\n");
+    h.put(&format!("{LOGIN_DEFS_DIR}/70-same.defs"), "PASS_MAX_DAYS 42\n");
+    h.put(&format!("{LOGIN_DEFS_DIR}/80-other.conf"), "PASS_MAX_DAYS 11\n");
+    h.put("/usr/etc/login.defs.d/90-vendor.defs", "PASS_MAX_DAYS 12\n");
+    gpo(&mut h, "Domain", &template("MaximumPasswordAge = 42\nMinimumPasswordAge = 1\n"));
+    let r = h.run(&SecuritySettings);
+    assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied, "{r:?}");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+    let late = format!("{LOGIN_DEFS_DIR}/90-site.defs");
+    h.put(&late, "#PASS_MIN_DAYS 5\nPASS_MAX_DAYS 99999\n");
+    let r = h.run(&SecuritySettings);
+    assert_eq!(r.status, CseStatus::Ok, "{r:?}");
+    let max = item(&r, "Maximum password age");
+    assert_eq!(max.outcome, ItemOutcome::Skipped, "{max:?}");
+    assert!(max.detail.as_deref().is_some_and(|d| d.contains(&late) && d.contains("PASS_MAX_DAYS 99999")), "{max:?}");
+    assert_eq!(item(&r, "Minimum password age").outcome, ItemOutcome::Applied);
+    assert!(r.warnings.len() == 1 && r.warnings[0].contains(&late), "{:?}", r.warnings);
+    assert!(h.file(LOGIN_DEFS_DROPIN).unwrap().contains("PASS_MAX_DAYS\t42\n"), "lgp's own value is still written");
+    assert_eq!(h.file(&late).unwrap(), "#PASS_MIN_DAYS 5\nPASS_MAX_DAYS 99999\n", "the administrator's file is left alone");
+
+    // With /etc/login.defs in use, every drop-in is read after it, the vendor's too.
+    std::fs::remove_file(h.sys.path(&late)).unwrap();
+    std::fs::remove_file(h.sys.path(format!("{LOGIN_DEFS_DIR}/50-early.defs"))).unwrap();
+    std::fs::remove_file(h.sys.path(format!("{LOGIN_DEFS_DIR}/70-same.defs"))).unwrap();
+    h.put(LOGIN_DEFS, "PASS_MAX_DAYS\t99999\n");
+    h.distro = crate::distro::Distro::from_os_release("ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n");
+    let r = h.run(&SecuritySettings);
+    let max = item(&r, "Maximum password age");
+    assert!(max.outcome == ItemOutcome::Skipped && max.detail.as_deref().unwrap().contains("90-vendor.defs"), "{max:?}");
+    // A file of that name in /etc is read instead of the vendor's.
+    h.put(&format!("{LOGIN_DEFS_DIR}/90-vendor.defs"), "# nothing\n");
+    let r = h.run(&SecuritySettings);
+    assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied, "{r:?}");
+    // Other families' shadow-utils does not read the directory.
+    h.put(&format!("{LOGIN_DEFS_DIR}/90-vendor.defs"), "PASS_MAX_DAYS 12\n");
+    h.distro = crate::distro::Distro::from_os_release("ID=ubuntu\nID_LIKE=debian\n");
+    let r = h.run(&SecuritySettings);
+    assert_eq!(item(&r, "Maximum password age").outcome, ItemOutcome::Applied, "{r:?}");
+}
+
 /// openSUSE where the administrator copies /usr/etc/login.defs to /etc (or deletes
 /// that copy) while a GPO sets the ages: lgp's drop-in must not stay behind, read
 /// after /etc/login.defs, and a revert must give each file its own lines back.
@@ -918,4 +968,22 @@ fn nothing_changes_when_what_applies_is_not_known() {
     h.target.leaving = true;
     h.run(&SecuritySettings);
     assert_eq!(h.file(LOGIN_DEFS).unwrap(), LOGIN_DEFS_TEXT);
+}
+
+/// openSUSE: an administrator's drop-in decides which accounts are system accounts, as it
+/// does for shadow-utils; where nothing is in /usr/etc, /etc/login.defs is all there is.
+#[test]
+fn login_defs_is_read_with_its_drop_ins() {
+    use super::account::login_defs_text;
+    let (_d, sys, _) = crate::sys::testing::sys();
+    let put = |path: &str, text: &str| sys.write_file(path, text.as_bytes(), 0o644).unwrap();
+    let uid_min = || login_defs_text(&sys).lines().filter_map(|l| l.strip_prefix("UID_MIN ")).next_back().map(str::to_owned);
+    put("/etc/login.defs.d/70-site.defs", "UID_MIN 5000");
+    put("/etc/login.defs", "UID_MIN 1000\n");
+    assert_eq!(uid_min().as_deref(), Some("1000"), "Debian, RHEL: no drop-in is read");
+    put("/usr/etc/login.defs", "UID_MIN 500\n");
+    assert_eq!(uid_min().as_deref(), Some("5000"), "openSUSE with an /etc/login.defs");
+    std::fs::remove_file(sys.path("/etc/login.defs")).unwrap();
+    put("/usr/etc/login.defs.d/80-vendor.defs", "UID_MIN 600\n");
+    assert_eq!(uid_min().as_deref(), Some("5000"), "/etc's drop-ins come after the vendor's");
 }

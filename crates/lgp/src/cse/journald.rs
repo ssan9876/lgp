@@ -1,11 +1,11 @@
 //! The system journal: storage and limits for journald, from the Linux policy
 //! "System journal (journald)", in a drop-in that holds only the settings the
-//! policy gives. A restart that failed is tried again at the next refresh.
+//! policy gives. A restart that failed is tried again at the next refresh; a
+//! masked journald counts as restarted ([`restart_unit`]).
 
-use super::{header, Cse, CseCtx, Outcome};
+use super::{header, restart_unit, Cse, CseCtx, Outcome};
 use crate::state::DesiredFile;
-use crate::sys::systemctl;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use lgp_core::gpo::Scope;
 use serde::{Deserialize, Serialize};
 
@@ -69,8 +69,7 @@ impl Cse for Journald {
         };
         let changed = ctx.sync_files(&desired)?;
         if changed || st.reload_pending.is_some() {
-            let out = ctx.sys.exec(systemctl(["restart", "systemd-journald"]))?;
-            let restarted = if out.ok() { Ok(()) } else { Err(anyhow!("cannot restart systemd-journald: {}", out.error_text())) };
+            let restarted = restart_unit(ctx.sys, "restart", "systemd-journald");
             st.reload_pending = crate::state::reload_pending(&restarted);
             ctx.state.cse_set(ID, &st);
             restarted?;
@@ -109,6 +108,10 @@ mod tests {
         assert_eq!(h.fake.commands().len(), 2);
     }
 
+    fn restarts(h: &Harness) -> usize {
+        h.fake.commands().iter().filter(|c| c.as_str() == "systemctl restart systemd-journald").count()
+    }
+
     /// A restart that failed is tried again at the next refresh, though nothing changed.
     #[test]
     fn a_failed_restart_is_retried() {
@@ -121,7 +124,20 @@ mod tests {
         assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
         assert!(r.changes.is_empty());
         h.run(&Journald);
-        assert_eq!(h.fake.commands().len(), 2, "retried once, then done");
+        assert_eq!(restarts(&h), 2, "retried once, then done");
+    }
+
+    /// REV-leave-reload-pending-2 (issue #110): a masked journald counts as restarted, as
+    /// the masked units of the time and updates extensions do ([`restart_unit`]).
+    #[test]
+    fn a_masked_journald_counts_as_restarted() {
+        let mut h = Harness::new();
+        h.enable("JournaldLimits", &[("Storage", Val::Str("volatile"))]);
+        h.fake.respond("systemctl restart systemd-journald", 1, "");
+        h.fake.respond("systemctl show -p LoadState --value systemd-journald", 0, "masked\n");
+        let r = h.run(&Journald);
+        assert_eq!(r.status, CseStatus::Ok, "{:?}", r.detail);
+        assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
     }
 
     /// Issue #43: a pending restart saved by an earlier lgp (`restart_pending: true`)
@@ -135,7 +151,7 @@ mod tests {
         assert!(crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
         h.fake.respond("systemctl restart systemd-journald", 0, "");
         assert_eq!(h.run(&Journald).status, CseStatus::Ok);
-        assert_eq!(h.fake.commands().len(), 2);
+        assert_eq!(restarts(&h), 2);
         assert!(!crate::state::holds_records(&h.state.cse[ID]), "{:?}", h.state.cse);
     }
 
