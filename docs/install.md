@@ -140,9 +140,7 @@ are published by the release workflow, which takes a release's packages only aft
 checking them as [Verifying a release](#verifying-a-release) does, and signs the
 repositories with lgp's repository key: apt checks the signed `InRelease` and through
 it every package's hash; dnf checks the signed `repomd.xml` and each package's own
-signature. The repositories appear with the first release made after the key is set
-up ([docs/maintainers.md](maintainers.md)); until then, use the packages from the
-release page as above.
+signature.
 
 There are two channels: `stable` has releases, `testing` has releases and
 pre-releases; each keeps its ten newest. A pre-release is a tag with a `-`
