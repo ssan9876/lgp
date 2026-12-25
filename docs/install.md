@@ -64,13 +64,21 @@ line starting `# lgp:`, and `lgp leave` takes out exactly those lines:
   in auth, account and password, each after a pam_localuser line that skips it for users
   of `/etc/passwd` (root and local users never ask SSSD, so a stopped, broken or killed
   SSSD cannot refuse their logon, su or sudo; a domain user's password change goes to
-  SSSD), and pam_mkhomedir and pam_sss last in session.
+  SSSD), and pam_mkhomedir and pam_sss last in session. In account a pam_systemd_home
+  line skips it for systemd-homed users too. Users defined only in `/etc/userdb` are
+  refused while SSSD is stopped: nothing then tells them from a domain user. For a
+  domain user pam_sss ends system-auth's auth section, so a line after it there does
+  not run (a gnome-keyring line of your own, for example; one in a service's own file
+  runs), and pam_faillock's lock does not stop a domain user whom SSSD accepts (the
+  domain's own account lockout does).
 
 A stack that already has lgp's lines added by hand, or lgp's lines edited, is left as it
 is with a warning; pam_sss added by hand on Arch, likewise. That counts in any file of the
 same logons: on Arch, lgp's hook by hand in `/etc/pam.d/sshd` keeps it out of
 `system-login`, so it never runs twice. A service file that is a link is not written
-through: lgp names it in a warning. Backups there (a name with a dot, such as
+through, by join or by leave: lgp names it in a warning. If you change lgp's lines,
+`lgp leave` still takes out its pam_sss lines, and names any pam_sss account line it
+keeps. Backups there (a name with a dot, such as
 `sshd.bak`, or ending in `~`) are not PAM files to lgp: it neither edits them nor
 lets them keep its lines out. If lgp's lines go missing, the next start of
 `lgp.service` puts them back and logs a warning.

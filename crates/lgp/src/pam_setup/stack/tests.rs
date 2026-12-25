@@ -126,7 +126,7 @@ fn arch_stock_stack_gets_lgps_lines_once_and_leave_restores_it() {
             &format!("{SSSD_MARKER}\n{ARCH_LOCAL_AUTH}\n{ARCH_SSSD_AUTH}\nauth       required                    pam_faillock.so      preauth\n"),
             1,
         )
-        .replacen("-account   [success=1", &format!("{SSSD_MARKER}\n{ARCH_LOCAL_ACCOUNT}\n{ARCH_SSSD_ACCOUNT}\n-account   [success=1"), 1)
+        .replacen("-account   [success=1", &format!("{SSSD_MARKER}\n{ARCH_HOME_ACCOUNT}\n{ARCH_LOCAL_ACCOUNT}\n{ARCH_SSSD_ACCOUNT}\n-account   [success=1"), 1)
         .replacen("-password  [success=1", &format!("{SSSD_MARKER}\n{ARCH_LOCAL_PASSWORD}\n{ARCH_SSSD_PASSWORD}\n-password  [success=1"), 1);
     assert_eq!(auth, format!("{expected}{SSSD_MARKER}\n{ARCH_MKHOMEDIR}\n{ARCH_SSSD_SESSION}\n"));
     assert_eq!(find(&auth, Kind::Sssd), Found::Present);
@@ -568,4 +568,117 @@ fn edge_cases_of_the_text() {
     let (out, saved) = run(&sys, Family::Arch, &[]);
     assert_eq!(out.warnings, ["/etc/pam.d/system-login has no lines lgp's can follow: left as it is"]);
     assert!(saved.is_empty());
+}
+
+/// #100: an admin's change inside lgp's account block (a line of theirs between
+/// lgp's two, the marker or the pam_localuser guard deleted) made leave take out the
+/// guard and keep `pam_sss` without a word: with SSSD stopped, that line refuses
+/// every local user but root. Leave takes lgp's pam_sss line out wherever it is, and
+/// keeps the admin's.
+#[test]
+fn leave_takes_out_lgps_pam_sss_lines_from_a_block_the_admin_changed() {
+    let theirs = "account    optional   pam_echo.so hello\n";
+    let block = format!("{SSSD_MARKER}\n{ARCH_HOME_ACCOUNT}\n{ARCH_LOCAL_ACCOUNT}\n{ARCH_SSSD_ACCOUNT}\n");
+    for (changed, left) in [
+        // Their line between the guard and pam_sss.
+        (format!("{SSSD_MARKER}\n{ARCH_HOME_ACCOUNT}\n{ARCH_LOCAL_ACCOUNT}\n{theirs}{ARCH_SSSD_ACCOUNT}\n"), theirs),
+        // The marker deleted, the guard deleted, and both.
+        (format!("{ARCH_HOME_ACCOUNT}\n{ARCH_LOCAL_ACCOUNT}\n{ARCH_SSSD_ACCOUNT}\n"), ""),
+        (format!("{SSSD_MARKER}\n{ARCH_SSSD_ACCOUNT}\n"), ""),
+        (format!("{ARCH_SSSD_ACCOUNT}\n"), ""),
+        // The guard commented out.
+        (format!("{SSSD_MARKER}\n#{ARCH_LOCAL_ACCOUNT}\n{ARCH_SSSD_ACCOUNT}\n"), &*format!("#{ARCH_LOCAL_ACCOUNT}\n")),
+    ] {
+        let (_d, sys, _fake) = testing::sys();
+        tree(&sys, ETC, &ARCH_FILES);
+        let (out, _) = run(&sys, Family::Arch, &[]);
+        let joined = read(&sys, "/etc/pam.d/system-auth").unwrap();
+        assert_eq!(joined.matches(&block).count(), 1, "{joined}");
+        put(&sys, "/etc/pam.d/system-auth", &joined.replacen(&block, &changed, 1));
+        let mut w = Vec::new();
+        restore(&sys, &out.edited, &mut w);
+        let expected = ARCH_SYSTEM_AUTH.replacen("-account   [success=1", &format!("{left}-account   [success=1"), 1);
+        assert_eq!(read(&sys, "/etc/pam.d/system-auth").unwrap(), expected, "{changed}");
+        assert!(w.is_empty(), "{w:?}");
+    }
+}
+
+/// #100: a pam_sss line that is not lgp's word for word, or that a jump of the
+/// admin's own counts, is theirs: it stays, and a warning names it and what it does.
+#[test]
+fn leave_warns_of_a_pam_sss_line_it_keeps() {
+    let edited = "account required pam_sss.so".to_owned();
+    let guard = "account [success=1 default=ignore] pam_succeed_if.so uid < 60000 quiet".to_owned();
+    for (from, to, kept) in [(ARCH_SSSD_ACCOUNT.to_owned(), edited.clone(), edited.as_str()), (ARCH_LOCAL_ACCOUNT.to_owned(), guard, ARCH_SSSD_ACCOUNT)] {
+        let (_d, sys, _fake) = testing::sys();
+        tree(&sys, ETC, &ARCH_FILES);
+        let (out, _) = run(&sys, Family::Arch, &[]);
+        let joined = read(&sys, "/etc/pam.d/system-auth").unwrap();
+        put(&sys, "/etc/pam.d/system-auth", &joined.replacen(&from, &to, 1));
+        let mut w = Vec::new();
+        restore(&sys, &out.edited, &mut w);
+        let left = read(&sys, "/etc/pam.d/system-auth").unwrap();
+        assert!(left.contains(&format!("{to}\n")));
+        if to == edited {
+            assert!(left.contains(&format!("{ARCH_HOME_ACCOUNT}\n{ARCH_LOCAL_ACCOUNT}\n{to}\n")), "kept without its guards: {left}");
+        }
+        assert_eq!(
+            w,
+            [format!(
+                "/etc/pam.d/system-auth still has `{kept}`, changed since lgp join: when SSSD does not run it can refuse every user but root. Remove it, \
+                 and any line that jumps over it, unless this computer uses SSSD without lgp"
+            )]
+        );
+    }
+}
+
+/// #101: a systemd-homed user is not in /etc/passwd, so pam_localuser does not skip
+/// pam_sss for them: pam_systemd_home does, before it, over both lines. (Arch's own
+/// pam_systemd_home line comes after lgp's block.)
+#[test]
+fn a_systemd_homed_user_skips_pam_sss() {
+    let with = with_lines(ARCH_SYSTEM_AUTH, Kind::Sssd).unwrap();
+    let account: Vec<Vec<&str>> = with.lines().filter(|l| active(l) && pam_type(l) == Some("account")).map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(account[0], ["-account", "[success=2", "default=ignore]", "pam_systemd_home.so"]);
+    assert!(account[1].contains(&"pam_localuser.so") && account[1].contains(&"[success=1") && account[2].contains(&"pam_sss.so"), "{account:?}");
+    assert!(!account[3..].iter().any(|l| l.contains(&"pam_sss.so")), "{account:?}");
+}
+
+/// #102: a PAM file join edited that is a link at leave (the admin manages it
+/// elsewhere now) is not written through or replaced, as join does not: a warning
+/// says what to take out. One without lgp's lines is fine.
+#[test]
+fn leave_does_not_write_through_a_link() {
+    for (has_lines, relative) in [(true, true), (true, false), (false, false)] {
+        let (_d, sys, _fake) = testing::sys();
+        tree(&sys, ETC, &ARCH_FILES);
+        let (out, _) = run(&sys, Family::Arch, &[]);
+        let login = sys.path("/etc/pam.d/system-login");
+        let text = if has_lines { read(&sys, "/etc/pam.d/system-login").unwrap() } else { ARCH_SYSTEM_LOGIN.to_owned() };
+        put(&sys, "/etc/admin/system-login", &text);
+        std::fs::remove_file(&login).unwrap();
+        // The test's root is not /, so an absolute link must name it.
+        let to = if relative { "../admin/system-login".into() } else { sys.path("/etc/admin/system-login") };
+        std::os::unix::fs::symlink(&to, &login).unwrap();
+        let mut w = Vec::new();
+        restore(&sys, &out.edited, &mut w);
+        assert_eq!(std::fs::read_link(&login).unwrap(), to, "leave replaced the link");
+        assert_eq!(read(&sys, "/etc/admin/system-login").unwrap(), text, "leave wrote through the link");
+        assert_eq!(read(&sys, "/etc/pam.d/system-auth").unwrap(), ARCH_SYSTEM_AUTH);
+        let warning = format!(
+            "/etc/pam.d/system-login is now a link to {}, which lgp does not write through: take lgp's lines out of that file yourself \
+             (each block follows a `# lgp:` comment)",
+            to.display()
+        );
+        assert_eq!(w, if has_lines { vec![warning] } else { vec![] });
+    }
+
+    // A copy of a vendor file that is a link now: not deleted either.
+    let (_d, sys, _fake) = testing::sys();
+    tree(&sys, "/usr/lib/pam.d", &TUMBLEWEED_FILES);
+    let (out, _) = run(&sys, Family::Suse, &[]);
+    std::fs::remove_file(sys.path("/etc/pam.d/login")).unwrap();
+    std::os::unix::fs::symlink("../../usr/lib/pam.d/login", sys.path("/etc/pam.d/login")).unwrap();
+    restore(&sys, &out.edited, &mut Vec::new());
+    assert!(std::fs::read_link(sys.path("/etc/pam.d/login")).is_ok(), "leave deleted the link");
 }

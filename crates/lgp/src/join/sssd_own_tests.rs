@@ -138,7 +138,7 @@ fn join_before_records_sssd_only_with_a_configuration() {
         let before = before_first_attempt(&sys, family).unwrap();
         let own_sss: Vec<String> = if family == Family::Debian { vec![] } else { PACKAGE_SSS.map(String::from).to_vec() };
         let pam_nss = Before { nsswitch_sss: own_sss.clone(), pam_profiles: profiles.clone() };
-        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: false }, "{family:?}");
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: false, ..Default::default() }, "{family:?}");
         assert!(!fake.ran("systemctl is-enabled --quiet sssd"), "{family:?}: {:?}", fake.commands());
         let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
         let expected = serde_json::json!({"format": 2, "nsswitch_sss": own_sss, "pam_profiles": profiles, "sssd_was_enabled": false, "keytab_existed": false});
@@ -155,7 +155,11 @@ fn join_before_records_sssd_only_with_a_configuration() {
             own.insert(0, "sss".into());
         }
         let pam_nss = Before { nsswitch_sss: PACKAGE_SSS.map(String::from).to_vec(), pam_profiles: own };
-        assert_eq!(before_first_attempt(&sys, family).unwrap(), BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false }, "{family:?}");
+        assert_eq!(
+            before_first_attempt(&sys, family).unwrap(),
+            BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false, ..Default::default() },
+            "{family:?}"
+        );
     }
 }
 
@@ -172,17 +176,17 @@ fn ac4_sssd_set_up_by_the_files_sssd_reads() {
     ] {
         let (_d, sys, _fake) = testing::sys();
         sys.write_file(file, b"[sssd]\n", 0o600).unwrap();
-        assert_eq!(sssd_set_up(&sys), set_up, "{file}");
+        assert_eq!(sssd_set_up(&sys, &State::default()).unwrap(), set_up, "{file}");
     }
     let (_d, sys, fake) = testing::sys();
     std::fs::create_dir_all(sys.path("/etc/sssd/conf.d/50-folder.conf")).unwrap();
-    assert!(!sssd_set_up(&sys), "a folder named *.conf");
+    assert!(!sssd_set_up(&sys, &State::default()).unwrap(), "a folder named *.conf");
     // A drop-in SSSD 2.9 skips for its mode is no configuration there; SSSD 2.12 reads it.
     sys.write_file("/etc/sssd/conf.d/50-site.conf", b"[sssd]\n", 0o644).unwrap();
     fake.respond("sssd --version", 0, "2.9.9\n");
-    assert!(!sssd_set_up(&sys), "a drop-in SSSD 2.9 skips");
+    assert!(!sssd_set_up(&sys, &State::default()).unwrap(), "a drop-in SSSD 2.9 skips");
     fake.respond("sssd --version", 0, "2.12.0\n");
-    assert!(sssd_set_up(&sys), "a drop-in SSSD 2.12 reads");
+    assert!(sssd_set_up(&sys, &State::default()).unwrap(), "a drop-in SSSD 2.12 reads");
 }
 
 /// Every drop-in lgp writes to /etc/sssd/conf.d/ carries [`crate::sssd_config::LGP_DROP_IN_PREFIX`],
@@ -334,7 +338,7 @@ fn an_alpha8_record_migrates_the_packages_sss_by_the_configuration() {
         let (sss, profiles): (Vec<String>, Vec<String>) =
             if configured { (PACKAGE_SSS.map(String::from).to_vec(), vec!["sss".into()]) } else { (vec![], vec![]) };
         let pam_nss = Before { nsswitch_sss: sss.clone(), pam_profiles: profiles.clone() };
-        assert_eq!(before, BeforeJoin { pam_nss, sssd_was_enabled: configured, keytab_existed: false }, "configured: {configured}");
+        assert_eq!(before, BeforeJoin { pam_nss, sssd_was_enabled: configured, keytab_existed: false, ..Default::default() }, "configured: {configured}");
         let written: serde_json::Value = serde_json::from_slice(&sys.read_opt(PENDING_BEFORE).unwrap().unwrap()).unwrap();
         let expected = serde_json::json!({"format": 2, "nsswitch_sss": sss, "pam_profiles": profiles, "sssd_was_enabled": configured, "keytab_existed": false});
         assert_eq!(written, expected, "configured: {configured}");

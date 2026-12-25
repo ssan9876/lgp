@@ -887,3 +887,64 @@ fn leave_after_a_failed_join_puts_nothing_back_without_the_refresh_lock() {
     }
     assert_ne!(read(&sys), failed, "leave put nothing back");
 }
+
+/// #207 (and #150): the keytab existed before, `adcli join` made the account, and
+/// join could not save its record after it (a full disk). Join asked for the
+/// account in its record before adcli ran, so its own error and leave name the
+/// account, and `-U` fails; the record of an attempt adcli refused asks for none.
+#[test]
+fn leave_u_after_a_join_that_could_not_record_the_account_warns_of_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, sys, fake) = joinable();
+    sys.write_file("/etc/krb5.keytab", &keytab(&[(&["OLD$"], "OTHER.EXAMPLE")]), 0o600).unwrap();
+    let dir = sys.path(crate::state_paths::STATE_DIR);
+    let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    let d = dir.clone();
+    fake.on_run("adcli join", move || std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap());
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    mode(0o755);
+    assert!(
+        err.contains("state.json") && err.contains("\nthis computer is part way joined, and its computer account LGP-UBU24$ is in corp.example.com: "),
+        "{err}"
+    );
+    let (left, out) = leave_text(&sys, &DELETE);
+    assert!(out.contains(ACCOUNT_WARNING) && !out.contains("most likely made none"), "{out}");
+    assert!(format!("{:#}", left.unwrap_err()).starts_with("the computer account LGP-UBU24 was not deleted from corp.example.com"));
+    assert_undone(&sys, &out);
+}
+
+/// `adcli join` that lgp stopped at its time limit gave no answer: it may have made
+/// the account, so leave says so, and `-U` fails.
+#[test]
+fn leave_u_after_adcli_join_timed_out_warns_of_the_account() {
+    let (_d, sys, fake) = joinable();
+    fake.respond("adcli join", 124, "");
+    let err = format!("{:#}", join(&sys, &args(), &mut std::io::sink()).unwrap_err());
+    assert!(err.contains("adcli could not join the domain"), "{err}");
+    let (left, out) = leave_text(&sys, &DELETE);
+    assert!(left.is_err() && out.contains(ACCOUNT_WARNING), "{out}");
+    assert_undone(&sys, &out);
+}
+
+/// #151: the computer account `lgp leave -U` should delete is gone already (adcli
+/// 0.9.2's answer, exit code 5): leave says so and succeeds. The same exit code
+/// for another reason is still a delete that failed.
+#[test]
+fn leave_u_succeeds_when_the_account_is_already_gone() {
+    let gone = "adcli: deleting LGP-UBU24 in corp.example.com domain failed: No computer account for LGP-UBU24$ exists";
+    let no_dc = "adcli: couldn't connect to corp.example.com domain: Couldn't find usable domain controller to connect to";
+    for (answer, already) in [(gone, true), (no_dc, false)] {
+        let (_d, sys, fake) = joinable();
+        std::fs::create_dir_all(sys.path("/usr/sbin")).unwrap();
+        join(&sys, &args(), &mut std::io::sink()).unwrap();
+        fake.respond("adcli delete-computer", 5, answer);
+        let (left, out) = leave_text(&sys, &DELETE);
+        assert_eq!(left.is_ok(), already, "{out}");
+        let said =
+            "    the computer account LGP-UBU24 is not in corp.example.com: it was deleted before, or the domain controller asked does not have it yet\n";
+        assert_eq!(out.contains(said), already, "{out}");
+        assert_eq!(out.contains("but its computer account is still in the domain"), !already, "{out}");
+        assert_eq!(out.contains("could not delete the computer account"), !already, "{out}");
+        assert!(Config::load(&sys).unwrap().is_none());
+    }
+}

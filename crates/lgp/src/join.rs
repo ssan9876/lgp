@@ -64,6 +64,12 @@ struct BeforeJoin {
     /// False without an SSSD configuration ([`sssd_set_up`]), enabled or not.
     sssd_was_enabled: bool,
     keytab_existed: bool,
+    /// The packages join relies on that were installed as another package's
+    /// dependencies ([`package_marks::dependencies`]): `apt-get install` marks
+    /// them as the user's, so a retry could not tell. Not written while empty,
+    /// so a record without it reads as before (an earlier lgp reads past it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dependencies: Vec<String>,
 }
 
 fn sssd_enabled(sys: &Sys) -> Result<bool> {
@@ -77,9 +83,21 @@ fn sssd_enabled(sys: &Sys) -> Result<bool> {
 /// Debian and Ubuntu, the preset on the RHEL family) and on some families add
 /// `sss` to NSS and PAM when they are installed ([`sssd_packages_add`]), and
 /// lgp's own .deb and .rpm install them before join runs: without a
-/// configuration, those are the packages', not the computer's.
-fn sssd_set_up(sys: &Sys) -> bool {
-    sssd_config::configured(&sssd_config::config_files(sys))
+/// configuration, those are the packages', not the computer's. Nor is an sssd.conf
+/// that join wrote (#201): a failed attempt of an lgp that measured the computer
+/// otherwise (a [`PENDING_BEFORE`] to migrate) left one. In the state (`st`) it is
+/// join's file, and the computer had its own only when there is a backup of it; an
+/// attempt that ended before it saved the state left only its first line to tell.
+fn sssd_set_up(sys: &Sys, st: &State) -> Result<bool> {
+    let mut files = sssd_config::config_files(sys);
+    let joins = match st.files.get(sssd_config::SSSD_CONF).filter(|m| m.owner == OWNER) {
+        Some(m) => m.backup.is_none() && m.link.is_none(),
+        None => sys.read_opt(sssd_config::SSSD_CONF)?.is_some_and(|text| text.starts_with(SSSD_CONF_HEADER.as_bytes())),
+    };
+    if joins {
+        files.retain(|f| f != std::path::Path::new(sssd_config::SSSD_CONF));
+    }
+    Ok(sssd_config::configured(&files))
 }
 
 #[derive(clap::Args, Debug)]
@@ -143,6 +161,17 @@ struct JoinState {
     /// past it); not written while None, so such a record reads as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<JoinedAccount>,
+    /// The computer account `adcli join` was asked to make, saved before it ran and
+    /// removed once it answered: join could not save what it answered (#207), was
+    /// killed, or adcli gave no answer within its time limit, so the account may
+    /// be in the domain. Not written while None, as `account`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<JoinedAccount>,
+    /// The packages join marked as installed by the user, for leave to mark as
+    /// dependencies again ([`package_marks`]). None in the records of an earlier
+    /// lgp, which marked none: [`refresh_join_files`] does it then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marked: Option<Vec<String>>,
 }
 
 /// The computer account a join made ([`JoinState::account`]).
@@ -338,10 +367,14 @@ pub fn krb5_conf(domain: &str, realm: &str, includedir: bool) -> String {
     )
 }
 
+/// The first words of the sssd.conf join writes, by which [`sssd_set_up`] knows it
+/// (every release's join wrote them).
+const SSSD_CONF_HEADER: &str = "# Written by `lgp join`.";
+
 pub fn sssd_conf(domain: &str, realm: &str, fqdn: &str, fully_qualified: bool) -> String {
     let (fq, home) = if fully_qualified { ("True", "/home/%u@%d") } else { ("False", "/home/%u") };
     format!(
-        "# Written by `lgp join`. Put local additions in /etc/sssd/conf.d/.\n\
+        "{SSSD_CONF_HEADER} Put local additions in /etc/sssd/conf.d/.\n\
          [sssd]\ndomains = {domain}\nservices = nss, pam\n\n\
          [domain/{domain}]\nid_provider = ad\naccess_provider = ad\nad_domain = {domain}\nkrb5_realm = {realm}\nad_hostname = {fqdn}\n\
          cache_credentials = True\nkrb5_store_password_if_offline = True\nldap_id_mapping = True\n\
@@ -401,6 +434,14 @@ const DELETE_SECS: u64 = 120;
 /// - 2, ADCLI_ERR_UNEXPECTED, and anything else: never.
 fn delete_elsewhere(code: i32) -> bool {
     matches!(code, 4 | 5 | 124)
+}
+
+/// Whether adcli did not delete the account because there is none (#151): what
+/// `lgp leave -U` asked for holds, so it is no failure. The exit code is also that
+/// of a domain controller not found, so adcli's own message tells (adenroll.c 3245,
+/// "No computer account for LGP-UBU24$ exists"; adcli translates none).
+fn no_such_account(deleted: &CmdOut) -> bool {
+    deleted.code == 5 && deleted.error_text().contains("No computer account for ")
 }
 
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
@@ -478,7 +519,7 @@ fn earlier_attempt(sys: &Sys, family: Family) -> Result<Option<(BeforeJoin, bool
     let mut value = state::read_versioned(PENDING_BEFORE, &b, PENDING_BEFORE_FORMAT, migrate_pending_before)?;
     // By the file's own format, never by a null: a null in a format-2 file is damage, refused below.
     let migrated = written_format(&b) < 2;
-    let set_up = migrated && sssd_set_up(sys);
+    let set_up = migrated && sssd_set_up(sys, &State::load(sys)?)?;
     if migrated {
         let sssd_was_enabled = set_up && sssd_enabled(sys)?;
         for (field, now) in MEASURED_SINCE_FORMAT_2.into_iter().zip([sssd_was_enabled, sys.exists("/etc/krb5.keytab")]) {
@@ -506,7 +547,12 @@ fn drop_packages_sss(pam_nss: &mut Before, family: Family) {
 }
 
 /// Join's first change, the record `before_first_attempt` describes: `earlier`
-/// ([`earlier_attempt`]) when there is one, else measured now and written.
+/// ([`earlier_attempt`]) when there is one, else measured now and written. What
+/// an earlier join's record says wins over what is measured now, with that
+/// join's changes in place: `lgp join` run again on a joined computer whose
+/// lgp.toml is gone (leave's refusal says to, [`leave_failed_join`]) would
+/// otherwise take the SSSD and mkhomedir that join put in PAM for the
+/// computer's own, and leave would keep them (#149).
 fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, bool)>) -> Result<BeforeJoin> {
     if let Some((before, migrated)) = earlier {
         // Kept at format 2, so that a later attempt does not measure them again.
@@ -516,11 +562,25 @@ fn record_first_attempt(sys: &Sys, family: Family, earlier: Option<(BeforeJoin, 
         return Ok(before);
     }
     let mut pam_nss = pam_setup::record_before(sys, family)?;
-    let set_up = sssd_set_up(sys);
+    let st = State::load(sys)?;
+    let set_up = sssd_set_up(sys, &st)?;
     if !set_up {
         drop_packages_sss(&mut pam_nss, family);
     }
-    let before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab") };
+    // A package manager that cannot tell does not stop a join.
+    let dependencies = package_marks::dependencies(sys, family).unwrap_or_else(|e| {
+        log::warn!("cannot tell which packages are installed as dependencies, so join marks none of them as installed by you: {e:#}");
+        Vec::new()
+    });
+    let mut before = BeforeJoin { pam_nss, sssd_was_enabled: set_up && sssd_enabled(sys)?, keytab_existed: sys.exists("/etc/krb5.keytab"), dependencies };
+    if st.cse.contains_key(OWNER) {
+        let joined: JoinState = st.cse_get(OWNER)?;
+        before.sssd_was_enabled = joined.sssd_was_enabled;
+        before.keytab_existed = joined.keytab_existed;
+        if let Some(pam_nss) = joined.before {
+            before.pam_nss = pam_nss;
+        }
+    }
     if !sys.dry_run {
         sys.write_file(PENDING_BEFORE, &state::versioned_json(PENDING_BEFORE_FORMAT, &before)?, 0o600)?;
     }
@@ -575,6 +635,8 @@ fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
             pam_files: earlier.pam_files,
             // The failed attempt's account is still in the domain.
             account: earlier.account,
+            asked: earlier.asked,
+            marked: earlier.marked,
         });
     }
     Ok(JoinState { keytab_existed: before.keytab_existed, sssd_was_enabled: before.sssd_was_enabled, before: Some(before.pam_nss), ..Default::default() })
@@ -633,6 +695,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     readable_record(sys)?;
     let distro = Distro::detect(sys);
     let domain = args.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    // Before anything else: adcli would refuse it only after the password prompt
+    // and the package install (#204).
+    if domain.is_empty() {
+        bail!("the domain name is empty: run `lgp join <domain>` with its DNS name, such as corp.example.com");
+    }
     let realm = domain.to_ascii_uppercase();
     say!(out, "Joining {} ({}) to {domain}", distro.pretty_name, std::env::consts::ARCH);
     // The refusals that need no network and read nothing the install changes
@@ -678,6 +745,12 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
         }
         programs_present(sys)?;
     }
+    // Before the refresh lock: a package manager at work can hold this up.
+    // join-before.json says what was marked otherwise, until join's record does.
+    let (marked, unmarked) = package_marks::keep(sys, distro.family, &before.dependencies);
+    if let Some(w) = unmarked {
+        say!(out, "    warning: {w}");
+    }
 
     steps.check(JOIN_NOT_YET)?;
     step(out, "Finding a domain controller");
@@ -699,9 +772,16 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     let lock = steps.let_go(|| crate::engine::lock(sys))?;
     let mut st = State::load(sys)?;
     let mut js = record_before_join(&st, before)?;
+    // 0.1.0-alpha.8 recorded the SSSD its package install enabled as the computer's own (#201).
+    js.sssd_was_enabled &= sssd_set_up(sys, &st)?;
+    let kept = js.marked.get_or_insert_default();
+    kept.extend(marked.into_iter().filter(|p| !kept.contains(p)).collect::<Vec<_>>());
     save_record(sys, &mut st, &js)?;
 
     join_step(&steps, out, JOIN_PART_WAY, &format!("Creating computer account {computer}$"))?;
+    let account = JoinedAccount { computer: computer.clone(), realm: realm.clone() };
+    let asked_before = js.asked.replace(account.clone());
+    save_record(sys, &mut st, &js)?;
     // Through the domain controller `adcli info` found (or `--dc`), whose LDAP
     // port was checked above: LDAPNETWORK_TIMEOUT does not bound adcli's
     // connection to a named domain controller, so a domain controller that
@@ -722,16 +802,27 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if let Some(ou) = &args.ou {
         cmd = cmd.arg(format!("--domain-ou={ou}"));
     }
-    let adcli = sys.exec(cmd)?;
+    let adcli = sys.exec(cmd);
+    if !adcli.as_ref().is_ok_and(|a| a.ok() || a.timed_out()) {
+        // Refused, or never started: most likely no account of this attempt's.
+        js.asked = asked_before;
+        if let Err(e) = save_record(sys, &mut st, &js) {
+            say!(out, "    warning: {e:#}");
+        }
+    }
+    let adcli = adcli?;
     if !adcli.ok() {
         bail!("adcli could not join the domain: {}", adcli.error_text());
     }
     // From here the computer account is in the domain: a stop names it, and
     // what deletes it. Recorded before the next stop point, so that the leave
     // of a join that stops or fails from here says the same (#198).
-    js.account = Some(JoinedAccount { computer: computer.clone(), realm: realm.clone() });
-    save_record(sys, &mut st, &js)?;
+    js.account = Some(account);
+    js.asked = None;
     let part_way = join_part_way_with_account(&domain, &computer, false);
+    if let Err(e) = save_record(sys, &mut st, &js) {
+        bail!("{e:#}\n{part_way}");
+    }
 
     join_step(&steps, out, &part_way, "Configuring Kerberos, SSSD and lgp")?;
     let desired = join_files(
@@ -873,7 +964,11 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
 /// ([`resolve_to_fqdn`]) is join's alone: name resolution changes when the
 /// admin joins, not when a package upgrades. Under the refresh lock, as leave
 /// and every refresh: join's record in the state is read, changed and saved.
+///
+/// The package marks ([`mark_an_older_joins_packages`]) come first, without the
+/// lock: right after an upgrade they wait for the package manager to finish.
 pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
+    let marked = mark_an_older_joins_packages(sys)?;
     let _lock = crate::engine::lock(sys)?;
     // After the lock: a leave that held it has removed lgp.toml.
     if Config::load(sys)?.is_none() {
@@ -887,6 +982,13 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
     }
     let mut st = State::load(sys)?;
     let mut js: JoinState = st.cse_get(OWNER)?;
+    if let Some(marked) = marked.filter(|_| js.marked.is_none()) {
+        if !marked.is_empty() {
+            changed.push(format!("marked {} as installed by you, so that removing lgp's package keeps them", marked.join(", ")));
+        }
+        js.marked = Some(marked);
+        save_record(sys, &mut st, &js)?;
+    }
     changed.extend(pam_setup::refresh(sys, &js.pam)?);
     let (how, recorded) = (js.pam.clone(), js.pam_files.clone());
     let stack = pam_setup::edit_stack(sys, &how, &recorded, &mut |files| {
@@ -898,6 +1000,26 @@ pub fn refresh_join_files(sys: &Sys) -> Result<Vec<String>> {
     }
     changed.extend(stack.changes);
     Ok(changed)
+}
+
+/// For a computer joined by an lgp that did not ([`JoinState::marked`] is None):
+/// marks the packages the join relies on as installed by the user, once (a mark
+/// the admin changes later stays). Returns those marked; None when there is
+/// nothing to record: not joined, done already, or it failed (a warning), so
+/// that the daemon's next start tries again.
+fn mark_an_older_joins_packages(sys: &Sys) -> Result<Option<Vec<String>>> {
+    if Config::load(sys)?.is_none() || readable_record(sys)?.marked.is_some() {
+        return Ok(None);
+    }
+    let family = Distro::detect(sys).family;
+    let (marked, failed) = match package_marks::dependencies(sys, family) {
+        Ok(pkgs) => package_marks::keep(sys, family, &pkgs),
+        Err(e) => (Vec::new(), Some(format!("cannot tell which packages are installed as dependencies: {e:#}"))),
+    };
+    if let Some(why) = &failed {
+        log::warn!("{why}");
+    }
+    Ok(failed.is_none().then_some(marked))
 }
 
 /// Join's step for Kerberos ssh: a short `hostname` resolves to the joined
@@ -1135,7 +1257,8 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// time ([`discover::adcli`]). When it could not be deleted, the
 /// local leave still finishes (lgp.toml is not kept for a retry, which would
 /// make lgp think the computer is still joined), a warning says how to delete
-/// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
+/// it by hand, and leave fails (exit 1); one that is already gone is no failure
+/// ([`no_such_account`]). Without lgp.toml, leave undoes a
 /// failed join ([`leave_failed_join`]). A join or leave in progress is waited
 /// for first (the join lock, #142); the refresh lock is taken only after the
 /// password is read. From the refresh lock on it holds [`Steps`]: a SIGHUP
@@ -1275,7 +1398,14 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             }
             None => delete(None, left),
         };
-        if !deleted.ok() {
+        if no_such_account(&deleted) {
+            say!(
+                out,
+                "    the computer account {} is not in {}: it was deleted before, or the domain controller asked does not have it yet",
+                cfg.computer_name(),
+                cfg.domain
+            );
+        } else if !deleted.ok() {
             warnings.push(not_deleted_warning(&cfg.domain, cfg.computer_name(), &deleted.error_text()));
             undeleted = Some(cfg.computer_name().to_owned());
         }
@@ -1285,6 +1415,7 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
     clear_sssd(sys, Some(&cfg.domain), !js.sssd_was_enabled, &mut warnings);
 
     restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
+    restore_package_marks(sys, &mut st, &mut js, &mut warnings);
     // Without --keep-policy every policy change should be undone by now. If something
     // is left (a file not released, a CSE record such as packages lgp installed), keep
     // what another `lgp leave` needs to finish the job: the state with join's own
@@ -1402,6 +1533,15 @@ fn restore_join_files(sys: &Sys, st: &mut State, js: &mut JoinState, warnings: &
     Ok(())
 }
 
+/// Leave's step for the packages join marked as installed by the user: marked as
+/// dependencies again, as they were ([`package_marks`]). Once, as the /etc/hosts
+/// line: a leave run again does not mark over what the admin changed since.
+fn restore_package_marks(sys: &Sys, st: &mut State, js: &mut JoinState, warnings: &mut Vec<String>) {
+    let Some(marked) = js.marked.replace(Vec::new()).filter(|m| !m.is_empty()) else { return };
+    warnings.extend(package_marks::put_back(sys, &Distro::detect(sys), &marked));
+    st.cse_set(OWNER, js);
+}
+
 /// Leave's last steps on the system: the keytab removed when join made it,
 /// join's hand-off to its first refresh removed (the service never started),
 /// systemd reloaded, and SSSD restarted or disabled as it was before join.
@@ -1483,6 +1623,7 @@ fn leave_failed_join(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result
     step(out, "Stopping SSSD and clearing its caches");
     clear_sssd(sys, domain.as_deref(), !js.sssd_was_enabled, &mut warnings);
     restore_join_files(sys, &mut st, &mut js, &mut warnings, out)?;
+    restore_package_marks(sys, &mut st, &mut js, &mut warnings);
     st.cse.remove(OWNER);
     // Join's placeholder for pam_env, unless Local Group Policy's Environment policy manages it.
     if !st.files.contains_key(PAM_ENV_FILE) {
@@ -1556,13 +1697,15 @@ struct FailedJoinAccount {
 /// The one judgment of whether the failed join recorded in `js` (and `st`) made
 /// a computer account, which both leave's warning and its `-U` message follow
 /// (#198). It did when join recorded the account ([`JoinState::account`],
-/// saved right after `adcli join` succeeded); for a record without it (an
-/// earlier lgp's, or a join that stopped or failed before that) it may have
+/// saved right after `adcli join` succeeded), and may have when adcli was asked
+/// for one and join did not record its answer ([`JoinState::asked`]); for a
+/// record with neither (an earlier lgp's, or a join that stopped or failed
+/// before that) it may have
 /// when the attempt wrote the keytab or got past `adcli join` (join's files
 /// are recorded only after it). The name and realm come from the record, else
 /// from the keytab ([`account_from_keytab`]).
 fn failed_join_account(sys: &Sys, st: &State, js: &JoinState) -> FailedJoinAccount {
-    if let Some(a) = &js.account {
+    if let Some(a) = js.account.as_ref().or(js.asked.as_ref()) {
         return FailedJoinAccount { may_exist: true, name: Some(a.computer.clone()), realm: Some(a.realm.clone()) };
     }
     let made_keytab = !js.keytab_existed && sys.exists("/etc/krb5.keytab");
@@ -1640,6 +1783,8 @@ fn keytab_principals(bytes: &[u8]) -> Vec<(Vec<String>, String)> {
     out
 }
 
+mod package_marks;
+
 /// `lgp join example.test -U Administrator --password-stdin --no-install`,
 /// with `--dc` when `dc` is given: the join of dc_pin_tests and
 /// silent_dc_tests.
@@ -1663,6 +1808,10 @@ mod authselect_retry_tests;
 mod dc_pin_tests;
 #[cfg(test)]
 mod failed_join_leave_tests;
+#[cfg(test)]
+mod package_marks_tests;
+#[cfg(test)]
+mod retry_record_tests;
 #[cfg(test)]
 mod signal_tests;
 #[cfg(test)]
@@ -2067,7 +2216,7 @@ mod tests {
         fake.respond("systemctl is-enabled", 0, "");
         let before = before_first_attempt(&sys, Family::Debian).unwrap();
         let pam_nss = Before { nsswitch_sss: vec!["netgroup".into()], pam_profiles: vec!["unix".into(), "mkhomedir".into()] };
-        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: true, keytab_existed: true });
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: true, keytab_existed: true, ..Default::default() });
         assert_eq!(sys.read_string_opt(PENDING_BEFORE).unwrap().unwrap(), migrated.trim_end());
         // Round trip: the format-2 file reads as written, measured no more.
         fake.respond("systemctl is-enabled", 1, "");
@@ -2081,7 +2230,7 @@ mod tests {
         let mut st = State::default();
         st.cse_set(OWNER, &JoinState { keytab_existed: false, sssd_was_enabled: true, ..Default::default() });
         let before = before_first_attempt(&sys, Family::Debian).unwrap();
-        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: true });
+        assert_eq!(before, BeforeJoin { pam_nss: pam_nss.clone(), sssd_was_enabled: false, keytab_existed: true, ..Default::default() });
         let js = record_before_join(&st, before).unwrap();
         assert_eq!((js.sssd_was_enabled, js.keytab_existed, js.before), (true, false, Some(pam_nss)));
     }
@@ -2098,7 +2247,10 @@ mod tests {
         sys.write_file(PENDING_BEFORE, alpha, 0o600).unwrap();
         let pam_nss = Before { nsswitch_sss: vec![], pam_profiles: vec!["unix".into()] };
         // The fake's `systemctl is-enabled` succeeds; no keytab.
-        assert_eq!(before_first_attempt(&sys, Family::Debian).unwrap(), BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false });
+        assert_eq!(
+            before_first_attempt(&sys, Family::Debian).unwrap(),
+            BeforeJoin { pam_nss, sssd_was_enabled: true, keytab_existed: false, ..Default::default() }
+        );
 
         sys.remove_file(PENDING_BEFORE).unwrap();
         let first = before_first_attempt(&sys, Family::Debian).unwrap();
