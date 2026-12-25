@@ -141,6 +141,11 @@ Left corp.example.com on this computer, but its computer account is still in the
 lgp: the computer account UBU01 was not deleted from corp.example.com: delete it by hand (see the warning above)
 ```
 
+When the account is already gone (someone deleted it), leave says so and exits 0:
+``the computer account UBU01 is not in corp.example.com: it was deleted before, or the
+domain controller asked does not have it yet`` (the second when the computer joined
+minutes ago through another domain controller).
+
 Once leave has finished, another `lgp leave -U` cannot retry the delete: the computer
 is no longer joined. If leave kept `lgp.toml` because policy is left to revert, the
 next `lgp leave -U` tries the delete again.
@@ -210,8 +215,9 @@ lgp: /etc/lgp/lgp.toml is missing, but join's record is from a successful join (
 
 leave cannot delete the computer account without `lgp.toml`. When the failed attempt
 got past `adcli join` (join records its files only after it) or wrote the keytab, the
-account may be in the domain, so leave names it, from the keytab, with the commands
-that delete it by hand:
+account may be in the domain, so leave names it, from join's record or the keytab, with
+the commands that delete it by hand. It does so too when `adcli join` gave no answer
+within its 180 seconds, or join could not save its answer (a full disk):
 
 ```text
     warning: the failed join's computer account UBU01 may still be in corp.example.com, and without lgp.toml leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
@@ -219,8 +225,8 @@ Put back what the failed join changed, but its computer account may still be in 
 ```
 
 It exits 0, or 1 with `-U` (the delete it asked for was not done), after it has put
-everything back. With `-U`, after a join that stopped at `adcli join` or before, it
-says it deleted no account and exits 0.
+everything back. With `-U`, after a join that stopped before `adcli join` or that adcli
+refused (a wrong password), it says it deleted no account and exits 0.
 
 ## The HTML report
 

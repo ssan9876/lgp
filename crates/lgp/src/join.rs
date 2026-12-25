@@ -161,6 +161,12 @@ struct JoinState {
     /// past it); not written while None, so such a record reads as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<JoinedAccount>,
+    /// The computer account `adcli join` was asked to make, saved before it ran and
+    /// removed once it answered: join could not save what it answered (#207), was
+    /// killed, or adcli gave no answer within its time limit, so the account may
+    /// be in the domain. Not written while None, as `account`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<JoinedAccount>,
     /// The packages join marked as installed by the user, for leave to mark as
     /// dependencies again ([`package_marks`]). None in the records of an earlier
     /// lgp, which marked none: [`refresh_join_files`] does it then.
@@ -430,6 +436,14 @@ fn delete_elsewhere(code: i32) -> bool {
     matches!(code, 4 | 5 | 124)
 }
 
+/// Whether adcli did not delete the account because there is none (#151): what
+/// `lgp leave -U` asked for holds, so it is no failure. The exit code is also that
+/// of a domain controller not found, so adcli's own message tells (adenroll.c 3245,
+/// "No computer account for LGP-UBU24$ exists"; adcli translates none).
+fn no_such_account(deleted: &CmdOut) -> bool {
+    deleted.code == 5 && deleted.error_text().contains("No computer account for ")
+}
+
 /// The account name for adcli. Windows admins type `DOMAIN\user`, which adcli
 /// would look up as a user named `DOMAIN\user`; `user@domain` and `user` pass
 /// through unchanged.
@@ -621,6 +635,7 @@ fn record_before_join(st: &State, before: BeforeJoin) -> Result<JoinState> {
             pam_files: earlier.pam_files,
             // The failed attempt's account is still in the domain.
             account: earlier.account,
+            asked: earlier.asked,
             marked: earlier.marked,
         });
     }
@@ -764,6 +779,9 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     save_record(sys, &mut st, &js)?;
 
     join_step(&steps, out, JOIN_PART_WAY, &format!("Creating computer account {computer}$"))?;
+    let account = JoinedAccount { computer: computer.clone(), realm: realm.clone() };
+    let asked_before = js.asked.replace(account.clone());
+    save_record(sys, &mut st, &js)?;
     // Through the domain controller `adcli info` found (or `--dc`), whose LDAP
     // port was checked above: LDAPNETWORK_TIMEOUT does not bound adcli's
     // connection to a named domain controller, so a domain controller that
@@ -784,16 +802,27 @@ pub fn join(sys: &Sys, args: &JoinArgs, out: &mut dyn Write) -> Result<()> {
     if let Some(ou) = &args.ou {
         cmd = cmd.arg(format!("--domain-ou={ou}"));
     }
-    let adcli = sys.exec(cmd)?;
+    let adcli = sys.exec(cmd);
+    if !adcli.as_ref().is_ok_and(|a| a.ok() || a.timed_out()) {
+        // Refused, or never started: most likely no account of this attempt's.
+        js.asked = asked_before;
+        if let Err(e) = save_record(sys, &mut st, &js) {
+            say!(out, "    warning: {e:#}");
+        }
+    }
+    let adcli = adcli?;
     if !adcli.ok() {
         bail!("adcli could not join the domain: {}", adcli.error_text());
     }
     // From here the computer account is in the domain: a stop names it, and
     // what deletes it. Recorded before the next stop point, so that the leave
     // of a join that stops or fails from here says the same (#198).
-    js.account = Some(JoinedAccount { computer: computer.clone(), realm: realm.clone() });
-    save_record(sys, &mut st, &js)?;
+    js.account = Some(account);
+    js.asked = None;
     let part_way = join_part_way_with_account(&domain, &computer, false);
+    if let Err(e) = save_record(sys, &mut st, &js) {
+        bail!("{e:#}\n{part_way}");
+    }
 
     join_step(&steps, out, &part_way, "Configuring Kerberos, SSSD and lgp")?;
     let desired = join_files(
@@ -1228,7 +1257,8 @@ pub(crate) fn revert_report(results: Vec<CseResult>) -> Vec<String> {
 /// time ([`discover::adcli`]). When it could not be deleted, the
 /// local leave still finishes (lgp.toml is not kept for a retry, which would
 /// make lgp think the computer is still joined), a warning says how to delete
-/// it by hand, and leave fails (exit 1). Without lgp.toml, leave undoes a
+/// it by hand, and leave fails (exit 1); one that is already gone is no failure
+/// ([`no_such_account`]). Without lgp.toml, leave undoes a
 /// failed join ([`leave_failed_join`]). A join or leave in progress is waited
 /// for first (the join lock, #142); the refresh lock is taken only after the
 /// password is read. From the refresh lock on it holds [`Steps`]: a SIGHUP
@@ -1368,7 +1398,14 @@ pub fn leave(sys: &Sys, args: &LeaveArgs, out: &mut dyn Write) -> Result<()> {
             }
             None => delete(None, left),
         };
-        if !deleted.ok() {
+        if no_such_account(&deleted) {
+            say!(
+                out,
+                "    the computer account {} is not in {}: it was deleted before, or the domain controller asked does not have it yet",
+                cfg.computer_name(),
+                cfg.domain
+            );
+        } else if !deleted.ok() {
             warnings.push(not_deleted_warning(&cfg.domain, cfg.computer_name(), &deleted.error_text()));
             undeleted = Some(cfg.computer_name().to_owned());
         }
@@ -1660,13 +1697,15 @@ struct FailedJoinAccount {
 /// The one judgment of whether the failed join recorded in `js` (and `st`) made
 /// a computer account, which both leave's warning and its `-U` message follow
 /// (#198). It did when join recorded the account ([`JoinState::account`],
-/// saved right after `adcli join` succeeded); for a record without it (an
-/// earlier lgp's, or a join that stopped or failed before that) it may have
+/// saved right after `adcli join` succeeded), and may have when adcli was asked
+/// for one and join did not record its answer ([`JoinState::asked`]); for a
+/// record with neither (an earlier lgp's, or a join that stopped or failed
+/// before that) it may have
 /// when the attempt wrote the keytab or got past `adcli join` (join's files
 /// are recorded only after it). The name and realm come from the record, else
 /// from the keytab ([`account_from_keytab`]).
 fn failed_join_account(sys: &Sys, st: &State, js: &JoinState) -> FailedJoinAccount {
-    if let Some(a) = &js.account {
+    if let Some(a) = js.account.as_ref().or(js.asked.as_ref()) {
         return FailedJoinAccount { may_exist: true, name: Some(a.computer.clone()), realm: Some(a.realm.clone()) };
     }
     let made_keytab = !js.keytab_existed && sys.exists("/etc/krb5.keytab");
