@@ -156,6 +156,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setting, and *Trust the enterprise root CAs* covers SUSE and Arch. A wrapped list item
   is one line, as in docs/policies.md. Copy the new `admx/en-US/LinuxGP.adml` to the
   Central Store ([#94](https://github.com/ssan9876/lgp/issues/94), [#130](https://github.com/ssan9876/lgp/issues/130), [#132](https://github.com/ssan9876/lgp/issues/132)).
+- **A refresh stays online when the first DNS server drops packets**: each lookup of
+  `kinit` and the other tools waited 5 seconds for it, so `kinit` ran into its 30-second
+  limit and policy came from the cache, though a second domain controller answered. With
+  two or more DNS servers in `/etc/resolv.conf`, lgp has its tools ask the next after 2
+  seconds; a `timeout:` you set there wins ([#93](https://github.com/ssan9876/lgp/issues/93)).
 - **An expired or revoked repository key is named as such** by the release workflow, not
   as a wrong passphrase ([#126](https://github.com/ssan9876/lgp/issues/126)).
 - **Support claims match the recorded lab runs**: openSUSE and Arch are listed as tested,
