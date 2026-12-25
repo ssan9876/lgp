@@ -315,14 +315,14 @@ impl<'a> AdSource<'a> {
         if let Some(dc) = joined_through.as_deref() {
             match Self::ask(sys, cfg, &machine_ccache, dc) {
                 Ok(conn) => return Ok(Self::with_connection(sys, cfg, conn, machine_ccache, force_download)),
-                Err(e) => join_failed = Some((dc, discover::first_line(&e))),
+                Err(e) => join_failed = Some((dc, discover::one_line(&e))),
             }
         }
         let found = Self::discover(sys, cfg, &machine_ccache, asker);
         if let Some((dc, error)) = join_failed {
             let instead = match &found {
                 Ok(f) => format!("reading from {}, which discovery found, instead", f.conn.dc),
-                Err(e) => format!("discovery found no other ({})", discover::first_line(e)),
+                Err(e) => format!("discovery found no other ({})", discover::one_line(e)),
             };
             log::warn!("the domain controller lgp join used, {dc}, did not answer ({error}); {instead}");
         }
@@ -343,7 +343,9 @@ impl<'a> AdSource<'a> {
     /// of it: the caller says the [`Discovered::note`] at its own level. So a
     /// refresh takes at most one attempt on the preferred domain controller
     /// longer than one without it, once an hour while it fails, and a logon
-    /// none once the failure is recorded.
+    /// none once the failure is recorded. The change watch's reused ticket
+    /// refused by it is the error, and no failure of it: see
+    /// `daemon::poll_domain`.
     pub fn discover(sys: &Sys, cfg: &Config, ccache: &str, asker: preferred::Asker) -> Result<Discovered> {
         let found = || -> Result<Connection> {
             let info = discover::adcli_info(sys, &cfg.domain, None, cfg.network_timeout_secs)?;
@@ -356,8 +358,13 @@ impl<'a> AdSource<'a> {
         if preferred::due(sys, preferred, asker, now) {
             match Self::ask(sys, cfg, ccache, preferred) {
                 Ok(conn) => return Ok(Discovered { conn, note: preferred::answered(sys, preferred) }),
+                // The ticket was refused, not the domain controller away: the
+                // watch gets a new one and asks again.
+                Err(e) if asker == (preferred::Asker::Watch { reused: true }) && crate::daemon::kerberos_retry_cause(&format!("{e:#}")).is_some() => {
+                    return Err(e);
+                }
                 Err(e) => {
-                    let error = discover::first_line(&e);
+                    let error = discover::one_line(&e);
                     if let Err(why) = preferred::failed(sys, preferred, &error, now) {
                         unrecorded = Some((error, why));
                     }
@@ -1380,6 +1387,32 @@ mod tests {
                 fake.commands()
             );
         }
+    }
+
+    /// The warning, and what is recorded, of a preferred domain controller
+    /// whose LDAP fails hold ldapsearch's cause, which its second line gives (#154).
+    #[test]
+    fn a_failing_preferred_domain_controllers_warning_names_the_cause() {
+        let (_d, sys, fake) = crate::sys::testing::sys();
+        let cfg = Config { domain_controller: Some("dc2.corp.example.com".into()), ..config() };
+        fake.respond("adcli info", 0, "domain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n");
+        fake.respond(
+            "ldapsearch",
+            0,
+            "dn: \ndefaultNamingContext: DC=corp,DC=example,DC=com\nconfigurationNamingContext: CN=Configuration,DC=corp,DC=example,DC=com\n",
+        );
+        fake.respond(
+            &LDAP_SEARCH.replace("dc1.corp", "dc2.corp").replace(" -b ", ""),
+            254,
+            "ldap_sasl_interactive_bind: Local error (-2)\n\tadditional info: SASL(-1): generic failure: GSSAPI Error: (Server not found in Kerberos database)",
+        );
+        let found = AdSource::discover(&sys, &cfg, "FILE:/x", preferred::Asker::Refresh).unwrap();
+        assert_eq!(found.conn.dc, "dc1.corp.example.com");
+        let said = found.note.expect("the failure").to_string();
+        assert!(said.contains("Local error (-2); additional info: SASL(-1)") && said.contains("(Server not found in Kerberos database)"), "{said}");
+        assert!(!said.contains('\n'), "one line: {said}");
+        let record = sys.read_string_opt(preferred::RECORD).unwrap().unwrap();
+        assert!(record.contains("Server not found in Kerberos database"), "{record}");
     }
 
     /// A legacy domain's own name need not be a DNS name (`DC=corp_x`): links

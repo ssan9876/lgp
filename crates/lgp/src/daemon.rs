@@ -411,7 +411,8 @@ fn poll_domain(sys: &Sys, shared: &Mutex<Watched>, users: &BTreeMap<u32, String>
         let ccache = ticket.map_err(|e| anyhow::Error::new(NoTicket(e)))?;
         let cached = watched(shared).connection.clone().filter(|f| f.at.elapsed() < WATCH_REDISCOVER && f.configured_dc == cfg.domain_controller);
         let discover = || -> Result<Found> {
-            let found = crate::ad::AdSource::discover(sys, &cfg, &ccache, crate::ad::preferred::Asker::Watch)?;
+            let asker = crate::ad::preferred::Asker::Watch { reused: !new_ticket && reused.get() };
+            let found = crate::ad::AdSource::discover(sys, &cfg, &ccache, asker)?;
             // A refresh says it (and once): the watch's failures stay at debug
             // until its own count of failed checks says otherwise.
             if let Some(note) = &found.note {
@@ -1498,6 +1499,50 @@ pub(crate) mod tests {
         assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
         let asked = fake.commands().into_iter().filter(|c| c.starts_with("adcli info --domain-controller")).count();
         assert_eq!(asked, 1, "{:?}", fake.commands());
+    }
+
+    /// #153: the preferred domain controller refuses the watch's reused ticket
+    /// (the clock stepped). The ticket is what failed: the watch gets a new one
+    /// and reads from that domain controller, records no failure of it, and the
+    /// next refresh asks it and warns of nothing. Refusing a new ticket too, it
+    /// fails, and is recorded.
+    #[test]
+    fn a_refused_reused_ticket_is_no_failure_of_the_preferred_domain_controller() {
+        let dc1 = "ldapsearch -LLL -o ldif-wrap=no -o nettimeout=20 -l 20 -Q -N -Y GSSAPI -H ldap://dc1.corp.example.com -b";
+        let root = "dn: \ndefaultNamingContext: DC=corp,DC=example,DC=com\nconfigurationNamingContext: CN=Configuration,DC=corp,DC=example,DC=com\n";
+        for cured in [true, false] {
+            let (_d, sys, fake) = testing::sys();
+            let computer = polled_domain(&sys, &fake, "domain_controller = \"dc1.corp.example.com\"\n");
+            fake.respond(
+                "adcli info --domain-controller=dc1.corp.example.com",
+                0,
+                "domain-name = corp.example.com\ndomain-controller = dc1.corp.example.com\n",
+            );
+            sys.write_file(crate::state_paths::WATCH_CCACHE, b"stale", 0o600).unwrap();
+            fake.respond(&computer.replace("ldap://dc1.", "ldap://dc9."), 0, &format!("dn: CN=LINUX01,{LINUX_OU}\n"));
+            let rootdse = format!("{dc1}  -s base");
+            fake.respond(&rootdse, 254, SKEW);
+            if cured {
+                let (f, r) = (fake.clone(), rootdse.clone());
+                fake.on_run("kinit", move || f.respond(&r, 0, root));
+            }
+            let shared = Mutex::new(Watched::default());
+            let lines = domain_tick(&sys, &shared);
+            assert!(at(&lines, log::Level::Warn).is_empty(), "{lines:?}");
+            let read_from = watched(&shared).connection.as_ref().map(|f| f.conn.dc.clone());
+            let refreshed = logged(|| {
+                let _ = crate::update_machine(&sys, false);
+            });
+            let warned = at(&refreshed, log::Level::Warn).into_iter().filter(|w| w.contains("preferred domain controller")).count();
+            if cured {
+                assert_eq!(read_from.as_deref(), Some("dc1.corp.example.com"), "{:?}", fake.commands());
+                assert!(!sys.exists(crate::ad::preferred::RECORD), "a healthy domain controller recorded as failing");
+                assert_eq!(warned, 0, "{refreshed:?}");
+            } else {
+                assert_eq!(read_from.as_deref(), Some("dc9.corp.example.com"), "{:?}", fake.commands());
+                assert_eq!(warned, 1, "{refreshed:?}");
+            }
+        }
     }
 
     /// The poll takes no refresh lock: a logon (or any refresh) can take it at
