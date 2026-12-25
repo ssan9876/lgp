@@ -20,8 +20,8 @@ names: [policies.md](policies.md).
 `lgp join` asks for the password (at the terminal, or from standard input with
 `--password-stdin`) before its first change, so the checks that need the domain (a
 wrong domain, a domain controller that does not answer) and the package install come
-after the prompt; what needs no network, such as a computer name that is too long, is
-refused before it.
+after the prompt; what needs no network, such as an empty domain name or a computer name
+that is too long, is refused before it.
 
 A computer whose host name is short, as on cloud images (`/etc/hosts` maps
 `lgp-ubu24` to 127.0.1.1 or 127.0.0.1 without the domain), would refuse ssh with
@@ -37,7 +37,8 @@ it the FQDN there (`fqdn:` in the user data).
 
 On RHEL-family computers join selects lgp's authselect profile, `custom/lgp`, and
 records the profile selected before it (with its features), also across a failed
-attempt and its retry; `lgp leave` selects that profile again. When there was none
+attempt and its retry (a profile you select between the two is recorded instead);
+`lgp leave` selects that profile again. When there was none
 (the Rocky 9 cloud image has none), when only `custom/lgp` was selected, or when the
 profile is no longer available, leave selects the local-users-only profile (`local`,
 or `minimal` on authselect 1.2, RHEL 9) and says so in a warning; to use another, run
@@ -140,9 +141,30 @@ Left corp.example.com on this computer, but its computer account is still in the
 lgp: the computer account UBU01 was not deleted from corp.example.com: delete it by hand (see the warning above)
 ```
 
+When the account is already gone (someone deleted it), leave says so and exits 0:
+``the computer account UBU01 is not in corp.example.com: it was deleted before, or the
+domain controller asked does not have it yet`` (the second when the computer joined
+minutes ago through another domain controller).
+
 Once leave has finished, another `lgp leave -U` cannot retry the delete: the computer
 is no longer joined. If leave kept `lgp.toml` because policy is left to revert, the
 next `lgp leave -U` tries the delete again.
+
+### Removing the package from a joined computer
+
+`sssd`, `adcli` and the other packages the join uses came with lgp's package as its
+dependencies, and `dnf remove lgp` removes those along with it (dnf's
+`clean_requirements_on_remove`, on by default); on Debian and Ubuntu a later `apt
+autoremove` would. So `lgp join` marks them, and `nftables` and `libpam-pwquality`,
+which some policies need, as installed by you (`dnf mark install`, dnf5's `dnf mark
+user`, `apt-mark manual`): domain users can still log on after `dnf remove lgp`, though
+Group Policy no longer applies. It marks only packages that were marked as dependencies,
+and `lgp leave` marks just those as dependencies again. A computer joined by an earlier
+lgp gets the marks when `lgp.service` starts after the upgrade. When the mark fails,
+join goes on and a warning names the packages and the command to run. On SUSE and Arch
+removing a package leaves its dependencies installed, so nothing is marked there.
+
+To remove lgp for good, run `lgp leave` first, then remove the package.
 
 ### Undoing a failed join
 
@@ -193,8 +215,9 @@ lgp: /etc/lgp/lgp.toml is missing, but join's record is from a successful join (
 
 leave cannot delete the computer account without `lgp.toml`. When the failed attempt
 got past `adcli join` (join records its files only after it) or wrote the keytab, the
-account may be in the domain, so leave names it, from the keytab, with the commands
-that delete it by hand:
+account may be in the domain, so leave names it, from join's record or the keytab, with
+the commands that delete it by hand. It does so too when `adcli join` gave no answer
+within its 180 seconds, or join could not save its answer (a full disk):
 
 ```text
     warning: the failed join's computer account UBU01 may still be in corp.example.com, and without lgp.toml leave cannot delete it; delete it by hand: `adcli delete-computer --domain=corp.example.com UBU01`, or `Remove-ADComputer UBU01` on Windows
@@ -202,8 +225,8 @@ Put back what the failed join changed, but its computer account may still be in 
 ```
 
 It exits 0, or 1 with `-U` (the delete it asked for was not done), after it has put
-everything back. With `-U`, after a join that stopped at `adcli join` or before, it
-says it deleted no account and exits 0.
+everything back. With `-U`, after a join that stopped before `adcli join` or that adcli
+refused (a wrong password), it says it deleted no account and exits 0.
 
 ## The HTML report
 
@@ -517,6 +540,8 @@ Environment policy writes its variables, so every new session and service sees t
 `/etc/lgp/environment` (pam_env: ssh, su, cron), `/etc/environment.d/99-lgp.conf`
 (systemd user managers; after Ubuntu's `99-environment.conf`, whose `PATH` would
 otherwise win), `/etc/profile.d` (login shells) and systemd's `DefaultEnvironment`. A
+variable that `/etc/environment` also sets loses over ssh on Debian and Ubuntu:
+[An environment variable is lost over ssh](troubleshooting.md#an-environment-variable-is-lost-over-ssh-on-debian-or-ubuntu). A
 variable set both by a preference and by the Environment policy takes the **policy's
 value** (on Windows, policy is applied after preferences), with a warning. User
 Configuration items with "User variable" (`user="1"`) are written at logon (the `lgp

@@ -34,6 +34,12 @@ pub(crate) const SSSD_MARKER: &str = "# lgp: SSSD logons and home directories (a
 /// for a user of /etc/passwd (root and every local user), as authselect's and
 /// pam-config's sssd setups do: a local logon, su or sudo never asks SSSD, so an
 /// SSSD that is broken, hung or killed (its socket left behind) cannot refuse one.
+/// A systemd-homed user is not in /etc/passwd: pam_systemd_home, which knows its own
+/// users, skips both lines for them in account, where SSSD stopped would refuse them
+/// (#101; in auth and password a pam_sss that fails is passed over). Another userdb
+/// user (/etc/userdb) still needs a running SSSD to say it does not know them: with
+/// SSSD stopped nothing tells them from a domain user, whose GPO logon rights only
+/// SSSD can check.
 /// pam_sss's blocks come first in auth, account and password, before any line that
 /// jumps (`success=1`, `success=2`), so no jump of the distribution's changes target.
 /// For a domain user any account answer but success (SSSD cannot decide, GPO logon
@@ -42,12 +48,16 @@ pub(crate) const SSSD_MARKER: &str = "# lgp: SSSD logons and home directories (a
 /// pam_sss.so (sssd removed) is skipped, and still counts for the jump before it.
 const ARCH_LOCAL_AUTH: &str = "auth       [success=1 default=ignore]  pam_localuser.so";
 const ARCH_SSSD_AUTH: &str = "-auth      sufficient                  pam_sss.so           forward_pass";
+const ARCH_HOME_ACCOUNT: &str = "-account   [success=2 default=ignore]  pam_systemd_home.so";
 const ARCH_LOCAL_ACCOUNT: &str = "account    [success=1 default=ignore]  pam_localuser.so";
 const ARCH_SSSD_ACCOUNT: &str = "-account   [default=bad success=ok user_unknown=ignore] pam_sss.so";
 const ARCH_LOCAL_PASSWORD: &str = "password   [success=1 default=ignore]  pam_localuser.so";
 const ARCH_SSSD_PASSWORD: &str = "-password  sufficient                  pam_sss.so";
 const ARCH_MKHOMEDIR: &str = "session    optional                    pam_mkhomedir.so     umask=0077";
 const ARCH_SSSD_SESSION: &str = "-session   optional                    pam_sss.so";
+
+/// The PAM file they go in ([`arch_targets`]).
+const ARCH_SSSD_FILE: &str = "system-auth";
 
 /// Which of lgp's lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +96,7 @@ impl Kind {
             Kind::Hook => vec![Block { lines: &[units::PAM_ENV_LINE, units::PAM_LINE], at: At::AfterLast("session") }],
             Kind::Sssd => vec![
                 Block { lines: &[ARCH_LOCAL_AUTH, ARCH_SSSD_AUTH], at: At::BeforeFirst("auth") },
-                Block { lines: &[ARCH_LOCAL_ACCOUNT, ARCH_SSSD_ACCOUNT], at: At::BeforeFirst("account") },
+                Block { lines: &[ARCH_HOME_ACCOUNT, ARCH_LOCAL_ACCOUNT, ARCH_SSSD_ACCOUNT], at: At::BeforeFirst("account") },
                 Block { lines: &[ARCH_LOCAL_PASSWORD, ARCH_SSSD_PASSWORD], at: At::BeforeFirst("password") },
                 Block { lines: &[ARCH_MKHOMEDIR, ARCH_SSSD_SESSION], at: At::AfterLast("session") },
             ],
@@ -221,20 +231,66 @@ fn insert(text: &str, marker: &str, b: &Block) -> Option<String> {
     }
 }
 
-/// `text` without lgp's marked lines, of every kind (the lines that follow a
-/// marker and are lgp's); None if it has none. Undoes [`with_lines`] byte for byte.
-pub fn without_lines(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+/// lgp's marked lines in `lines`, of every kind (the lines that follow a marker
+/// and are lgp's).
+fn marked(lines: &[&str]) -> Vec<bool> {
     let mut mine = vec![false; lines.len()];
     for kind in [Kind::Hook, Kind::Sssd] {
-        for (m, s) in mine.iter_mut().zip(scan(&lines, kind).mine) {
+        for (m, s) in mine.iter_mut().zip(scan(lines, kind).mine) {
             *m |= s;
         }
     }
+    mine
+}
+
+/// `text` without lgp's marked lines; None if it has none. Undoes [`with_lines`]
+/// byte for byte.
+pub fn without_lines(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mine = marked(&lines);
+    without(text, &lines, &mine)
+}
+
+/// How many modules a line's control jumps over at most (`[success=2 default=ignore]`: 2).
+fn jump(line: &str) -> usize {
+    let control = line.split_once('[').and_then(|(_, l)| l.split_once(']')).map_or("", |(c, _)| c);
+    control.split_whitespace().filter_map(|c| c.split_once('=')?.1.parse().ok()).max().unwrap_or(0)
+}
+
+/// [`without_lines`] for leave, in the file of Arch's SSSD lines: also without lgp's
+/// pam_sss lines that no longer follow the marker as join wrote them (a line of the
+/// admin's between them, the marker or a guard gone, #100), with their guards. The
+/// account line refuses every user but root once SSSD is stopped, so it must not be
+/// left without its guard. A pam_sss line the admin changed, or that a jump of
+/// theirs counts, stays, with lgp's guards that come right before it.
+fn without_sssd_lines(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut mine = marked(&lines);
+    let same = |i: usize, l: &str| lines[i].split_whitespace().eq(l.split_whitespace());
+    for b in Kind::Sssd.blocks() {
+        let (At::BeforeFirst(ty) | At::AfterLast(ty)) = b.at;
+        let stack: Vec<usize> = (0..lines.len()).filter(|&i| active(lines[i]) && pam_type(lines[i]) == Some(ty)).collect();
+        for (at, &i) in stack.iter().enumerate().filter(|(_, &i)| Kind::Sssd.does(&lines[i].split_whitespace().collect::<Vec<_>>())) {
+            if mine[i] {
+                continue;
+            }
+            let guards = stack[..at].iter().rev().take_while(|&&g| b.lines.iter().any(|l| jump(l) > 0 && same(g, l))).count();
+            let counted = stack[..at - guards].iter().enumerate().any(|(j, &l)| !mine[l] && j + jump(lines[l]) >= at);
+            let lgps = b.lines.iter().any(|l| same(i, l)) && !counted;
+            for &l in &stack[at - guards..=at] {
+                mine[l] = lgps;
+            }
+        }
+    }
+    without(text, &lines, &mine)
+}
+
+/// `text` (its `lines`) without those that are `mine`; None when none is.
+fn without(text: &str, lines: &[&str], mine: &[bool]) -> Option<String> {
     if !mine.contains(&true) {
         return None;
     }
-    let mut out: String = lines.iter().zip(&mine).filter(|(_, m)| !**m).map(|(l, _)| *l).collect();
+    let mut out: String = lines.iter().zip(mine).filter(|(_, m)| !**m).map(|(l, _)| *l).collect();
     if mine.last() == Some(&true) && !text.ends_with('\n') && out.ends_with('\n') {
         out.pop();
     }
@@ -370,7 +426,7 @@ fn target(sys: &Sys, name: &str, kind: Kind, links: &mut Vec<(String, Kind)>) ->
 /// display managers include it through system-local-login or system-remote-login);
 /// pam_sss and pam_mkhomedir go in system-auth, which system-login includes.
 fn arch_targets(sys: &Sys, links: &mut Vec<(String, Kind)>) -> Result<Vec<Target>> {
-    Ok([target(sys, "system-login", Kind::Hook, links)?, target(sys, "system-auth", Kind::Sssd, links)?].into_iter().flatten().collect())
+    Ok([target(sys, "system-login", Kind::Hook, links)?, target(sys, ARCH_SSSD_FILE, Kind::Sssd, links)?].into_iter().flatten().collect())
 }
 
 /// Services whose session stack includes common-session on SUSE but which are
@@ -529,7 +585,8 @@ fn resynced(sys: &Sys, t: &Target, old: &str) -> Result<Option<(String, String, 
 }
 
 /// Takes lgp's lines out of the files [`apply`] edited; a copy of a vendor file goes
-/// when nothing else in it changed. What cannot be done is a warning.
+/// when nothing else in it changed. A file that is a link now is another tool's, as
+/// for [`target`]: left as it is (#102). What cannot be done is a warning.
 pub fn restore(sys: &Sys, edited: &[Edited], warnings: &mut Vec<String>) {
     for e in edited {
         if let Err(err) = restore_file(sys, e, warnings) {
@@ -540,7 +597,19 @@ pub fn restore(sys: &Sys, edited: &[Edited], warnings: &mut Vec<String>) {
 
 fn restore_file(sys: &Sys, e: &Edited, warnings: &mut Vec<String>) -> Result<()> {
     let Some(text) = sys.read_string_opt(&e.path)? else { return Ok(()) };
-    let rest = without_lines(&text);
+    let sssd = e.path == format!("{ETC}/{ARCH_SSSD_FILE}");
+    let rest = if sssd { without_sssd_lines(&text) } else { without_lines(&text) };
+    if let Ok(to) = std::fs::read_link(sys.path(&e.path)) {
+        if rest.is_some() {
+            warnings.push(format!(
+                "{} is now a link to {}, which lgp does not write through: take lgp's lines out of that file yourself (each block follows a \
+                 `# lgp:` comment)",
+                e.path,
+                to.display()
+            ));
+        }
+        return Ok(());
+    }
     let left = rest.as_deref().unwrap_or(&text);
     if e.copied.as_deref() == Some(left) {
         return sys.remove_file(&e.path);
@@ -553,6 +622,15 @@ fn restore_file(sys: &Sys, e: &Edited, warnings: &mut Vec<String>) -> Result<()>
     }
     if let Found::ByHand(l) = find(left, Kind::Hook) {
         warnings.push(format!("{} still has `{l}`, which lgp did not add: remove it if lgp is gone", e.path));
+    }
+    let refuses = |l: &&str| active(l) && pam_type(l) == Some("account") && Kind::Sssd.does(&l.split_whitespace().collect::<Vec<_>>());
+    if let Some(l) = left.lines().find(refuses).filter(|_| sssd) {
+        warnings.push(format!(
+            "{} still has `{}`, changed since lgp join: when SSSD does not run it can refuse every user but root. Remove it, and any line that \
+             jumps over it, unless this computer uses SSSD without lgp",
+            e.path,
+            l.trim()
+        ));
     }
     Ok(())
 }

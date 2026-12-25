@@ -392,8 +392,9 @@ fn profile_before_join(raw: &str) -> &str {
 /// SUSE and Arch lgp's own lines come after, from [`edit_stack`], once join has
 /// recorded what it edits. `recorded` is how an earlier, failed attempt's record
 /// says it was done (empty when there is none): on authselect systems its profile
-/// wins over `authselect current`, which names lgp's own profile once that
-/// attempt selected it. `record` gets the result before authselect changes
+/// is the computer's when `authselect current` names lgp's own, which that
+/// attempt selected; any other current profile the admin selected since, and it
+/// is the computer's (#148). `record` gets the result before authselect changes
 /// anything, for a failed attempt's record to hold it.
 pub fn configure(sys: &Sys, distro: &Distro, recorded: &str, record: &mut dyn FnMut(&str) -> Result<()>) -> Result<String> {
     match distro.family {
@@ -402,9 +403,10 @@ pub fn configure(sys: &Sys, distro: &Distro, recorded: &str, record: &mut dyn Fn
             Ok("debian".into())
         }
         Family::RedHat if uses_authselect(sys, distro) => {
+            let current = authselect_current(sys)?.unwrap_or_default().join(" ");
             let previous = match recorded.strip_prefix("authselect:") {
-                Some(previous) => previous.to_owned(),
-                None => authselect_current(sys)?.unwrap_or_default().join(" "),
+                Some(recorded) if profile_before_join(&current).is_empty() => recorded.to_owned(),
+                _ => current,
             };
             let how = format!("authselect:{}", profile_before_join(&previous));
             record(&how)?;

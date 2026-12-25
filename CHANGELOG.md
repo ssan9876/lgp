@@ -126,6 +126,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Removing lgp's package no longer takes SSSD along**: `dnf remove lgp` on a joined
+  computer (or a later `apt autoremove`) also removed sssd, adcli and the other packages
+  lgp had pulled in, so domain logins stopped. `lgp join` now marks them as installed by
+  the user, `lgp leave` puts the marks back, and a computer joined by an earlier release
+  gets them at the upgrade ([#98](https://github.com/ssan9876/lgp/issues/98)).
+- **`lgp join` run again keeps the first join's record**: after lgp.toml was lost, join and
+  then leave kept SSSD and mkhomedir in PAM on Debian, Ubuntu and SUSE ([#149](https://github.com/ssan9876/lgp/issues/149)). An
+  authselect profile you select between a failed join and its retry is the one leave
+  selects again ([#148](https://github.com/ssan9876/lgp/issues/148)). The sssd.conf of a failed 0.1.0-alpha.8 join no longer counts as
+  the computer's own ([#201](https://github.com/ssan9876/lgp/issues/201)).
+- **A damaged `join-before.json` or `state.json`** that is JSON but no object is refused as
+  corrupt; join panicked, or took `null` as a record ([#147](https://github.com/ssan9876/lgp/issues/147)).
+- **`lgp join ""`** is refused before the password prompt ([#204](https://github.com/ssan9876/lgp/issues/204)).
+- **`lgp leave -U` says what is known of the computer account**: it warns of the account
+  when `adcli join` gave no answer in time or join could not save its answer ([#150](https://github.com/ssan9876/lgp/issues/150), [#207](https://github.com/ssan9876/lgp/issues/207)),
+  and exits 0 when the account is already gone ([#151](https://github.com/ssan9876/lgp/issues/151)).
+- **Arch PAM**: `lgp leave` takes its pam_sss lines out of a block you changed, and warns of
+  a changed pam_sss account line it keeps, which could refuse local users with SSSD stopped
+  ([#100](https://github.com/ssan9876/lgp/issues/100)). systemd-homed users can log on while SSSD is stopped ([#101](https://github.com/ssan9876/lgp/issues/101)). A PAM file that is a
+  link now is left alone, with a warning ([#102](https://github.com/ssan9876/lgp/issues/102)).
+- **Documentation**: why a variable of `/etc/environment` wins over the GPO's over ssh on
+  Debian and Ubuntu, and what to do ([#97](https://github.com/ssan9876/lgp/issues/97)); what pam_sss first in Arch's auth section means
+  for lines after it ([#99](https://github.com/ssan9876/lgp/issues/99)).
 - **A disabled link to another domain's GPO no longer takes the refresh offline** when that
   domain's controllers do not answer: the GPO is not read, and `lgp result` lists the link
   by its GUID and domain ([#119](https://github.com/ssan9876/lgp/issues/119)).

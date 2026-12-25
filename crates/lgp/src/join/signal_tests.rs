@@ -584,7 +584,7 @@ fn docs_ac5_say_what_a_dropped_terminal_and_ctrl_c_do() {
         "Leave has one stop point",
         // #184.
         "join changed nothing but the packages it installed and `join-before.json` (how the computer was before them, which the next join reuses)",
-        "What needs no network is refused before the prompt: a computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a `join-before.json` that does not read, and with `--no-install` a missing program",
+        "What needs no network is refused before the prompt: an empty domain name, a computer name that is not 1 to 15 characters (`--computer-name`, or the host name), a `join-before.json` that does not read, and with `--no-install` a missing program",
         "Once `adcli join` has created the computer account, the line names it and what deletes it",
         "the line names the command that finishes it: `lgp leave` with the `-U`, `--keep-policy` and `--password-stdin` it was given",
         "can be as long as that step's time limit",
@@ -1190,7 +1190,7 @@ fn rev198_ac2_a_join_that_failed_at_adcli_records_no_account_and_leave_says_so()
 /// message.
 #[test]
 fn rev198_ac3_a_record_written_before_the_account_field_reads_and_leaves_as_before() {
-    // Failed at adcli: the record has main's fields and no other.
+    // Failed at adcli: the record has main's fields, the package marks (#98) and no other.
     let (_d, sys, fake) = joinable();
     sys.write_file("/etc/krb5.keytab", OWN_KEYTAB, 0o600).unwrap();
     fake.respond("adcli join", 1, "! Couldn't authenticate as: Administrator@CORP.EXAMPLE.COM");
@@ -1198,7 +1198,7 @@ fn rev198_ac3_a_record_written_before_the_account_field_reads_and_leaves_as_befo
     let st = State::load(&sys).unwrap();
     let mut fields: Vec<&String> = st.cse[OWNER].as_object().unwrap().keys().collect();
     fields.sort();
-    assert_eq!(fields, ["before", "hosts", "keytab_existed", "pam", "pam_files", "sssd_was_enabled"]);
+    assert_eq!(fields, ["before", "hosts", "keytab_existed", "marked", "pam", "pam_files", "sssd_was_enabled"]);
     let mut out = Vec::new();
     leave(&sys, &delete_as_admin(), &mut out).unwrap();
     assert!(String::from_utf8(out).unwrap().contains(MADE_NONE));
