@@ -464,8 +464,8 @@ Installed by `lgp join`: on the Debian family as the pam-auth-update profile
 `/usr/share/pam-configs/lgp`; on the Red Hat family in the authselect custom profile
 `/etc/authselect/custom/lgp`; on SUSE in each logon service's file in `/etc/pam.d` that
 includes `common-session` (an `/etc/pam.d` copy of a service only in `/usr/lib/pam.d`);
-on Arch in `/etc/pam.d/system-login`, with the SSSD lines (pam_localuser, pam_sss,
-pam_mkhomedir) in `/etc/pam.d/system-auth`; elsewhere the admin adds the lines
+on Arch in `/etc/pam.d/system-login`, with the SSSD lines (pam_localuser,
+pam_systemd_home, pam_sss, pam_mkhomedir) in `/etc/pam.d/system-auth`; elsewhere the admin adds the lines
 (`pam_setup.rs`, `pam_setup/stack.rs`). On SUSE and Arch each block follows a marker line,
 by which `lgp leave` finds what to take out, also of an earlier release's join:
 
