@@ -121,8 +121,8 @@ No `cp`, `mv`, `install`, `tee` or `sed -i` is run.
   `sshd_t`, `local_login_t` and `xdm_t` may read them too (`allow login_pgm domain:file
   read`), but lgp never takes the lock in those domains. A domain user mapped to a confined
   SELinux user (`semanage login`, `user_u` or `staff_u`) runs the logon hook in that user's
-  domain (`user_t` or `staff_t`), which may not be allowed to create the lock in `/run`:
-  not tested.
+  domain (`user_t` or `staff_t`), which Rocky 9's policy does not let create or write the
+  lock in `/run`: the logon applies no user policy (fail closed, not tried in the lab).
 - Paths under a root-only directory cannot change between check and use; the review
   found no fixed system path whose parent another account owns, apart from
   `/var/lib/sss/db` (unlink only) and the chrony directories a site may configure.

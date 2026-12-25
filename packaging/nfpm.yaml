@@ -53,6 +53,19 @@ contents:
     dst: /usr/share/doc/lgp/README.md
     file_info:
       mode: 0644
+  # The guides the README links to, under the same relative paths.
+  - src: docs/*.md
+    dst: /usr/share/doc/lgp/docs/
+    file_info:
+      mode: 0644
+  - src: docs/schema/rsop.schema.json
+    dst: /usr/share/doc/lgp/docs/schema/rsop.schema.json
+    file_info:
+      mode: 0644
+  - src: SECURITY.md
+    dst: /usr/share/doc/lgp/SECURITY.md
+    file_info:
+      mode: 0644
   - src: CHANGELOG.md
     dst: /usr/share/doc/lgp/CHANGELOG.md
     file_info:
@@ -88,6 +101,16 @@ contents:
     file_info:
       mode: 0755
   - dst: /usr/share/doc/lgp
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - dst: /usr/share/doc/lgp/docs
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - dst: /usr/share/doc/lgp/docs/schema
     type: dir
     packager: rpm
     file_info:

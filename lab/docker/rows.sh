@@ -5,7 +5,7 @@
 # then up --build), creates the lab objects, joins ubu01 and rocky01 and runs the
 # core rows of docs/LAB.md on both: "4. Join" (J) and rows 1-16 of "5. Things to
 # try". With --two-dc it also starts dc02 (site Branch) and runs the two-DC rows
-# (T1-T5, see README.md). One line per row and client:
+# (T1-T6b, see README.md). One line per row and client:
 #     ROW <row> <client> PASS|FAIL <what is checked>
 # Exits 1 if a row failed. The lab is taken down at the end unless --keep.
 # Needs bin/lgp (README.md, Start) and bash 4: Linux, WSL or Git Bash.
@@ -246,19 +246,29 @@ if [ "$TWO_DC" = 1 ]; then
   # themselves here, as a host does: Docker's resolver (127.0.0.11) asks the stopped
   # dc01 first on every query, which no real resolver does (see docs/LAB.md, 7).
   sync_dcs
-  docker stop lgplab-dc01 >/dev/null
-  for order in "172.30.50.11 172.30.50.10" "172.30.50.10 172.30.50.11"; do
-    row=T5; [ "${order%% *}" = 172.30.50.10 ] && row=T5b
-    both "cp /etc/resolv.conf /var/tmp/resolv.docker; { echo 'search corp.example.com'; for n in $order; do echo nameserver \$n; done; } > /etc/resolv.conf
-          s=\$(date +%s); lgp update >/dev/null 2>&1; echo \$(( \$(date +%s) - s )) > /var/tmp/upd.secs; cat /var/tmp/resolv.docker > /etc/resolv.conf"
-    for c in "${CLIENTS[@]}"; do
-      check "$row" "$c" "dc01 stopped, DNS $order: refresh online from dc02 ($(on "$c" 'cat /var/tmp/upd.secs')s)" \
-        "lgp result | grep -q '(from dc02' && $APPLIED | grep -q 'Linux Base 2' || { lgp result | sed -n '1,12p;/^Errors/,\$p'; false; }"
+  # refresh_without_dc01 <row> <what>: with dc02's DNS first, then (row b) with dc01's.
+  refresh_without_dc01() {
+    local order row c
+    for order in "172.30.50.11 172.30.50.10" "172.30.50.10 172.30.50.11"; do
+      row=$1; [ "${order%% *}" = 172.30.50.10 ] && row=$1b
+      both "cp /etc/resolv.conf /var/tmp/resolv.docker; { echo 'search corp.example.com'; for n in $order; do echo nameserver \$n; done; } > /etc/resolv.conf
+            s=\$(date +%s); lgp update >/dev/null 2>&1; echo \$(( \$(date +%s) - s )) > /var/tmp/upd.secs; cat /var/tmp/resolv.docker > /etc/resolv.conf"
+      for c in "${CLIENTS[@]}"; do
+        check "$row" "$c" "$2, DNS $order: refresh online from dc02 ($(on "$c" 'cat /var/tmp/upd.secs')s)" \
+          "lgp result | grep -q '(from dc02' && $APPLIED | grep -q 'Linux Base 2' || { lgp result | sed -n '1,12p;/^Errors/,\$p'; false; }"
+      done
     done
-  done
+  }
+  docker stop lgplab-dc01 >/dev/null
+  refresh_without_dc01 T5 "dc01 stopped"
   docker start lgplab-dc01 >/dev/null
   wait_for 120 "docker logs --since 2m lgplab-dc01 2>&1 | grep -q 'samba version .* started'"
   sleep 10
+  # A stopped container's address fails fast (no ARP answer). Dropped replies do not:
+  # each lookup and connection to dc01 waits out its own timeout.
+  both "nft add table inet labdrop && nft add chain inet labdrop in '{ type filter hook input priority -300; }' && nft add rule inet labdrop in ip saddr 172.30.50.10 drop"
+  refresh_without_dc01 T6 "dc01's packets dropped"
+  both "nft delete table inet labdrop"
   dc /gpo.sh dellink "$LINUX" "$DC2GPO" >/dev/null
 fi
 

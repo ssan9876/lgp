@@ -31,16 +31,18 @@ Server 2016-2022 ([LAB.md, section 7](LAB.md#7-samba-functional-levels-docker-la
 |---|---|---|
 | Ubuntu 24.04 | tested: sections 4 and 5, upgrades, several domain controllers (M5b, M5c fail: [below](#known-failures)) | tested: every level above, and two DCs (T5 failed in the first run, passes on a re-run: [below](#known-failures)) |
 | Rocky Linux 9 | tested: sections 4 and 5, upgrades (U4a: [below](#known-failures)) | tested: every level above, and two DCs |
-| Debian 13 | (1) | untested |
+| Debian 13 | untested (1) | untested |
 | Ubuntu 22.04 | tested: the core rows of the [distribution matrix](LAB.md#distribution-matrix) (row 39 fails: [below](#known-failures)) | untested |
 | Debian 12 | tested: the core rows of the distribution matrix | untested |
 | AlmaLinux 10 | tested: the core rows of the distribution matrix (row 17 fails: [below](#known-failures)) | untested |
 | Fedora 45 | tested: the core rows of the distribution matrix (row 17 fails: [below](#known-failures)) | untested |
-| SUSE, openSUSE; Arch | untested (join and the PAM hook are automatic) | untested |
+| openSUSE Leap 16.0 and Tumbleweed | tested: the core rows of the distribution matrix; Tumbleweed needs an [SELinux workaround](install.md#supported-distributions) | untested |
+| Arch Linux | tested: the core rows of the distribution matrix, from the release tarball | untested |
+| SUSE Linux Enterprise, Leap 15.6 | untested (join and the PAM hook are automatic) | untested |
 | Others | untested (dependencies and the PAM hook by hand) | untested |
 
-1. The README's alpha notice names Debian 13 as tested against Windows Server 2025, but
-   [LAB.md](LAB.md) has no per-row results for Debian 13: no recorded lab run backs it.
+1. The first alphas were tried on Debian 13, but [LAB.md](LAB.md) has no recorded results
+   for it. CI installs and removes the package there.
 
 ### Known failures
 
@@ -49,9 +51,9 @@ numbers of LAB.md are lgp's own bug ledger, not GitHub issue numbers.
 
 | Where | Row | What fails | Issue |
 |---|---|---|---|
-| Windows Server 2025, Ubuntu 22.04 | [distribution matrix](LAB.md#distribution-matrix), row 39 | over ssh the GPO's `PATH` is lost: sshd's own pam_env reads `/etc/environment` after lgp's (LAB.md bug #28) | no GitHub issue yet |
-| Windows Server 2025, AlmaLinux 10 and Fedora 45 | [distribution matrix](LAB.md#distribution-matrix), row 17 | `dnf remove lgp` also removes sssd, adcli and the other packages lgp pulled in, so domain logins stop (LAB.md bug #36) | no GitHub issue yet |
-| Windows Server 2025, Rocky Linux 9 | [upgrades](LAB.md#upgrades), U4a | the same `dnf remove lgp` problem (LAB.md bug #36); the row's own checks passed | no GitHub issue yet |
+| Windows Server 2025, Ubuntu 22.04 | [distribution matrix](LAB.md#distribution-matrix), row 39 | over ssh the GPO's `PATH` is lost: sshd's own pam_env reads `/etc/environment` after lgp's | [#97](https://github.com/ssan9876/lgp/issues/97) |
+| Windows Server 2025, AlmaLinux 10 and Fedora 45 | [distribution matrix](LAB.md#distribution-matrix), row 17 | `dnf remove lgp` also removes sssd, adcli and the other packages lgp pulled in, so domain logins stop | [#98](https://github.com/ssan9876/lgp/issues/98) |
+| Windows Server 2025, Rocky Linux 9 | [upgrades](LAB.md#upgrades), U4a | the same `dnf remove lgp` problem; the row's own checks passed | [#98](https://github.com/ssan9876/lgp/issues/98) |
 | Windows Server 2025, two DCs, Ubuntu 24.04 | [several domain controllers](LAB.md#several-domain-controllers), M5b | with the site's DC dropping packets, `lgp leave` takes 124 s and keeps the computer account (LAB.md bug #40); fixed (adcli's own search for a DC waits at most a quarter of `network_timeout_secs` for each one; before naming a DC to adcli, lgp checks its LDAP port within the same time, and the preferred DC's delete gets a third of the step's time; a leave that could not delete the account says how to by hand and exits 1), not yet re-run in the lab, so not shown fixed there | [#70](https://github.com/ssan9876/lgp/issues/70) |
 | Windows Server 2025, two DCs, Ubuntu 24.04 | [several domain controllers](LAB.md#several-domain-controllers), M5c | after `lgp join --dc`, every refresh stays on that DC and goes offline when it stops (LAB.md bug #39); fixed (`--dc` is for the join only, and `domain_controller` in `lgp.toml` is a preference with fallback to discovery), not yet re-run in the lab, so not shown fixed there | [#69](https://github.com/ssan9876/lgp/issues/69) |
 | Samba 4.19, two DCs, Ubuntu 24.04 | [section 7](LAB.md#7-samba-functional-levels-docker-lab), T5 | failed in the original run (the refresh went offline while the site's DC was stopped); passes on a re-run on main (b358219): `adcli info` 4-10 s, the refresh online from the other DC; the slow case was not reproduced on the re-run, so not shown fixed: see [LAB.md section 7](LAB.md#7-samba-functional-levels-docker-lab) | [#68](https://github.com/ssan9876/lgp/issues/68) (closed) |

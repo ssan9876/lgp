@@ -23,7 +23,7 @@ Upgrading: [upgrading.md](upgrading.md). What is tested and supported:
 
 | Family | Tested as | Join | PAM hook (user policy, logon scripts) |
 |---|---|---|---|
-| Debian, Ubuntu, Mint, ... | Debian 12 and 13, Ubuntu 22.04 and 24.04 | automatic | automatic (`pam-auth-update`) |
+| Debian, Ubuntu, Mint, ... | Debian 12, Ubuntu 22.04 and 24.04 | automatic | automatic (`pam-auth-update`) |
 | RHEL, Rocky, Alma, Fedora, CentOS Stream | Rocky Linux 9, AlmaLinux 10, Fedora 45 | automatic | automatic (`authselect` custom profile) |
 | SUSE, openSUSE | openSUSE Leap 16.0 (SELinux enforcing) and Tumbleweed 20261216, from the `.rpm` ([LAB.md](LAB.md#distribution-matrix)); Tumbleweed needs the SELinux workaround below | automatic | automatic (`pam-config`, and lgp's lines in each logon service's file) |
 | Arch and derivatives | Arch Linux (cloud image of 2026-12-15, updated 2026-12-19, systemd 262), from the release tarball ([LAB.md](LAB.md#distribution-matrix)); password quality needs pam_pwquality added by hand (`lgp result` says how) | automatic, after [adcli from the AUR](https://aur.archlinux.org/packages/adcli) (it is not in Arch's repositories; join stops and says so) | automatic (`/etc/pam.d/system-login`, `/etc/pam.d/system-auth`) |
@@ -87,16 +87,9 @@ The derivative's own repositories are not added. On a derivative with no
 updates gets a warning, lgp leaves automatic updates to the distribution, and
 *Automatic Updates* is reported not applicable.
 
-Computer policy works everywhere systemd does. Tested domain controllers: Windows
-Server 2025 (Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients) and Samba 4.19
-(Ubuntu 24.04 and Rocky Linux 9 clients) at the domain functional levels 2008 R2, 2012,
-2012 R2 and 2016, with one DC and with two in two sites (results in
-[docs/LAB.md, section 7](LAB.md#7-samba-functional-levels-docker-lab)); see
-[docs/LAB.md](LAB.md) to set up a lab of your own.
-Ubuntu 22.04, Debian 12, AlmaLinux 10 and Fedora 45 ran the lab's core rows against
-Windows Server 2025; the per-row results, with the two open issues (an environment
-`PATH` lost over ssh on Ubuntu 22.04, and `dnf remove lgp` taking SSSD with it), are in
-the [distribution matrix](LAB.md#distribution-matrix).
+Computer policy works everywhere systemd does. Which domain controllers and distributions
+were tested, with what fails, is in [support.md](support.md); [LAB.md](LAB.md) has the
+results row by row, and how to set up a lab of your own.
 
 ## Installing
 

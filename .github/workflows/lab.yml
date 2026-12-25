@@ -1,0 +1,64 @@
+name: Lab
+
+# The Docker lab (lab/docker/README.md): a Samba AD domain with Ubuntu 24.04 and Rocky
+# Linux 9 clients. rows.sh joins both, runs the core rows of docs/LAB.md and leaves.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 3 * * 1"
+  pull_request:
+    paths: ["lab/docker/**", ".github/workflows/lab.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: static binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lgp-lab
+          path: target/x86_64-unknown-linux-musl/release/lgp
+          retention-days: 3
+          if-no-files-found: error
+
+  rows:
+    name: rows (${{ matrix.args }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        args: ["2008_R2", "2012", "2012_R2", "--two-dc 2016"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: lgp-lab
+          path: lab/docker/bin
+      - name: Run the rows
+        run: |
+          chmod +x lab/docker/bin/lgp
+          lab/docker/rows.sh --keep ${{ matrix.args }}
+      - name: Logs
+        if: failure()
+        run: |
+          for c in ubu01 rocky01; do
+            echo "::group::$c"
+            docker exec "lgplab-$c" sh -c 'cat /var/tmp/join.log /var/tmp/leave.log; journalctl -u lgp -u sssd --no-pager | tail -n 200' || true
+            echo "::endgroup::"
+          done
+          docker logs --tail 80 lgplab-dc01 || true

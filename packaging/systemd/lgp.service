@@ -11,7 +11,8 @@ Restart=on-failure
 RestartSec=60
 TimeoutStartSec=30min
 # adcli and ldapsearch, run at every refresh and change-watch check, log each
-# SASL GSSAPI step at debug priority (cyrus-sasl on RHEL): ~400 lines an hour.
+# SASL GSSAPI step at debug priority (cyrus-sasl on RHEL): 448 of 455 lines an hour
+# in the soak lab, docs/LAB.md.
 # lgp's own lines (stderr) are info, also with -v/-vv or RUST_LOG=debug.
 LogLevelMax=info
 

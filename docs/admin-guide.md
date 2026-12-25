@@ -820,6 +820,11 @@ when no session is left. No policy module or permissive mode is needed. Elsewher
 Ubuntu, SELinux off) the hook does it inside the session, as on Windows. Either way each
 session's logoff work runs once.
 
+A domain user mapped to a confined SELinux user (`semanage login`, `user_u` or `staff_u`)
+gets **no user policy at logon**: the hook runs in that user's domain, which may not create
+or write lgp's refresh lock in `/run`. Computer policy is not affected. The default mapping
+(`unconfined_u`) is the one the lab tested.
+
 ## Security Settings
 
 lgp reads the security template GPMC writes for Computer Configuration > Policies >

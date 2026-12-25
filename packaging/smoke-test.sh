@@ -44,6 +44,11 @@ for f in /usr/sbin/lgp /usr/lib/systemd/system/lgp.service /usr/lib/systemd/syst
     /usr/share/lgp/admx/LinuxGP.admx /usr/share/lgp/admx/en-US/LinuxGP.adml; do
     [ -f "$f" ] || fail "$f is missing"
 done
+# So the guides the README links to are looked up in the package's file list.
+files=$(if [ -n "$debian" ]; then dpkg -L lgp; else rpm -ql lgp; fi)
+for f in README.md SECURITY.md docs/install.md docs/admin-guide.md docs/COMPATIBILITY.md docs/schema/rsop.schema.json; do
+    printf '%s\n' "$files" | grep -qxF "/usr/share/doc/lgp/$f" || fail "the package lacks /usr/share/doc/lgp/$f"
+done
 for f in /etc/systemd/system/multi-user.target.wants/lgp.service /etc/systemd/system/multi-user.target.wants/lgp-scripts.service /etc/lgp/lgp.toml; do
     [ ! -e "$f" ] || fail "the package created $f: only lgp join may"
 done

@@ -47,7 +47,7 @@ Not Group Policy features, but done:
 | What | Documented in |
 |---|---|
 | Packages: `.deb` and `.rpm` for x86_64 and aarch64 on every release; a static musl tarball for other distributions | install guide [Installing](install.md#installing), [Building](install.md#building) |
-| Tested against real domain controllers: Windows Server 2025 with Debian 13, Ubuntu 24.04 and Rocky Linux 9 clients; Samba 4.19 with Ubuntu 24.04 and Rocky Linux 9 clients | [docs/support.md](support.md); install guide [Supported distributions](install.md#supported-distributions); [docs/LAB.md](LAB.md) |
+| Tested against real domain controllers: Windows Server 2025 with Ubuntu 24.04 and Rocky Linux 9 clients, and the core rows with six more distributions; Samba 4.19 with Ubuntu 24.04 and Rocky Linux 9 clients | [docs/support.md](support.md); install guide [Supported distributions](install.md#supported-distributions); [docs/LAB.md](LAB.md) |
 
 ## 1.0
 
@@ -66,11 +66,9 @@ New features, highest value first:
 5. **cron access** (`cron.allow` / `cron.deny`).
 6. **Central RSoP reporting**: optional collection of the results (an AD attribute, a
    share, or an HTTP endpoint) so admins see Linux fleet compliance in one place.
-7. **Native LDAP/SMB** in Rust instead of `ldapsearch`/`smbclient` (fewer
-   dependencies), keeping the CLI tools as a fallback.
-8. **Winbind join option** for computers that serve SMB shares to Windows users.
-9. **`lgp local`** to edit Local Group Policy without a domain (gpedit.msc equivalent).
-10. **Default browser** user policies.
+7. **Winbind join option** for computers that serve SMB shares to Windows users.
+8. **`lgp local`** to edit Local Group Policy without a domain (gpedit.msc equivalent).
+9. **Default browser** user policies.
 
 Gaps left in what is done:
 
@@ -83,6 +81,9 @@ Gaps left in what is done:
   as not applied yet.
 * Public Key Policies: intermediate CAs, Enterprise Trust, Trusted Publishers,
   Untrusted Certificates and per-user stores.
-* SUSE and Arch: join is automatic there but untested, and the PAM hook is a manual
-  line. Packages come from release downloads; there is no apt or dnf repository to
-  install them from.
+* SUSE and Arch: *Automatic updates* is not applicable there, and account lockout and
+  password history are not applied (lgp sets them up through pam-auth-update and
+  authselect only). Arch has no package: lgp comes from the release tarball there.
+
+Not planned: replacing adcli, SSSD, `ldapsearch` and `smbclient` with lgp's own Kerberos,
+LDAP or SMB code; macOS and BSD clients.
