@@ -431,6 +431,13 @@ replaces the file, and for the computer's result that is `sudo lgp update`; for 
 one, upgrading lgp works too. On a computer not joined to a domain, a refresh replaces
 such a file.
 
+While the computer's result is such a file, the daemon keeps to the refresh settings it
+last read from it (background refresh turned off by policy stays off), runs no background
+refresh of user policy, and says so once in the journal, as a warning. A daemon that has
+read none since it started does not know what policy says: it uses the defaults, so that
+its next refresh, or its change watch within about 7 minutes, replaces the file when the
+domain is reachable.
+
 ### Cache and runtime
 
 | Path | What |
