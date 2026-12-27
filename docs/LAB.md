@@ -933,6 +933,45 @@ nothing).
    `/etc/sssd/sssd.conf` (set by hand for the lab, then `systemctl restart sssd`);
    `gdm-password`, a logon at the login screen, is in SSSD's default list.
 
+### Release candidate (1.0.0-rc.1)
+
+The published 1.0.0-rc.1 packages, installed from the `testing` channel of the package
+repositories, on 2026-12-27 (UTC) against Windows Server 2025 (DC-01, the only DC). The clients
+were new Proxmox cloud images with 1 GB of RAM, in an OU of their own: Ubuntu 24.04.5 and
+Rocky Linux 9.9 (SELinux enforcing, SSSD 2.9.9). The join account was an ordinary user
+allowed only to create and manage computers in that OU.
+
+| Check | Ubuntu 24.04 | Rocky 9.9 |
+|---|---|---|
+| Join: exit 0, lgp and sssd active, `lgp result` online, the user's groups resolve | PASS (22 s) | PASS (14 s) |
+| ssh password logon of two domain users, a wrong password refused | PASS | PASS |
+| sudo for one group only, `/etc/motd`, a computer variable over ssh, a user variable in a login shell | PASS | PASS |
+| A GPO linked later (firewall, SSH `AllowGroups`, *Install packages*, *Services that must not run*), found by the change watch alone; ports 22 and 443 open and 8080 blocked from another host | PASS (within 6 minutes) | PASS (within 5 minutes) |
+| The DC's packets dropped on the client: `lgp update` says OFFLINE, policies stay, a cached domain logon and the local admin work, then online again | PASS (19 s) | PASS (18 s); domain logons after the DC's return: (1) |
+| The GPO unlinked: firewall and package gone, the cron service back | PASS | PASS |
+| `apt remove lgp` and `apt autoremove`, or `dnf remove lgp`, while joined (row 17, U4a, bug #36): sssd and adcli stay, the settings stay | PASS, and a domain user logs on | PASS; the logon right after it fell in (1) |
+| Installed again, refreshed, rebooted: online, a domain user logs on | PASS | PASS |
+| A Logon and a Logoff script over ssh | not run | PASS, the Logoff script 14 s after the logout, from the daemon (2) |
+| `lgp leave -U`: exit 0, the computer account deleted, domain users unknown, the local admin works | PASS (7 s) | PASS (5 s) |
+
+1. For up to about a minute after the DC came back, domain password logons were refused
+   ("System error"): SSSD still took itself for offline and its `krb5_child` could not read
+   the keytab. The same happened with `lgp.service` stopped and no lgp command run, so it is
+   SSSD's ([#216](https://github.com/ssan9876/lgp/issues/216)). Two rows of the first run
+   failed for it: the logon after the GPO was unlinked and the one after `dnf remove lgp`.
+   That sssd and adcli stayed installed and running was checked there; a domain logon after
+   `dnf remove lgp` passed in the Docker lab (below).
+2. SELinux denies the logoff hook `setpgid` in `sshd_t` at every ssh logout, a line in the
+   audit log with no other effect while the daemon runs
+   ([#215](https://github.com/ssan9876/lgp/issues/215)).
+
+The same release in the Docker lab (Samba 4.19.5, section 7) on 2026-12-25: every row passed at 2008 R2,
+2012, 2012 R2 and with two DCs at 2016. A run there of its own, with two DCs, also passed on
+Rocky 9: `dnf remove lgp` while joined, then a domain logon (also on Ubuntu 24.04 with `apt
+remove` and `apt autoremove`); M5c, `lgp join --dc dc02`, then dc02's packets dropped:
+refreshed online from dc01 in 19 s, and `lgp.toml` names no DC; M5b, `lgp leave -U` with dc02
+still silent: 16 s, the computer account deleted. M5b and M5c were not run again with Windows.
+
 ## 6. When something fails
 
 What to collect for a bug report, and common problems:
