@@ -7,10 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-27
+
+The first stable release: the same program as 1.0.0-rc.1, whose entry below has the changes
+since 0.1.0-alpha.8. From here on, the policies, the command line, the JSON, the state files
+and the packages keep to [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). Upgrading:
+[docs/upgrading.md](docs/upgrading.md#100). What it was tested with, and what is known to
+fail: [docs/support.md](docs/support.md).
+
 ### Added
 
 - The signed apt and dnf repositories are online at `https://ssan9876.github.io/lgp`, with
-  1.0.0-rc.1 in the `testing` channel ([docs/install.md](docs/install.md#installing-from-the-package-repositories)).
+  releases in the `stable` channel ([docs/install.md](docs/install.md#installing-from-the-package-repositories)).
 
 ## [1.0.0-rc.1] - 2026-12-25
 
@@ -1616,7 +1624,8 @@ domain controller.
   release workflow that publishes static musl binaries for x86_64 and aarch64 with
   SHA256 checksums. Building from source needs Rust 1.85 or newer.
 
-[Unreleased]: https://github.com/ssan9876/lgp/compare/v1.0.0-rc.1...HEAD
+[Unreleased]: https://github.com/ssan9876/lgp/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/ssan9876/lgp/compare/v1.0.0-rc.1...v1.0.0
 [1.0.0-rc.1]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.8...v1.0.0-rc.1
 [0.1.0-alpha.8]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 [0.1.0-alpha.7]: https://github.com/ssan9876/lgp/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
