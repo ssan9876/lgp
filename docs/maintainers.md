@@ -33,8 +33,7 @@ Each keeps its ten newest releases, so users can go back a few versions and the 
 stays far below GitHub Pages' 1 GB (a release is about 13 MB). The rule is the `-` alone,
 not the version: a tag such as `v0.2.0` goes to `stable` even before 1.0, so tag every
 version that is not meant for `stable` with `-alpha` or `-rc`. The workflow does not
-refuse such a tag; so far every tag has a `-`, `stable` is empty and the pipeline is tried
-on `testing`.
+refuse such a tag.
 
 **Rebuilt from the releases.** Every run starts from nothing: `packaging/repo/fetch-releases.sh`
 lists the releases, takes each one whose `SHA256SUMS` is signed by this workflow for that
@@ -145,7 +144,7 @@ In this order:
 
 Then put the fingerprint in this file (above).
 
-### Trying it before 1.0
+### Trying it with a pre-release
 
 Push the next pre-release tag: its run publishes the `testing` channel. To publish again
 without a new tag (after adding the secrets, or after fixing the Pages settings), open the

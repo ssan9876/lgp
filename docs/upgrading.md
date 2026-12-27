@@ -38,6 +38,12 @@ major release may change in them: [Semver rules](COMPATIBILITY.md#semver-rules).
 The upgrade notes of [CHANGELOG.md](../CHANGELOG.md), collected; each release's entry
 has the whole change.
 
+### 1.0.0
+
+From 1.0.0-rc.1: nothing to do. From an alpha: the notes of 1.0.0-rc.1 below. A computer
+on the `testing` channel gets 1.0.0 there too; to get releases only, change it to `stable`
+([install.md](install.md#installing-from-the-package-repositories)).
+
 ### 1.0.0-rc.1
 
 From [1.0.0-rc.1](../CHANGELOG.md#100-rc1---2026-12-25):

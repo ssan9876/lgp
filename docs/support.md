@@ -1,8 +1,7 @@
 # Support
 
-What lgp has been tested with, what it needs, and which releases get fixes. lgp is
-a **release candidate for 1.0**: try it on a few computers first ([LAB.md](LAB.md) has a
-lab to try it in).
+What lgp has been tested with, what it needs, and which releases get fixes. Try it on
+a few computers first ([LAB.md](LAB.md) has a lab to try it in).
 
 * [Domain controllers](#domain-controllers)
 * [Linux distributions](#linux-distributions)
@@ -59,6 +58,7 @@ numbers of LAB.md are lgp's own bug ledger, not GitHub issue numbers.
 | Windows Server 2025, two DCs, Ubuntu 24.04 | [several domain controllers](LAB.md#several-domain-controllers), M5c | after `lgp join --dc`, every refresh stays on that DC and goes offline when it stops (LAB.md bug #39); fixed (`--dc` is for the join only, and `domain_controller` in `lgp.toml` is a preference with fallback to discovery), shown fixed with two Samba DCs on Rocky Linux 9 ([LAB.md, Release candidate](LAB.md#release-candidate-100-rc1)), not re-run with Windows | [#69](https://github.com/ssan9876/lgp/issues/69) |
 | Samba 4.19, two DCs, Ubuntu 24.04 | [section 7](LAB.md#7-samba-functional-levels-docker-lab), T5 | failed in the original run (the refresh went offline while the site's DC was stopped); passes on a re-run on main (b358219): `adcli info` 4-10 s, the refresh online from the other DC; the slow case was not reproduced on the re-run, so not shown fixed: see [LAB.md section 7](LAB.md#7-samba-functional-levels-docker-lab) | [#68](https://github.com/ssan9876/lgp/issues/68) (closed) |
 | Windows Server 2025, Rocky Linux 9 | [1.0.0-rc.1](LAB.md#release-candidate-100-rc1), DC silent | domain password logons are refused for up to about a minute after the domain controller comes back from a short outage; SSSD 2.9.9's, seen without lgp running too; it ends by itself | [#216](https://github.com/ssan9876/lgp/issues/216) |
+| Windows Server 2025, Rocky Linux 9 | [1.0.0-rc.1](LAB.md#release-candidate-100-rc1) | SELinux logs a `setpgid` denial at each ssh logout; only the log is affected, logoff scripts run | [#215](https://github.com/ssan9876/lgp/issues/215) |
 
 What each family needs, and how join sets up PAM there:
 [install.md, Supported distributions](install.md#supported-distributions). Packages are
